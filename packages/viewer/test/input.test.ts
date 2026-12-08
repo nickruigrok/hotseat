@@ -1,0 +1,293 @@
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
+
+import { encodeFrame } from "../src/frames.ts";
+import type { SeatMode } from "../src/types.ts";
+import { FakeSocket } from "./fake-socket.ts";
+import { connectedSeat, sentFrames } from "./seat.ts";
+
+/**
+ * The Seat is 1280×800 CSS pixels; the page lays its canvas out at half
+ * that size, 20 pixels from the top and 10 from the left.
+ */
+const seatOnPage = (
+  mode: SeatMode
+): ReturnType<typeof connectedSeat> & { inputs: () => unknown[] } => {
+  const canvas = document.createElement("canvas");
+  document.body.append(canvas);
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(10, 20, 640, 400)
+  );
+  const seat = connectedSeat(mode, canvas);
+  return {
+    ...seat,
+    inputs: () =>
+      sentFrames(seat.socket).flatMap((frame) =>
+        frame.type === "input" ? [frame.event] : []
+      ),
+  };
+};
+
+const pointer = (
+  canvas: HTMLCanvasElement,
+  type: string,
+  init: PointerEventInit
+): PointerEvent => {
+  const event = new PointerEvent(type, {
+    cancelable: true,
+    pointerId: 1,
+    ...init,
+  });
+  canvas.dispatchEvent(event);
+  return event;
+};
+
+/** The test DOM's `WheelEvent` lacks `MouseEvent`'s position. */
+const wheel = (init: WheelEventInit): WheelEvent => {
+  const { clientX = 0, clientY = 0 } = init;
+  const event = new WheelEvent("wheel", { cancelable: true, ...init });
+  Object.defineProperties(event, {
+    clientX: { value: clientX },
+    clientY: { value: clientY },
+  });
+  return event;
+};
+
+const key = (
+  canvas: HTMLCanvasElement,
+  type: "keydown" | "keyup",
+  init: KeyboardEventInit
+): KeyboardEvent => {
+  const event = new KeyboardEvent(type, { cancelable: true, ...init });
+  canvas.dispatchEvent(event);
+  return event;
+};
+
+describe("input from a viewer", () => {
+  beforeEach(() => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+  });
+
+  afterEach(() => {
+    document.body.replaceChildren();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    FakeSocket.opened.length = 0;
+  });
+
+  it("scales pointer positions to the Seat's screen and clamps them to it", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    pointer(canvas, "pointermove", { clientX: 330, clientY: 220 });
+    pointer(canvas, "pointermove", { clientX: 9999, clientY: -5 });
+
+    expect(inputs()).toStrictEqual([
+      { kind: "pointer_move", x: 640, y: 400 },
+      { kind: "pointer_move", x: 1279, y: 0 },
+    ]);
+  });
+
+  it("sends buttons, focuses the canvas and keeps the context menu away", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    expect(canvas.tabIndex).toBe(0);
+
+    const down = pointer(canvas, "pointerdown", {
+      button: 2,
+      clientX: 10,
+      clientY: 20,
+    });
+    const menu = new MouseEvent("contextmenu", { cancelable: true });
+    canvas.dispatchEvent(menu);
+    pointer(canvas, "pointerup", { button: 2, clientX: 10, clientY: 20 });
+    pointer(canvas, "pointerdown", { button: 1, clientX: 11, clientY: 21 });
+    pointer(canvas, "pointerup", { button: 1, clientX: 11, clientY: 21 });
+    const fourth = pointer(canvas, "pointerdown", {
+      button: 3,
+      clientX: 11,
+      clientY: 21,
+    });
+
+    expect(document.activeElement).toBe(canvas);
+    expect(
+      [down, menu, fourth].map((event) => event.defaultPrevented)
+    ).toStrictEqual([true, true, false]);
+    expect(inputs()).toStrictEqual([
+      { button: "right", kind: "pointer_down", x: 0, y: 0 },
+      { button: "right", kind: "pointer_up", x: 0, y: 0 },
+      { button: "middle", kind: "pointer_down", x: 2, y: 2 },
+      { button: "middle", kind: "pointer_up", x: 2, y: 2 },
+    ]);
+  });
+
+  it("sends the wheel in pixels and keeps the page from scrolling", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    const pixels = wheel({ clientX: 330, clientY: 220, deltaY: 53.4 });
+    canvas.dispatchEvent(pixels);
+    canvas.dispatchEvent(
+      wheel({
+        clientX: 330,
+        clientY: 220,
+        deltaMode: WheelEvent.DOM_DELTA_LINE,
+        deltaX: -3,
+      })
+    );
+
+    expect(pixels.defaultPrevented).toBeTruthy();
+    expect(inputs()).toStrictEqual([
+      { dx: 0, dy: 53, kind: "wheel", x: 640, y: 400 },
+      { dx: -48, dy: 0, kind: "wheel", x: 640, y: 400 },
+    ]);
+  });
+
+  it("lifts a button the browser cancels or the canvas loses, even uncaptured", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    vi.spyOn(canvas, "setPointerCapture").mockImplementation(() => {
+      throw new DOMException("no such pointer", "NotFoundError");
+    });
+    pointer(canvas, "pointerdown", { button: 0, clientX: 10, clientY: 20 });
+    pointer(canvas, "pointercancel", { clientX: 30, clientY: 40 });
+    pointer(canvas, "pointerup", { button: 0, clientX: 30, clientY: 40 });
+    pointer(canvas, "pointerdown", {
+      button: 2,
+      clientX: 12,
+      clientY: 22,
+      pointerId: 2,
+    });
+    canvas.blur();
+
+    expect(inputs()).toStrictEqual([
+      { button: "left", kind: "pointer_down", x: 0, y: 0 },
+      { button: "left", kind: "pointer_up", x: 40, y: 40 },
+      { button: "right", kind: "pointer_down", x: 4, y: 4 },
+      { button: "right", kind: "pointer_up", x: 4, y: 4 },
+    ]);
+  });
+
+  it("scrolls nothing for a wheel delta that isn't a number", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    const scroll = wheel({ clientX: 330, clientY: 220, deltaY: 10 });
+    Object.defineProperty(scroll, "deltaX", { value: Number.NaN });
+    canvas.dispatchEvent(scroll);
+
+    expect(inputs()).toStrictEqual([
+      { dx: 0, dy: 10, kind: "wheel", x: 640, y: 400 },
+    ]);
+  });
+
+  it("forgets keys and buttons held when the person stops driving", () => {
+    const { canvas, inputs, socket } = seatOnPage("human");
+    const mode = (next: SeatMode): void => {
+      socket.receive(encodeFrame({ actorId: "a", mode: next, type: "mode" }));
+    };
+    key(canvas, "keydown", { code: "KeyA", key: "a" });
+    pointer(canvas, "pointerdown", { button: 0, clientX: 10, clientY: 20 });
+    mode("agent");
+    mode("human");
+    key(canvas, "keyup", { code: "KeyA", key: "a" });
+    pointer(canvas, "pointerup", { button: 0, clientX: 10, clientY: 20 });
+
+    expect(inputs()).toStrictEqual([
+      { code: "KeyA", keysym: 0x61, kind: "key_down" },
+      { button: "left", kind: "pointer_down", x: 0, y: 0 },
+    ]);
+  });
+
+  it("sends keys with their keysym and code, and keeps them from the browser", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    const tab = key(canvas, "keydown", { code: "Tab", key: "Tab" });
+    key(canvas, "keyup", { code: "Tab", key: "Tab" });
+    key(canvas, "keydown", { code: "ShiftLeft", key: "Shift" });
+    key(canvas, "keydown", { code: "KeyA", key: "A" });
+    key(canvas, "keyup", { code: "ShiftLeft", key: "Shift" });
+    // Released after Shift, the key reads as "a": the Seat still gets the
+    // keysym it went down as.
+    key(canvas, "keyup", { code: "KeyA", key: "a" });
+
+    expect(tab.defaultPrevented).toBeTruthy();
+    expect(inputs()).toStrictEqual([
+      { code: "Tab", keysym: 0xff_09, kind: "key_down" },
+      { code: "Tab", keysym: 0xff_09, kind: "key_up" },
+      { code: "ShiftLeft", keysym: 0xff_e1, kind: "key_down" },
+      { code: "KeyA", keysym: 0x41, kind: "key_down" },
+      { code: "ShiftLeft", keysym: 0xff_e1, kind: "key_up" },
+      { code: "KeyA", keysym: 0x41, kind: "key_up" },
+    ]);
+  });
+
+  it("leaves key repeat to the Seat and releases held keys on blur", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    canvas.focus();
+    key(canvas, "keydown", { code: "AltLeft", key: "Alt" });
+    const repeat = key(canvas, "keydown", {
+      code: "AltLeft",
+      key: "Alt",
+      repeat: true,
+    });
+    key(canvas, "keydown", { code: "KeyX", key: "x" });
+    key(canvas, "keyup", { code: "KeyX", key: "x" });
+    canvas.blur();
+    key(canvas, "keyup", { code: "AltLeft", key: "Alt" });
+
+    expect(repeat.defaultPrevented).toBeTruthy();
+    expect(inputs()).toStrictEqual([
+      { code: "AltLeft", keysym: 0xff_e9, kind: "key_down" },
+      { code: "KeyX", keysym: 0x78, kind: "key_down" },
+      { code: "KeyX", keysym: 0x78, kind: "key_up" },
+      { code: "AltLeft", keysym: 0xff_e9, kind: "key_up" },
+    ]);
+  });
+
+  it.each(["agent", "observe"] as const)(
+    "sends nothing and leaves events to the page in %s mode",
+    (mode) => {
+      const { canvas, inputs } = seatOnPage(mode);
+      const down = pointer(canvas, "pointerdown", {
+        button: 0,
+        clientX: 50,
+        clientY: 50,
+      });
+      pointer(canvas, "pointermove", { clientX: 60, clientY: 60 });
+      const menu = new MouseEvent("contextmenu", { cancelable: true });
+      canvas.dispatchEvent(menu);
+      const scroll = wheel({ clientX: 50, clientY: 50, deltaY: 10 });
+      canvas.dispatchEvent(scroll);
+      const tab = key(canvas, "keydown", { code: "Tab", key: "Tab" });
+
+      expect(inputs()).toStrictEqual([]);
+      expect(document.activeElement).not.toBe(canvas);
+      expect(
+        [down, menu, scroll, tab].map((event) => event.defaultPrevented)
+      ).toStrictEqual([false, false, false, false]);
+    }
+  );
+
+  it("sends once the host confirms takeover, and stops on hand back", () => {
+    const { canvas, socket, viewer, inputs } = seatOnPage("agent");
+    pointer(canvas, "pointermove", { clientX: 10, clientY: 20 });
+    socket.receive(new Uint8Array([0x20, 0, 0, 0, 4, 1, 0, 0, 0]));
+    expect(viewer.state.mode).toBe("human");
+    pointer(canvas, "pointermove", { clientX: 12, clientY: 22 });
+    socket.receive(new Uint8Array([0x20, 0, 0, 0, 4, 0, 0, 0, 0]));
+    pointer(canvas, "pointermove", { clientX: 14, clientY: 24 });
+
+    expect(inputs()).toStrictEqual([{ kind: "pointer_move", x: 4, y: 4 }]);
+  });
+
+  it("stops listening to a canvas once the viewer moves on", () => {
+    const { canvas, viewer } = seatOnPage("human");
+    const { socket: next } = connectedSeat(
+      "human",
+      document.createElement("canvas"),
+      viewer
+    );
+    pointer(canvas, "pointerdown", { button: 0, clientX: 50, clientY: 50 });
+    key(canvas, "keydown", { code: "KeyA", key: "a" });
+
+    expect(next.sent).toStrictEqual([]);
+  });
+});

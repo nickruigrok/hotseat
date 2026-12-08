@@ -1,6 +1,13 @@
+import { AudioPlayer } from "./audio-player.ts";
+import { SeatClipboardEvent } from "./clipboard-event.ts";
+import { cursorStyle } from "./cursor.ts";
 import { decodeFrame, encodeFrame } from "./frames.ts";
+import { forwardInput } from "./input.ts";
+import { watchSize } from "./resize.ts";
+import type { Size } from "./resize.ts";
 import type { SeatMode, StreamFrame, Viewport } from "./types.ts";
 import { unreachable } from "./unreachable.ts";
+import { VideoPlayer } from "./video-decoder.ts";
 
 /** The WebSocket subprotocol of a Seat's live stream. */
 export const STREAM_PROTOCOL = "hotseat.v1";
@@ -10,6 +17,17 @@ export const STREAM_PROTOCOL = "hotseat.v1";
  * so it stays out of URLs and the access logs that record them.
  */
 export const TOKEN_PROTOCOL_PREFIX = "hotseat.token.";
+
+/** The MIME type of text a viewer copies to the Seat. */
+const TEXT_MIME = "text/plain;charset=utf-8";
+
+const U16_MAX = 0xff_ff;
+
+/**
+ * The largest canvas side, in pixels, a `config` frame may ask for: what
+ * browsers allow, so a Seat can't make the page allocate more.
+ */
+const MAX_CANVAS_PIXELS = 16_384;
 
 /** What a viewer knows about its Seat. Replaced, never changed, on update. */
 export interface ViewerState {
@@ -34,18 +52,58 @@ export interface ConnectOptions {
   url: string;
   /** A viewer token for this Seat. */
   token: string;
-  /** The canvas the Seat's screen is drawn on. */
+  /**
+   * The canvas the Seat's screen is drawn on. While a person drives the
+   * Seat, its pointer and keyboard input go to the Seat, and the Seat's
+   * screen follows its CSS size.
+   */
   canvas: HTMLCanvasElement;
 }
 
+/** Everything one connection holds, released together on close. */
+interface Connection {
+  readonly socket: WebSocket;
+  readonly canvas: HTMLCanvasElement;
+  readonly video: VideoPlayer;
+  readonly audio: AudioPlayer;
+  /** Aborts every listener, observer and timer of the connection. */
+  readonly listeners: AbortController;
+  /** Forgets the keys and buttons a person holds, once they stop driving. */
+  readonly forgetInput: () => void;
+  /** The canvas's settled CSS size, which the Seat's screen follows. */
+  size: Size | null;
+  /** Counts `config` frames, so a tile decoded for an earlier one is dropped. */
+  generation: number;
+}
+
+const validDpr = (dpr: number): number =>
+  Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+
+/** A canvas side in pixels for a side of the Seat's screen. */
+const canvasPixels = (css: number, dpr: number): number => {
+  const pixels = Math.round(css * dpr);
+  return Number.isFinite(pixels)
+    ? Math.min(Math.max(pixels, 0), MAX_CANVAS_PIXELS)
+    : 0;
+};
+
+/** Releases what a connection holds. */
+const release = (connection: Connection): void => {
+  connection.listeners.abort();
+  connection.socket.close();
+  connection.video.close();
+  connection.audio.close();
+  connection.canvas.style.cursor = "";
+};
+
 /**
  * Streams a Seat onto a `<canvas>` and asks for takeover. Unstyled and
- * framework-free: listen for `change` events and read {@link state}.
+ * framework-free: listen for `change` events and read {@link state}, and for
+ * `clipboard` events ({@link SeatClipboardEvent}).
  */
 export class HotseatViewer extends EventTarget {
   #state: ViewerState = INITIAL_VIEWER_STATE;
-  #socket: WebSocket | null = null;
-  #canvas: HTMLCanvasElement | null = null;
+  #connection: Connection | null = null;
 
   get state(): ViewerState {
     return this.#state;
@@ -54,36 +112,77 @@ export class HotseatViewer extends EventTarget {
   /** Connects to a Seat's stream, closing any earlier connection. */
   connect({ url, token, canvas }: ConnectOptions): void {
     this.close();
-    this.#canvas = canvas;
     const socket = new WebSocket(url, [
       STREAM_PROTOCOL,
       `${TOKEN_PROTOCOL_PREFIX}${token}`,
     ]);
     socket.binaryType = "arraybuffer";
-    socket.addEventListener("open", () => {
-      if (this.#socket === socket) {
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    const forgetInput = forwardInput(canvas, {
+      driving: () => this.#state.connected && this.#state.mode === "human",
+      send: (event) => {
+        this.#send({ event, type: "input" });
+      },
+      signal,
+      viewport: () => this.#state.viewport,
+    });
+    const connection: Connection = {
+      audio: new AudioPlayer(),
+      canvas,
+      forgetInput,
+      generation: 0,
+      listeners,
+      size: null,
+      socket,
+      video: new VideoPlayer(canvas),
+    };
+    this.#connection = connection;
+
+    socket.addEventListener(
+      "open",
+      () => {
         this.#update({ connected: true });
-      }
-    });
-    socket.addEventListener("close", () => {
-      if (this.#socket === socket) {
+      },
+      { signal }
+    );
+    socket.addEventListener(
+      "close",
+      () => {
+        // The host went away: the page gets its canvas and input back.
+        this.#connection = null;
+        release(connection);
         this.#update({ connected: false });
-      }
-    });
-    socket.addEventListener("message", (event) => {
-      if (this.#socket === socket) {
-        this.#receive(event);
-      }
-    });
-    this.#socket = socket;
+      },
+      { signal }
+    );
+    socket.addEventListener(
+      "message",
+      (event) => {
+        this.#receive(connection, event);
+      },
+      { signal }
+    );
+    watchSize(
+      canvas,
+      (size) => {
+        connection.size = size;
+        this.#fitSeat(connection);
+      },
+      signal
+    );
+    if (!this.#state.muted) {
+      connection.audio.setMuted(false);
+    }
   }
 
   /** Closes the connection. */
   close(): void {
-    const socket = this.#socket;
-    this.#socket = null;
-    socket?.close();
-    this.#canvas = null;
+    const connection = this.#connection;
+    this.#connection = null;
+    if (connection) {
+      release(connection);
+    }
     this.#update({
       connected: false,
       mode: INITIAL_VIEWER_STATE.mode,
@@ -91,8 +190,12 @@ export class HotseatViewer extends EventTarget {
     });
   }
 
-  /** Mutes or unmutes the Seat's audio. */
+  /**
+   * Mutes or unmutes the Seat's audio. Browsers play sound only after a
+   * person interacts with the page, so unmute from a click or key handler.
+   */
   setMuted(muted: boolean): void {
+    this.#connection?.audio.setMuted(muted);
     this.#update({ muted });
   }
 
@@ -123,13 +226,26 @@ export class HotseatViewer extends EventTarget {
     this.#send({ type: "resize", viewport });
   }
 
+  /**
+   * Puts text on the Seat's clipboard. Throws a `ProtocolError` for text
+   * over the stream's frame limit.
+   */
+  sendClipboard(text: string, mime = TEXT_MIME): void {
+    this.#send({
+      data: new TextEncoder().encode(text),
+      mime,
+      type: "clipboard",
+    });
+  }
+
   #send(frame: StreamFrame): void {
-    if (this.#socket?.readyState === WebSocket.OPEN) {
-      this.#socket.send(encodeFrame(frame));
+    const socket = this.#connection?.socket;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(encodeFrame(frame));
     }
   }
 
-  #receive(event: MessageEvent): void {
+  #receive(connection: Connection, event: MessageEvent): void {
     if (!(event.data instanceof ArrayBuffer)) {
       return;
     }
@@ -140,19 +256,30 @@ export class HotseatViewer extends EventTarget {
       // A frame this viewer can't read is skipped: the host may be newer.
       return;
     }
-    this.#apply(frame);
+    this.#apply(connection, frame);
   }
 
-  #apply(frame: StreamFrame): void {
-    const canvas = this.#canvas;
+  #apply(connection: Connection, frame: StreamFrame): void {
+    const { canvas } = connection;
     switch (frame.type) {
       case "config": {
         const { viewport } = frame;
-        if (canvas) {
-          canvas.width = Math.round(viewport.width * viewport.dpr);
-          canvas.height = Math.round(viewport.height * viewport.dpr);
+        const width = canvasPixels(viewport.width, viewport.dpr);
+        const height = canvasPixels(viewport.height, viewport.dpr);
+        const { size } = connection;
+        const unstyled =
+          size?.width === canvas.width && size.height === canvas.height;
+        if (unstyled && (width !== canvas.width || height !== canvas.height)) {
+          // An unstyled canvas's CSS size follows its pixels: wait for the
+          // size it lays out at next, rather than fit the Seat to the old one.
+          connection.size = null;
         }
+        canvas.width = width;
+        canvas.height = height;
+        connection.generation += 1;
+        connection.video.configure(frame.videoCodec);
         this.#update({ mode: frame.mode, viewport });
+        this.#fitSeat(connection);
         break;
       }
       case "mode": {
@@ -160,19 +287,23 @@ export class HotseatViewer extends EventTarget {
         break;
       }
       case "tile": {
-        void this.#drawTile(frame);
+        void this.#drawTile(connection, frame);
+        break;
+      }
+      case "video": {
+        connection.video.decode(frame);
+        break;
+      }
+      case "audio": {
+        connection.audio.decode(frame);
         break;
       }
       case "cursor": {
-        if (canvas && frame.image.kind === "css") {
-          canvas.style.cursor = frame.image.name;
-        }
+        canvas.style.cursor = cursorStyle(frame);
         break;
       }
-      case "video":
-      case "audio":
       case "clipboard": {
-        // Decoded from milestone M1.
+        this.dispatchEvent(new SeatClipboardEvent(frame.mime, frame.data));
         break;
       }
       case "input":
@@ -186,22 +317,54 @@ export class HotseatViewer extends EventTarget {
     }
   }
 
+  /** Resizes the Seat to the canvas's CSS size, if it differs. */
+  #fitSeat(connection: Connection): void {
+    const { canvas, size } = connection;
+    const seat = this.#state.viewport;
+    if (!seat || !size) {
+      return;
+    }
+    const dpr = validDpr(globalThis.devicePixelRatio);
+    // An unstyled canvas takes its CSS size from its pixels: following that
+    // would grow the Seat with every resize on a high-density screen. The
+    // one step from a Seat at 1x to the screen's density still goes ahead.
+    const followsPixels =
+      size.width === canvas.width && size.height === canvas.height;
+    const sharper = seat.dpr === 1 && dpr > 1;
+    if (followsPixels && !sharper) {
+      return;
+    }
+    const width = Math.min(Math.round(size.width), U16_MAX);
+    const height = Math.min(Math.round(size.height), U16_MAX);
+    // The wire carries dpr as an f32, so the Seat's dpr is rounded to one.
+    const unchanged =
+      width === seat.width &&
+      height === seat.height &&
+      Math.fround(dpr) === seat.dpr;
+    if (width > 0 && height > 0 && !unchanged) {
+      this.resize({ dpr, height, width });
+    }
+  }
+
   async #drawTile(
+    connection: Connection,
     frame: Extract<StreamFrame, { type: "tile" }>
   ): Promise<void> {
-    const socket = this.#socket;
-    const canvas = this.#canvas;
-    const context = canvas?.getContext("2d");
+    const context = connection.canvas.getContext("2d");
     if (!context) {
       return;
     }
+    const { generation } = connection;
     const image = new Blob([new Uint8Array(frame.webp)], {
       type: "image/webp",
     });
     try {
       const bitmap = await createImageBitmap(image);
       try {
-        if (this.#socket === socket && this.#canvas === canvas) {
+        const current =
+          this.#connection === connection &&
+          connection.generation === generation;
+        if (current) {
           context.drawImage(bitmap, frame.x, frame.y);
         }
       } finally {
@@ -224,6 +387,9 @@ export class HotseatViewer extends EventTarget {
       return;
     }
     this.#state = Object.freeze(next);
+    if (previous.mode === "human" && next.mode !== "human") {
+      this.#connection?.forgetInput();
+    }
     this.dispatchEvent(new Event("change"));
   }
 }

@@ -10,6 +10,8 @@ export interface HotseatControls extends ViewerState {
   setMuted: (muted: boolean) => void;
   takeOver: (reason?: string) => void;
   handBack: (options?: { note?: string }) => void;
+  /** Puts text on the Seat's clipboard; `mime` defaults to plain text. */
+  sendClipboard: (text: string, mime?: string) => void;
 }
 
 /**
@@ -32,6 +34,7 @@ export const useHotseat = (
   return {
     ...state,
     handBack: (options) => ref.current?.handBack(options),
+    sendClipboard: (text, mime) => ref.current?.sendClipboard(text, mime),
     setMuted: (muted) => ref.current?.setMuted(muted),
     takeOver: (reason) => ref.current?.takeOver(reason),
   };
