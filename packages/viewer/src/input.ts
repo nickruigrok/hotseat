@@ -1,8 +1,21 @@
 import { keysymOf } from "./keysym.ts";
 import type { InputEvent, MouseButton, Viewport } from "./types.ts";
 
-/** DOM `MouseEvent.button` values, by index. */
-const BUTTONS: readonly MouseButton[] = ["left", "middle", "right"];
+/** The Seat's buttons by DOM `MouseEvent.button`, with their `buttons` bit. */
+const BUTTONS: readonly { name: MouseButton; bit: number }[] = [
+  { bit: 1, name: "left" },
+  { bit: 4, name: "middle" },
+  { bit: 2, name: "right" },
+];
+const NONE: ReadonlySet<MouseButton> = new Set();
+
+/** The Seat's buttons held in a DOM `MouseEvent.buttons` bit field. */
+const buttonsOf = (buttons: number): ReadonlySet<MouseButton> =>
+  new Set(
+    BUTTONS.flatMap(({ bit, name }) =>
+      Math.floor(buttons / bit) % 2 === 1 ? [name] : []
+    )
+  );
 
 /** Pixels per wheel line, for browsers that scroll by lines. */
 const LINE_HEIGHT = 16;
@@ -21,9 +34,9 @@ export interface InputOptions {
   signal: AbortSignal;
 }
 
-/** A button the Seat holds down, and where it went down. */
+/** The buttons the Seat holds down for a pointer, and where it last was. */
 interface Press {
-  button: MouseButton;
+  buttons: ReadonlySet<MouseButton>;
   x: number;
   y: number;
 }
@@ -73,17 +86,38 @@ export const forwardInput = (
 
   /** Buttons the Seat holds down, by pointer. */
   const pressed = new Map<number, Press>();
-  /** Lifts a pointer's button where the event is, or where it went down. */
-  const lift = (pointerId: number, event?: PointerEvent): void => {
-    const press = pressed.get(pointerId);
-    if (!press) {
+  /**
+   * Presses and lifts a pointer's buttons to match `buttons`, at `point`.
+   * Browsers fire `pointerdown` and `pointerup` only for the first button
+   * down and the last one up; the buttons between change on `pointermove`.
+   */
+  const press = (
+    pointerId: number,
+    buttons: ReadonlySet<MouseButton>,
+    point: { x: number; y: number }
+  ): void => {
+    const { x, y } = point;
+    const before = pressed.get(pointerId)?.buttons ?? NONE;
+    if (buttons.size === 0) {
+      pressed.delete(pointerId);
+    } else {
+      pressed.set(pointerId, { buttons, x, y });
+    }
+    if (!driving()) {
       return;
     }
-    pressed.delete(pointerId);
-    if (driving()) {
-      const { button, x, y } = press;
-      const point = (event && seatPoint(event)) ?? { x, y };
-      send({ button, kind: "pointer_up", ...point });
+    for (const { name } of BUTTONS) {
+      if (before.has(name) !== buttons.has(name)) {
+        const kind = buttons.has(name) ? "pointer_down" : "pointer_up";
+        send({ button: name, kind, x, y });
+      }
+    }
+  };
+  /** Lifts a pointer's buttons where the event is, or where it last was. */
+  const lift = (pointerId: number, event?: PointerEvent): void => {
+    const last = pressed.get(pointerId);
+    if (last) {
+      press(pointerId, NONE, (event && seatPoint(event)) ?? last);
     }
   };
 
@@ -105,8 +139,14 @@ export const forwardInput = (
     "pointermove",
     (event) => {
       const point = seatPoint(event);
-      if (point && driving()) {
-        send({ kind: "pointer_move", ...point });
+      if (!point || !driving()) {
+        return;
+      }
+      send({ kind: "pointer_move", ...point });
+      // Only a pointer that went down on the canvas: one pressed elsewhere
+      // and dragged in presses nothing.
+      if (pressed.has(event.pointerId)) {
+        press(event.pointerId, buttonsOf(event.buttons), point);
       }
     },
     options
@@ -116,7 +156,8 @@ export const forwardInput = (
     (event) => {
       const button = BUTTONS[event.button];
       const point = button && driving() ? seatPoint(event) : null;
-      if (!button || !point || pressed.has(event.pointerId)) {
+      const before = pressed.get(event.pointerId)?.buttons ?? NONE;
+      if (!button || !point || before.has(button.name)) {
         return;
       }
       event.preventDefault();
@@ -127,11 +168,12 @@ export const forwardInput = (
       } catch {
         // The pointer is already gone; its `pointercancel` lifts it.
       }
-      pressed.set(event.pointerId, { button, ...point });
-      send({ button, kind: "pointer_down", ...point });
+      press(event.pointerId, new Set([...before, button.name]), point);
     },
     options
   );
+  // `pointerup` ends the pointer's presses: lifting every button keeps each
+  // press paired with a release once pointer capture ends.
   for (const type of ["pointerup", "pointercancel"] as const) {
     canvas.addEventListener(
       type,
@@ -192,15 +234,24 @@ export const forwardInput = (
     },
     options
   );
-  canvas.addEventListener(
-    "blur",
+  // Keys and buttons released outside the canvas, or in another window,
+  // would otherwise stay down.
+  const releaseAll = (): void => {
+    for (const code of held.keys()) {
+      release(code);
+    }
+    for (const pointerId of pressed.keys()) {
+      lift(pointerId);
+    }
+  };
+  canvas.addEventListener("blur", releaseAll, options);
+  const page = canvas.ownerDocument;
+  page.defaultView?.addEventListener("blur", releaseAll, options);
+  page.addEventListener(
+    "visibilitychange",
     () => {
-      // Keys and buttons released outside the canvas would otherwise stay down.
-      for (const code of held.keys()) {
-        release(code);
-      }
-      for (const pointerId of pressed.keys()) {
-        lift(pointerId);
+      if (page.hidden) {
+        releaseAll();
       }
     },
     options

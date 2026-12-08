@@ -11,6 +11,8 @@ export class FakeDecoder {
 
   readonly chunks: FakeChunk[] = [];
   config: unknown = null;
+  /** Chunks waiting to decode; a test sets it to make the decoder fall behind. */
+  decodeQueueSize = 0;
   state = "unconfigured";
   readonly #init: DecoderInit;
 

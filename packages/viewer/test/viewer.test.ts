@@ -441,6 +441,25 @@ describe("the Seat's screen size", () => {
     ]);
   });
 
+  it("asks once for a size the host clamps, and again once the canvas changes", () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const { socket } = connectedSeat("agent");
+    layout(2000, 1000);
+    vi.advanceTimersByTime(150);
+    const clamped = { dpr: 2, height: 1000, width: 1920 };
+    socket.receive(encodeFrame(config("agent", clamped)));
+    socket.receive(encodeFrame(config("agent", clamped)));
+    layout(1920, 1000);
+    vi.advanceTimersByTime(150);
+    layout(2000, 1000);
+    vi.advanceTimersByTime(150);
+
+    expect(resizes(socket)).toStrictEqual([
+      { dpr: 2, height: 1000, width: 2000 },
+      { dpr: 2, height: 1000, width: 2000 },
+    ]);
+  });
+
   it("leaves an unstyled canvas alone when the first config sizes it", () => {
     vi.stubGlobal("devicePixelRatio", 2);
     const viewer = new HotseatViewer();

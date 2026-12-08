@@ -72,6 +72,11 @@ interface Connection {
   readonly forgetInput: () => void;
   /** The canvas's settled CSS size, which the Seat's screen follows. */
   size: Size | null;
+  /**
+   * The screen last asked of the Seat for {@link size}, so a host that
+   * clamps it, or another viewer's size, doesn't make this one ask again.
+   */
+  asked: Viewport | null;
   /** Counts `config` frames, so a tile decoded for an earlier one is dropped. */
   generation: number;
 }
@@ -128,6 +133,7 @@ export class HotseatViewer extends EventTarget {
       viewport: () => this.#state.viewport,
     });
     const connection: Connection = {
+      asked: null,
       audio: new AudioPlayer(),
       canvas,
       forgetInput,
@@ -167,6 +173,7 @@ export class HotseatViewer extends EventTarget {
       canvas,
       (size) => {
         connection.size = size;
+        connection.asked = null;
         this.#fitSeat(connection);
       },
       signal
@@ -337,12 +344,13 @@ export class HotseatViewer extends EventTarget {
     const width = Math.min(Math.round(size.width), U16_MAX);
     const height = Math.min(Math.round(size.height), U16_MAX);
     // The wire carries dpr as an f32, so the Seat's dpr is rounded to one.
-    const unchanged =
-      width === seat.width &&
-      height === seat.height &&
-      Math.fround(dpr) === seat.dpr;
-    if (width > 0 && height > 0 && !unchanged) {
-      this.resize({ dpr, height, width });
+    const same = (viewport: Viewport | null): boolean =>
+      width === viewport?.width &&
+      height === viewport.height &&
+      Math.fround(dpr) === Math.fround(viewport.dpr);
+    if (width > 0 && height > 0 && !same(seat) && !same(connection.asked)) {
+      connection.asked = { dpr, height, width };
+      this.resize(connection.asked);
     }
   }
 

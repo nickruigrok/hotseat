@@ -168,6 +168,51 @@ describe("input from a viewer", () => {
     ]);
   });
 
+  it("presses and lifts the buttons a held pointer chords as it moves", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    pointer(canvas, "pointerdown", {
+      button: 0,
+      buttons: 1,
+      clientX: 10,
+      clientY: 20,
+    });
+    pointer(canvas, "pointermove", { buttons: 3, clientX: 11, clientY: 21 });
+    pointer(canvas, "pointermove", { buttons: 2, clientX: 12, clientY: 22 });
+    pointer(canvas, "pointerup", { button: 2, clientX: 12, clientY: 22 });
+    // A pointer pressed elsewhere and dragged in presses nothing.
+    pointer(canvas, "pointermove", { buttons: 1, clientX: 13, clientY: 23 });
+
+    expect(inputs()).toStrictEqual([
+      { button: "left", kind: "pointer_down", x: 0, y: 0 },
+      { kind: "pointer_move", x: 2, y: 2 },
+      { button: "right", kind: "pointer_down", x: 2, y: 2 },
+      { kind: "pointer_move", x: 4, y: 4 },
+      { button: "left", kind: "pointer_up", x: 4, y: 4 },
+      { button: "right", kind: "pointer_up", x: 4, y: 4 },
+      { kind: "pointer_move", x: 6, y: 6 },
+    ]);
+  });
+
+  it("releases keys and buttons when the window loses focus or hides", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    key(canvas, "keydown", { code: "AltLeft", key: "Alt" });
+    pointer(canvas, "pointerdown", { button: 0, clientX: 10, clientY: 20 });
+    window.dispatchEvent(new Event("blur"));
+    key(canvas, "keydown", { code: "KeyA", key: "a" });
+    vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    expect(document.activeElement).toBe(canvas);
+    expect(inputs()).toStrictEqual([
+      { code: "AltLeft", keysym: 0xff_e9, kind: "key_down" },
+      { button: "left", kind: "pointer_down", x: 0, y: 0 },
+      { code: "AltLeft", keysym: 0xff_e9, kind: "key_up" },
+      { button: "left", kind: "pointer_up", x: 0, y: 0 },
+      { code: "KeyA", keysym: 0x61, kind: "key_down" },
+      { code: "KeyA", keysym: 0x61, kind: "key_up" },
+    ]);
+  });
+
   it("scrolls nothing for a wheel delta that isn't a number", () => {
     const { canvas, inputs } = seatOnPage("human");
     const scroll = wheel({ clientX: 330, clientY: 220, deltaY: 10 });

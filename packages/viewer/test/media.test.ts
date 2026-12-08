@@ -39,6 +39,10 @@ const audio = (tsUs: bigint): Uint8Array =>
 const chunkTypes = (decoder: FakeDecoder): string[] =>
   decoder.chunks.map(({ type }) => type);
 
+/** Each decoder made, with its state and the chunks it took. */
+const decodersMade = (): [string, string[]][] =>
+  FakeDecoder.made.map((made) => [made.state, chunkTypes(made)]);
+
 /** The worklet processor, as the audio thread drives it. */
 interface Processor {
   port: { onmessage: (event: { data: unknown }) => void };
@@ -179,6 +183,27 @@ describe("a Seat's media", () => {
       expect(next).not.toBe(broken);
       expect(chunkTypes(broken)).toStrictEqual(["key"]);
       expect(chunkTypes(next)).toStrictEqual(["key"]);
+    });
+
+    it("drops a backed-up queue and starts over at the next keyframe", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      lastDecoder().decodeQueueSize = 4;
+      socket.receive(video(false, 2n));
+      socket.receive(video(false, 3n));
+      expect(decodersMade()).toStrictEqual([["closed", ["key"]]]);
+
+      // A keyframe arriving behind starts a fresh decoder with it at once.
+      socket.receive(video(true, 4n));
+      lastDecoder().decodeQueueSize = 4;
+      socket.receive(video(true, 5n));
+      socket.receive(video(false, 6n));
+
+      expect(decodersMade()).toStrictEqual([
+        ["closed", ["key"]],
+        ["closed", ["key"]],
+        ["configured", ["key", "delta"]],
+      ]);
     });
 
     it("starts over at the next keyframe on a new config", () => {

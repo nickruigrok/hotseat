@@ -3,6 +3,12 @@ import type { StreamFrame } from "./types.ts";
 /** Constrained Baseline, level 3.1: what any H.264 decoder can play. */
 const FALLBACK_CODEC = "avc1.42001f";
 const H264_CODEC = /^avc[13]\.[\da-f]{6}$/iu;
+/**
+ * Chunks the decoder may hold before the video counts as behind. Past it,
+ * the queue is dropped and decoding starts over at a keyframe, so the
+ * picture stays live instead of falling further behind.
+ */
+const MAX_DECODE_QUEUE = 4;
 
 /**
  * Decodes a stream's H.264 access units (Annex B) with WebCodecs and draws
@@ -31,8 +37,11 @@ export class VideoPlayer {
     keyframe,
     tsUs,
   }: Extract<StreamFrame, { type: "video" }>): void {
+    if ((this.#decoder?.decodeQueueSize ?? 0) >= MAX_DECODE_QUEUE) {
+      this.#reset();
+    }
     // Delta frames need the pictures before them: one joining mid-stream, or
-    // after an error, waits for the next keyframe.
+    // after an error or falling behind, waits for the next keyframe.
     const decoder = keyframe ? this.#start() : this.#decoder;
     if (decoder?.state !== "configured") {
       return;
