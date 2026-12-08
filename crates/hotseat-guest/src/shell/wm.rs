@@ -276,9 +276,14 @@ enum Drag {
     },
     /// A titlebar button is held down; it acts on release over it.
     Button(WindowId, TitleButton),
-    /// A press in a window's client area: the app keeps the pointer until
-    /// the button is released, wherever it goes.
-    Client(WindowId),
+    /// A press in a window's client area: the app keeps the pointer, and
+    /// gets every other press and release, until all its buttons are up,
+    /// wherever the pointer goes.
+    Client {
+        id: WindowId,
+        /// The buttons held, as [`button_bit`]s.
+        buttons: u8,
+    },
 }
 
 impl Drag {
@@ -287,16 +292,53 @@ impl Drag {
             Self::Move { id, .. }
             | Self::Resize { id, .. }
             | Self::Button(id, _)
-            | Self::Client(id) => id,
+            | Self::Client { id, .. } => id,
         }
+    }
+}
+
+const fn button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 4,
+    }
+}
+
+/// One modifier, held while either of its keys is.
+#[derive(Debug, Clone, Copy, Default)]
+struct Modifier {
+    left: bool,
+    right: bool,
+}
+
+impl Modifier {
+    const fn held(self) -> bool {
+        self.left || self.right
     }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Modifiers {
-    alt: bool,
-    shift: bool,
-    logo: bool,
+    alt: Modifier,
+    shift: Modifier,
+    logo: Modifier,
+}
+
+impl Modifiers {
+    /// Records a press or release of `code`, if it is a modifier key.
+    fn update(&mut self, code: &str, down: bool) {
+        let key = match code {
+            "AltLeft" => &mut self.alt.left,
+            "AltRight" => &mut self.alt.right,
+            "ShiftLeft" => &mut self.shift.left,
+            "ShiftRight" => &mut self.shift.right,
+            "MetaLeft" | "OSLeft" => &mut self.logo.left,
+            "MetaRight" | "OSRight" => &mut self.logo.right,
+            _ => return,
+        };
+        *key = down;
+    }
 }
 
 /// The desktop's windows, taskbar and interaction state.
@@ -791,7 +833,7 @@ impl WindowManager {
         self.snap_preview = None;
         self.hover = None;
         self.cursor = DEFAULT_CURSOR;
-        if !matches!(self.drag, Some(Drag::Client(_))) {
+        if !matches!(self.drag, Some(Drag::Client { .. })) {
             self.drag = None;
         }
     }
@@ -836,7 +878,7 @@ impl WindowManager {
                 None
             }
             Some(Drag::Button(..)) => None,
-            Some(Drag::Client(id)) => self.pointer_action(id, x, y),
+            Some(Drag::Client { id, .. }) => self.pointer_action(id, x, y),
             None => {
                 let hit = self.hit_test(x, y);
                 self.update_hover(hit);
@@ -856,18 +898,28 @@ impl WindowManager {
         now: Instant,
     ) -> Option<ShellAction> {
         self.pointer = (x, y);
-        if self.drag.is_some() {
-            return None;
+        match &mut self.drag {
+            Some(Drag::Client { id, buttons }) => {
+                *buttons |= button_bit(button);
+                let id = *id;
+                return self.pointer_action(id, x, y);
+            }
+            Some(_) => return None,
+            None => {}
         }
         let hit = self.hit_test(x, y);
         if let Hit::Window(id, _) = hit {
             self.raise(id);
         }
+        if let Hit::Window(id, Part::Client) = hit {
+            self.drag = Some(Drag::Client {
+                id,
+                buttons: button_bit(button),
+            });
+            return self.pointer_action(id, x, y);
+        }
         if button != MouseButton::Left {
-            return match hit {
-                Hit::Window(id, Part::Client) => self.pointer_action(id, x, y),
-                _ => None,
-            };
+            return None;
         }
         match hit {
             Hit::Launcher => Some(ShellAction::Launch),
@@ -875,11 +927,7 @@ impl WindowManager {
                 self.click_pill(id);
                 None
             }
-            Hit::Taskbar | Hit::Desktop => None,
-            Hit::Window(id, Part::Client) => {
-                self.drag = Some(Drag::Client(id));
-                self.pointer_action(id, x, y)
-            }
+            Hit::Taskbar | Hit::Desktop | Hit::Window(_, Part::Client) => None,
             Hit::Window(id, Part::Button(button)) => {
                 self.drag = Some(Drag::Button(id, button));
                 self.damage_button(id, button);
@@ -921,8 +969,26 @@ impl WindowManager {
 
     fn pointer_up(&mut self, x: i32, y: i32, button: MouseButton) -> Option<ShellAction> {
         self.pointer = (x, y);
+        if let Some(Drag::Client { id, buttons }) = self.drag {
+            let bit = button_bit(button);
+            // A release whose press the app never saw stays with the shell.
+            if buttons & bit == 0 {
+                return None;
+            }
+            let held = buttons & !bit;
+            let action = self.pointer_action(id, x, y);
+            if held == 0 {
+                self.drag = None;
+                let hit = self.hit_test(x, y);
+                self.update_hover(hit);
+            } else {
+                self.drag = Some(Drag::Client { id, buttons: held });
+            }
+            return action;
+        }
+        // Only the primary button works the chrome.
         if button != MouseButton::Left {
-            return self.forward_pointer(x, y);
+            return None;
         }
         let action = match self.drag.take() {
             Some(Drag::Move { id, .. }) => {
@@ -933,7 +999,7 @@ impl WindowManager {
                 }
                 None
             }
-            Some(Drag::Resize { .. }) | None => None,
+            Some(Drag::Resize { .. } | Drag::Client { .. }) | None => None,
             Some(Drag::Button(id, button)) => {
                 self.damage_button(id, button);
                 let released_over = self.hit_test(x, y) == Hit::Window(id, Part::Button(button));
@@ -943,7 +1009,6 @@ impl WindowManager {
                     None
                 }
             }
-            Some(Drag::Client(id)) => self.pointer_action(id, x, y),
         };
         let hit = self.hit_test(x, y);
         self.update_hover(hit);
@@ -952,7 +1017,7 @@ impl WindowManager {
 
     fn forward_pointer(&self, x: i32, y: i32) -> Option<ShellAction> {
         match self.drag {
-            Some(Drag::Client(id)) => self.pointer_action(id, x, y),
+            Some(Drag::Client { id, .. }) => self.pointer_action(id, x, y),
             Some(_) => None,
             None => match self.hit_test(x, y) {
                 Hit::Window(id, Part::Client) => self.pointer_action(id, x, y),
@@ -971,18 +1036,13 @@ impl WindowManager {
     }
 
     fn key_down(&mut self, code: &str) -> Option<ShellAction> {
-        match code {
-            "AltLeft" | "AltRight" => self.modifiers.alt = true,
-            "ShiftLeft" | "ShiftRight" => self.modifiers.shift = true,
-            "MetaLeft" | "MetaRight" | "OSLeft" | "OSRight" => self.modifiers.logo = true,
-            _ => {}
-        }
+        self.modifiers.update(code, true);
         if self.is_borderless() {
             return self.forward_key_down(code);
         }
         let focused = self.focused();
         match code {
-            "Tab" if self.modifiers.alt => {
+            "Tab" if self.modifiers.alt.held() => {
                 self.cycle_switcher();
                 None
             }
@@ -992,8 +1052,8 @@ impl WindowManager {
                 None
             }
             _ if self.switcher.is_some() => None,
-            "F4" if self.modifiers.alt => focused.map(ShellAction::Close),
-            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" if self.modifiers.logo => {
+            "F4" if self.modifiers.alt.held() => focused.map(ShellAction::Close),
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" if self.modifiers.logo.held() => {
                 if let Some(id) = focused {
                     self.logo_arrow(id, code);
                 }
@@ -1004,36 +1064,28 @@ impl WindowManager {
     }
 
     fn forward_key_down(&mut self, code: &str) -> Option<ShellAction> {
-        let window = self.focused()?;
-        if let Some(existing) = self
-            .forwarded_keys
-            .iter_mut()
-            .find(|(held, _)| held == code)
-        {
-            existing.1 = window;
-        } else {
-            if self.forwarded_keys.len() >= MAX_FORWARDED_KEYS {
-                self.forwarded_keys.remove(0);
-            }
-            self.forwarded_keys.push((code.to_owned(), window));
+        // A held key repeats into the window that saw its press, even after
+        // focus moved, so that window also gets its release. A closed
+        // window's keys were dropped with it.
+        if let Some(&(_, window)) = self.forwarded_keys.iter().find(|(held, _)| held == code) {
+            return Some(ShellAction::Key { window });
         }
+        let window = self.focused()?;
+        if self.forwarded_keys.len() >= MAX_FORWARDED_KEYS {
+            self.forwarded_keys.remove(0);
+        }
+        self.forwarded_keys.push((code.to_owned(), window));
         Some(ShellAction::Key { window })
     }
 
     fn key_up(&mut self, code: &str) -> Option<ShellAction> {
-        match code {
-            "AltLeft" | "AltRight" => {
-                self.modifiers.alt = false;
-                if let Some(switcher) = self.switcher.take() {
-                    self.damage.add_all();
-                    if let Some(&id) = switcher.order.get(switcher.selected) {
-                        self.raise(id);
-                    }
-                }
+        self.modifiers.update(code, false);
+        let alt_released = matches!(code, "AltLeft" | "AltRight") && !self.modifiers.alt.held();
+        if alt_released && let Some(switcher) = self.switcher.take() {
+            self.damage.add_all();
+            if let Some(&id) = switcher.order.get(switcher.selected) {
+                self.raise(id);
             }
-            "ShiftLeft" | "ShiftRight" => self.modifiers.shift = false,
-            "MetaLeft" | "MetaRight" | "OSLeft" | "OSRight" => self.modifiers.logo = false,
-            _ => {}
         }
         // A release pairs with its press and returns to the same window.
         let index = self
@@ -1403,7 +1455,7 @@ impl WindowManager {
     }
 
     fn cycle_switcher(&mut self) {
-        let backwards = self.modifiers.shift;
+        let backwards = self.modifiers.shift.held();
         let step = |selected: usize, count: usize| {
             if backwards {
                 (selected + count - 1) % count
@@ -1426,7 +1478,8 @@ impl WindowManager {
         self.damage_switcher();
     }
 
-    /// Refits windows to the screen, chrome and taskbar after a change.
+    /// Refits windows to the screen, chrome and taskbar after a change,
+    /// damaging the old and new frames of each window that moved.
     fn relayout(&mut self) {
         let work = self.work_area();
         let borderless = self.is_borderless();
@@ -1457,9 +1510,13 @@ impl WindowManager {
                 placement => self.placement_rect(placement, window.normal),
             };
             let window = &mut self.windows[index];
-            window.rect = rect;
+            let old = std::mem::replace(&mut window.rect, rect);
             if window.placement == Placement::Normal && !borderless {
                 window.normal = rect;
+            }
+            if old != rect && !window.minimized {
+                self.damage_frame(old);
+                self.damage_frame(rect);
             }
         }
     }
@@ -1595,22 +1652,22 @@ mod tests {
             self.input(&InputEvent::PointerMove { x, y })
         }
 
-        fn down(&mut self, x: i32, y: i32) -> Option<ShellAction> {
+        fn press(&mut self, x: i32, y: i32, button: MouseButton) -> Option<ShellAction> {
             let (x, y) = Self::point(x, y);
-            self.input(&InputEvent::PointerDown {
-                x,
-                y,
-                button: MouseButton::Left,
-            })
+            self.input(&InputEvent::PointerDown { x, y, button })
+        }
+
+        fn release(&mut self, x: i32, y: i32, button: MouseButton) -> Option<ShellAction> {
+            let (x, y) = Self::point(x, y);
+            self.input(&InputEvent::PointerUp { x, y, button })
+        }
+
+        fn down(&mut self, x: i32, y: i32) -> Option<ShellAction> {
+            self.press(x, y, MouseButton::Left)
         }
 
         fn up(&mut self, x: i32, y: i32) -> Option<ShellAction> {
-            let (x, y) = Self::point(x, y);
-            self.input(&InputEvent::PointerUp {
-                x,
-                y,
-                button: MouseButton::Left,
-            })
+            self.release(x, y, MouseButton::Left)
         }
 
         fn click(&mut self, x: i32, y: i32) -> Option<ShellAction> {
@@ -1640,6 +1697,16 @@ mod tests {
 
         fn placement(&self, id: WindowId) -> Placement {
             self.wm.window(id).expect("window").placement()
+        }
+
+        /// What the app in `window` gets for the pointer at `x`, `y`.
+        fn to_app(&self, window: WindowId, x: i32, y: i32) -> ShellAction {
+            let client = self.wm.client_rect(self.wm.window(window).expect("window"));
+            ShellAction::Pointer {
+                window,
+                x: x - client.x(),
+                y: y - client.y(),
+            }
         }
     }
 
@@ -1859,7 +1926,7 @@ mod tests {
         desk.key("ShiftLeft", true);
         desk.key("Tab", true);
         desk.key("ShiftLeft", false);
-        desk.key("AltRight", false);
+        desk.key("AltLeft", false);
         assert_eq!(desk.wm.focused(), Some(b));
 
         desk.key("AltLeft", true);
@@ -2187,5 +2254,166 @@ mod tests {
         let id = desk.wm.add_window("App");
         desk.wm.resize_viewport(300, 60);
         assert_eq!(desk.rect(id).y(), 0);
+    }
+
+    #[test]
+    fn a_held_key_repeats_and_releases_into_the_window_that_saw_its_press() {
+        let mut desk = Desk::new(Theme::default());
+        let a = desk.wm.add_window("A");
+        let b = desk.wm.add_window("B");
+        let (key_a, key_b) = (
+            Some(ShellAction::Key { window: a }),
+            Some(ShellAction::Key { window: b }),
+        );
+
+        assert_eq!(desk.key("KeyX", true), key_b);
+        // Focus A by its titlebar, above B's frame.
+        desk.click(500, 60);
+        assert_eq!(desk.wm.focused(), Some(a));
+        assert_eq!(desk.key("KeyX", true), key_b);
+        assert_eq!(desk.key("KeyX", false), key_b);
+        assert_eq!(desk.key("KeyX", true), key_a);
+
+        // A closed window's held keys start afresh in the focused one.
+        assert!(desk.wm.remove_window(a));
+        assert_eq!(desk.key("KeyX", true), key_b);
+        assert_eq!(desk.key("KeyX", false), key_b);
+    }
+
+    #[test]
+    fn every_button_an_app_saw_pressed_is_released_to_it() {
+        let mut desk = Desk::new(Theme::default());
+        let a = desk.wm.add_window("A");
+        let b = desk.wm.add_window("B");
+        // B's client area, the strip of A's left of B, and bare desktop.
+        let (over_b, over_a, desktop) = ((560, 400), (60, 300), (1200, 100));
+        assert_eq!(
+            desk.move_to(over_a.0, over_a.1),
+            Some(desk.to_app(a, 60, 300))
+        );
+
+        for (button, away) in [(MouseButton::Right, over_a), (MouseButton::Middle, desktop)] {
+            assert_eq!(
+                desk.press(over_b.0, over_b.1, button),
+                Some(desk.to_app(b, over_b.0, over_b.1))
+            );
+            assert_eq!(
+                desk.move_to(desktop.0, desktop.1),
+                Some(desk.to_app(b, desktop.0, desktop.1))
+            );
+            assert_eq!(
+                desk.release(away.0, away.1, button),
+                Some(desk.to_app(b, away.0, away.1))
+            );
+            assert_eq!(desk.move_to(desktop.0, desktop.1), None);
+        }
+
+        // A chord: the app that got the first press gets every press and
+        // release until the last button is up.
+        assert_eq!(
+            desk.down(over_b.0, over_b.1),
+            Some(desk.to_app(b, 560, 400))
+        );
+        assert_eq!(
+            desk.press(over_a.0, over_a.1, MouseButton::Right),
+            Some(desk.to_app(b, 60, 300))
+        );
+        assert_eq!(desk.wm.focused(), Some(b));
+        assert_eq!(
+            desk.release(over_a.0, over_a.1, MouseButton::Right),
+            Some(desk.to_app(b, 60, 300))
+        );
+        assert_eq!(
+            desk.move_to(desktop.0, desktop.1),
+            Some(desk.to_app(b, 1200, 100))
+        );
+        assert_eq!(
+            desk.up(desktop.0, desktop.1),
+            Some(desk.to_app(b, 1200, 100))
+        );
+        assert_eq!(desk.move_to(desktop.0, desktop.1), None);
+
+        // A press no app saw sends its release to none.
+        assert_eq!(desk.press(desktop.0, desktop.1, MouseButton::Right), None);
+        assert_eq!(desk.release(over_b.0, over_b.1, MouseButton::Right), None);
+
+        // Other buttons do nothing while the titlebar is held.
+        let grab = titlebar(desk.rect(b));
+        desk.down(grab.0, grab.1);
+        assert_eq!(desk.press(grab.0, grab.1, MouseButton::Right), None);
+        assert_eq!(desk.release(over_b.0, over_b.1, MouseButton::Right), None);
+        assert_eq!(desk.up(grab.0, grab.1), None);
+        assert_eq!(
+            desk.move_to(over_b.0, over_b.1),
+            Some(desk.to_app(b, 560, 400))
+        );
+    }
+
+    #[test]
+    fn a_modifier_stays_held_until_both_its_keys_are_up() {
+        let mut desk = Desk::new(Theme::default());
+        let a = desk.wm.add_window("A");
+        desk.wm.add_window("B");
+        desk.wm.add_window("C");
+
+        // Releasing one Alt neither ends Alt nor commits the switcher.
+        desk.key("AltLeft", true);
+        desk.key("AltRight", true);
+        desk.key("AltRight", false);
+        desk.key("Tab", true);
+        assert!(desk.wm.switcher().is_some());
+        desk.key("AltRight", true);
+        desk.key("AltLeft", false);
+        assert!(desk.wm.switcher().is_some());
+
+        // With one Shift still down, Tab still goes backwards: B, C, A.
+        desk.key("ShiftLeft", true);
+        desk.key("ShiftRight", true);
+        desk.key("ShiftLeft", false);
+        desk.key("Tab", true);
+        desk.key("Tab", true);
+        desk.key("ShiftRight", false);
+        desk.key("AltRight", false);
+        assert_eq!(desk.wm.switcher(), None);
+        assert_eq!(desk.wm.focused(), Some(a));
+
+        desk.key("MetaLeft", true);
+        desk.key("MetaRight", true);
+        desk.key("MetaLeft", false);
+        desk.key("ArrowUp", true);
+        assert_eq!(desk.placement(a), Placement::Maximized);
+    }
+
+    #[test]
+    fn a_window_refitted_by_a_new_one_repaints_where_it_was() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Wide");
+        let start = desk.rect(id);
+        // Wider than the screen, then dragged partly off its left edge.
+        desk.drag(
+            (start.right() - 1, start.y() + 200),
+            (2000, start.y() + 200),
+        );
+        let grab = titlebar(desk.rect(id));
+        desk.drag(grab, (grab.0 - 600, grab.1));
+        let before = desk.rect(id);
+        assert!(before.x() < 0 && before.width() > i32::from(WIDTH));
+        desk.wm.take_damage();
+
+        desk.wm.add_window("New");
+        let after = desk.rect(id);
+        assert!(after.right() < before.right());
+        let exposed = Rect::new_clamped(
+            after.right() + SHADOW_EXTENT,
+            before.y(),
+            i32::from(WIDTH) - after.right() - SHADOW_EXTENT,
+            before.height(),
+        );
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|damaged| damaged.intersect(exposed) == Some(exposed))
+        );
     }
 }

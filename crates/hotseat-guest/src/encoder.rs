@@ -420,19 +420,22 @@ fn webp(pixmap: &Pixmap, rect: Rect) -> Result<Vec<u8>, EncodeError> {
 #[derive(Debug)]
 pub struct AudioEncoder {
     opus: mousiki::Encoder,
+    epoch: Instant,
     packet: Vec<u8>,
     /// Silent chunks still to send.
     hangover: u8,
-    chunks: u64,
+    /// The earliest timestamp the next chunk may have: chunks never overlap.
+    next_ts: u64,
 }
 
 impl AudioEncoder {
-    /// A new encoder.
+    /// An encoder whose timestamps count from `epoch`, on the same clock as
+    /// [`VideoEncoder`]'s.
     ///
     /// # Errors
     ///
     /// [`EncodeError::Opus`] when the Opus encoder can't start.
-    pub fn new() -> Result<Self, EncodeError> {
+    pub fn new(epoch: Instant) -> Result<Self, EncodeError> {
         let opus = mousiki::Encoder::builder(
             AUDIO_SAMPLE_RATE,
             mousiki::Channels::Stereo,
@@ -443,25 +446,27 @@ impl AudioEncoder {
         .map_err(opus_error)?;
         Ok(Self {
             opus,
+            epoch,
             packet: vec![0; MAX_OPUS_PACKET],
             hangover: 0,
-            chunks: 0,
+            next_ts: 0,
         })
     }
 
-    /// Encodes one chunk of [`AUDIO_FRAME_SAMPLES`] interleaved samples.
-    /// Returns `None` during silence, after a 100 ms tail.
+    /// Encodes one chunk of [`AUDIO_FRAME_SAMPLES`] interleaved samples,
+    /// captured at `at`. Its timestamp is `at` since the epoch, so a late
+    /// start or dropped chunks leave a gap rather than pull later audio
+    /// ahead of the video; chunks captured closer than 20 ms apart follow
+    /// on directly. Returns `None` during silence, after a 100 ms tail.
     ///
     /// # Errors
     ///
     /// [`EncodeError::PcmLength`] for a chunk of the wrong size, and
     /// [`EncodeError::Opus`] when the encoder fails.
-    pub fn encode(&mut self, pcm: &[i16]) -> Result<Option<StreamFrame>, EncodeError> {
+    pub fn encode(&mut self, pcm: &[i16], at: Instant) -> Result<Option<StreamFrame>, EncodeError> {
         if pcm.len() != AUDIO_FRAME_SAMPLES {
             return Err(EncodeError::PcmLength(pcm.len()));
         }
-        let ts_us = self.chunks * AUDIO_FRAME_US;
-        self.chunks += 1;
         let silent = pcm
             .iter()
             .all(|sample| sample.unsigned_abs() <= SILENCE_PEAK);
@@ -482,6 +487,10 @@ impl AudioEncoder {
             .opus
             .encode(pcm, &mut self.packet)
             .map_err(opus_error)?;
+        let since =
+            u64::try_from(at.saturating_duration_since(self.epoch).as_micros()).unwrap_or(u64::MAX);
+        let ts_us = since.max(self.next_ts);
+        self.next_ts = ts_us.saturating_add(AUDIO_FRAME_US);
         Ok(Some(StreamFrame::Audio {
             ts_us,
             opus: self.packet.get(..len).unwrap_or_default().to_vec(),
@@ -512,7 +521,7 @@ pub struct EncoderPipeline {
     frames: Option<Sender<VideoFrame>>,
     /// The queue's other end, to take back a stale frame.
     stale: Receiver<VideoFrame>,
-    audio: Option<Sender<Vec<i16>>>,
+    audio: Option<Sender<(Vec<i16>, Instant)>>,
     /// Never sent on: dropping it tells the thread to stop.
     stop: Option<Sender<()>>,
     /// Cleared when the thread exits, however it exits.
@@ -530,7 +539,7 @@ impl EncoderPipeline {
     /// When an encoder or the thread can't start.
     pub fn spawn(epoch: Instant) -> Result<(Self, Receiver<StreamFrame>), EncodeError> {
         let video = VideoEncoder::new(epoch)?;
-        let audio = AudioEncoder::new()?;
+        let audio = AudioEncoder::new(epoch)?;
         let (frames, frames_in) = bounded(FRAME_QUEUE);
         let (audio_out, audio_in) = bounded(AUDIO_QUEUE);
         let (output_out, output) = bounded(OUTPUT_QUEUE);
@@ -582,13 +591,22 @@ impl EncoderPipeline {
         }
     }
 
-    /// Queues a 20 ms audio chunk without blocking; `false` when the queue
-    /// is full and the chunk was dropped.
+    /// Queues a 20 ms audio chunk captured now without blocking; `false`
+    /// when the queue is full and the chunk was dropped.
     #[must_use]
     pub fn try_submit_audio(&self, pcm: Vec<i16>) -> bool {
+        self.try_submit_audio_at(pcm, Instant::now())
+    }
+
+    /// Queues a 20 ms audio chunk captured at `at` without blocking;
+    /// `false` when the queue is full and the chunk was dropped. Later
+    /// chunks keep their own capture times, so a drop leaves a gap in the
+    /// audio instead of shifting it ahead of the video.
+    #[must_use]
+    pub fn try_submit_audio_at(&self, pcm: Vec<i16>, at: Instant) -> bool {
         self.audio
             .as_ref()
-            .is_some_and(|audio| audio.try_send(pcm).is_ok())
+            .is_some_and(|audio| audio.try_send((pcm, at)).is_ok())
     }
 }
 
@@ -638,7 +656,7 @@ fn run(
     mut video: VideoEncoder,
     mut audio: AudioEncoder,
     frames: &Receiver<VideoFrame>,
-    mut pcm: Receiver<Vec<i16>>,
+    mut pcm: Receiver<(Vec<i16>, Instant)>,
     stop: &Receiver<()>,
     output: &Sender<StreamFrame>,
 ) {
@@ -653,11 +671,11 @@ fn run(
                 video.encode(frame)
             },
             recv(pcm) -> chunk => {
-                let Ok(chunk) = chunk else {
+                let Ok((chunk, at)) = chunk else {
                     pcm = never();
                     continue;
                 };
-                audio.encode(&chunk).map(Vec::from_iter)
+                audio.encode(&chunk, at).map(Vec::from_iter)
             },
             recv(idle) -> _ => video.poll_idle_refresh(Instant::now()),
         };
@@ -922,21 +940,37 @@ mod tests {
         assert_eq!(spans, vec![(0, 8200), (8200, 8200)]);
     }
 
-    #[test]
-    fn silence_sends_nothing_after_a_short_tail() {
-        let mut audio = AudioEncoder::new().expect("encoder");
-        let silence = vec![0_i16; AUDIO_FRAME_SAMPLES];
-        let tone: Vec<i16> = (0..AUDIO_FRAME_SAMPLES / 2)
+    /// 20 ms of a 440 Hz tone.
+    fn tone() -> Vec<i16> {
+        (0..AUDIO_FRAME_SAMPLES / 2)
             .flat_map(|frame| {
                 let phase =
                     TAU * 440.0 * f32::from(u16::try_from(frame).expect("frame")) / 48_000.0;
                 let sample = to_sample(phase.sin() * 8000.0);
                 [sample, sample]
             })
-            .collect();
+            .collect()
+    }
 
-        assert_eq!(audio.encode(&silence).expect("encodes"), None);
-        let Some(StreamFrame::Audio { ts_us, opus }) = audio.encode(&tone).expect("encodes") else {
+    /// The timestamp of an encoded audio chunk.
+    fn audio_ts(encoded: Option<&StreamFrame>) -> u64 {
+        let Some(StreamFrame::Audio { ts_us, .. }) = encoded else {
+            panic!("expected audio, got {encoded:?}");
+        };
+        *ts_us
+    }
+
+    #[test]
+    fn silence_sends_nothing_after_a_short_tail() {
+        let start = Instant::now();
+        let mut audio = AudioEncoder::new(start).expect("encoder");
+        let silence = vec![0_i16; AUDIO_FRAME_SAMPLES];
+        let chunk = |index: u64| start + Duration::from_micros(index * AUDIO_FRAME_US);
+
+        assert_eq!(audio.encode(&silence, chunk(0)).expect("encodes"), None);
+        let Some(StreamFrame::Audio { ts_us, opus }) =
+            audio.encode(&tone(), chunk(1)).expect("encodes")
+        else {
             panic!("expected audio");
         };
         assert_eq!(ts_us, AUDIO_FRAME_US);
@@ -948,14 +982,85 @@ mod tests {
             960
         );
 
-        let tail = (0..=AUDIO_HANGOVER)
-            .map(|_| audio.encode(&silence).expect("encodes").is_some())
+        let tail = (2..)
+            .take(usize::from(AUDIO_HANGOVER) + 1)
+            .map(|index| {
+                audio
+                    .encode(&silence, chunk(index))
+                    .expect("encodes")
+                    .is_some()
+            })
             .collect::<Vec<_>>();
         assert_eq!(tail, [true, true, true, true, true, false]);
         assert!(matches!(
-            audio.encode(&silence[..10]),
+            audio.encode(&silence[..10], chunk(8)),
             Err(EncodeError::PcmLength(10))
         ));
+    }
+
+    #[test]
+    fn audio_timestamps_follow_capture_time_across_late_starts_and_drops() {
+        let start = Instant::now();
+        let mut audio = AudioEncoder::new(start).expect("encoder");
+        let tone = tone();
+        let silence = vec![0i16; AUDIO_FRAME_SAMPLES];
+        let at = |ms: u64| start + Duration::from_millis(ms);
+
+        // Skipped silent chunks never push future sound ahead of capture time.
+        for _ in 0..5 {
+            assert!(audio.encode(&silence, at(480)).expect("encodes").is_none());
+        }
+        // Sound that starts half a second into the stream is stamped there.
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(500)).expect("encodes").as_ref()),
+            500_000
+        );
+        // Three chunks dropped: the next one keeps its own time.
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(580)).expect("encodes").as_ref()),
+            580_000
+        );
+        // Chunks captured in a burst follow on, 20 ms apart.
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(581)).expect("encodes").as_ref()),
+            600_000
+        );
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(620)).expect("encodes").as_ref()),
+            620_000
+        );
+        // After the 100 ms hangover tail, another silence burst leaves the
+        // clock anchored to capture time when sound resumes.
+        for i in 0..AUDIO_HANGOVER {
+            let t = 640 + u64::from(i) * 20;
+            assert!(audio.encode(&silence, at(t)).expect("encodes").is_some());
+        }
+        for _ in 0..5 {
+            assert!(audio.encode(&silence, at(800)).expect("encodes").is_none());
+        }
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(820)).expect("encodes").as_ref()),
+            820_000
+        );
+        // Timestamps before the epoch saturate cleanly to 0 on a fresh encoder.
+        let mut fresh = AudioEncoder::new(at(50)).expect("encoder");
+        assert_eq!(
+            audio_ts(fresh.encode(&tone, start).expect("encodes").as_ref()),
+            0
+        );
+    }
+
+    #[test]
+    fn the_pipeline_stamps_audio_by_capture_time_on_the_video_clock() {
+        let start = Instant::now();
+        let (pipeline, output) = EncoderPipeline::spawn(start).expect("pipeline");
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // A chunk after a late start, then one after four were dropped.
+        for ms in [1000, 1100] {
+            assert!(pipeline.try_submit_audio_at(tone(), at(ms)));
+            let frame = output.recv_timeout(Duration::from_secs(5)).expect("audio");
+            assert_eq!(audio_ts(Some(&frame)), ms * 1000);
+        }
     }
 
     /// Paints every tile `output` yields until it goes quiet onto `viewer`.
