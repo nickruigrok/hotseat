@@ -1,6 +1,14 @@
 # cargo-deny: advisories, licenses, bans and sources of every dependency.
 [graph]
 all-features = true
+# The platforms Seats and hosts run on. Windows-only build dependencies of
+# transitive crates never reach a Hotseat binary.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+]
 
 [advisories]
 # Every RUSTSEC advisory fails the check, including unmaintained crates.
