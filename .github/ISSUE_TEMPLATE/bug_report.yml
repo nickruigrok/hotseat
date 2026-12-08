@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in Hotseat doesn't work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a security vulnerability, don't open an issue: follow [SECURITY.md](https://github.com/nickruigrok/hotseat/blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. hotseat up
+        2. …
+    validations:
+      required: true
+  - type: dropdown
+    id: driver
+    attributes:
+      label: Driver
+      options:
+        - firecracker (Linux, KVM)
+        - gvisor (Linux, no KVM)
+        - libkrun (macOS)
+        - Not driver-specific
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `hotseat --version`, or the `@hotseat/*` package versions.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and version, CPU architecture, browser for viewer issues.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant output. Remove tokens and other secrets first.
+      render: text

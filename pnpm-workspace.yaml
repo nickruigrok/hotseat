@@ -1,0 +1,40 @@
+packages:
+  - packages/*
+
+# Supply-chain defaults: new versions wait 3 days, exotic sub-dependencies are
+# blocked, and only the packages listed here may run install scripts.
+minimumReleaseAge: 4320
+blockExoticSubdeps: true
+strictDepBuilds: true
+allowBuilds:
+  # Its postinstall installs the git hooks; `prepare` does that instead.
+  lefthook: false
+
+# Every version pinned exactly; packages reference them as `catalog:`.
+catalog:
+  "@commitlint/cli": 21.3.0
+  "@commitlint/config-conventional": 21.3.0
+  "@types/node": 26.6.11
+  "@types/react": 19.3.3
+  "@types/react-dom": 19.3.0
+  happy-dom: 21.0.4
+  lefthook: 2.3.1
+  # Vite+'s own oxlint and oxfmt, as vite-plus pins them; they move with it.
+  oxfmt: 0.81.0
+  oxlint: 1.96.0
+  react: 19.3.1
+  react-dom: 19.3.1
+  secretlint: 14.1.0
+  ultracite: 8.3.2
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.0
+  vite-plus: 1.9.0
+  vitest: 5.1.2
+
+peerDependencyRules:
+  allowedVersions:
+    # vite is Vite+'s own core, which Vitest's peer range does not name.
+    vite: "*"
+
+overrides:
+  vite: "catalog:"
+  vitest: "catalog:"

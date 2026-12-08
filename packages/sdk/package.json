@@ -1,0 +1,41 @@
+{
+  "name": "@hotseat/sdk",
+  "version": "0.0.0",
+  "description": "TypeScript client for the Hotseat Seat API: create, drive and hand over AI agent desktops",
+  "keywords": [
+    "ai-agents",
+    "computer-use",
+    "desktop",
+    "hotseat",
+    "sandbox"
+  ],
+  "homepage": "https://github.com/nickruigrok/hotseat#readme",
+  "bugs": "https://github.com/nickruigrok/hotseat/issues",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nickruigrok/hotseat.git",
+    "directory": "packages/sdk"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      }
+    },
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "vp pack"
+  }
+}

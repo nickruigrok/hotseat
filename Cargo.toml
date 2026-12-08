@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "AGPL-3.0-only"
+repository = "https://github.com/nickruigrok/hotseat"
+homepage = "https://github.com/nickruigrok/hotseat"
+publish = false
+
+[workspace.dependencies]
+hotseat-host = { path = "crates/hotseat-host" }
+hotseat-proto = { path = "crates/hotseat-proto" }
+async-trait = "0.1.92"
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+[workspace.lints.rust]
+# Allowed only per module in minimal FFI and syscall files, each unsafe block
+# with a `// SAFETY:` comment.
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+# Allowed in tests (clippy.toml).
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# Libraries log through `tracing`; only hotseat-cli prints.
+print_stdout = "deny"
+print_stderr = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

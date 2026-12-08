@@ -1,0 +1,28 @@
+# Git hooks, installed by `pnpm install` (the `prepare` script). Never skip
+# them with --no-verify; fix what they find.
+commit-msg:
+  commands:
+    commitlint:
+      run: pnpm exec commitlint --edit {1}
+    attribution:
+      run: node scripts/check-attribution.ts {1}
+
+pre-commit:
+  parallel: true
+  commands:
+    rustfmt:
+      glob: "*.rs"
+      run: cargo fmt --all -- --check
+    vp-check:
+      run: pnpm exec vp check
+    secretlint:
+      run: pnpm exec secretlint {staged_files}
+
+pre-push:
+  commands:
+    branch-name:
+      run: node scripts/check-branch-name.ts
+    clippy:
+      run: cargo clippy --workspace --all-targets -- -D warnings
+    vp-check:
+      run: pnpm exec vp check

@@ -1,0 +1,13 @@
+[package]
+name = "hotseat-mcp"
+description = "The MCP tools Hotseat serves over the Seat API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

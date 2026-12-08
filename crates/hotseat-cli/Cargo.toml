@@ -1,0 +1,23 @@
+[package]
+name = "hotseat-cli"
+description = "The desktop runtime for AI agents: run, open and manage Seats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hotseat"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+hotseat-host.workspace = true
+hotseat-proto.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

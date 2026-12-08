@@ -1,0 +1,53 @@
+{
+  "name": "@hotseat/react",
+  "version": "0.0.0",
+  "description": "Headless React bindings for the Hotseat viewer: <HotseatView /> and useHotseat",
+  "keywords": [
+    "hotseat",
+    "react",
+    "remote-desktop",
+    "viewer"
+  ],
+  "homepage": "https://github.com/nickruigrok/hotseat#readme",
+  "bugs": "https://github.com/nickruigrok/hotseat/issues",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nickruigrok/hotseat.git",
+    "directory": "packages/react"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      }
+    },
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "vp pack"
+  },
+  "dependencies": {
+    "@hotseat/viewer": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "happy-dom": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  },
+  "peerDependencies": {
+    "react": "^19.2.0"
+  }
+}
