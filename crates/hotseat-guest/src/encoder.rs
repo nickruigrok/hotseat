@@ -1,0 +1,1211 @@
+//! Turns the shell's frames and the Seat's speaker into stream frames.
+//!
+//! - An idle screen sends nothing.
+//! - Small or infrequent changes (typing, clicks, menus) send lossless
+//!   WebP tiles of just the damage, so text stays sharp.
+//! - Motion (a quarter of the screen or more, or 8 updates a second or
+//!   more) sends whole H.264 frames; 150 ms after it stops, one lossless
+//!   tile of the whole screen makes text crisp again.
+//! - Audio sends 20 ms Opus packets, and nothing while the speaker is
+//!   silent.
+//!
+//! [`EncoderPipeline`] runs both on their own thread, fed by a queue of two
+//! frames: a slow link drops stale frames instead of building lag.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, TrySendError, at, bounded, never, select};
+use hotseat_proto::{MAX_PAYLOAD_LEN, StreamFrame};
+use image_webp::{ColorType, WebPEncoder};
+use openh264::Timestamp;
+use openh264::encoder::{
+    BitRate, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode,
+    UsageType,
+};
+use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
+use thiserror::Error;
+use tiny_skia::Pixmap;
+
+use crate::damage::{DamageTracker, Rect, area_ratio};
+
+/// How long after motion stops the crisp refresh follows.
+pub const IDLE_REFRESH: Duration = Duration::from_millis(150);
+/// Damage covering this share of the screen or more is motion.
+pub const MOTION_AREA: f64 = 0.25;
+/// This many updates within a second or more is motion.
+pub const MOTION_RATE: usize = 8;
+/// Interleaved stereo samples in one 20 ms chunk at 48 kHz.
+pub const AUDIO_FRAME_SAMPLES: usize = 2 * 960;
+
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_FRAME_US: u64 = 20_000;
+const AUDIO_BITRATE: i32 = 64_000;
+/// Samples at or below this magnitude are silence (about -72 dBFS).
+const SILENCE_PEAK: u16 = 8;
+/// Chunks still sent after sound stops, 100 ms, so the decoder fades out.
+const AUDIO_HANGOVER: u8 = 5;
+/// The largest Opus packet.
+const MAX_OPUS_PACKET: usize = 4000;
+const VIDEO_BITRATE: u32 = 6_000_000;
+const VIDEO_MAX_FPS: f32 = 60.0;
+/// The largest frame `OpenH264` encodes, either way round.
+const H264_MAX_LONG_SIDE: usize = 3840;
+const H264_MAX_SHORT_SIDE: usize = 2160;
+/// The smallest frame `OpenH264` encodes, each side once padded to even.
+const H264_MIN_SIDE: usize = 16;
+/// The largest side of a WebP image.
+const WEBP_MAX_SIDE: i32 = 16_383;
+/// Payload bytes before a tile's or video frame's data.
+const TILE_HEADER: usize = 8;
+const VIDEO_HEADER: usize = 9;
+/// Frames waiting for the encoder thread; more replace the oldest.
+const FRAME_QUEUE: usize = 2;
+/// Audio chunks waiting, 80 ms.
+const AUDIO_QUEUE: usize = 4;
+/// Encoded frames waiting for the I/O thread.
+const OUTPUT_QUEUE: usize = 32;
+
+/// Why encoding failed.
+#[derive(Debug, Error)]
+pub enum EncodeError {
+    /// `OpenH264` refused the frame.
+    #[error("H.264 encoding failed: {0}")]
+    H264(#[from] openh264::Error),
+    /// The WebP encoder failed.
+    #[error("WebP encoding failed: {0}")]
+    WebP(#[from] image_webp::EncodingError),
+    /// The Opus encoder failed, or couldn't be set up.
+    #[error("Opus encoding failed: {0}")]
+    Opus(String),
+    /// An audio chunk was not 20 ms of 48 kHz stereo.
+    #[error("an audio chunk is {AUDIO_FRAME_SAMPLES} samples, not {0}")]
+    PcmLength(usize),
+    /// An encoded frame is larger than a stream frame may be.
+    #[error("an encoded frame of {0} bytes is over the stream's limit")]
+    PayloadTooLarge(usize),
+    /// The screen is larger than a stream frame can describe.
+    #[error("the screen is too large to encode")]
+    ScreenTooLarge,
+    /// The encoder thread couldn't start.
+    #[error("the encoder thread couldn't start: {0}")]
+    Thread(#[from] std::io::Error),
+}
+
+/// A rendered frame and what changed in it.
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    /// The whole screen, premultiplied RGBA.
+    pub pixmap: Pixmap,
+    /// What changed since the previous frame.
+    pub damage: Vec<Rect>,
+    /// When it was rendered.
+    pub at: Instant,
+}
+
+/// Encodes frames as WebP tiles or H.264, whichever suits the change.
+#[derive(Debug)]
+pub struct VideoEncoder {
+    h264: H264,
+    epoch: Instant,
+    /// When the last [`MOTION_RATE`] updates happened, for the update rate.
+    recent: VecDeque<Instant>,
+    last_motion: Option<Instant>,
+    last_frame: Option<Pixmap>,
+    last_ts: Option<u64>,
+}
+
+impl VideoEncoder {
+    /// An encoder whose timestamps count from `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::H264`] when `OpenH264` can't start.
+    pub fn new(epoch: Instant) -> Result<Self, EncodeError> {
+        Ok(Self {
+            h264: H264::new()?,
+            epoch,
+            recent: VecDeque::new(),
+            last_motion: None,
+            last_frame: None,
+            last_ts: None,
+        })
+    }
+
+    /// Encodes `frame`: nothing without damage, tiles for small or
+    /// infrequent changes, one H.264 frame for motion.
+    ///
+    /// # Errors
+    ///
+    /// When an encoder fails or a frame can't fit the stream; the encoder
+    /// then [resyncs](VideoEncoder::resync).
+    pub fn encode(&mut self, frame: VideoFrame) -> Result<Vec<StreamFrame>, EncodeError> {
+        let damage = coalesce(&frame.pixmap, &frame.damage)?;
+        if damage.is_empty() {
+            return Ok(Vec::new());
+        }
+        let at = frame.at;
+        while self
+            .recent
+            .front()
+            .is_some_and(|&then| at.saturating_duration_since(then) >= Duration::from_secs(1))
+        {
+            self.recent.pop_front();
+        }
+        // Updates at the same instant would otherwise pile up unbounded.
+        if self.recent.len() >= MOTION_RATE {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(at);
+
+        let motion = area_ratio(&damage, frame.pixmap.width(), frame.pixmap.height())
+            >= MOTION_AREA
+            || self.recent.len() >= MOTION_RATE;
+        let result = if motion && fits_h264(&frame.pixmap) {
+            self.last_motion = Some(at);
+            let ts_us = self.timestamp(at);
+            self.h264.encode(&frame.pixmap, ts_us).map(Vec::from_iter)
+        } else {
+            tiles(&frame.pixmap, &damage)
+        };
+        self.last_frame = Some(frame.pixmap);
+        if result.is_err() {
+            self.resync(at);
+        }
+        result
+    }
+
+    /// When [`VideoEncoder::poll_idle_refresh`] has a refresh to send, if
+    /// one is pending.
+    #[must_use]
+    pub fn idle_deadline(&self) -> Option<Instant> {
+        self.last_motion.map(|at| at + IDLE_REFRESH)
+    }
+
+    /// Once motion has stopped for [`IDLE_REFRESH`], returns one lossless
+    /// tile of the whole screen, so text snaps sharp; nothing otherwise.
+    ///
+    /// # Errors
+    ///
+    /// When the WebP encoder fails.
+    pub fn poll_idle_refresh(&mut self, now: Instant) -> Result<Vec<StreamFrame>, EncodeError> {
+        if self.idle_deadline().is_none_or(|deadline| now < deadline) {
+            return Ok(Vec::new());
+        }
+        self.last_motion = None;
+        let Some(frame) = &self.last_frame else {
+            return Ok(Vec::new());
+        };
+        let screen = Rect::new(0, 0, side(frame.width())?, side(frame.height())?)
+            .ok_or(EncodeError::ScreenTooLarge)?;
+        tiles(frame, &[screen])
+    }
+
+    /// Makes the next H.264 frame a keyframe and schedules a crisp full
+    /// refresh, so a viewer that missed frames sees the whole screen again.
+    pub fn resync(&mut self, now: Instant) {
+        self.h264.encoder.force_intra_frame();
+        self.last_motion = Some(now.checked_sub(IDLE_REFRESH).unwrap_or(now));
+    }
+
+    /// Microseconds since the epoch, strictly increasing.
+    fn timestamp(&mut self, at: Instant) -> u64 {
+        let since =
+            u64::try_from(at.saturating_duration_since(self.epoch).as_micros()).unwrap_or(u64::MAX);
+        let ts = match self.last_ts {
+            Some(last) if since <= last => last.saturating_add(1),
+            _ => since,
+        };
+        self.last_ts = Some(ts);
+        ts
+    }
+}
+
+/// `OpenH264` with its conversion buffers.
+struct H264 {
+    encoder: H264Encoder,
+    yuv: Option<YUVBuffer>,
+    /// The frame padded to even width and height, when it isn't already.
+    padded: Vec<u8>,
+}
+
+impl fmt::Debug for H264 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("H264").finish_non_exhaustive()
+    }
+}
+
+impl H264 {
+    fn new() -> Result<Self, EncodeError> {
+        // Screen content tuning and Baseline (no B-frames), so each frame
+        // goes out as soon as it is encoded. Holding the bitrate may skip a
+        // frame; the next one, or the idle refresh, catches up.
+        let config = EncoderConfig::new()
+            .usage_type(UsageType::ScreenContentRealTime)
+            .profile(Profile::Baseline)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(VIDEO_BITRATE))
+            .max_frame_rate(FrameRate::from_hz(VIDEO_MAX_FPS))
+            .adaptive_quantization(false)
+            .background_detection(false);
+        Ok(Self {
+            encoder: H264Encoder::with_api_config(openh264::OpenH264API::from_source(), config)?,
+            yuv: None,
+            padded: Vec::new(),
+        })
+    }
+
+    fn encode(&mut self, pixmap: &Pixmap, ts_us: u64) -> Result<Option<StreamFrame>, EncodeError> {
+        let width = usize::try_from(pixmap.width()).map_err(|_| EncodeError::ScreenTooLarge)?;
+        let height = usize::try_from(pixmap.height()).map_err(|_| EncodeError::ScreenTooLarge)?;
+        let (even_width, even_height) = (width + width % 2, height + height % 2);
+        let source = if (even_width, even_height) == (width, height) {
+            pixmap.data()
+        } else {
+            pad_even(pixmap.data(), width, height, &mut self.padded);
+            &self.padded
+        };
+        let yuv = match &mut self.yuv {
+            Some(yuv) if yuv.dimensions() == (even_width, even_height) => yuv,
+            slot => slot.insert(YUVBuffer::new(even_width, even_height)),
+        };
+        // The desktop is opaque, so premultiplied RGBA is the picture.
+        yuv.read_rgba8(RgbaSliceU8::new(source, (even_width, even_height)));
+        let stream = self
+            .encoder
+            .encode_at(&*yuv, Timestamp::from_millis(ts_us / 1000))?;
+        let keyframe = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
+        let h264 = stream.to_vec();
+        if h264.is_empty() {
+            return Ok(None);
+        }
+        if VIDEO_HEADER + h264.len() > MAX_PAYLOAD_LEN {
+            return Err(EncodeError::PayloadTooLarge(h264.len()));
+        }
+        Ok(Some(StreamFrame::Video {
+            ts_us,
+            keyframe,
+            h264,
+        }))
+    }
+}
+
+/// Copies `width` by `height` RGBA into `out`, repeating the last column
+/// and row to make both sides even, as 4:2:0 chroma needs.
+fn pad_even(data: &[u8], width: usize, height: usize, out: &mut Vec<u8>) {
+    out.clear();
+    let row_bytes = width * 4;
+    for row in 0..height + height % 2 {
+        let start = row.min(height - 1) * row_bytes;
+        let line = &data[start..start + row_bytes];
+        out.extend_from_slice(line);
+        if width % 2 == 1 {
+            out.extend_from_slice(&line[row_bytes - 4..]);
+        }
+    }
+}
+
+fn fits_h264(pixmap: &Pixmap) -> bool {
+    let (Ok(width), Ok(height)) = (
+        usize::try_from(pixmap.width()),
+        usize::try_from(pixmap.height()),
+    ) else {
+        return false;
+    };
+    let (even_width, even_height) = (width + width % 2, height + height % 2);
+    even_width >= H264_MIN_SIDE
+        && even_height >= H264_MIN_SIDE
+        && width.max(height) <= H264_MAX_LONG_SIDE
+        && width.min(height) <= H264_MAX_SHORT_SIDE
+}
+
+fn side(pixels: u32) -> Result<i32, EncodeError> {
+    i32::try_from(pixels).map_err(|_| EncodeError::ScreenTooLarge)
+}
+
+/// `damage` clipped to the frame and merged.
+fn coalesce(pixmap: &Pixmap, damage: &[Rect]) -> Result<Vec<Rect>, EncodeError> {
+    let width = u16::try_from(pixmap.width()).map_err(|_| EncodeError::ScreenTooLarge)?;
+    let height = u16::try_from(pixmap.height()).map_err(|_| EncodeError::ScreenTooLarge)?;
+    let mut tracker = DamageTracker::new(width, height);
+    for &rect in damage {
+        tracker.add(rect);
+    }
+    Ok(tracker.take())
+}
+
+/// Lossless WebP tiles of `rects`, split where a tile would exceed WebP's
+/// size limit or the stream's payload limit.
+fn tiles(pixmap: &Pixmap, rects: &[Rect]) -> Result<Vec<StreamFrame>, EncodeError> {
+    let mut pending = rects.to_vec();
+    let mut tiles = Vec::with_capacity(pending.len());
+    while let Some(rect) = pending.pop() {
+        if rect.width() > WEBP_MAX_SIDE || rect.height() > WEBP_MAX_SIDE {
+            pending.extend(split(rect).into_iter().flatten());
+            continue;
+        }
+        let webp = webp(pixmap, rect)?;
+        if TILE_HEADER + webp.len() > MAX_PAYLOAD_LEN {
+            let halves = split(rect).ok_or(EncodeError::PayloadTooLarge(webp.len()))?;
+            pending.extend(halves);
+            continue;
+        }
+        let coordinate = |value: i32| u16::try_from(value).map_err(|_| EncodeError::ScreenTooLarge);
+        tiles.push(StreamFrame::Tile {
+            x: coordinate(rect.x())?,
+            y: coordinate(rect.y())?,
+            width: coordinate(rect.width())?,
+            height: coordinate(rect.height())?,
+            webp,
+        });
+    }
+    Ok(tiles)
+}
+
+/// `rect` cut in two across its longer side, or `None` for one pixel.
+fn split(rect: Rect) -> Option<[Rect; 2]> {
+    let (x, y, width, height) = (rect.x(), rect.y(), rect.width(), rect.height());
+    if width >= height {
+        let half = width / 2;
+        Some([
+            Rect::new(x, y, half, height)?,
+            Rect::new(x + half, y, width - half, height)?,
+        ])
+    } else {
+        let half = height / 2;
+        Some([
+            Rect::new(x, y, width, half)?,
+            Rect::new(x, y + half, width, height - half)?,
+        ])
+    }
+}
+
+/// A lossless WebP of `rect`, in straight (not premultiplied) RGBA.
+fn webp(pixmap: &Pixmap, rect: Rect) -> Result<Vec<u8>, EncodeError> {
+    let index = |value: i32| usize::try_from(value).map_err(|_| EncodeError::ScreenTooLarge);
+    let stride = usize::try_from(pixmap.width()).map_err(|_| EncodeError::ScreenTooLarge)?;
+    let (x, y, width, height) = (
+        index(rect.x())?,
+        index(rect.y())?,
+        index(rect.width())?,
+        index(rect.height())?,
+    );
+    let pixels = pixmap.pixels();
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in y..y + height {
+        let start = row * stride + x;
+        let line = pixels
+            .get(start..start + width)
+            .ok_or(EncodeError::ScreenTooLarge)?;
+        for pixel in line {
+            let color = pixel.demultiply();
+            rgba.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+        }
+    }
+    let mut webp = Vec::new();
+    WebPEncoder::new(&mut webp).encode(
+        &rgba,
+        u32::try_from(width).map_err(|_| EncodeError::ScreenTooLarge)?,
+        u32::try_from(height).map_err(|_| EncodeError::ScreenTooLarge)?,
+        ColorType::Rgba8,
+    )?;
+    Ok(webp)
+}
+
+/// Encodes 20 ms chunks of 48 kHz stereo as Opus, skipping silence.
+#[derive(Debug)]
+pub struct AudioEncoder {
+    opus: mousiki::Encoder,
+    epoch: Instant,
+    packet: Vec<u8>,
+    /// Silent chunks still to send.
+    hangover: u8,
+    /// The earliest timestamp the next chunk may have: chunks never overlap.
+    next_ts: u64,
+}
+
+impl AudioEncoder {
+    /// An encoder whose timestamps count from `epoch`, on the same clock as
+    /// [`VideoEncoder`]'s.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::Opus`] when the Opus encoder can't start.
+    pub fn new(epoch: Instant) -> Result<Self, EncodeError> {
+        let opus = mousiki::Encoder::builder(
+            AUDIO_SAMPLE_RATE,
+            mousiki::Channels::Stereo,
+            mousiki::Application::LowDelay,
+        )
+        .bitrate(mousiki::Bitrate::Bits(AUDIO_BITRATE))
+        .build()
+        .map_err(opus_error)?;
+        Ok(Self {
+            opus,
+            epoch,
+            packet: vec![0; MAX_OPUS_PACKET],
+            hangover: 0,
+            next_ts: 0,
+        })
+    }
+
+    /// Encodes one chunk of [`AUDIO_FRAME_SAMPLES`] interleaved samples,
+    /// captured at `at`. Its timestamp is `at` since the epoch, so a late
+    /// start or dropped chunks leave a gap rather than pull later audio
+    /// ahead of the video; chunks captured closer than 20 ms apart follow
+    /// on directly. Returns `None` during silence, after a 100 ms tail.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::PcmLength`] for a chunk of the wrong size, and
+    /// [`EncodeError::Opus`] when the encoder fails.
+    pub fn encode(&mut self, pcm: &[i16], at: Instant) -> Result<Option<StreamFrame>, EncodeError> {
+        if pcm.len() != AUDIO_FRAME_SAMPLES {
+            return Err(EncodeError::PcmLength(pcm.len()));
+        }
+        let silent = pcm
+            .iter()
+            .all(|sample| sample.unsigned_abs() <= SILENCE_PEAK);
+        if silent {
+            if self.hangover == 0 {
+                return Ok(None);
+            }
+            self.hangover -= 1;
+        } else {
+            if self.hangover == 0 {
+                // Sound after silence: start fresh rather than predict from
+                // audio the viewer heard long ago.
+                self.opus.reset_state().map_err(opus_error)?;
+            }
+            self.hangover = AUDIO_HANGOVER;
+        }
+        let len = self
+            .opus
+            .encode(pcm, &mut self.packet)
+            .map_err(opus_error)?;
+        let since =
+            u64::try_from(at.saturating_duration_since(self.epoch).as_micros()).unwrap_or(u64::MAX);
+        let ts_us = since.max(self.next_ts);
+        self.next_ts = ts_us.saturating_add(AUDIO_FRAME_US);
+        Ok(Some(StreamFrame::Audio {
+            ts_us,
+            opus: self.packet.get(..len).unwrap_or_default().to_vec(),
+        }))
+    }
+}
+
+/// The Opus encoder's errors are `Debug` only.
+fn opus_error(error: impl fmt::Debug) -> EncodeError {
+    EncodeError::Opus(format!("{error:?}"))
+}
+
+/// What [`EncoderPipeline::try_submit`] did with a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Submitted {
+    /// Queued behind fewer than two others.
+    Queued,
+    /// Queued in place of the oldest waiting frame, whose damage it took
+    /// over, since its newer pixels cover that damage too.
+    ReplacedStale,
+    /// The encoder thread has stopped: the stream's receiver was dropped.
+    Stopped,
+}
+
+/// The encoder thread: frames and audio in, stream frames out.
+#[derive(Debug)]
+pub struct EncoderPipeline {
+    frames: Option<Sender<VideoFrame>>,
+    /// The queue's other end, to take back a stale frame.
+    stale: Receiver<VideoFrame>,
+    audio: Option<Sender<(Vec<i16>, Instant)>>,
+    /// Never sent on: dropping it tells the thread to stop.
+    stop: Option<Sender<()>>,
+    /// Cleared when the thread exits, however it exits.
+    running: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl EncoderPipeline {
+    /// Starts the encoder thread, with timestamps counting from `epoch`.
+    /// The encoded stream frames come out of the returned receiver, in
+    /// order; dropping it stops the thread.
+    ///
+    /// # Errors
+    ///
+    /// When an encoder or the thread can't start.
+    pub fn spawn(epoch: Instant) -> Result<(Self, Receiver<StreamFrame>), EncodeError> {
+        let video = VideoEncoder::new(epoch)?;
+        let audio = AudioEncoder::new(epoch)?;
+        let (frames, frames_in) = bounded(FRAME_QUEUE);
+        let (audio_out, audio_in) = bounded(AUDIO_QUEUE);
+        let (output_out, output) = bounded(OUTPUT_QUEUE);
+        let (stop, stop_in) = bounded(0);
+        let running = Arc::new(AtomicBool::new(true));
+        let stale = frames_in.clone();
+        let exited = ClearOnExit(Arc::clone(&running));
+        let worker = thread::Builder::new()
+            .name("hotseat-encoder".to_owned())
+            .spawn(move || {
+                let _exited = exited;
+                run(video, audio, &frames_in, audio_in, &stop_in, &output_out);
+            })?;
+        let pipeline = Self {
+            frames: Some(frames),
+            stale,
+            audio: Some(audio_out),
+            stop: Some(stop),
+            running,
+            worker: Some(worker),
+        };
+        Ok((pipeline, output))
+    }
+
+    /// Queues a frame without blocking. When two are already waiting, the
+    /// oldest gives way and its damage carries over.
+    #[must_use]
+    pub fn try_submit(&self, mut frame: VideoFrame) -> Submitted {
+        let Some(frames) = &self.frames else {
+            return Submitted::Stopped;
+        };
+        let mut replaced = false;
+        loop {
+            if !self.running.load(Ordering::Acquire) {
+                return Submitted::Stopped;
+            }
+            match frames.try_send(frame) {
+                Ok(()) if replaced => return Submitted::ReplacedStale,
+                Ok(()) => return Submitted::Queued,
+                Err(TrySendError::Disconnected(_)) => return Submitted::Stopped,
+                Err(TrySendError::Full(full)) => {
+                    frame = full;
+                    if let Ok(stale) = self.stale.try_recv() {
+                        take_over(&mut frame, stale);
+                        replaced = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queues a 20 ms audio chunk captured now without blocking; `false`
+    /// when the queue is full and the chunk was dropped.
+    #[must_use]
+    pub fn try_submit_audio(&self, pcm: Vec<i16>) -> bool {
+        self.try_submit_audio_at(pcm, Instant::now())
+    }
+
+    /// Queues a 20 ms audio chunk captured at `at` without blocking;
+    /// `false` when the queue is full and the chunk was dropped. Later
+    /// chunks keep their own capture times, so a drop leaves a gap in the
+    /// audio instead of shifting it ahead of the video.
+    #[must_use]
+    pub fn try_submit_audio_at(&self, pcm: Vec<i16>, at: Instant) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|audio| audio.try_send((pcm, at)).is_ok())
+    }
+}
+
+impl Drop for EncoderPipeline {
+    fn drop(&mut self) {
+        self.frames = None;
+        self.audio = None;
+        // Wakes the thread wherever it waits, even handing over output.
+        self.stop = None;
+        // Frames still waiting are never encoded.
+        while self.stale.try_recv().is_ok() {}
+        if let Some(worker) = self.worker.take() {
+            // The thread doesn't panic; nothing to report if it did.
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Clears the flag when dropped, so the pipeline sees the thread exit,
+/// even by a panic.
+struct ClearOnExit(Arc<AtomicBool>);
+
+impl Drop for ClearOnExit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Gives `frame` the damage of the `stale` frame it replaces, merged and
+/// bounded like any frame's. A stale frame of another size leaves the
+/// viewer's picture at that size, so all of `frame` is damaged.
+fn take_over(frame: &mut VideoFrame, stale: VideoFrame) {
+    let resized = (stale.pixmap.width(), stale.pixmap.height())
+        != (frame.pixmap.width(), frame.pixmap.height());
+    let damage = if resized {
+        vec![Rect::new_clamped(0, 0, i32::MAX, i32::MAX)]
+    } else {
+        let mut damage = stale.damage;
+        damage.append(&mut frame.damage);
+        damage
+    };
+    // A frame too large to describe fails to encode anyway.
+    frame.damage = coalesce(&frame.pixmap, &damage).unwrap_or_default();
+}
+
+fn run(
+    mut video: VideoEncoder,
+    mut audio: AudioEncoder,
+    frames: &Receiver<VideoFrame>,
+    mut pcm: Receiver<(Vec<i16>, Instant)>,
+    stop: &Receiver<()>,
+    output: &Sender<StreamFrame>,
+) {
+    loop {
+        let idle = video.idle_deadline().map_or_else(never, at);
+        let encoded = select! {
+            recv(stop) -> _ => return,
+            recv(frames) -> frame => {
+                let Ok(frame) = frame else {
+                    return;
+                };
+                video.encode(frame)
+            },
+            recv(pcm) -> chunk => {
+                let Ok((chunk, at)) = chunk else {
+                    pcm = never();
+                    continue;
+                };
+                audio.encode(&chunk, at).map(Vec::from_iter)
+            },
+            recv(idle) -> _ => video.poll_idle_refresh(Instant::now()),
+        };
+        // A failed frame is lost; the encoder resynced, so the next one
+        // repairs the picture.
+        let Ok(encoded) = encoded else {
+            continue;
+        };
+        for frame in encoded {
+            select! {
+                send(output, frame) -> sent => if sent.is_err() {
+                    return;
+                },
+                recv(stop) -> _ => return,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::TAU;
+    use std::io::Cursor;
+
+    use image_webp::WebPDecoder;
+    use tiny_skia::{ColorU8, PremultipliedColorU8};
+
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect::new(x, y, width, height).expect("non-empty")
+    }
+
+    fn pixmap(width: u32, height: u32, color: ColorU8) -> Pixmap {
+        let mut pixmap = Pixmap::new(width, height).expect("pixmap");
+        pixmap.pixels_mut().fill(color.premultiply());
+        pixmap
+    }
+
+    fn paint(pixmap: &mut Pixmap, area: Rect, color: PremultipliedColorU8) {
+        let width = usize::try_from(pixmap.width()).expect("width");
+        for y in area.y()..area.bottom() {
+            for x in area.x()..area.right() {
+                let index = usize::try_from(y).expect("y") * width + usize::try_from(x).expect("x");
+                pixmap.pixels_mut()[index] = color;
+            }
+        }
+    }
+
+    fn decode_webp(webp: &[u8]) -> Vec<u8> {
+        let mut decoder = WebPDecoder::new(Cursor::new(webp)).expect("valid WebP");
+        assert!(decoder.has_alpha());
+        let mut rgba = vec![0; decoder.output_buffer_size().expect("size")];
+        decoder.read_image(&mut rgba).expect("decodes");
+        rgba
+    }
+
+    /// The straight RGBA of `area` in `pixmap`.
+    fn straight(pixmap: &Pixmap, area: Rect) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        for y in area.y()..area.bottom() {
+            for x in area.x()..area.right() {
+                let color = pixmap
+                    .pixel(u32::try_from(x).expect("x"), u32::try_from(y).expect("y"))
+                    .expect("pixel")
+                    .demultiply();
+                rgba.extend([color.red(), color.green(), color.blue(), color.alpha()]);
+            }
+        }
+        rgba
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the tone stays within the i16 range"
+    )]
+    fn to_sample(value: f32) -> i16 {
+        value.round() as i16
+    }
+
+    fn frame(pixmap: &Pixmap, damage: Vec<Rect>, at: Instant) -> VideoFrame {
+        VideoFrame {
+            pixmap: pixmap.clone(),
+            damage,
+            at,
+        }
+    }
+
+    #[test]
+    fn an_idle_screen_sends_nothing() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let screen = pixmap(64, 48, ColorU8::from_rgba(10, 20, 30, 255));
+        let none = video.encode(frame(&screen, Vec::new(), start));
+        assert_eq!(none.expect("encodes"), []);
+        // Damage off the screen is no damage.
+        let off_screen = video.encode(frame(&screen, vec![rect(100, 100, 5, 5)], start));
+        assert_eq!(off_screen.expect("encodes"), []);
+        assert_eq!(video.idle_deadline(), None);
+        assert_eq!(
+            video
+                .poll_idle_refresh(start + Duration::from_secs(5))
+                .expect("polls"),
+            []
+        );
+    }
+
+    #[test]
+    fn small_updates_are_lossless_tiles_in_straight_alpha() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let mut screen = pixmap(64, 48, ColorU8::from_rgba(240, 240, 240, 255));
+        let changed = rect(10, 5, 8, 6);
+        paint(
+            &mut screen,
+            changed,
+            ColorU8::from_rgba(200, 100, 50, 128).premultiply(),
+        );
+        paint(
+            &mut screen,
+            rect(10, 5, 2, 2),
+            ColorU8::from_rgba(20, 40, 60, 255).premultiply(),
+        );
+
+        let frames = video
+            .encode(frame(&screen, vec![changed], start))
+            .expect("encodes");
+        let [
+            StreamFrame::Tile {
+                x,
+                y,
+                width,
+                height,
+                webp,
+            },
+        ] = frames.as_slice()
+        else {
+            panic!("expected one tile, got {frames:?}");
+        };
+        assert_eq!((*x, *y, *width, *height), (10, 5, 8, 6));
+        assert_eq!(decode_webp(webp), straight(&screen, changed));
+    }
+
+    #[test]
+    fn motion_switches_to_h264_and_a_crisp_tile_follows_when_it_stops() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        // Odd sizes are padded to even ones for 4:2:0.
+        let (width, height) = (101, 75);
+        let mut screen = pixmap(width, height, ColorU8::from_rgba(30, 30, 30, 255));
+        let full = rect(0, 0, 101, 75);
+
+        let first = video
+            .encode(frame(&screen, vec![full], start))
+            .expect("encodes");
+        let [
+            StreamFrame::Video {
+                ts_us: first_ts,
+                keyframe: true,
+                h264,
+            },
+        ] = first.as_slice()
+        else {
+            panic!("expected a keyframe, got {first:?}");
+        };
+        assert!(h264.starts_with(&[0, 0, 0, 1]) || h264.starts_with(&[0, 0, 1]));
+        let mut decoder = openh264::decoder::Decoder::new().expect("decoder");
+        let picture = decoder.decode(h264).expect("decodes").expect("a picture");
+        assert_eq!(picture.dimensions(), (102, 76));
+
+        paint(
+            &mut screen,
+            rect(0, 0, 80, 40),
+            ColorU8::from_rgba(250, 250, 250, 255).premultiply(),
+        );
+        let moved = start + Duration::from_millis(16);
+        let second = video
+            .encode(frame(&screen, vec![rect(0, 0, 80, 40)], moved))
+            .expect("encodes");
+        let [
+            StreamFrame::Video {
+                ts_us,
+                keyframe: false,
+                ..
+            },
+        ] = second.as_slice()
+        else {
+            panic!("expected a delta frame, got {second:?}");
+        };
+        assert!(ts_us > first_ts);
+
+        assert_eq!(
+            video
+                .poll_idle_refresh(moved + Duration::from_millis(100))
+                .expect("polls"),
+            []
+        );
+        let refresh = video
+            .poll_idle_refresh(moved + IDLE_REFRESH)
+            .expect("polls");
+        let [
+            StreamFrame::Tile {
+                x: 0,
+                y: 0,
+                width: 101,
+                height: 75,
+                webp,
+            },
+        ] = refresh.as_slice()
+        else {
+            panic!("expected one full tile, got {refresh:?}");
+        };
+        assert_eq!(decode_webp(webp), straight(&screen, full));
+        assert_eq!(
+            video
+                .poll_idle_refresh(moved + Duration::from_secs(1))
+                .expect("polls"),
+            []
+        );
+    }
+
+    #[test]
+    fn frequent_small_updates_count_as_motion() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let screen = pixmap(64, 64, ColorU8::from_rgba(0, 0, 0, 255));
+        let kinds: Vec<bool> = (0..10u64)
+            .map(|i| {
+                let at = start + Duration::from_millis(50 * i);
+                let frames = video
+                    .encode(frame(&screen, vec![rect(0, 0, 4, 4)], at))
+                    .expect("encodes");
+                matches!(frames.as_slice(), [StreamFrame::Video { .. }])
+            })
+            .collect();
+        let mut expected = vec![false; MOTION_RATE - 1];
+        expected.resize(10, true);
+        assert_eq!(kinds, expected);
+    }
+
+    #[test]
+    fn screens_too_large_for_h264_or_webp_go_out_as_split_tiles() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let screen = pixmap(16_400, 2, ColorU8::from_rgba(1, 2, 3, 255));
+        let frames = video
+            .encode(frame(&screen, vec![rect(0, 0, 16_400, 2)], start))
+            .expect("encodes");
+        let mut spans: Vec<(u16, u16)> = frames
+            .iter()
+            .map(|frame| match frame {
+                StreamFrame::Tile {
+                    x,
+                    width,
+                    height: 2,
+                    ..
+                } => (*x, *width),
+                other => panic!("expected tiles, got {other:?}"),
+            })
+            .collect();
+        spans.sort_unstable();
+        assert_eq!(spans, vec![(0, 8200), (8200, 8200)]);
+    }
+
+    /// 20 ms of a 440 Hz tone.
+    fn tone() -> Vec<i16> {
+        (0..AUDIO_FRAME_SAMPLES / 2)
+            .flat_map(|frame| {
+                let phase =
+                    TAU * 440.0 * f32::from(u16::try_from(frame).expect("frame")) / 48_000.0;
+                let sample = to_sample(phase.sin() * 8000.0);
+                [sample, sample]
+            })
+            .collect()
+    }
+
+    /// The timestamp of an encoded audio chunk.
+    fn audio_ts(encoded: Option<&StreamFrame>) -> u64 {
+        let Some(StreamFrame::Audio { ts_us, .. }) = encoded else {
+            panic!("expected audio, got {encoded:?}");
+        };
+        *ts_us
+    }
+
+    #[test]
+    fn silence_sends_nothing_after_a_short_tail() {
+        let start = Instant::now();
+        let mut audio = AudioEncoder::new(start).expect("encoder");
+        let silence = vec![0_i16; AUDIO_FRAME_SAMPLES];
+        let chunk = |index: u64| start + Duration::from_micros(index * AUDIO_FRAME_US);
+
+        assert_eq!(audio.encode(&silence, chunk(0)).expect("encodes"), None);
+        let Some(StreamFrame::Audio { ts_us, opus }) =
+            audio.encode(&tone(), chunk(1)).expect("encodes")
+        else {
+            panic!("expected audio");
+        };
+        assert_eq!(ts_us, AUDIO_FRAME_US);
+        let mut decoder =
+            mousiki::Decoder::new(AUDIO_SAMPLE_RATE, mousiki::Channels::Stereo).expect("decoder");
+        let mut pcm = vec![0_i16; AUDIO_FRAME_SAMPLES * 3];
+        assert_eq!(
+            decoder.decode(&opus, &mut pcm, false).expect("decodes"),
+            960
+        );
+
+        let tail = (2..)
+            .take(usize::from(AUDIO_HANGOVER) + 1)
+            .map(|index| {
+                audio
+                    .encode(&silence, chunk(index))
+                    .expect("encodes")
+                    .is_some()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tail, [true, true, true, true, true, false]);
+        assert!(matches!(
+            audio.encode(&silence[..10], chunk(8)),
+            Err(EncodeError::PcmLength(10))
+        ));
+    }
+
+    #[test]
+    fn audio_timestamps_follow_capture_time_across_late_starts_and_drops() {
+        let start = Instant::now();
+        let mut audio = AudioEncoder::new(start).expect("encoder");
+        let tone = tone();
+        let silence = vec![0i16; AUDIO_FRAME_SAMPLES];
+        let at = |ms: u64| start + Duration::from_millis(ms);
+
+        // Skipped silent chunks never push future sound ahead of capture time.
+        for _ in 0..5 {
+            assert!(audio.encode(&silence, at(480)).expect("encodes").is_none());
+        }
+        // Sound that starts half a second into the stream is stamped there.
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(500)).expect("encodes").as_ref()),
+            500_000
+        );
+        // Three chunks dropped: the next one keeps its own time.
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(580)).expect("encodes").as_ref()),
+            580_000
+        );
+        // Chunks captured in a burst follow on, 20 ms apart.
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(581)).expect("encodes").as_ref()),
+            600_000
+        );
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(620)).expect("encodes").as_ref()),
+            620_000
+        );
+        // After the 100 ms hangover tail, another silence burst leaves the
+        // clock anchored to capture time when sound resumes.
+        for i in 0..AUDIO_HANGOVER {
+            let t = 640 + u64::from(i) * 20;
+            assert!(audio.encode(&silence, at(t)).expect("encodes").is_some());
+        }
+        for _ in 0..5 {
+            assert!(audio.encode(&silence, at(800)).expect("encodes").is_none());
+        }
+        assert_eq!(
+            audio_ts(audio.encode(&tone, at(820)).expect("encodes").as_ref()),
+            820_000
+        );
+        // Timestamps before the epoch saturate cleanly to 0 on a fresh encoder.
+        let mut fresh = AudioEncoder::new(at(50)).expect("encoder");
+        assert_eq!(
+            audio_ts(fresh.encode(&tone, start).expect("encodes").as_ref()),
+            0
+        );
+    }
+
+    #[test]
+    fn the_pipeline_stamps_audio_by_capture_time_on_the_video_clock() {
+        let start = Instant::now();
+        let (pipeline, output) = EncoderPipeline::spawn(start).expect("pipeline");
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // A chunk after a late start, then one after four were dropped.
+        for ms in [1000, 1100] {
+            assert!(pipeline.try_submit_audio_at(tone(), at(ms)));
+            let frame = output.recv_timeout(Duration::from_secs(5)).expect("audio");
+            assert_eq!(audio_ts(Some(&frame)), ms * 1000);
+        }
+    }
+
+    /// Paints every tile `output` yields until it goes quiet onto `viewer`.
+    fn apply_tiles(viewer: &mut Pixmap, output: &Receiver<StreamFrame>) {
+        while let Ok(frame) = output.recv_timeout(Duration::from_millis(500)) {
+            let StreamFrame::Tile {
+                x,
+                y,
+                width,
+                height,
+                webp,
+            } = frame
+            else {
+                panic!("expected tiles, got {frame:?}");
+            };
+            let area = rect(
+                i32::from(x),
+                i32::from(y),
+                i32::from(width),
+                i32::from(height),
+            );
+            let rgba = decode_webp(&webp);
+            for (index, pixel) in (0..).zip(rgba.as_chunks::<4>().0) {
+                let at = rect(
+                    area.x() + index % area.width(),
+                    area.y() + index / area.width(),
+                    1,
+                    1,
+                );
+                let color =
+                    ColorU8::from_rgba(pixel[0], pixel[1], pixel[2], pixel[3]).premultiply();
+                paint(viewer, at, color);
+            }
+        }
+    }
+
+    #[test]
+    fn screens_too_small_for_h264_go_out_as_tiles() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let screen = pixmap(13, 40, ColorU8::from_rgba(9, 9, 9, 255));
+        for i in 0..10 {
+            let at = start + Duration::from_millis(10 * i);
+            let frames = video
+                .encode(frame(&screen, vec![rect(0, 0, 13, 40)], at))
+                .expect("encodes");
+            assert!(
+                matches!(frames.as_slice(), [StreamFrame::Tile { .. }]),
+                "{frames:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropping_the_stream_stops_the_pipeline() {
+        let start = Instant::now();
+        let (pipeline, output) = EncoderPipeline::spawn(start).expect("pipeline");
+        drop(output);
+        let screen = pixmap(16, 16, ColorU8::from_rgba(1, 1, 1, 255));
+        let stopped = (0..200u64).any(|i| {
+            let at = start + Duration::from_secs(i);
+            let submitted = pipeline.try_submit(frame(&screen, vec![rect(0, 0, 4, 4)], at));
+            thread::sleep(Duration::from_millis(10));
+            submitted == Submitted::Stopped
+        });
+        assert!(stopped, "the pipeline must report its thread stopped");
+    }
+
+    /// A frame of a new size that replaces a stale one of the old size
+    /// repaints all of itself, whatever its own damage.
+    #[test]
+    fn a_resize_while_stalled_repaints_the_whole_new_screen() {
+        let start = Instant::now();
+        let (pipeline, output) = EncoderPipeline::spawn(start).expect("pipeline");
+        let white = pixmap(64, 64, ColorU8::from_rgba(255, 255, 255, 255));
+        // 16 separate cells make 16 tiles a frame: a few fill the output.
+        let cells: Vec<Rect> = (0..16)
+            .map(|i| rect(i % 4 * 16, i / 4 * 16, 2, 2))
+            .collect();
+        // Stalled: the output is full and frames wait behind the thread.
+        let mut second = 0;
+        loop {
+            assert!(second < 200, "the thread never stalled");
+            let at = start + Duration::from_secs(second);
+            let submitted = pipeline.try_submit(frame(&white, cells.clone(), at));
+            second += 1;
+            if output.is_full() && submitted == Submitted::ReplacedStale {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Let the thread settle, blocked handing over output.
+        thread::sleep(Duration::from_millis(100));
+        let corner = vec![rect(40, 40, 4, 4)];
+        for _ in 0..FRAME_QUEUE {
+            second += 1;
+            let at = start + Duration::from_secs(second);
+            let _ = pipeline.try_submit(frame(&white, corner.clone(), at));
+        }
+        let red = pixmap(14, 14, ColorU8::from_rgba(255, 0, 0, 255));
+        let at = start + Duration::from_secs(second + 1);
+        assert_eq!(
+            pipeline.try_submit(frame(&red, vec![rect(0, 0, 1, 1)], at)),
+            Submitted::ReplacedStale
+        );
+
+        let mut viewer = pixmap(64, 64, ColorU8::from_rgba(0, 0, 0, 255));
+        apply_tiles(&mut viewer, &output);
+        let whole = rect(0, 0, 14, 14);
+        assert_eq!(straight(&viewer, whole), straight(&red, whole));
+    }
+
+    /// The test never reads the output, so the encoder thread stalls and
+    /// later frames replace stale ones. A viewer applying every tile still
+    /// ends with every change.
+    #[test]
+    fn a_stalled_consumer_drops_stale_frames_but_never_their_damage() {
+        let start = Instant::now();
+        let (pipeline, output) = EncoderPipeline::spawn(start).expect("pipeline");
+        let background = ColorU8::from_rgba(255, 255, 255, 255);
+        // Wide enough that merged damage never reaches the motion share.
+        let mut screen = pixmap(512, 64, background);
+        let cells: Vec<(Rect, PremultipliedColorU8)> = (0..64u8)
+            .map(|i| {
+                let (column, row) = (i32::from(i % 8), i32::from(i / 8));
+                let color = ColorU8::from_rgba(i * 4, 255 - i * 4, 128, 255).premultiply();
+                (rect(column * 8, row * 8, 4, 4), color)
+            })
+            .collect();
+
+        let mut replaced = 0;
+        for (index, &(cell, color)) in (0u64..).zip(&cells) {
+            paint(&mut screen, cell, color);
+            // A second apart: updates too rare to count as motion.
+            let at = start + Duration::from_secs(index);
+            if pipeline.try_submit(frame(&screen, vec![cell], at)) == Submitted::ReplacedStale {
+                replaced += 1;
+            }
+        }
+        assert!(replaced > 0, "a stalled thread must make frames give way");
+
+        let mut viewer = pixmap(512, 64, ColorU8::from_rgba(0, 0, 0, 255));
+        apply_tiles(&mut viewer, &output);
+        for (cell, _) in cells {
+            assert_eq!(straight(&viewer, cell), straight(&screen, cell), "{cell:?}");
+        }
+    }
+}

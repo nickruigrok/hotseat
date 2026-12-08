@@ -1,0 +1,267 @@
+//! Resolves a Seat's [`Theme`] into the concrete style the shell draws with.
+
+use hotseat_proto::{
+    ColorScheme, HexColor, SeatMode, TaskbarPosition, Theme, ThemeConfig, ThemePalette,
+    WindowChrome, WindowControlsPosition,
+};
+use tiny_skia::ColorU8;
+
+use super::to_u8;
+
+/// Window corner radius when the theme sets none.
+const DEFAULT_RADIUS: u8 = 8;
+
+/// The colors the shell draws with, all opaque unless noted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    /// Brand accent: launcher, active pill, focus, snap preview.
+    pub accent: ColorU8,
+    /// Text and glyphs drawn on the accent.
+    pub on_accent: ColorU8,
+    /// Desktop backdrop.
+    pub wallpaper: ColorU8,
+    /// Titlebars, taskbar and the switcher card.
+    pub surface: ColorU8,
+    /// A window's client area before its app draws.
+    pub window: ColorU8,
+    /// Hairline borders.
+    pub border: ColorU8,
+    /// Primary text.
+    pub text: ColorU8,
+    /// Text of unfocused windows and secondary labels.
+    pub text_muted: ColorU8,
+    /// Hovered buttons and pills.
+    pub hover: ColorU8,
+    /// Pressed buttons.
+    pub pressed: ColorU8,
+    /// The hovered close button.
+    pub close: ColorU8,
+    /// Drop shadows (translucent).
+    pub shadow: ColorU8,
+}
+
+impl Palette {
+    /// The taskbar dot for `mode`: blue while the agent drives, amber
+    /// while a person does, neutral while nobody does.
+    #[must_use]
+    pub const fn mode_color(&self, mode: SeatMode) -> ColorU8 {
+        match mode {
+            SeatMode::Agent => rgb(0x3B, 0x82, 0xF6),
+            SeatMode::Human => rgb(0xF5, 0x9E, 0x0B),
+            SeatMode::Observe => self.text_muted,
+        }
+    }
+}
+
+/// Everything the shell needs to lay out and draw itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellStyle {
+    /// Light or dark.
+    pub scheme: ColorScheme,
+    /// Floating windows, or one full-bleed app.
+    pub chrome: WindowChrome,
+    /// Where the taskbar sits.
+    pub taskbar: TaskbarPosition,
+    /// Where the window controls sit.
+    pub window_controls: WindowControlsPosition,
+    /// Whether the taskbar shows the mode dot.
+    pub mode_indicator: bool,
+    /// Whether the taskbar shows the clock.
+    pub clock: bool,
+    /// Top corner radius of floating windows, in pixels.
+    pub radius: u8,
+    /// A font file path or name for labels, if the theme sets one.
+    pub font: Option<String>,
+    /// The colors.
+    pub palette: Palette,
+}
+
+impl Default for ShellStyle {
+    fn default() -> Self {
+        Self::resolve(&Theme::default())
+    }
+}
+
+impl ShellStyle {
+    /// Resolves `theme`: the scheme's palette overrides first, then the
+    /// shared accent, then Hotseat's neutral defaults.
+    #[must_use]
+    pub fn resolve(theme: &Theme) -> Self {
+        let defaults = ThemeConfig::default();
+        let (config, scheme) = match theme {
+            Theme::Mode(scheme) => (&defaults, *scheme),
+            Theme::Config(config) => (config.as_ref(), config.mode.unwrap_or_default()),
+        };
+        let overrides = match scheme {
+            ColorScheme::Light => config.light.as_ref(),
+            ColorScheme::Dark => config.dark.as_ref(),
+        };
+        let base = base_palette(scheme);
+        let pick = |field: fn(&ThemePalette) -> Option<&HexColor>, default: ColorU8| {
+            overrides
+                .and_then(field)
+                .and_then(parse_hex)
+                .unwrap_or(default)
+        };
+        let accent = overrides
+            .and_then(|palette| palette.accent.as_ref())
+            .or(config.accent.as_ref())
+            .and_then(parse_hex)
+            .unwrap_or(base.accent);
+        let surface = pick(|palette| palette.surface.as_ref(), base.surface);
+        let text = pick(|palette| palette.text.as_ref(), base.text);
+        let palette = Palette {
+            accent,
+            on_accent: readable_on(accent),
+            wallpaper: pick(|palette| palette.wallpaper.as_ref(), base.wallpaper),
+            surface,
+            border: pick(|palette| palette.border.as_ref(), base.border),
+            text,
+            text_muted: mix(text, surface, 0.45),
+            hover: mix(surface, text, 0.08),
+            pressed: mix(surface, text, 0.14),
+            window: base.window,
+            close: rgb(0xC4, 0x2B, 0x1C),
+            shadow: ColorU8::from_rgba(0, 0, 0, base.shadow_alpha),
+        };
+        Self {
+            scheme,
+            chrome: config.chrome.unwrap_or_default(),
+            taskbar: config.taskbar.unwrap_or_default(),
+            window_controls: config.window_controls.unwrap_or_default(),
+            mode_indicator: config.mode_indicator.unwrap_or(true),
+            clock: config.clock.unwrap_or(true),
+            radius: config.radius.map_or(DEFAULT_RADIUS, u8::from),
+            font: config.font.clone(),
+            palette,
+        }
+    }
+}
+
+struct Base {
+    accent: ColorU8,
+    wallpaper: ColorU8,
+    surface: ColorU8,
+    window: ColorU8,
+    border: ColorU8,
+    text: ColorU8,
+    shadow_alpha: u8,
+}
+
+const fn base_palette(scheme: ColorScheme) -> Base {
+    match scheme {
+        ColorScheme::Light => Base {
+            accent: rgb(0x25, 0x63, 0xEB),
+            wallpaper: rgb(0xD9, 0xDF, 0xE7),
+            surface: rgb(0xF7, 0xF7, 0xF8),
+            window: rgb(0xFF, 0xFF, 0xFF),
+            border: rgb(0xD4, 0xD4, 0xD8),
+            text: rgb(0x18, 0x18, 0x1B),
+            shadow_alpha: 22,
+        },
+        ColorScheme::Dark => Base {
+            accent: rgb(0x60, 0xA5, 0xFA),
+            wallpaper: rgb(0x16, 0x18, 0x1D),
+            surface: rgb(0x27, 0x27, 0x2A),
+            window: rgb(0x1C, 0x1C, 0x1F),
+            border: rgb(0x3F, 0x3F, 0x46),
+            text: rgb(0xF4, 0xF4, 0xF5),
+            shadow_alpha: 48,
+        },
+    }
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> ColorU8 {
+    ColorU8::from_rgba(r, g, b, 255)
+}
+
+/// `#RRGGBB` to a color; the type already validated the format.
+fn parse_hex(color: &HexColor) -> Option<ColorU8> {
+    let hex = color.as_str().strip_prefix('#')?;
+    let channel = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok();
+    Some(rgb(channel(0)?, channel(2)?, channel(4)?))
+}
+
+/// `from` moved `amount` (0 to 1) of the way to `to`.
+fn mix(from: ColorU8, to: ColorU8, amount: f32) -> ColorU8 {
+    let channel = |a: u8, b: u8| to_u8(f32::from(a) + (f32::from(b) - f32::from(a)) * amount);
+    rgb(
+        channel(from.red(), to.red()),
+        channel(from.green(), to.green()),
+        channel(from.blue(), to.blue()),
+    )
+}
+
+/// White or near-black, whichever reads better on `background`.
+fn readable_on(background: ColorU8) -> ColorU8 {
+    // Rec. 709 luma, in 0..=255.
+    let luma = 0.2126 * f32::from(background.red())
+        + 0.7152 * f32::from(background.green())
+        + 0.0722 * f32::from(background.blue());
+    if luma > 160.0 {
+        rgb(0x11, 0x11, 0x13)
+    } else {
+        rgb(0xFF, 0xFF, 0xFF)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hotseat_proto::CornerRadius;
+
+    use super::*;
+
+    fn hex(value: &str) -> HexColor {
+        value.parse().expect("valid color")
+    }
+
+    #[test]
+    fn shorthand_uses_the_neutral_defaults() {
+        let light = ShellStyle::resolve(&Theme::Mode(ColorScheme::Light));
+        let dark = ShellStyle::resolve(&Theme::Mode(ColorScheme::Dark));
+        assert_eq!(light.chrome, WindowChrome::Windowed);
+        assert_eq!(light.taskbar, TaskbarPosition::Bottom);
+        assert_eq!(light.radius, DEFAULT_RADIUS);
+        assert_ne!(light.palette.wallpaper, dark.palette.wallpaper);
+        assert_ne!(light.palette.text, dark.palette.text);
+    }
+
+    #[test]
+    fn scheme_overrides_beat_the_shared_accent() {
+        let theme = Theme::Config(Box::new(ThemeConfig {
+            mode: Some(ColorScheme::Dark),
+            accent: Some(hex("#112233")),
+            dark: Some(ThemePalette {
+                accent: Some(hex("#635BFF")),
+                wallpaper: Some(hex("#000000")),
+                ..ThemePalette::default()
+            }),
+            light: Some(ThemePalette {
+                wallpaper: Some(hex("#FFFFFF")),
+                ..ThemePalette::default()
+            }),
+            chrome: Some(WindowChrome::Borderless),
+            taskbar: Some(TaskbarPosition::Top),
+            window_controls: Some(WindowControlsPosition::Left),
+            radius: Some(CornerRadius::try_from(0).expect("valid radius")),
+            clock: Some(false),
+            ..ThemeConfig::default()
+        }));
+        let style = ShellStyle::resolve(&theme);
+        assert_eq!(style.palette.accent, rgb(0x63, 0x5B, 0xFF));
+        assert_eq!(style.palette.wallpaper, rgb(0, 0, 0));
+        assert_eq!(style.chrome, WindowChrome::Borderless);
+        assert_eq!(style.taskbar, TaskbarPosition::Top);
+        assert_eq!(style.window_controls, WindowControlsPosition::Left);
+        assert_eq!(style.radius, 0);
+        assert!(!style.clock);
+        assert!(style.mode_indicator);
+
+        let mut light = theme;
+        light.apply_update(Theme::Mode(ColorScheme::Light));
+        let style = ShellStyle::resolve(&light);
+        assert_eq!(style.palette.accent, rgb(0x11, 0x22, 0x33));
+        assert_eq!(style.palette.wallpaper, rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(style.chrome, WindowChrome::Borderless);
+    }
+}

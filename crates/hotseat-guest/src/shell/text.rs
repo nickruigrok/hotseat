@@ -1,0 +1,551 @@
+//! Single-line labels: shaped and rasterized with `swash` from a font
+//! file, or drawn from a built-in 5 by 7 bitmap font when no font file is
+//! on disk, so a bare image still shows legible titles.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use swash::scale::{Render, ScaleContext, Source};
+use swash::shape::ShapeContext;
+use swash::zeno::{Format, Vector};
+use swash::{CacheKey, FontRef, GlyphId};
+use tiny_skia::{ColorU8, Pixmap};
+
+use super::{to_f32, to_i32};
+
+/// Fonts tried in order when the theme names none: Inter (the Seat image
+/// ships it), then common sans fonts of Linux and macOS.
+const SYSTEM_FONTS: &[&str] = &[
+    "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+    "/usr/share/fonts/truetype/inter/InterVariable.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+];
+
+/// The only folders a theme's font is read from, by path or by name.
+const FONT_DIRS: &[&str] = &["/usr/share/fonts", "/usr/local/share/fonts"];
+
+/// How deep the name lookup walks [`FONT_DIRS`].
+const FONT_DIR_DEPTH: usize = 4;
+
+/// Font files larger than this are refused: a label font is a few MiB.
+const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The file extensions of font files.
+const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
+
+/// The largest label size in pixels; a label is one line of a bar.
+const MAX_FONT_SIZE: f32 = 256.0;
+
+/// The longest label in bytes. Window titles come from apps: longer ones
+/// are cut, since no bar shows more.
+pub const MAX_LABEL_BYTES: usize = 256;
+
+/// The ellipsis that ends a truncated label.
+const ELLIPSIS: &str = "\u{2026}";
+
+/// Rasterizes single-line labels into premultiplied RGBA pixmaps.
+pub struct TextRenderer {
+    font: Option<LoadedFont>,
+    shape: ShapeContext,
+    scale: ScaleContext,
+}
+
+impl fmt::Debug for TextRenderer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextRenderer")
+            .field("outline_font", &self.font.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+struct LoadedFont {
+    data: Vec<u8>,
+    offset: u32,
+    key: CacheKey,
+}
+
+impl LoadedFont {
+    fn parse(data: Vec<u8>) -> Option<Self> {
+        let font = FontRef::from_index(&data, 0)?;
+        let (offset, key) = (font.offset, font.key);
+        Some(Self { data, offset, key })
+    }
+
+    fn as_ref(&self) -> FontRef<'_> {
+        FontRef {
+            data: &self.data,
+            offset: self.offset,
+            key: self.key,
+        }
+    }
+}
+
+impl TextRenderer {
+    /// A renderer using `font` (a path to a font file in the system font
+    /// folders, or a name looked up in them), else the first system sans font found, else
+    /// the bitmap font.
+    #[must_use]
+    pub fn new(font: Option<&str>) -> Self {
+        let loaded = font
+            .and_then(resolve_font)
+            .into_iter()
+            .chain(SYSTEM_FONTS.iter().map(PathBuf::from))
+            .find_map(|path| read_font(&path).and_then(LoadedFont::parse));
+        Self::with_font(loaded)
+    }
+
+    /// A renderer using only the built-in bitmap font.
+    #[must_use]
+    pub fn bitmap() -> Self {
+        Self::with_font(None)
+    }
+
+    /// A renderer using the OpenType or TrueType font in `data`, or `None`
+    /// when it isn't one.
+    #[must_use]
+    pub fn from_font_bytes(data: Vec<u8>) -> Option<Self> {
+        LoadedFont::parse(data).map(|font| Self::with_font(Some(font)))
+    }
+
+    fn with_font(font: Option<LoadedFont>) -> Self {
+        Self {
+            font,
+            shape: ShapeContext::new(),
+            scale: ScaleContext::new(),
+        }
+    }
+
+    /// `text` at `size` pixels in `color`, cut with an ellipsis to fit
+    /// `max_width`. The pixmap is one line tall with the baseline at the
+    /// same place for every label of that size, so labels centered in the
+    /// same bar line up. Only the first [`MAX_LABEL_BYTES`] of `text` are
+    /// drawn. `None` when nothing fits, `text` is empty or `size` isn't a
+    /// label size.
+    pub fn rasterize(
+        &mut self,
+        text: &str,
+        size: f32,
+        color: ColorU8,
+        max_width: i32,
+    ) -> Option<Pixmap> {
+        let text = clip_label(text);
+        if text.is_empty() || max_width <= 0 || !(size > 0.0 && size <= MAX_FONT_SIZE) {
+            return None;
+        }
+        let line = match &self.font {
+            Some(font) => outline_line(
+                font,
+                &mut self.shape,
+                &mut self.scale,
+                text,
+                size,
+                max_width,
+            ),
+            None => bitmap_line(text, size, max_width),
+        }?;
+        line.into_pixmap(color)
+    }
+}
+
+/// `text` cut to at most [`MAX_LABEL_BYTES`], on a character boundary.
+#[must_use]
+pub fn clip_label(text: &str) -> &str {
+    text.get(..text.floor_char_boundary(MAX_LABEL_BYTES))
+        .unwrap_or_default()
+}
+
+/// A line's coverage, one byte per pixel.
+struct Coverage {
+    width: usize,
+    height: usize,
+    alpha: Vec<u8>,
+}
+
+impl Coverage {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        let width = usize::try_from(width).ok().filter(|&width| width > 0)?;
+        let height = usize::try_from(height).ok().filter(|&height| height > 0)?;
+        Some(Self {
+            width,
+            height,
+            alpha: vec![0; width.checked_mul(height)?],
+        })
+    }
+
+    fn add(&mut self, x: i32, y: i32, value: u8) {
+        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
+            return;
+        };
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        if let Some(slot) = self.alpha.get_mut(y * self.width + x) {
+            *slot = (*slot).max(value);
+        }
+    }
+
+    fn into_pixmap(self, color: ColorU8) -> Option<Pixmap> {
+        let mut pixmap = Pixmap::new(
+            u32::try_from(self.width).ok()?,
+            u32::try_from(self.height).ok()?,
+        )?;
+        for (pixel, &coverage) in pixmap.pixels_mut().iter_mut().zip(&self.alpha) {
+            let alpha = u16::from(color.alpha()) * u16::from(coverage) / 255;
+            let alpha = u8::try_from(alpha).unwrap_or(u8::MAX);
+            *pixel =
+                ColorU8::from_rgba(color.red(), color.green(), color.blue(), alpha).premultiply();
+        }
+        Some(pixmap)
+    }
+}
+
+struct Placed {
+    id: GlyphId,
+    x: f32,
+}
+
+fn outline_line(
+    font: &LoadedFont,
+    shape: &mut ShapeContext,
+    scale: &mut ScaleContext,
+    text: &str,
+    size: f32,
+    max_width: i32,
+) -> Option<Coverage> {
+    let font = font.as_ref();
+    let max_width = to_f32(max_width);
+    let clusters = clusters_of(shape, font, text, size);
+    let ellipsis = (clusters.iter().map(|(_, advance)| advance).sum::<f32>() > max_width)
+        .then(|| clusters_of(shape, font, ELLIPSIS, size));
+    let ellipsis_width: f32 = ellipsis.iter().flatten().map(|(_, advance)| advance).sum();
+
+    let mut glyphs = Vec::new();
+    let mut pen = 0.0;
+    for (cluster, advance) in clusters {
+        if ellipsis.is_some() && pen + advance + ellipsis_width > max_width {
+            break;
+        }
+        glyphs.extend(cluster.into_iter().map(|glyph| Placed {
+            id: glyph.id,
+            x: pen + glyph.x,
+        }));
+        pen += advance;
+    }
+    if let Some(ellipsis) = ellipsis {
+        if pen + ellipsis_width > max_width {
+            return None;
+        }
+        for (cluster, advance) in ellipsis {
+            glyphs.extend(cluster.into_iter().map(|glyph| Placed {
+                id: glyph.id,
+                x: pen + glyph.x,
+            }));
+            pen += advance;
+        }
+    }
+
+    let metrics = font.metrics(&[]).scale(size);
+    let ascent = to_i32(metrics.ascent.ceil());
+    let height = ascent + to_i32(metrics.descent.abs().ceil()) + 1;
+    let mut line = Coverage::new(to_i32(pen.ceil()).saturating_add(1), height)?;
+    let mut scaler = scale.builder(font).size(size).hint(true).build();
+    let mut render = Render::new(&[Source::Outline]);
+    render.format(Format::Alpha);
+    for glyph in glyphs {
+        let origin = glyph.x.floor();
+        render.offset(Vector::new(glyph.x - origin, 0.0));
+        let Some(image) = render.render(&mut scaler, glyph.id) else {
+            continue;
+        };
+        let Ok(image_width @ 1..) = usize::try_from(image.placement.width) else {
+            continue;
+        };
+        let left = to_i32(origin) + image.placement.left;
+        let top = ascent - image.placement.top;
+        for (row, values) in (0..).zip(image.data.chunks_exact(image_width)) {
+            for (column, &value) in (0..).zip(values) {
+                line.add(left + column, top + row, value);
+            }
+        }
+    }
+    Some(line)
+}
+
+/// Shapes `text` into clusters, each with its glyphs (positioned from the
+/// cluster's origin) and advance.
+fn clusters_of(
+    shape: &mut ShapeContext,
+    font: FontRef<'_>,
+    text: &str,
+    size: f32,
+) -> Vec<(Vec<Placed>, f32)> {
+    let mut shaper = shape.builder(font).size(size).build();
+    shaper.add_str(text);
+    let mut clusters = Vec::new();
+    shaper.shape_with(|cluster| {
+        let mut pen = 0.0;
+        let glyphs = cluster
+            .glyphs
+            .iter()
+            .map(|glyph| {
+                let placed = Placed {
+                    id: glyph.id,
+                    x: pen + glyph.x,
+                };
+                pen += glyph.advance;
+                placed
+            })
+            .collect();
+        clusters.push((glyphs, cluster.advance()));
+    });
+    clusters
+}
+
+/// Columns and rows of a bitmap glyph, and its advance in font pixels.
+const BITMAP_COLUMNS: i32 = 5;
+const BITMAP_ROWS: i32 = 7;
+const BITMAP_ADVANCE: i32 = 6;
+
+fn bitmap_line(text: &str, size: f32, max_width: i32) -> Option<Coverage> {
+    // Whole-pixel scaling keeps every stroke crisp: 13 px labels draw
+    // each font pixel as 2 by 2.
+    let scale = to_i32((size / 8.0).round()).max(1);
+    let advance = BITMAP_ADVANCE * scale;
+    let mut chars: Vec<char> = text.chars().collect();
+    let fits = |count: usize| {
+        i32::try_from(count).map_or(i32::MAX, |count| count.saturating_mul(advance)) <= max_width
+    };
+    if !fits(chars.len()) {
+        // Three dots stand in for the ellipsis, which isn't ASCII.
+        while !chars.is_empty() && !fits(chars.len() + 3) {
+            chars.pop();
+        }
+        if !fits(chars.len() + 3) {
+            return None;
+        }
+        chars.extend(['.'; 3]);
+    }
+    let count = i32::try_from(chars.len()).ok()?;
+    let mut line = Coverage::new(count.checked_mul(advance)?, (BITMAP_ROWS + 2) * scale)?;
+    for (index, ch) in (0..).zip(chars) {
+        let columns = bitmap_glyph(ch);
+        for (column, bits) in (0..BITMAP_COLUMNS).zip(columns) {
+            for row in (0..BITMAP_ROWS).filter(|row| bits & (1 << row) != 0) {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        line.add(
+                            index * advance + column * scale + dx,
+                            (row + 1) * scale + dy,
+                            u8::MAX,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Some(line)
+}
+
+/// The columns of `ch`, top row in bit 0; `?` for anything outside
+/// printable ASCII.
+fn bitmap_glyph(ch: char) -> [u8; 5] {
+    let index = u32::from(ch)
+        .checked_sub(0x20)
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|&index| index < FONT_5X7.len())
+        .unwrap_or(usize::from(b'?' - 0x20));
+    FONT_5X7.get(index).copied().unwrap_or_default()
+}
+
+/// Printable ASCII (`0x20..=0x7E`), five columns per glyph.
+#[rustfmt::skip]
+const FONT_5X7: [[u8; 5]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00], [0x00, 0x00, 0x5F, 0x00, 0x00], [0x00, 0x07, 0x00, 0x07, 0x00],
+    [0x14, 0x7F, 0x14, 0x7F, 0x14], [0x24, 0x2A, 0x7F, 0x2A, 0x12], [0x23, 0x13, 0x08, 0x64, 0x62],
+    [0x36, 0x49, 0x55, 0x22, 0x50], [0x00, 0x05, 0x03, 0x00, 0x00], [0x00, 0x1C, 0x22, 0x41, 0x00],
+    [0x00, 0x41, 0x22, 0x1C, 0x00], [0x14, 0x08, 0x3E, 0x08, 0x14], [0x08, 0x08, 0x3E, 0x08, 0x08],
+    [0x00, 0x50, 0x30, 0x00, 0x00], [0x08, 0x08, 0x08, 0x08, 0x08], [0x00, 0x60, 0x60, 0x00, 0x00],
+    [0x20, 0x10, 0x08, 0x04, 0x02], [0x3E, 0x51, 0x49, 0x45, 0x3E], [0x00, 0x42, 0x7F, 0x40, 0x00],
+    [0x42, 0x61, 0x51, 0x49, 0x46], [0x21, 0x41, 0x45, 0x4B, 0x31], [0x18, 0x14, 0x12, 0x7F, 0x10],
+    [0x27, 0x45, 0x45, 0x45, 0x39], [0x3C, 0x4A, 0x49, 0x49, 0x30], [0x01, 0x71, 0x09, 0x05, 0x03],
+    [0x36, 0x49, 0x49, 0x49, 0x36], [0x06, 0x49, 0x49, 0x29, 0x1E], [0x00, 0x36, 0x36, 0x00, 0x00],
+    [0x00, 0x56, 0x36, 0x00, 0x00], [0x08, 0x14, 0x22, 0x41, 0x00], [0x14, 0x14, 0x14, 0x14, 0x14],
+    [0x00, 0x41, 0x22, 0x14, 0x08], [0x02, 0x01, 0x51, 0x09, 0x06], [0x32, 0x49, 0x79, 0x41, 0x3E],
+    [0x7E, 0x11, 0x11, 0x11, 0x7E], [0x7F, 0x49, 0x49, 0x49, 0x36], [0x3E, 0x41, 0x41, 0x41, 0x22],
+    [0x7F, 0x41, 0x41, 0x22, 0x1C], [0x7F, 0x49, 0x49, 0x49, 0x41], [0x7F, 0x09, 0x09, 0x09, 0x01],
+    [0x3E, 0x41, 0x49, 0x49, 0x7A], [0x7F, 0x08, 0x08, 0x08, 0x7F], [0x00, 0x41, 0x7F, 0x41, 0x00],
+    [0x20, 0x40, 0x41, 0x3F, 0x01], [0x7F, 0x08, 0x14, 0x22, 0x41], [0x7F, 0x40, 0x40, 0x40, 0x40],
+    [0x7F, 0x02, 0x0C, 0x02, 0x7F], [0x7F, 0x04, 0x08, 0x10, 0x7F], [0x3E, 0x41, 0x41, 0x41, 0x3E],
+    [0x7F, 0x09, 0x09, 0x09, 0x06], [0x3E, 0x41, 0x51, 0x21, 0x5E], [0x7F, 0x09, 0x19, 0x29, 0x46],
+    [0x46, 0x49, 0x49, 0x49, 0x31], [0x01, 0x01, 0x7F, 0x01, 0x01], [0x3F, 0x40, 0x40, 0x40, 0x3F],
+    [0x1F, 0x20, 0x40, 0x20, 0x1F], [0x3F, 0x40, 0x38, 0x40, 0x3F], [0x63, 0x14, 0x08, 0x14, 0x63],
+    [0x07, 0x08, 0x70, 0x08, 0x07], [0x61, 0x51, 0x49, 0x45, 0x43], [0x00, 0x7F, 0x41, 0x41, 0x00],
+    [0x02, 0x04, 0x08, 0x10, 0x20], [0x00, 0x41, 0x41, 0x7F, 0x00], [0x04, 0x02, 0x01, 0x02, 0x04],
+    [0x40, 0x40, 0x40, 0x40, 0x40], [0x00, 0x01, 0x02, 0x04, 0x00], [0x20, 0x54, 0x54, 0x54, 0x78],
+    [0x7F, 0x48, 0x44, 0x44, 0x38], [0x38, 0x44, 0x44, 0x44, 0x20], [0x38, 0x44, 0x44, 0x48, 0x7F],
+    [0x38, 0x54, 0x54, 0x54, 0x18], [0x08, 0x7E, 0x09, 0x01, 0x02], [0x0C, 0x52, 0x52, 0x52, 0x3E],
+    [0x7F, 0x08, 0x04, 0x04, 0x78], [0x00, 0x44, 0x7D, 0x40, 0x00], [0x20, 0x40, 0x44, 0x3D, 0x00],
+    [0x7F, 0x10, 0x28, 0x44, 0x00], [0x00, 0x41, 0x7F, 0x40, 0x00], [0x7C, 0x04, 0x18, 0x04, 0x78],
+    [0x7C, 0x08, 0x04, 0x04, 0x78], [0x38, 0x44, 0x44, 0x44, 0x38], [0x7C, 0x14, 0x14, 0x14, 0x08],
+    [0x08, 0x14, 0x14, 0x18, 0x7C], [0x7C, 0x08, 0x04, 0x04, 0x08], [0x48, 0x54, 0x54, 0x54, 0x20],
+    [0x04, 0x3F, 0x44, 0x40, 0x20], [0x3C, 0x40, 0x40, 0x20, 0x7C], [0x1C, 0x20, 0x40, 0x20, 0x1C],
+    [0x3C, 0x40, 0x30, 0x40, 0x3C], [0x44, 0x28, 0x10, 0x28, 0x44], [0x0C, 0x50, 0x50, 0x50, 0x3C],
+    [0x44, 0x64, 0x54, 0x4C, 0x44], [0x00, 0x08, 0x36, 0x41, 0x00], [0x00, 0x00, 0x7F, 0x00, 0x00],
+    [0x00, 0x41, 0x36, 0x08, 0x00], [0x08, 0x04, 0x08, 0x10, 0x08],
+];
+
+/// A theme's `font`: a path, or a file name (without extension) looked up
+/// in the system font folders. Either way it must resolve, through every
+/// link and `..`, to a font file inside [`FONT_DIRS`]: the theme comes
+/// from the Seat's creator, and PID 1 reads nothing else for it.
+fn resolve_font(font: &str) -> Option<PathBuf> {
+    let path = if font.contains('/') {
+        PathBuf::from(font)
+    } else {
+        FONT_DIRS
+            .iter()
+            .find_map(|dir| find_font(Path::new(dir), font, FONT_DIR_DEPTH))?
+    };
+    let path = fs::canonicalize(path).ok()?;
+    let inside = FONT_DIRS
+        .iter()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .any(|dir| path.starts_with(dir));
+    (inside && has_font_extension(&path)).then_some(path)
+}
+
+fn has_font_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            FONT_EXTENSIONS
+                .iter()
+                .any(|font| ext.eq_ignore_ascii_case(font))
+        })
+}
+
+fn find_font(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // The entry itself, not where a link points: linked folders are
+        // never walked.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            subdirs.push(path);
+            continue;
+        }
+        let stem_matches = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(name));
+        if stem_matches && has_font_extension(&path) {
+            return Some(path);
+        }
+    }
+    let depth = depth.checked_sub(1)?;
+    subdirs
+        .into_iter()
+        .find_map(|subdir| find_font(&subdir, name, depth))
+}
+
+/// A regular file of at most [`MAX_FONT_BYTES`]. Devices, pipes, sockets
+/// and pseudo-files are refused before they are opened (opening a pipe
+/// blocks) and again once open, and reading stops past the limit whatever
+/// the file claims its size is.
+fn read_font(path: &Path) -> Option<Vec<u8>> {
+    let regular = |metadata: fs::Metadata| metadata.is_file() && metadata.len() <= MAX_FONT_BYTES;
+    if !regular(fs::metadata(path).ok()?) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    if !regular(file.metadata().ok()?) {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(MAX_FONT_BYTES + 1).read_to_end(&mut data).ok()?;
+    (u64::try_from(data.len()).ok()? <= MAX_FONT_BYTES).then_some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INK: ColorU8 = ColorU8::from_rgba(0, 0, 0, 255);
+
+    fn inked_columns(pixmap: &Pixmap) -> usize {
+        let width = usize::try_from(pixmap.width()).expect("width");
+        (0..width)
+            .filter(|&x| {
+                pixmap
+                    .pixels()
+                    .iter()
+                    .skip(x)
+                    .step_by(width)
+                    .any(|pixel| pixel.alpha() > 0)
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_bitmap_font_draws_legible_labels_and_truncates() {
+        let mut text = TextRenderer::bitmap();
+        let label = text.rasterize("Inbox", 13.0, INK, 400).expect("label");
+        // 5 glyphs at 2x scale, 12 px apart.
+        assert_eq!((label.width(), label.height()), (60, 18));
+        assert!(inked_columns(&label) > 20);
+
+        let cut = text
+            .rasterize("A very long window title", 13.0, INK, 100)
+            .expect("label");
+        assert!(cut.width() <= 100);
+        assert!(text.rasterize("Inbox", 13.0, INK, 10).is_none());
+        assert!(text.rasterize("", 13.0, INK, 100).is_none());
+    }
+
+    #[test]
+    fn labels_are_bounded_in_length_and_size() {
+        let mut text = TextRenderer::bitmap();
+        let long = "\u{e9}".repeat(1000);
+        assert_eq!(clip_label(&long).len(), MAX_LABEL_BYTES);
+        // Never inside a character.
+        assert_eq!(clip_label(&format!("a{long}")).len(), MAX_LABEL_BYTES - 1);
+        let label = text.rasterize(&long, 13.0, INK, i32::MAX).expect("label");
+        // 128 glyphs at 2x scale, 12 px apart.
+        assert_eq!(label.width(), 128 * 12);
+        for size in [f32::NAN, f32::INFINITY, -1.0, 0.0, 1e9] {
+            assert!(text.rasterize("Inbox", size, INK, 400).is_none(), "{size}");
+        }
+    }
+
+    #[test]
+    fn a_theme_font_is_read_only_from_the_system_font_folders() {
+        for font in [
+            "/dev/zero",
+            "/etc/passwd",
+            "/usr/share/fonts/../../../etc/passwd",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ] {
+            assert_eq!(resolve_font(font), None, "{font}");
+        }
+        assert_eq!(read_font(Path::new("/dev/zero")), None);
+        assert_eq!(read_font(Path::new("/")), None);
+        // Refused, the theme falls back to a system font.
+        let mut text = TextRenderer::new(Some("/dev/zero"));
+        assert!(text.rasterize("Inbox", 13.0, INK, 400).is_some());
+    }
+
+    #[test]
+    fn a_system_font_when_present_draws_within_the_width() {
+        let mut text = TextRenderer::new(None);
+        let long = "Quarterly report - final draft (2) - Browser";
+        let label = text.rasterize(long, 13.0, INK, 120).expect("label");
+        assert!(label.width() <= 121);
+        assert!(inked_columns(&label) > 0);
+    }
+}
