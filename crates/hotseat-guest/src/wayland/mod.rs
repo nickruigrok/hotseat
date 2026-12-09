@@ -282,7 +282,7 @@ impl Compositor {
     ) -> Result<bool, CompositorError> {
         let now = Instant::now();
         let due = self
-            .frame_deadline()
+            .frame_deadline(now)
             .into_iter()
             .chain(self.state.clipboard_deadline())
             .min()
@@ -376,7 +376,7 @@ impl Compositor {
             (self.sink)(message);
         }
         let now = Instant::now();
-        if self.frame_deadline().is_some_and(|due| due <= now) {
+        if self.frame_deadline(now).is_some_and(|due| due <= now) {
             self.draw(now);
         }
         if let Err(error) = self.display.flush_clients() {
@@ -385,14 +385,11 @@ impl Compositor {
     }
 
     /// When the next frame is due, if anything waits for one.
-    fn frame_deadline(&self) -> Option<Instant> {
+    fn frame_deadline(&self, now: Instant) -> Option<Instant> {
         let waiting = !self.damage.is_empty()
             || !self.state.frame_callbacks.is_empty()
             || self.state.wm_has_damage;
-        waiting.then(|| {
-            self.last_frame
-                .map_or_else(Instant::now, |last| last + FRAME_INTERVAL)
-        })
+        waiting.then(|| self.last_frame.map_or(now, |last| last + FRAME_INTERVAL))
     }
 
     /// Draws the damage, hands the frame to the encoder and tells apps
