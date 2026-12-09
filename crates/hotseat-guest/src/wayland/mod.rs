@@ -1000,6 +1000,12 @@ impl State {
         time
     }
 
+    /// Framed windows and overlays on the desktop, including retained X11
+    /// frames whose surface is temporarily gone.
+    pub(super) fn window_count(&self) -> usize {
+        self.wm.windows().len() + self.wm.overlays().len()
+    }
+
     fn app_id(&self, window: WindowId) -> Option<String> {
         // An X11 window keeps its frame between surfaces: it is known by
         // its window, not its surface.

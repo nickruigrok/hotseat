@@ -481,7 +481,7 @@ impl State {
             }
             return;
         }
-        if self.windows.len() >= MAX_WINDOWS {
+        if self.window_count() >= MAX_WINDOWS {
             tracing::warn!("an X11 app opened more windows than the Seat shows");
             return;
         }

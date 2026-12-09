@@ -1088,3 +1088,80 @@ fn a_closed_wayland_connection_stops_the_x_server() {
     eventually("the windows leave", || seat.windows().is_empty());
     drop(server);
 }
+
+#[test]
+fn retained_x11_frames_count_toward_the_desktop_window_limit() {
+    let mut x11 = X11::start();
+    // Borderless draws only the focused window so filling all 256 slots stays
+    // fast in debug builds.
+    x11.seat.with(|compositor| {
+        compositor.set_theme(Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+            chrome: Some(hotseat_proto::WindowChrome::Borderless),
+            ..Default::default()
+        })));
+    });
+    // Open one framed X11 window and destroy its Wayland surface so its
+    // frame stays retained without an entry in `State::windows`.
+    let (retained, retained_info) = x11.open(0x0040_0001, "Retained", false);
+    retained.destroy();
+    x11.xwayland.roundtrip();
+    assert_eq!(x11.seat.windows().len(), 1);
+
+    // Fill the remaining 255 desktop slots with Wayland toplevels.
+    let mut wl = Client::connect(&x11.seat.socket);
+    let qh = wl.queue.handle();
+    let mut held = Vec::with_capacity(255);
+    for _ in 0..255 {
+        let surface = wl.compositor.create_surface(&qh, ());
+        let xdg = wl.wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg.get_toplevel(&qh, ());
+        surface.commit();
+        held.push((surface, xdg, toplevel));
+    }
+    wl.roundtrip();
+    assert_eq!(x11.seat.windows().len(), 256);
+
+    // Opening window #257 from another Wayland client must be refused even
+    // though the retained X11 frame currently has no surface attached.
+    let mut wl2 = Client::connect(&x11.seat.socket);
+    let qh2 = wl2.queue.handle();
+    let extra_surface = wl2.compositor.create_surface(&qh2, ());
+    let extra_xdg = wl2.wm_base.get_xdg_surface(&extra_surface, &qh2, ());
+    let _extra_toplevel = extra_xdg.get_toplevel(&qh2, ());
+    extra_surface.commit();
+    assert!(
+        wl2.queue.roundtrip(&mut wl2.app).is_err(),
+        "window #257 should be refused with no_memory"
+    );
+    assert_eq!(x11.seat.windows().len(), 256);
+
+    // Opening a new X11 window at 256 windows is also refused by `x11.rs`.
+    let extra_x11 = 0x0040_0002;
+    x11.server.create(extra_x11, (0, 0, 64, 64), false);
+    x11.server.map_request(extra_x11);
+    x11.server
+        .wait_for("the extra X11 window gets mapped on X", |seen| {
+            *seen == Seen::MapWindow(extra_x11)
+        });
+    let extra_x11_surface = x11.surface(64, 64, GREEN);
+    x11.name(extra_x11, &extra_x11_surface);
+
+    // Re-attaching a new surface to the retained X11 frame still succeeds at
+    // 256 windows and draws its pixels when focused; because `replacement`'s
+    // `WL_SURFACE_ID` is queued after `extra_x11`'s on the same X11 socket,
+    // seeing it drawn also proves `extra_x11` was already processed and
+    // rejected at the cap.
+    let id = retained_info.id.clone();
+    x11.seat.with(move |compositor| {
+        assert!(compositor.focus_window(&id));
+    });
+    assert_ne!(x11.seat.pixel(10, 10), GREEN);
+    let replacement = x11.surface(1280, 800, GREEN);
+    x11.name(0x0040_0001, &replacement);
+    eventually(
+        "the retained X11 window draws its replacement surface",
+        || x11.seat.pixel(10, 10) == GREEN,
+    );
+    assert_eq!(x11.seat.windows().len(), 256);
+    drop(held);
+}
