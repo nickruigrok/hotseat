@@ -148,6 +148,39 @@ chmod 0644 "$root/etc/xdg/foot/foot.ini"
 
 umount "$root/proc"
 in_root apt-get clean
+# Prune terminfo to the lowercase entries Seats actually use. Debian's
+# ncurses-term ships paths that differ only by ASCII case (e.g. a/ vs A/,
+# 2621a vs 2621A), which abort `unsquashfs` on macOS case-insensitive APFS.
+# Run inside the chroot so `cp -L` resolves symlinks strictly inside `$root`.
+in_root sh -eu -c '
+  terms="ansi dumb foot foot-direct foot-extra foot-extra-direct linux screen screen-256color tmux tmux-256color vt100 vt102 vt220 xterm xterm-256color xterm-color"
+  dirs="/usr/share/terminfo /usr/lib/terminfo"
+  # Stage both trees before replacing either so cross-directory symlinks resolve.
+  for dir in $dirs; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    tmp="${dir}.pruned"
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    for term in $terms; do
+      sub=${term%"${term#?}"}
+      src="$dir/$sub/$term"
+      if [ -f "$src" ]; then
+        mkdir -p "$tmp/$sub"
+        cp -L "$src" "$tmp/$sub/$term"
+        chmod 0644 "$tmp/$sub/$term"
+      fi
+    done
+    find "$tmp" -type d -exec chmod 0755 {} +
+  done
+  for dir in $dirs; do
+    tmp="${dir}.pruned"
+    [ -d "$tmp" ] || continue
+    rm -rf "$dir"
+    mv "$tmp" "$dir"
+  done
+'
+[[ -f $root/usr/share/terminfo/f/foot || -f $root/usr/lib/terminfo/f/foot ]] ||
+  die "foot terminfo missing after pruning"
 rm -f "$root/usr/sbin/policy-rc.d"
 rm -rf "$root"/var/lib/apt/lists/* "$root"/var/cache/apt/* \
   "$root"/var/cache/debconf/*-old "$root"/var/lib/dpkg/*-old \
@@ -165,6 +198,20 @@ for file in "$root/etc/shadow" "$root/etc/gshadow"; do
   fi
 done
 rm -f "$root/etc/passwd-" "$root/etc/group-" "$root/etc/shadow-" "$root/etc/gshadow-"
+# macOS defaults to case-insensitive APFS; fail the build if any two paths in
+# the rootfs differ only by ASCII case so `unsquashfs` never aborts on macOS.
+collisions=$(
+  find "$root" -mindepth 1 -printf '%P\n' \
+    | LC_ALL=C awk '{
+        k = tolower($0)
+        if (k in seen) print seen[k] " <-> " $0
+        else seen[k] = $0
+      }'
+)
+if [[ -n $collisions ]]; then
+  printf 'build.sh: case-insensitive path collisions in rootfs:\n%s\n' "$collisions" >&2
+  exit 1
+fi
 find "$root" -newermt "@$SOURCE_DATE_EPOCH" -print0 |
   xargs -0r touch --no-dereference --date="@$SOURCE_DATE_EPOCH"
 
