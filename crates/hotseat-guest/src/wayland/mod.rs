@@ -529,11 +529,15 @@ impl Compositor {
         }
     }
 
-    /// When the next frame is due, if anything waits for one.
+    /// When the next frame is due, if anything waits for one: an
+    /// animation running waits for every frame, and an idle desktop for
+    /// none.
     fn frame_deadline(&self, now: Instant) -> Option<Instant> {
         let waiting = !self.damage.is_empty()
             || !self.state.frame_callbacks.is_empty()
-            || self.state.wm_has_damage;
+            || self.state.wm_has_damage
+            || self.state.wm.has_active_animations()
+            || self.renderer.has_active_animations();
         waiting.then(|| self.last_frame.map_or(now, |last| last + FRAME_INTERVAL))
     }
 
@@ -542,9 +546,18 @@ impl Compositor {
     fn draw(&mut self, now: Instant) {
         self.last_frame = Some(now);
         self.state.wm_has_damage = false;
+        self.state.wm.tick(now);
+        self.damage.extend(self.state.wm.take_damage());
+        self.damage.extend(self.renderer.tick(&self.state.wm, now));
         let damage = std::mem::take(&mut self.damage);
+        // What the renderer redrew, which can reach past the damage, so
+        // viewers get every pixel that changed.
+        let damage = if damage.is_empty() {
+            damage
+        } else {
+            self.renderer.render(&self.state.wm, &damage)
+        };
         if !damage.is_empty() {
-            self.renderer.render(&self.state.wm, &damage);
             let _ = self.encoder.try_submit(VideoFrame {
                 pixmap: self.renderer.frame().clone(),
                 damage,
@@ -588,6 +601,24 @@ impl Compositor {
     #[must_use]
     pub const fn mode(&self) -> SeatMode {
         self.state.wm.mode()
+    }
+
+    /// The desktop's theme.
+    #[must_use]
+    pub const fn theme(&self) -> &Theme {
+        self.state.wm.theme()
+    }
+
+    /// Whether an X server runs for X11 apps right now.
+    #[must_use]
+    pub const fn xwayland_active(&self) -> bool {
+        self.x11_server.is_some()
+    }
+
+    /// How many apps the Start menu offers.
+    #[must_use]
+    pub fn apps_count(&self) -> usize {
+        self.state.wm.apps().len()
     }
 
     /// The stream's `Config` frame for the current screen and `mode`.
@@ -701,6 +732,7 @@ impl Compositor {
     pub fn set_theme(&mut self, theme: Theme) {
         self.state.wm.set_theme(theme);
         self.state.wm_has_damage = true;
+        self.state.sync_windows_inner(true);
     }
 
     /// Resizes the virtual screen; apps and outputs follow. Returns
@@ -802,7 +834,8 @@ impl Compositor {
         focused
     }
 
-    /// The screen as it is now, as a lossless WebP image.
+    /// The screen as it is now, as a lossless WebP image: settled, with
+    /// any animation, such as a window opening, ended where it was going.
     ///
     /// # Errors
     ///
@@ -811,6 +844,13 @@ impl Compositor {
         self.state.sync_windows();
         self.damage.extend(self.state.wm.take_damage());
         if !self.damage.is_empty() {
+            self.draw(Instant::now());
+        }
+        // Drawing sets off what changed since the last frame, so this
+        // follows it.
+        if self.state.wm.has_active_animations() || self.renderer.has_active_animations() {
+            self.state.wm.finish_animations();
+            self.renderer.finish_animations();
             self.draw(Instant::now());
         }
         let frame = self.renderer.frame();
@@ -1331,6 +1371,13 @@ impl State {
     /// Tells apps their new size, states and focus after the shell moved,
     /// resized, focused or closed windows.
     fn sync_windows(&mut self) {
+        self.sync_windows_inner(false);
+    }
+
+    /// [`Self::sync_windows`], and when `force_configure` is set, sends a
+    /// configure to every mapped toplevel even if its size and states didn't
+    /// change (used when the shell's theme changes so built-in apps refresh).
+    fn sync_windows_inner(&mut self, force_configure: bool) {
         self.sync_keyboard_focus();
         self.sync_x11();
         let focused = self.wm.focused();
@@ -1362,7 +1409,7 @@ impl State {
             let states =
                 xdg::toplevel_states(placement, activated, resizing, toplevel.resource.version());
             let wanted = (client.width(), client.height(), states);
-            if toplevel.configured.as_ref() == Some(&wanted) {
+            if !force_configure && toplevel.configured.as_ref() == Some(&wanted) {
                 continue;
             }
             self.serial = self.serial.wrapping_add(1);

@@ -13,16 +13,19 @@ use swash::zeno::{Format, Vector};
 use swash::{CacheKey, FontRef, GlyphId};
 use tiny_skia::{ColorU8, Pixmap};
 
-use super::{to_f32, to_i32};
+use super::{to_f32, to_i32, to_u8};
 
-/// Fonts tried in order when the theme names none: Inter (the Seat image
-/// ships it), then common sans fonts of Linux and macOS.
+/// Fonts tried in order when the theme names none: variable Inter (the
+/// Seat image ships it), whose weight axis sets every label's weight, then
+/// static Inter and common sans fonts of Linux and macOS.
 const SYSTEM_FONTS: &[&str] = &[
+    "/usr/share/fonts/truetype/inter/InterVariable.ttf",
+    "/usr/share/fonts/opentype/inter/InterVariable.ttf",
     "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
     "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-    "/usr/share/fonts/truetype/inter/InterVariable.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/System/Library/Fonts/SFNS.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
 ];
 
@@ -48,6 +51,63 @@ pub const MAX_LABEL_BYTES: usize = 256;
 /// The ellipsis that ends a truncated label.
 const ELLIPSIS: &str = "\u{2026}";
 
+/// The gamma applied to a glyph's coverage, for light text and dark text.
+/// Coverage blended in sRGB thins strokes: light text on dark the most,
+/// so it is lifted more, and dark text on light only slightly, as font
+/// smoothing does, never so much that it smears.
+const LIGHT_TEXT_GAMMA: f32 = 0.80;
+const DARK_TEXT_GAMMA: f32 = 0.92;
+
+/// How a label is set: its size in pixels, its weight (400 regular, 500
+/// medium, 600 semibold) and whether its figures are all one width, so a
+/// clock or a column of numbers doesn't jitter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    /// The size in pixels.
+    pub size: f32,
+    /// The weight, on the OpenType `wght` scale.
+    pub weight: u16,
+    /// Whether figures are tabular (`tnum`).
+    pub tabular: bool,
+}
+
+impl TextStyle {
+    /// Proportional figures at `size` and `weight`.
+    #[must_use]
+    pub const fn new(size: f32, weight: u16) -> Self {
+        Self {
+            size,
+            weight,
+            tabular: false,
+        }
+    }
+
+    /// The same style with tabular figures.
+    #[must_use]
+    pub const fn tabular(self) -> Self {
+        Self {
+            tabular: true,
+            ..self
+        }
+    }
+
+    /// The weight axis setting for the shaper and scaler.
+    fn variations(self) -> [(&'static str, f32); 1] {
+        [("wght", f32::from(self.weight))]
+    }
+
+    /// The feature settings for the shaper.
+    fn features(self) -> &'static [(&'static str, u16)] {
+        if self.tabular { &[("tnum", 1)] } else { &[] }
+    }
+
+    /// Letter spacing in pixels: none for body sizes, tightened toward
+    /// -0.4 px at 20 px and up, where default spacing looks loose.
+    fn tracking(self) -> f32 {
+        -0.4 * ((self.size - 14.0) / 6.0).clamp(0.0, 1.0)
+    }
+}
+
 /// Rasterizes single-line labels into premultiplied RGBA pixmaps.
 pub struct TextRenderer {
     font: Option<LoadedFont>,
@@ -67,13 +127,24 @@ struct LoadedFont {
     data: Vec<u8>,
     offset: u32,
     key: CacheKey,
+    /// Whether the font has a weight axis; a static font is emboldened
+    /// instead.
+    variable: bool,
 }
 
 impl LoadedFont {
     fn parse(data: Vec<u8>) -> Option<Self> {
         let font = FontRef::from_index(&data, 0)?;
+        let variable = font
+            .variations()
+            .any(|axis| axis.tag() == swash::tag_from_bytes(b"wght"));
         let (offset, key) = (font.offset, font.key);
-        Some(Self { data, offset, key })
+        Some(Self {
+            data,
+            offset,
+            key,
+            variable,
+        })
     }
 
     fn as_ref(&self) -> FontRef<'_> {
@@ -120,20 +191,22 @@ impl TextRenderer {
         }
     }
 
-    /// `text` at `size` pixels in `color`, cut with an ellipsis to fit
-    /// `max_width`. The pixmap is one line tall with the baseline at the
-    /// same place for every label of that size, so labels centered in the
-    /// same bar line up. Only the first [`MAX_LABEL_BYTES`] of `text` are
-    /// drawn. `None` when nothing fits, `text` is empty or `size` isn't a
-    /// label size.
+    /// `text` set in `style` in `color`, cut with an ellipsis to fit
+    /// `max_width`. The pixmap is one line tall, with capital letters
+    /// centered in it and the baseline at the same place for every label
+    /// of that size: a label centered in a row looks centered, and labels
+    /// in the same bar line up. Only the first [`MAX_LABEL_BYTES`] of
+    /// `text` are drawn. `None` when nothing fits, `text` is empty or the
+    /// size isn't a label size.
     pub fn rasterize(
         &mut self,
         text: &str,
-        size: f32,
+        style: TextStyle,
         color: ColorU8,
         max_width: i32,
     ) -> Option<Pixmap> {
         let text = clip_label(text);
+        let size = style.size;
         if text.is_empty() || max_width <= 0 || !(size > 0.0 && size <= MAX_FONT_SIZE) {
             return None;
         }
@@ -143,7 +216,7 @@ impl TextRenderer {
                 &mut self.shape,
                 &mut self.scale,
                 text,
-                size,
+                style,
                 max_width,
             ),
             None => bitmap_line(text, size, max_width),
@@ -184,8 +257,11 @@ impl Coverage {
         if x >= self.width || y >= self.height {
             return;
         }
+        // Where glyphs overlap, their coverage adds as one shape over
+        // another does (source over), so a seam between them stays smooth.
         if let Some(slot) = self.alpha.get_mut(y * self.width + x) {
-            *slot = (*slot).max(value);
+            let (old, new) = (u16::from(*slot), u16::from(value));
+            *slot = u8::try_from(old + new - (old * new + 127) / 255).unwrap_or(u8::MAX);
         }
     }
 
@@ -194,7 +270,22 @@ impl Coverage {
             u32::try_from(self.width).ok()?,
             u32::try_from(self.height).ok()?,
         )?;
+        // Rec. 601 luma, from 0 to 1.
+        let luma = (0.299 * f32::from(color.red())
+            + 0.587 * f32::from(color.green())
+            + 0.114 * f32::from(color.blue()))
+            / 255.0;
+        let gamma = if luma > 0.5 {
+            LIGHT_TEXT_GAMMA
+        } else {
+            DARK_TEXT_GAMMA
+        };
+        let ramp: [u8; 256] = std::array::from_fn(|coverage| {
+            let coverage = u8::try_from(coverage).map_or(1.0, |c| f32::from(c) / 255.0);
+            to_u8(coverage.powf(gamma) * 255.0)
+        });
         for (pixel, &coverage) in pixmap.pixels_mut().iter_mut().zip(&self.alpha) {
+            let coverage = ramp[usize::from(coverage)];
             let alpha = u16::from(color.alpha()) * u16::from(coverage) / 255;
             let alpha = u8::try_from(alpha).unwrap_or(u8::MAX);
             *pixel =
@@ -210,18 +301,19 @@ struct Placed {
 }
 
 fn outline_line(
-    font: &LoadedFont,
+    loaded: &LoadedFont,
     shape: &mut ShapeContext,
     scale: &mut ScaleContext,
     text: &str,
-    size: f32,
+    style: TextStyle,
     max_width: i32,
 ) -> Option<Coverage> {
-    let font = font.as_ref();
+    let font = loaded.as_ref();
+    let size = style.size;
     let max_width = to_f32(max_width);
-    let clusters = clusters_of(shape, font, text, size);
+    let clusters = clusters_of(shape, font, text, style);
     let ellipsis = (clusters.iter().map(|(_, advance)| advance).sum::<f32>() > max_width)
-        .then(|| clusters_of(shape, font, ELLIPSIS, size));
+        .then(|| clusters_of(shape, font, ELLIPSIS, style));
     let ellipsis_width: f32 = ellipsis.iter().flatten().map(|(_, advance)| advance).sum();
 
     let mut glyphs = Vec::new();
@@ -249,13 +341,44 @@ fn outline_line(
         }
     }
 
+    // Capital letters sit centered in the line: the baseline is as far
+    // below the cap height's middle as the line's top is above it, so a
+    // label centered in a row is optically centered. Descenders and
+    // ascenders keep their room. Outlines are drawn as designed, never
+    // hinted or stretched to the pixel grid, with the baseline on a whole
+    // pixel: even, smooth strokes at every size.
+    let mut scaler = scale
+        .builder(font)
+        .size(size)
+        .hint(false)
+        .variations(style.variations())
+        .build();
     let metrics = font.metrics(&[]).scale(size);
     let ascent = to_i32(metrics.ascent.ceil());
-    let height = ascent + to_i32(metrics.descent.abs().ceil()) + 1;
+    let descent = to_i32(metrics.descent.abs().ceil());
+    // Older TrueType fonts without an OS/2 v2 cap-height field (such as
+    // DejaVu Sans) report 0 here; measure 'H' directly when absent.
+    let cap_height = if metrics.cap_height > 0.0 {
+        metrics.cap_height
+    } else {
+        let h_id = font.charmap().map('H');
+        let measured = (h_id != 0)
+            .then(|| scaler.scale_outline(h_id))
+            .flatten()
+            .map(|outline| outline.bounds().max.y);
+        measured
+            .filter(|&height| height > 0.0)
+            .unwrap_or(metrics.ascent * 0.7)
+    };
+    let cap = to_i32(cap_height.round()).max(1);
+    let baseline = ascent.max(descent + cap);
+    let height = 2 * baseline - cap;
     let mut line = Coverage::new(to_i32(pen.ceil()).saturating_add(1), height)?;
-    let mut scaler = scale.builder(font).size(size).hint(true).build();
     let mut render = Render::new(&[Source::Outline]);
     render.format(Format::Alpha);
+    if !loaded.variable {
+        render.embolden(f32::from(style.weight.saturating_sub(400)) / 400.0);
+    }
     for glyph in glyphs {
         let origin = glyph.x.floor();
         render.offset(Vector::new(glyph.x - origin, 0.0));
@@ -266,7 +389,7 @@ fn outline_line(
             continue;
         };
         let left = to_i32(origin) + image.placement.left;
-        let top = ascent - image.placement.top;
+        let top = baseline - image.placement.top;
         for (row, values) in (0..).zip(image.data.chunks_exact(image_width)) {
             for (column, &value) in (0..).zip(values) {
                 line.add(left + column, top + row, value);
@@ -282,9 +405,15 @@ fn clusters_of(
     shape: &mut ShapeContext,
     font: FontRef<'_>,
     text: &str,
-    size: f32,
+    style: TextStyle,
 ) -> Vec<(Vec<Placed>, f32)> {
-    let mut shaper = shape.builder(font).size(size).build();
+    let tracking = style.tracking();
+    let mut shaper = shape
+        .builder(font)
+        .size(style.size)
+        .variations(style.variations())
+        .features(style.features())
+        .build();
     shaper.add_str(text);
     let mut clusters = Vec::new();
     shaper.shape_with(|cluster| {
@@ -301,7 +430,15 @@ fn clusters_of(
                 placed
             })
             .collect();
-        clusters.push((glyphs, cluster.advance()));
+        // Tracking spaces out what advances; it never pulls a mark or other
+        // zero-width cluster back, nor turns an advance negative.
+        let advance = cluster.advance();
+        let advance = if advance > 0.0 {
+            (advance + tracking).max(0.0)
+        } else {
+            advance
+        };
+        clusters.push((glyphs, advance));
     });
     clusters
 }
@@ -477,6 +614,7 @@ mod tests {
     use super::*;
 
     const INK: ColorU8 = ColorU8::from_rgba(0, 0, 0, 255);
+    const BODY: TextStyle = TextStyle::new(13.0, 400);
 
     fn inked_columns(pixmap: &Pixmap) -> usize {
         let width = usize::try_from(pixmap.width()).expect("width");
@@ -495,17 +633,17 @@ mod tests {
     #[test]
     fn the_bitmap_font_draws_legible_labels_and_truncates() {
         let mut text = TextRenderer::bitmap();
-        let label = text.rasterize("Inbox", 13.0, INK, 400).expect("label");
+        let label = text.rasterize("Inbox", BODY, INK, 400).expect("label");
         // 5 glyphs at 2x scale, 12 px apart.
         assert_eq!((label.width(), label.height()), (60, 18));
         assert!(inked_columns(&label) > 20);
 
         let cut = text
-            .rasterize("A very long window title", 13.0, INK, 100)
+            .rasterize("A very long window title", BODY, INK, 100)
             .expect("label");
         assert!(cut.width() <= 100);
-        assert!(text.rasterize("Inbox", 13.0, INK, 10).is_none());
-        assert!(text.rasterize("", 13.0, INK, 100).is_none());
+        assert!(text.rasterize("Inbox", BODY, INK, 10).is_none());
+        assert!(text.rasterize("", BODY, INK, 100).is_none());
     }
 
     #[test]
@@ -515,11 +653,15 @@ mod tests {
         assert_eq!(clip_label(&long).len(), MAX_LABEL_BYTES);
         // Never inside a character.
         assert_eq!(clip_label(&format!("a{long}")).len(), MAX_LABEL_BYTES - 1);
-        let label = text.rasterize(&long, 13.0, INK, i32::MAX).expect("label");
+        let label = text.rasterize(&long, BODY, INK, i32::MAX).expect("label");
         // 128 glyphs at 2x scale, 12 px apart.
         assert_eq!(label.width(), 128 * 12);
         for size in [f32::NAN, f32::INFINITY, -1.0, 0.0, 1e9] {
-            assert!(text.rasterize("Inbox", size, INK, 400).is_none(), "{size}");
+            assert!(
+                text.rasterize("Inbox", TextStyle::new(size, 400), INK, 400)
+                    .is_none(),
+                "{size}"
+            );
         }
     }
 
@@ -537,15 +679,35 @@ mod tests {
         assert_eq!(read_font(Path::new("/")), None);
         // Refused, the theme falls back to a system font.
         let mut text = TextRenderer::new(Some("/dev/zero"));
-        assert!(text.rasterize("Inbox", 13.0, INK, 400).is_some());
+        assert!(text.rasterize("Inbox", BODY, INK, 400).is_some());
     }
 
     #[test]
     fn a_system_font_when_present_draws_within_the_width() {
         let mut text = TextRenderer::new(None);
         let long = "Quarterly report - final draft (2) - Browser";
-        let label = text.rasterize(long, 13.0, INK, 120).expect("label");
+        let label = text.rasterize(long, BODY, INK, 120).expect("label");
         assert!(label.width() <= 121);
         assert!(inked_columns(&label) > 0);
+
+        // Capitals sit in the middle of the line, at every weight.
+        for weight in [400, 600] {
+            let style = TextStyle::new(22.0, weight).tabular();
+            let label = text.rasterize("HEH 10", style, INK, 400).expect("label");
+            let width = usize::try_from(label.width()).expect("width");
+            let inked: Vec<usize> = label
+                .pixels()
+                .chunks_exact(width)
+                .enumerate()
+                .filter(|(_, row)| row.iter().any(|pixel| pixel.alpha() > 128))
+                .map(|(y, _)| y)
+                .collect();
+            let (top, bottom) = (inked[0], inked[inked.len() - 1]);
+            let height = usize::try_from(label.height()).expect("height");
+            assert!(
+                top.abs_diff(height - 1 - bottom) <= 1,
+                "{weight}: {top}..{bottom} of {height}"
+            );
+        }
     }
 }

@@ -11,8 +11,11 @@ describe(HotseatClient, () => {
       theme: {
         accent: "#635BFF",
         chrome: "windowed",
-        dark: { accent: "#818CF8", surface: "#131929", wallpaper: "#0B1020" },
-        light: { surface: "#FFFFFF", wallpaper: "#F6F9FC" },
+        dark: { accent: "#818CF8", surface: "#131929", wallpaper: "dunes" },
+        light: {
+          surface: "#FFFFFF",
+          wallpaper: "data:image/webp;base64,UklGRg==",
+        },
         mode: "light",
         radius: 8,
       },
@@ -30,9 +33,12 @@ describe(HotseatClient, () => {
             dark: {
               accent: "#818CF8",
               surface: "#131929",
-              wallpaper: "#0B1020",
+              wallpaper: "dunes",
             },
-            light: { surface: "#FFFFFF", wallpaper: "#F6F9FC" },
+            light: {
+              surface: "#FFFFFF",
+              wallpaper: "data:image/webp;base64,UklGRg==",
+            },
             mode: "light",
             radius: 8,
           },

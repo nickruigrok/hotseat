@@ -25,7 +25,7 @@ use self::app::{Client, PointerEvent, decode_webp, pixel};
 use super::fake_server::{FakeServer, ROOT, Seen};
 use super::{MAX_READ_BYTES_PER_TURN, WmStream};
 use crate::encoder::EncoderPipeline;
-use crate::shell::wm::{BUTTON_WIDTH, TITLEBAR_HEIGHT};
+use crate::ui::tokens::{TITLEBAR_BUTTON, TITLEBAR_HEIGHT};
 use crate::wayland::{Compositor, Desktop, MAX_X11_WINDOWS};
 
 #[allow(dead_code, reason = "shared with the seat tests, which use the rest")]
@@ -770,7 +770,7 @@ fn a_framed_x11_window_keeps_its_frame_and_state_between_buffers_and_surfaces() 
 
     // Minimized, it stays minimized between buffers.
     x11.seat.click(
-        maximized.x + side(maximized.width) - 2 * BUTTON_WIDTH - BUTTON_WIDTH / 2,
+        maximized.x + side(maximized.width) - 2 * TITLEBAR_BUTTON - TITLEBAR_BUTTON / 2,
         maximized.y + 10,
     );
     let minimized = only_window(&x11, "the minimized window", |shown| shown.minimized);

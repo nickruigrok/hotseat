@@ -65,9 +65,11 @@ wayland-server = "0.31.14"
 x11rb = { version = "0.14.0", default-features = false, features = [
   "composite",
 ] }
+# `png-format` decodes apps' own icons (and writes the UI previews).
 tiny-skia = { version = "0.12.0", default-features = false, features = [
   "std",
   "simd",
+  "png-format",
 ] }
 
 [workspace.lints.rust]
@@ -92,6 +94,14 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 undocumented_unsafe_blocks = "deny"
+
+# The shell draws whole screens in software: unoptimized, `tiny-skia` takes
+# about a second per wallpaper, too slow for tests and local runs.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

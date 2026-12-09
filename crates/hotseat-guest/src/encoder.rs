@@ -769,7 +769,14 @@ fn run(
                 };
                 audio.encode(&chunk, at).map(Vec::from_iter)
             },
-            recv(idle) -> _ => video.poll_idle_refresh(Instant::now()),
+            // `select!` picks among ready arms at random: a frame waiting
+            // goes first, as a refresh of the one before it would be
+            // stale, and followed by another once that frame is encoded.
+            recv(idle) -> _ => if frames.is_empty() {
+                video.poll_idle_refresh(Instant::now())
+            } else {
+                continue;
+            },
         };
         // A failed frame is lost; the encoder resynced, so the next one
         // repairs the picture.

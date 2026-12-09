@@ -49,18 +49,19 @@ use tokio::sync::mpsc::{
     Receiver as MessageReceiver, Sender as MessageSender, UnboundedReceiver, UnboundedSender,
     channel,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::a11y::atspi::AtSpi;
 use crate::a11y::{self, A11yBackend, A11yRequest, RefMap, WindowsOnly};
-use crate::apps::discover_apps;
+use crate::apps::{AppEntry, discover_apps};
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
 use crate::cdp::{self, Browser, DefaultTarget};
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::files::FilesRoot;
 use crate::init::{self, AppLauncher, SeatUser, seat_home};
+use crate::shell_ipc::{self, ShellInfo, ShellRequest};
 use crate::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
 use crate::xwayland::{X11Socket, XWayland, XWaylandConfig};
 
@@ -82,6 +83,8 @@ const MAX_IN_FLIGHT_ACTIONS: usize = 64;
 /// How long to wait after the host's socket fails to accept, so a lasting
 /// failure (no file descriptors left) doesn't spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// How long shutdown waits for the person's last choices to be saved.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most messages a CDP session holds for the browser. Past this the
 /// browser has fallen behind and the session closes; past
 /// [`MAX_CDP_QUEUED_BYTES`] held for every session together, the session
@@ -93,12 +96,14 @@ const USER_DATA_DIR: &str = "--user-data-dir";
 const BROWSER_PROFILE: &str = ".config/hotseat-chromium";
 
 /// What the I/O thread hands the compositor's thread.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum Command {
     /// The host connected: send it `Ready` and the whole screen.
     Connected,
     /// A message from the host.
     Host(HostMessage),
+    /// A built-in app's request on the shell socket, answered on `1`.
+    Shell(ShellRequest, oneshot::Sender<ShellInfo>),
 }
 
 /// An action the [`Session`] admitted, for the I/O thread to run.
@@ -204,6 +209,21 @@ pub struct Link {
     pub browser: Browser,
     /// The `cdp` and `a11y_tree` actions the session admitted.
     pub jobs: UnboundedReceiver<IoJob>,
+    /// The built-in apps' shell socket, if the guest serves one.
+    pub shell: Option<ShellSocket>,
+}
+
+/// The built-in apps' shell socket ([`crate::shell_ipc`]).
+#[derive(Debug)]
+pub struct ShellSocket {
+    /// Bound, and non-blocking.
+    pub listener: UnixListener,
+    /// The apps' home, where themes set are saved.
+    pub home: PathBuf,
+    /// Who owns the saved theme, if not the guest's own user.
+    pub user: Option<SeatUser>,
+    /// The person's choices to save, from the compositor's thread.
+    pub saves: watch::Receiver<Option<Theme>>,
 }
 
 /// Whether the host waits for `message`, so it may never be dropped.
@@ -291,7 +311,24 @@ pub fn serve(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
-    runtime.block_on(serve_async(endpoint, link))
+    let saver = link
+        .shell
+        .as_ref()
+        .map(|shell| shell_ipc::save_latest(shell.saves.clone(), shell.home.clone(), shell.user));
+    runtime.block_on(async {
+        let saver = saver.map(tokio::spawn);
+        let result = serve_async(endpoint, link).await;
+        // On a clean stop the compositor dropped the saves' sender first:
+        // what a person chose last is written before the runtime stops,
+        // unless the disk takes too long.
+        if let Some(saver) = saver
+            && result.is_ok()
+            && tokio::time::timeout(SAVE_TIMEOUT, saver).await.is_err()
+        {
+            tracing::warn!("saving the desktop settings outlasted shutdown");
+        }
+        result
+    })
 }
 
 async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
@@ -309,7 +346,9 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         files,
         browser,
         mut jobs,
+        shell,
     } = link;
+    serve_shell(shell, &commands, &wake)?;
     if let Some(bridge) = egress {
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
@@ -395,6 +434,26 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
             _ = shutdown.changed() => return Ok(()),
         }
     }
+}
+
+/// Serves the built-in apps on `shell`, if the guest has one, each request
+/// handed to the compositor's thread like the host's messages.
+fn serve_shell(
+    shell: Option<ShellSocket>,
+    commands: &Sender<Command>,
+    wake: &UnixStream,
+) -> io::Result<()> {
+    let Some(shell) = shell else {
+        return Ok(());
+    };
+    let (commands, wake) = (commands.clone(), wake.try_clone()?);
+    let listener = tokio::net::UnixListener::from_std(shell.listener)?;
+    let ask: shell_ipc::Ask = Arc::new(move |request| {
+        let (reply, answer) = oneshot::channel();
+        send(&commands, &wake, Command::Shell(request, reply)).then_some(answer)
+    });
+    tokio::spawn(shell_ipc::serve(listener, ask));
+    Ok(())
 }
 
 /// Runs the actions the session admitted for this connection, each on its
@@ -1028,6 +1087,14 @@ pub struct Session {
     refs: Arc<Mutex<RefMap>>,
     /// Counts host connections, as the I/O thread does.
     epoch: u64,
+    /// Where files put on the Seat go, for the built-in apps.
+    files_dir: PathBuf,
+    /// The host's theme, as it last configured or updated it.
+    host_theme: Theme,
+    /// What a person chose in Settings, which wins over the host's theme
+    /// ([`shell_ipc::personalize`]), and where to send it to be saved.
+    chosen_theme: Option<Theme>,
+    saves: Option<watch::Sender<Option<Theme>>>,
 }
 
 impl fmt::Debug for Session {
@@ -1050,6 +1117,56 @@ impl Session {
             a11y: Arc::new(WindowsOnly),
             refs: Arc::default(),
             epoch: 0,
+            files_dir: PathBuf::new(),
+            host_theme: Theme::default(),
+            chosen_theme: None,
+            saves: None,
+        }
+    }
+
+    /// Tells the built-in apps that files go to `files_dir`, keeps what a
+    /// person chose, `chosen_theme`, over the host's theme, and sends their
+    /// later choices to `saves`.
+    #[must_use]
+    pub fn with_shell(
+        mut self,
+        files_dir: PathBuf,
+        chosen_theme: Option<Theme>,
+        saves: watch::Sender<Option<Theme>>,
+    ) -> Self {
+        self.files_dir = files_dir;
+        self.chosen_theme = chosen_theme.map(|theme| shell_ipc::chosen(&theme));
+        self.saves = Some(saves);
+        self
+    }
+
+    /// Shows the host's theme with the person's choices on top.
+    fn show_theme(&self, compositor: &mut Compositor) {
+        compositor.set_theme(shell_ipc::personalize(
+            self.host_theme.clone(),
+            self.chosen_theme.as_ref(),
+        ));
+    }
+
+    /// Keeps `chosen` as the person's choices, and has them saved.
+    fn keep_chosen(&mut self, chosen: Theme) {
+        if let Some(saves) = &self.saves {
+            saves.send_replace(Some(chosen.clone()));
+        }
+        self.chosen_theme = Some(chosen);
+    }
+
+    /// The desktop as the built-in apps see it.
+    fn shell_info(&self, compositor: &Compositor) -> ShellInfo {
+        let theme = compositor.theme().clone();
+        ShellInfo {
+            scheme: theme.mode(),
+            theme,
+            viewport: compositor.viewport(),
+            xwayland_active: compositor.xwayland_active(),
+            files_dir: self.files_dir.clone(),
+            apps_count: compositor.apps_count(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }
 
@@ -1084,11 +1201,31 @@ impl Session {
                 return ControlFlow::Continue(());
             }
             Command::Host(message) => message,
+            Command::Shell(request, reply) => {
+                // Only the desktop's look, and only what a person may
+                // choose of it: the theme is checked by its type, and the
+                // host's own fields are dropped.
+                if let ShellRequest::SetTheme { theme } = request {
+                    let earlier = self
+                        .chosen_theme
+                        .take()
+                        .unwrap_or_else(|| Theme::Config(Box::default()));
+                    self.keep_chosen(shell_ipc::chosen(&shell_ipc::personalize(
+                        earlier,
+                        Some(&theme),
+                    )));
+                    self.show_theme(compositor);
+                }
+                // The app may have gone; then nobody waits.
+                let _ = reply.send(self.shell_info(compositor));
+                return ControlFlow::Continue(());
+            }
         };
         match message {
             HostMessage::Stream(frame) => self.viewer_frame(compositor, frame),
             HostMessage::ConfigureSeat { spec } => {
-                compositor.set_theme(spec.theme);
+                self.host_theme = spec.theme;
+                self.show_theme(compositor);
                 if !compositor.resize(spec.viewport) {
                     tracing::warn!(viewport = ?spec.viewport, "the host asked for a screen the Seat can't show; it keeps its size");
                 }
@@ -1099,7 +1236,14 @@ impl Session {
             HostMessage::UpdateSeat { update } => {
                 // Egress is the host's to enforce; the guest only draws.
                 if let Some(theme) = update.theme {
-                    compositor.set_theme(theme);
+                    if let Some(chosen) = &self.chosen_theme {
+                        let kept = shell_ipc::yield_to_host(chosen, &theme);
+                        if kept != *chosen {
+                            self.keep_chosen(kept);
+                        }
+                    }
+                    self.host_theme.apply_update(theme);
+                    self.show_theme(compositor);
                 }
             }
             HostMessage::SetMode {
@@ -1570,11 +1714,17 @@ pub struct GuestConfig {
     /// Where files go to and come from: by default `files` in the apps'
     /// home.
     pub files_dir: Option<PathBuf>,
+    /// The apps' home, where the desktop settings a person chooses are
+    /// kept.
+    pub home: PathBuf,
     /// The port the browser's `DevTools` listen on, on the Seat's loopback.
     pub cdp_port: u16,
     /// Where the Start menu's desktop entries are, most important first
     /// ([`crate::apps::default_dirs`]).
     pub apps_dirs: Vec<PathBuf>,
+    /// Where the apps' PNG icons are, most important first
+    /// ([`crate::apps::default_icon_dirs`]).
+    pub icon_dirs: Vec<PathBuf>,
     /// The `dbus-daemon` that runs the apps' session bus, which carries
     /// their accessibility trees too; without one, a tree holds only the
     /// window itself.
@@ -1582,6 +1732,11 @@ pub struct GuestConfig {
 }
 
 impl GuestConfig {
+    /// The apps the Start menu offers, with their icons.
+    fn apps(&self) -> Vec<AppEntry> {
+        discover_apps(&self.apps_dirs, &self.icon_dirs, &self.browser)
+    }
+
     /// Where files go to and come from, owned by the apps' user.
     fn files(&self) -> FilesRoot {
         let dir = self
@@ -1606,15 +1761,15 @@ pub fn wayland_socket(runtime_dir: &Path) -> PathBuf {
 /// When a thread, socket or the compositor can't start, or the compositor
 /// fails.
 pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
-    std::fs::create_dir_all(&config.runtime_dir)?;
-    std::fs::set_permissions(&config.runtime_dir, std::fs::Permissions::from_mode(0o700))?;
-    if let Some(user) = config.user {
-        std::os::unix::fs::chown(&config.runtime_dir, Some(user.uid), Some(user.gid))?;
-    }
+    make_runtime_dir(config)?;
     let endpoint = config.endpoint.bind()?;
     let egress = config.egress.clone().map(Bridge::bind).transpose()?;
     let proxy = egress.as_ref().map(|bridge| bridge.url().to_owned());
     let (jobs_out, jobs) = tokio::sync::mpsc::unbounded_channel();
+    // Bound before the bus, the first of the apps' user's processes, so
+    // nothing of theirs runs while root hands the socket over.
+    let (saves, shell) = bind_shell(config)?;
+    let chosen_theme = shell_ipc::load_theme(&config.home, config.user);
     // Held until the Seat stops, when dropping it stops the bus.
     let bus = session_bus(config);
 
@@ -1641,6 +1796,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         files: config.files(),
         browser: Browser::new(config.cdp_port),
         jobs,
+        shell: Some(shell),
     };
     let io = thread::Builder::new()
         .name("hotseat-control".to_owned())
@@ -1662,7 +1818,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         &socket,
         Desktop {
             viewport: config.viewport,
-            theme: Theme::default(),
+            theme: shell_ipc::personalize(Theme::default(), chosen_theme.as_ref()),
             mode: SeatMode::default(),
         },
         Arc::clone(&encoder),
@@ -1680,7 +1836,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         }),
         Box::new(move |request| start_app(&launcher, request)),
     )?;
-    compositor.set_apps(discover_apps(&config.apps_dirs, &config.browser));
+    compositor.set_apps(config.apps());
     if let Some(user) = config.user {
         std::os::unix::fs::chown(&socket, Some(user.uid), Some(user.gid))?;
     }
@@ -1696,13 +1852,16 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let a11y = Arc::new(AtSpi::new(config.runtime_dir.join(init::SESSION_BUS)));
     let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config))
         .with_jobs(jobs_out)
-        .with_a11y(a11y);
+        .with_a11y(a11y)
+        .with_shell(config.files().dir().to_path_buf(), chosen_theme, saves);
     drop(encoder);
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command)
     });
-    // Stopping the compositor closes the I/O thread's channels, and the
-    // shutdown signal stops it even mid-write to a host that isn't reading.
+    // Dropping the session drops the saves' sender, so the I/O thread saves
+    // the person's last choices before it stops. Stopping the compositor
+    // closes its channels, and the shutdown signal stops it even mid-write
+    // to a host that isn't reading.
     drop(session);
     drop(compositor);
     drop(stop_io);
@@ -1712,6 +1871,44 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         Ok(Ok(())) => {}
     }
     result.map_err(GuestError::from)
+}
+
+/// Makes the runtime directory, the apps' user's alone.
+fn make_runtime_dir(config: &GuestConfig) -> io::Result<()> {
+    std::fs::create_dir_all(&config.runtime_dir)?;
+    std::fs::set_permissions(&config.runtime_dir, std::fs::Permissions::from_mode(0o700))?;
+    if let Some(user) = config.user {
+        std::os::unix::fs::chown(&config.runtime_dir, Some(user.uid), Some(user.gid))?;
+    }
+    Ok(())
+}
+
+/// Binds the built-in apps' shell socket in the runtime directory, the
+/// apps' user's alone, with the channel the person's choices are saved
+/// through. It is bound before any of the user's processes runs, so none
+/// can swap it for a link while root sets its mode and owner.
+fn bind_shell(config: &GuestConfig) -> io::Result<(watch::Sender<Option<Theme>>, ShellSocket)> {
+    let path = shell_ipc::socket_path(&config.runtime_dir);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&path)?;
+    listener.set_nonblocking(true)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    if let Some(user) = config.user {
+        std::os::unix::fs::lchown(&path, Some(user.uid), Some(user.gid))?;
+    }
+    let (sender, saves) = watch::channel(None);
+    Ok((
+        sender,
+        ShellSocket {
+            listener,
+            home: config.home.clone(),
+            user: config.user,
+            saves,
+        },
+    ))
 }
 
 /// The apps' session bus, if the Seat has a `dbus-daemon` and it starts.
@@ -2033,8 +2230,10 @@ mod tests {
             reap_children: false,
             xwayland: None,
             files_dir: None,
+            home: PathBuf::from("/nonexistent"),
             cdp_port: cdp::DEFAULT_CDP_PORT,
             apps_dirs: Vec::new(),
+            icon_dirs: Vec::new(),
             dbus_daemon: None,
         };
         let profiles = |config: &GuestConfig| -> Vec<OsString> {
@@ -2084,13 +2283,14 @@ mod tests {
             files: FilesRoot::new(std::env::temp_dir().join("hotseat-io-files"), None),
             browser: Browser::new(cdp::DEFAULT_CDP_PORT),
             jobs: tokio::sync::mpsc::unbounded_channel().1,
+            shell: None,
         };
         let io = thread::spawn(move || serve(endpoint, link));
         let host = UnixStream::connect(&path).expect("connects");
-        assert_eq!(
+        assert!(matches!(
             commands_in.recv_timeout(Duration::from_secs(5)),
             Ok(Command::Connected)
-        );
+        ));
         // Far more than the socket holds: the host reads none of it.
         messages_out
             .blocking_send(GuestMessage::Ready {

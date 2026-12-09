@@ -24,12 +24,25 @@ export type WindowControlsPosition = "right" | "left" | "hidden";
 /** A mouse button. */
 export type MouseButton = "left" | "middle" | "right";
 
-/** Color overrides applied for one {@link ColorScheme} (`light` or `dark`). */
+/** A built-in desktop wallpaper, drawn by the Seat at any size in light and dark. */
+export type WallpaperPreset = "mist" | "mesh" | "dunes" | "arcs";
+
+/**
+ * The desktop's wallpaper: a built-in {@link WallpaperPreset}, or a custom
+ * PNG or WebP image as a `data:image/png;base64,` or `data:image/webp;base64,`
+ * URL of at most 512 KiB and 4096×4096 pixels.
+ */
+export type Wallpaper =
+  | WallpaperPreset
+  | `data:image/png;base64,${string}`
+  | `data:image/webp;base64,${string}`;
+
+/** Overrides applied for one {@link ColorScheme} (`light` or `dark`). */
 export interface ThemePalette {
   /** Brand accent hex color (overrides `ThemeConfig.accent` for this scheme). */
   accent?: string;
-  /** Desktop backdrop hex color (e.g. `#F6F9FC`). */
-  wallpaper?: string;
+  /** Desktop wallpaper (`"mist"` when unset). */
+  wallpaper?: Wallpaper;
   /** Titlebar and taskbar surface hex color. */
   surface?: string;
   /** Hairline border hex color. */
@@ -55,7 +68,7 @@ export interface ThemeConfig {
   modeIndicator?: boolean;
   /** Whether the taskbar shows the clock. */
   clock?: boolean;
-  /** Window top corner radius in pixels (`0`–`16`). */
+  /** Window corner radius in pixels (`0`–`16`). */
   radius?: number;
   /** Optional bounded PNG/SVG data URL or asset path for the taskbar launcher button. */
   launcherIcon?: string;

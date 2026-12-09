@@ -90,8 +90,8 @@ const seat = await hotseat.seats.create({
     chrome: "windowed", // or "borderless" for a full-bleed single-app embed
     accent: "#635BFF",
     radius: 8,
-    light: { wallpaper: "#F6F9FC", surface: "#FFFFFF" },
-    dark: { wallpaper: "#0B1020", surface: "#131929", accent: "#818CF8" },
+    light: { wallpaper: "mist", surface: "#FFFFFF" }, // "mist" | "mesh" | "dunes" | "arcs"
+    dark: { wallpaper: "dunes", surface: "#131929", accent: "#818CF8" }, // or a WebP data URL
   },
   egress: { policy: "allowlist", hosts: ["app.example.com"] },
   profile: "billing", // optional persistent /home/seat volume
