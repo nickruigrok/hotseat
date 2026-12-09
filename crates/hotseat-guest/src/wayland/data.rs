@@ -42,8 +42,12 @@ impl State {
     /// Makes `text` the clipboard and offers it to the focused app. Text an
     /// app copied also goes to the host.
     pub(super) fn set_clipboard(&mut self, text: Arc<[u8]>, from_app: bool) {
-        if !from_app && let Some(source) = self.selection.take() {
-            source.cancelled();
+        if !from_app {
+            // Newer than any app's copy: one still being read never lands.
+            self.clipboard_reads.clear();
+            if let Some(source) = self.selection.take() {
+                source.cancelled();
+            }
         }
         if from_app {
             self.outbox
@@ -128,6 +132,8 @@ impl State {
     }
 
     fn read_selection(&mut self, source: &WlDataSource) {
+        // Only the newest copy counts, even one without text.
+        self.clipboard_reads.clear();
         let mimes = source
             .data::<Mutex<Vec<String>>>()
             .map(|mimes| mimes.lock().unwrap_or_else(PoisonError::into_inner).clone())
@@ -145,8 +151,6 @@ impl State {
             return;
         }
         source.send((*mime).to_owned(), theirs.as_fd());
-        // Only the newest copy counts.
-        self.clipboard_reads.clear();
         self.clipboard_reads.push(ClipboardRead {
             stream: ours,
             data: Vec::new(),
@@ -194,7 +198,7 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
 impl Dispatch<WlDataDevice, ()> for State {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         _resource: &WlDataDevice,
         request: wl_data_device::Request,
         _data: &(),
@@ -202,8 +206,21 @@ impl Dispatch<WlDataDevice, ()> for State {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            wl_data_device::Request::SetSelection { source, .. } => {
+            wl_data_device::Request::SetSelection { source, serial } => {
+                if !state.may_set_selection(client, serial) {
+                    tracing::debug!("an app copied without focus or input; ignored");
+                    if let Some(source) = source
+                        && state.selection.as_ref() != Some(&source)
+                    {
+                        source.cancelled();
+                    }
+                    return;
+                }
                 let Some(source) = source else {
+                    state.clipboard_reads.clear();
+                    if let Some(old) = state.selection.take() {
+                        old.cancelled();
+                    }
                     return;
                 };
                 if let Some(old) = state.selection.replace(source.clone())

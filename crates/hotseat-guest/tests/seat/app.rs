@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -35,6 +35,12 @@ pub(crate) enum PointerEvent {
 pub(crate) struct App {
     /// The serial of the last pointer enter, for `set_cursor`.
     pub(crate) enter_serial: u32,
+    /// The surface the pointer last entered.
+    pub(crate) entered: Option<wl_surface::WlSurface>,
+    /// The serial of the last button, for copying.
+    pub(crate) button_serial: u32,
+    /// The serial of the last keyboard focus or key, for copying.
+    pub(crate) keyboard_serial: u32,
     pub(crate) configured: Option<(i32, i32)>,
     pub(crate) states: Vec<u32>,
     pub(crate) closed: bool,
@@ -49,6 +55,11 @@ pub(crate) struct App {
     pub(crate) offered: Vec<String>,
     pub(crate) released: usize,
     pub(crate) frames: usize,
+    /// Data sources the compositor cancelled.
+    pub(crate) cancelled: usize,
+    /// Hold copies open instead of writing them, in `held_copies`.
+    pub(crate) hold_copies: bool,
+    pub(crate) held_copies: Vec<OwnedFd>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
@@ -152,11 +163,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         let event = match event {
             wl_pointer::Event::Enter {
                 serial,
+                surface,
                 surface_x,
                 surface_y,
-                ..
             } => {
                 app.enter_serial = serial;
+                app.entered = Some(surface);
                 PointerEvent::Enter(surface_x, surface_y)
             }
             wl_pointer::Event::Leave { .. } => PointerEvent::Leave,
@@ -165,10 +177,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 surface_y,
                 ..
             } => PointerEvent::Motion(surface_x, surface_y),
-            wl_pointer::Event::Button { button, state, .. } => PointerEvent::Button(
+            wl_pointer::Event::Button {
+                serial,
                 button,
-                state == WEnum::Value(wl_pointer::ButtonState::Pressed),
-            ),
+                state,
+                ..
+            } => {
+                app.button_serial = serial;
+                PointerEvent::Button(
+                    button,
+                    state == WEnum::Value(wl_pointer::ButtonState::Pressed),
+                )
+            }
             wl_pointer::Event::Axis { value, .. } => PointerEvent::Axis(value),
             _ => return,
         };
@@ -195,11 +215,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 assert_eq!(keymap.len(), usize::try_from(size).expect("size"));
                 app.keymap = Some(keymap);
             }
-            wl_keyboard::Event::Enter { .. } => app.keyboard_focus = true,
+            wl_keyboard::Event::Enter { serial, .. } => {
+                app.keyboard_focus = true;
+                app.keyboard_serial = serial;
+            }
             wl_keyboard::Event::Leave { .. } => app.keyboard_focus = false,
-            wl_keyboard::Event::Key { key, state, .. } => app
-                .keys
-                .push((key, state == WEnum::Value(wl_keyboard::KeyState::Pressed))),
+            wl_keyboard::Event::Key {
+                serial, key, state, ..
+            } => {
+                app.keyboard_serial = serial;
+                app.keys
+                    .push((key, state == WEnum::Value(wl_keyboard::KeyState::Pressed)));
+            }
             wl_keyboard::Event::Modifiers { mods_depressed, .. } => app.modifiers = mods_depressed,
             _ => {}
         }
@@ -287,15 +314,20 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
 
 impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     fn event(
-        _: &mut Self,
+        app: &mut Self,
         _: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_source::Event::Send { fd, .. } = event {
-            File::from(fd).write_all(b"from the app").expect("copy");
+        match event {
+            wl_data_source::Event::Send { fd, .. } if app.hold_copies => app.held_copies.push(fd),
+            wl_data_source::Event::Send { fd, .. } => {
+                File::from(fd).write_all(b"from the app").expect("copy");
+            }
+            wl_data_source::Event::Cancelled => app.cancelled += 1,
+            _ => {}
         }
     }
 }
@@ -360,8 +392,20 @@ impl Client {
 
     /// A shared-memory buffer filled with one BGRA color.
     pub(crate) fn buffer(&mut self, width: i32, height: i32, bgra: [u8; 4]) -> wl_buffer::WlBuffer {
+        let len = usize::try_from(width * height).expect("size");
+        self.buffer_of(width, height, &bgra.repeat(len))
+    }
+
+    /// A shared-memory buffer of `width` by `height` BGRA pixels.
+    pub(crate) fn buffer_of(
+        &mut self,
+        width: i32,
+        height: i32,
+        bgra: &[u8],
+    ) -> wl_buffer::WlBuffer {
         let len = usize::try_from(width * height * 4).expect("size");
-        let file = shm_file(&bgra.repeat(len / 4));
+        assert_eq!(bgra.len(), len);
+        let file = shm_file(bgra);
         let qh = self.queue.handle();
         let pool = self
             .shm

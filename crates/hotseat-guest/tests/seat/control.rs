@@ -77,6 +77,13 @@ impl Guest {
         }
     }
 
+    /// Connects again as a new host, after the guest hung up.
+    fn reconnect(&mut self) {
+        self.host = UnixStream::connect(self.dir.join("host.sock")).expect("connects");
+        self.host.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+        self.received.clear();
+    }
+
     fn send(&mut self, message: &HostMessage) {
         let bytes = encode_host_message(message).expect("encodes");
         self.host.write_all(&bytes).expect("sends");
@@ -167,7 +174,12 @@ impl Drop for Guest {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
             if let Ok(bytes) = encode_host_message(&HostMessage::Shutdown) {
-                let _ = self.host.write_all(&bytes);
+                // A guest that hung up on this host waits for the next.
+                if self.host.write_all(&bytes).is_err()
+                    && let Ok(mut host) = UnixStream::connect(self.dir.join("host.sock"))
+                {
+                    let _ = host.write_all(&bytes);
+                }
             }
             let _ = thread.join();
         }
@@ -503,5 +515,96 @@ fn a_result_too_large_to_send_is_answered_not_dropped() {
     };
     assert_eq!(code, "payload_too_large");
     // The connection carries on.
+    assert_eq!(guest.windows(), []);
+}
+
+#[test]
+fn a_burst_of_actions_gets_every_result() {
+    const ACTIONS: u64 = 3000;
+    let mut guest = Guest::start(Viewport::default());
+    // The host sends the burst while reading nothing: far more results
+    // than the guest queues for a host that isn't reading.
+    let mut writer = guest.host.try_clone().expect("clone");
+    let sending = thread::spawn(move || {
+        for id in 1..=ACTIONS {
+            let action = HostMessage::Action {
+                id,
+                action: ControlAction::Windows,
+            };
+            writer
+                .write_all(&encode_host_message(&action).expect("encodes"))
+                .expect("sends");
+        }
+    });
+    thread::sleep(Duration::from_millis(500));
+
+    let mut answered = Vec::new();
+    while answered.len() < usize::try_from(ACTIONS).expect("count") {
+        if let GuestMessage::ActionResult { id, result } = guest.recv() {
+            assert!(matches!(result, ActionOutcome::Ok { .. }), "{result:?}");
+            answered.push(id);
+        }
+    }
+    sending.join().expect("sent");
+    assert_eq!(answered, (1..=ACTIONS).collect::<Vec<_>>());
+    guest.next_id = ACTIONS;
+    assert_eq!(guest.windows(), []);
+}
+
+#[test]
+fn a_host_that_stops_reading_is_disconnected_rather_than_lose_a_result() {
+    let mut guest = Guest::start(Viewport::default());
+    // A viewer's resizes each answer with a config frame. The host reads
+    // none, so the guest's queue for it overflows before the action's
+    // result comes.
+    let resize = encode_host_message(&HostMessage::Stream(StreamFrame::Resize(
+        Viewport::default(),
+    )))
+    .expect("encodes");
+    let mut writer = guest.host.try_clone().expect("clone");
+    let sending = thread::spawn(move || {
+        for _ in 0..50_000 {
+            writer.write_all(&resize).expect("sends");
+        }
+        let action = HostMessage::Action {
+            id: 1,
+            action: ControlAction::Windows,
+        };
+        writer
+            .write_all(&encode_host_message(&action).expect("encodes"))
+            .expect("sends");
+    });
+    sending.join().expect("sent");
+    thread::sleep(Duration::from_millis(500));
+
+    // The host reads what was sent until the guest hangs up: never the
+    // result, and never a hang waiting for it.
+    let mut received = std::mem::take(&mut guest.received);
+    let mut answered = false;
+    loop {
+        match decode_guest_message(&received) {
+            Ok((message, used)) => {
+                received.drain(..used);
+                answered |= matches!(message, GuestMessage::ActionResult { .. });
+                continue;
+            }
+            Err(RpcError::Incomplete { .. }) => {}
+            Err(error) => panic!("the guest sent a bad message: {error}"),
+        }
+        let mut chunk = [0; 16 * 1024];
+        let read = guest
+            .host
+            .read(&mut chunk)
+            .expect("the guest hangs up in time");
+        if read == 0 {
+            break;
+        }
+        received.extend_from_slice(&chunk[..read]);
+    }
+    assert!(!answered, "the result came after all");
+
+    // A new connection starts clean.
+    guest.reconnect();
+    assert!(matches!(guest.recv(), GuestMessage::Ready { .. }));
     assert_eq!(guest.windows(), []);
 }

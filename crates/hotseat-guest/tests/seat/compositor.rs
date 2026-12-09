@@ -1,6 +1,7 @@
 //! A real Wayland app against the compositor: windows, pixels, input,
 //! decorations and the clipboard, over the compositor's socket.
 
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::ControlFlow;
 use std::os::fd::AsFd;
@@ -20,7 +21,10 @@ use hotseat_proto::{
     ActionData, GuestMessage, InputEvent, MouseButton, SeatMode, StreamFrame, Theme, Viewport,
     WindowInfo,
 };
-use wayland_client::protocol::{wl_data_device_manager, wl_shm, wl_subcompositor};
+use wayland_client::protocol::{
+    wl_data_device, wl_data_device_manager, wl_data_source, wl_output, wl_shm, wl_subcompositor,
+    wl_surface,
+};
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::{xdg_positioner, xdg_surface, xdg_toplevel};
 
@@ -514,21 +518,10 @@ fn the_clipboard_goes_both_ways_between_apps_and_the_host() {
     assert_eq!(pasted, "from the host");
 
     // The app copies: the host hears the text and the clipboard holds it.
-    let source = manager.create_data_source(&qh, ());
-    source.offer("text/plain".to_owned());
-    device.set_selection(Some(&source), 0);
-    client.roundtrip();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut copied = None;
-    while copied.is_none() && Instant::now() < deadline {
-        client.roundtrip();
-        copied = seat.messages.try_iter().find_map(|message| match message {
-            GuestMessage::Stream(StreamFrame::Clipboard { mime, data }) => Some((mime, data)),
-            _ => None,
-        });
-    }
+    let serial = client.app.keyboard_serial;
+    copy(&mut client, &manager, &device, serial);
     assert_eq!(
-        copied,
+        copied(&seat, &mut client),
         Some((
             "text/plain;charset=utf-8".to_owned(),
             b"from the app".to_vec()
@@ -537,6 +530,305 @@ fn the_clipboard_goes_both_ways_between_apps_and_the_host() {
     assert_eq!(
         seat.with(|compositor| compositor.clipboard()),
         Some("from the app".to_owned())
+    );
+}
+
+/// The app's clipboard device.
+fn data_device(
+    client: &mut Client,
+) -> (
+    wl_data_device_manager::WlDataDeviceManager,
+    wl_data_device::WlDataDevice,
+) {
+    let qh = client.queue.handle();
+    let manager: wl_data_device_manager::WlDataDeviceManager = client
+        .globals
+        .bind(&qh, 3..=3, ())
+        .expect("data device manager");
+    let device = manager.get_data_device(&client.seat, &qh, ());
+    (manager, device)
+}
+
+/// Copies text, naming the input event with `serial`.
+fn copy(
+    client: &mut Client,
+    manager: &wl_data_device_manager::WlDataDeviceManager,
+    device: &wl_data_device::WlDataDevice,
+    serial: u32,
+) -> wl_data_source::WlDataSource {
+    let source = manager.create_data_source(&client.queue.handle(), ());
+    source.offer("text/plain".to_owned());
+    device.set_selection(Some(&source), serial);
+    client.roundtrip();
+    source
+}
+
+/// The clipboard text the host heard of, waiting a little for it.
+fn copied(seat: &Seat, client: &mut Client) -> Option<(String, Vec<u8>)> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        client.roundtrip();
+        // A no-op turn flushes what the compositor sends.
+        seat.with(|_| ());
+        let copied = seat.messages.try_iter().find_map(|message| match message {
+            GuestMessage::Stream(StreamFrame::Clipboard { mime, data }) => Some((mime, data)),
+            _ => None,
+        });
+        if copied.is_some() {
+            return copied;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+#[test]
+fn only_the_focused_app_copies_and_only_for_input_it_was_sent() {
+    let seat = Seat::start(Viewport::default());
+    let mut background = Client::connect(&seat.socket);
+    open_red_window(&mut background);
+    let (background_manager, background_device) = data_device(&mut background);
+    let mut focused = Client::connect(&seat.socket);
+    open_red_window(&mut focused);
+    let (manager, device) = data_device(&mut focused);
+    background.roundtrip();
+    assert!(!background.app.keyboard_focus);
+    assert!(focused.app.keyboard_focus);
+
+    // The app in the background names input it really got, while it had
+    // focus: it no longer has it, so its copy is refused.
+    let serial = background.app.keyboard_serial;
+    copy(
+        &mut background,
+        &background_manager,
+        &background_device,
+        serial,
+    );
+    assert_eq!(background.app.cancelled, 1);
+    // The focused app with a serial it never got, or the other app's.
+    let made_up = focused.app.keyboard_serial.wrapping_add(1000);
+    copy(&mut focused, &manager, &device, made_up);
+    copy(&mut focused, &manager, &device, serial);
+    assert_eq!(focused.app.cancelled, 2);
+    assert_eq!(
+        copied(&seat, &mut focused),
+        None,
+        "the host heard a refused copy"
+    );
+    assert_eq!(seat.with(|compositor| compositor.clipboard()), None);
+
+    // A click in the focused app lets it copy.
+    let window = seat.with(|compositor| compositor.windows()).remove(1);
+    let (x, y) = at(&window, 20, 20);
+    seat.input(InputEvent::PointerDown {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    seat.input(InputEvent::PointerUp {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    focused.roundtrip();
+    let clicked = focused.app.button_serial;
+    copy(&mut focused, &manager, &device, clicked);
+    assert_eq!(focused.app.cancelled, 2);
+    assert_eq!(
+        copied(&seat, &mut focused).map(|(_, data)| data),
+        Some(b"from the app".to_vec())
+    );
+    assert_eq!(
+        seat.with(|compositor| compositor.clipboard()),
+        Some("from the app".to_owned())
+    );
+}
+
+#[test]
+fn a_copy_still_being_read_never_replaces_newer_text() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let (manager, device) = data_device(&mut client);
+    client.app.hold_copies = true;
+    let serial = client.app.keyboard_serial;
+    copy(&mut client, &manager, &device, serial);
+    let held = client
+        .app
+        .held_copies
+        .pop()
+        .expect("the compositor reads the copy");
+
+    // The host sets the clipboard while the app is still writing its copy.
+    seat.with(|compositor| compositor.set_clipboard(b"from the host"));
+    client.roundtrip();
+    assert_eq!(client.app.cancelled, 1);
+    let mut late = File::from(held);
+    // The compositor may have stopped reading: the write may fail.
+    let _ = late.write_all(b"stale copy");
+    drop(late);
+
+    assert_eq!(copied(&seat, &mut client), None);
+    assert_eq!(
+        seat.with(|compositor| compositor.clipboard()),
+        Some("from the host".to_owned())
+    );
+}
+
+/// A subsurface over the top-left corner of `parent`, drawn from a
+/// `width` by `height` buffer of `bgra` pixels at `scale` and `transform`.
+fn mapped_subsurface(
+    client: &mut Client,
+    parent: &wl_surface::WlSurface,
+    (width, height, bgra): (i32, i32, &[u8]),
+    scale: i32,
+    transform: wl_output::Transform,
+) -> wl_surface::WlSurface {
+    let qh = client.queue.handle();
+    let subcompositor: wl_subcompositor::WlSubcompositor =
+        client.globals.bind(&qh, 1..=1, ()).expect("subcompositor");
+    let child = client.compositor.create_surface(&qh, ());
+    subcompositor.get_subsurface(&child, parent, &qh, ());
+    child.set_buffer_scale(scale);
+    child.set_buffer_transform(transform);
+    let buffer = client.buffer_of(width, height, bgra);
+    child.attach(Some(&buffer), 0, 0);
+    child.damage_buffer(0, 0, width, height);
+    child.commit();
+    parent.commit();
+    client.roundtrip();
+    child
+}
+
+/// `width` by `height` BGRA pixels: `left` in columns before `split`, and
+/// `right` from it.
+fn halves(width: i32, height: i32, split: i32, left: [u8; 4], right: [u8; 4]) -> Vec<u8> {
+    (0..width * height)
+        .flat_map(|index| if index % width < split { left } else { right })
+        .collect()
+}
+
+#[test]
+fn a_scaled_buffer_is_drawn_and_pointed_at_in_surface_pixels() {
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let parent = open_red_window(&mut client);
+    let window = only_window(&seat);
+    // 200 by 200 buffer pixels at scale 2: a 100 by 100 surface.
+    let child = mapped_subsurface(
+        &mut client,
+        &parent,
+        (200, 200, &GREEN.repeat(200 * 200)),
+        2,
+        wl_output::Transform::Normal,
+    );
+    let (width, rgba) = screen(&seat);
+    let shown = |x, y| {
+        let (x, y) = at(&window, x, y);
+        pixel(&rgba, width, x.into(), y.into())
+    };
+    assert_eq!(shown(10, 10), [0, 255, 0, 255]);
+    assert_eq!(shown(99, 99), [0, 255, 0, 255]);
+    assert_eq!(shown(100, 50), [255, 0, 0, 255], "the surface is 100 wide");
+    assert_eq!(shown(50, 100), [255, 0, 0, 255], "and 100 high");
+    assert_eq!(shown(150, 150), [255, 0, 0, 255]);
+
+    // The pointer is on it up to its edge, in surface pixels, and on the
+    // window beyond.
+    let (x, y) = at(&window, 99, 99);
+    seat.input(InputEvent::PointerMove { x, y });
+    client.roundtrip();
+    assert_eq!(client.app.entered.as_ref(), Some(&child));
+    assert!(
+        client.app.pointer.ends_with(&[
+            PointerEvent::Enter(99.0, 99.0),
+            PointerEvent::Motion(99.0, 99.0)
+        ]),
+        "{:?}",
+        client.app.pointer
+    );
+    let (x, y) = at(&window, 150, 40);
+    seat.input(InputEvent::PointerMove { x, y });
+    client.roundtrip();
+    assert_eq!(client.app.entered.as_ref(), Some(&parent));
+    assert!(
+        client.app.pointer.ends_with(&[
+            PointerEvent::Enter(150.0, 40.0),
+            PointerEvent::Motion(150.0, 40.0)
+        ]),
+        "{:?}",
+        client.app.pointer
+    );
+
+    // A buffer whose sides aren't multiples of its scale is refused.
+    let mut bad = Client::connect(&seat.socket);
+    let qh = bad.queue.handle();
+    let surface = bad.compositor.create_surface(&qh, ());
+    surface.set_buffer_scale(2);
+    let buffer = bad.buffer(201, 200, GREEN);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    assert!(bad.queue.roundtrip(&mut bad.app).is_err());
+    let error = bad.conn.protocol_error().expect("protocol error");
+    assert_eq!(error.code, wl_surface::Error::InvalidSize as u32);
+    assert_eq!(error.object_interface, "wl_surface");
+}
+
+#[test]
+fn a_turned_buffer_is_drawn_turned_with_its_damage_in_place() {
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let parent = open_red_window(&mut client);
+    let window = only_window(&seat);
+    // A 40 by 20 buffer, blue then green, turned a quarter: a 20 by 40
+    // surface, blue on top.
+    let child = mapped_subsurface(
+        &mut client,
+        &parent,
+        (40, 20, &halves(40, 20, 20, BLUE, GREEN)),
+        1,
+        wl_output::Transform::_90,
+    );
+    let shown = |seat: &Seat, x, y| {
+        let (width, rgba) = screen(seat);
+        let (x, y) = at(&window, x, y);
+        pixel(&rgba, width, x.into(), y.into())
+    };
+    assert_eq!(shown(&seat, 10, 10), [0, 0, 255, 255]);
+    assert_eq!(shown(&seat, 10, 30), [0, 255, 0, 255]);
+    assert_eq!(
+        shown(&seat, 30, 10),
+        [255, 0, 0, 255],
+        "the surface is 20 wide"
+    );
+    assert_eq!(shown(&seat, 10, 45), [255, 0, 0, 255], "and 40 high");
+
+    // The buffer's right half turns white, damaged in buffer pixels: the
+    // surface's bottom half is redrawn.
+    let buffer = client.buffer_of(40, 20, &halves(40, 20, 20, BLUE, WHITE));
+    child.attach(Some(&buffer), 0, 0);
+    child.damage_buffer(20, 0, 20, 20);
+    child.commit();
+    client.roundtrip();
+    assert_eq!(shown(&seat, 10, 30), [255, 255, 255, 255]);
+    assert_eq!(shown(&seat, 10, 10), [0, 0, 255, 255]);
+
+    // The pointer's coordinates are the surface's.
+    let (x, y) = at(&window, 15, 35);
+    seat.input(InputEvent::PointerMove { x, y });
+    client.roundtrip();
+    assert_eq!(client.app.entered.as_ref(), Some(&child));
+    assert!(
+        client.app.pointer.ends_with(&[
+            PointerEvent::Enter(15.0, 35.0),
+            PointerEvent::Motion(15.0, 35.0)
+        ]),
+        "{:?}",
+        client.app.pointer
     );
 }
 

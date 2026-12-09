@@ -27,6 +27,7 @@ use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
 
+use super::mapping::Mapping;
 use super::shm::{BufferSpec, PixelFormat, Pool};
 use super::{
     BufferChange, MAX_FRAME_CALLBACKS, MAX_PENDING_DAMAGE, MAX_PENDING_FRAMES, MAX_SURFACE_BYTES,
@@ -168,6 +169,7 @@ impl Dispatch<WlCompositor, ()> for State {
                         resource: surface,
                         pending: Pending::default(),
                         pixels: None,
+                        mapping: Mapping::default(),
                         role: Role::None,
                         children: Vec::new(),
                     },
@@ -237,26 +239,19 @@ impl Dispatch<WlSurface, ()> for State {
                 y,
                 width,
                 height,
+            } => {
+                if let Some(surface) = state.surfaces.get_mut(&id) {
+                    add_damage(&mut surface.pending.damage, x, y, width, height);
+                }
             }
-            | wl_surface::Request::DamageBuffer {
+            wl_surface::Request::DamageBuffer {
                 x,
                 y,
                 width,
                 height,
             } => {
-                if let (Some(surface), Some(rect)) =
-                    (state.surfaces.get_mut(&id), Rect::new(x, y, width, height))
-                {
-                    // Buffers are scale 1 and untransformed, so surface and
-                    // buffer damage are the same.
-                    let damage = &mut surface.pending.damage;
-                    if damage.len() < MAX_PENDING_DAMAGE {
-                        damage.push(rect);
-                    } else if let Some(all) = Rect::new(0, 0, i32::MAX, i32::MAX) {
-                        // Too many pieces: the whole surface changed.
-                        damage.clear();
-                        damage.push(all);
-                    }
+                if let Some(surface) = state.surfaces.get_mut(&id) {
+                    add_damage(&mut surface.pending.buffer_damage, x, y, width, height);
                 }
             }
             wl_surface::Request::Frame { callback } => {
@@ -274,19 +269,115 @@ impl Dispatch<WlSurface, ()> for State {
             wl_surface::Request::SetBufferScale { scale } => {
                 if scale < 1 {
                     resource.post_error(wl_surface::Error::InvalidScale, "scale must be positive");
+                } else if let Some(surface) = state.surfaces.get_mut(&id) {
+                    surface.pending.scale = Some(scale);
                 }
             }
-            wl_surface::Request::SetBufferTransform {
-                transform: WEnum::Unknown(_),
-            } => {
-                resource.post_error(wl_surface::Error::InvalidTransform, "unknown transform");
-            }
+            wl_surface::Request::SetBufferTransform { transform } => match transform {
+                WEnum::Value(transform) => {
+                    if let Some(surface) = state.surfaces.get_mut(&id) {
+                        surface.pending.transform = Some(transform);
+                    }
+                }
+                WEnum::Unknown(_) => {
+                    resource.post_error(wl_surface::Error::InvalidTransform, "unknown transform");
+                }
+            },
             _ => {}
         }
     }
 
     fn destroyed(state: &mut Self, _client: ClientId, resource: &WlSurface, _data: &()) {
         state.destroy_surface(resource);
+    }
+}
+
+/// Applies a commit's buffer scale and transform to `surface`. Returns
+/// whether they changed, and the commit's damage both ways round: in
+/// buffer pixels to copy, in surface coordinates to redraw. `None`, after
+/// `invalid_size`, when the buffer's sides aren't multiples of its scale.
+fn map_commit(surface: &mut Surface, pending: &Pending) -> Option<(bool, Vec<Rect>, Vec<Rect>)> {
+    // The buffer's size, and the surface's it makes, which must be
+    // whole: `wl_surface`'s `invalid_size`.
+    let old_mapping = surface.mapping;
+    let mapping = Mapping {
+        scale: pending.scale.unwrap_or(old_mapping.scale),
+        transform: pending.transform.unwrap_or(old_mapping.transform),
+    };
+    let buffer_size = match &pending.buffer {
+        Some(BufferChange::Attach(buffer)) => buffer
+            .data::<BufferSpec>()
+            .map(|spec| (spec.width(), spec.height())),
+        Some(BufferChange::Detach) => None,
+        None => surface
+            .pixels
+            .as_ref()
+            .map(|pixels| (pixels.width(), pixels.height())),
+    };
+    let sizes = match buffer_size {
+        Some((width, height)) => {
+            let Some(surface_size) = mapping.surface_size(width, height) else {
+                surface.resource.post_error(
+                    wl_surface::Error::InvalidSize,
+                    "the buffer's sides must be multiples of its scale",
+                );
+                return None;
+            };
+            let buffer = (
+                i32::try_from(width).unwrap_or(i32::MAX),
+                i32::try_from(height).unwrap_or(i32::MAX),
+            );
+            Some((buffer, surface_size))
+        }
+        None => None,
+    };
+    surface.mapping = mapping;
+
+    // Damage either way round: buffer pixels to copy, surface
+    // coordinates to redraw.
+    let (buffer_damage, damage) = match sizes {
+        Some((buffer, surface_size)) => {
+            let whole = |size: (i32, i32)| Rect::new(0, 0, size.0, size.1);
+            let in_buffer: Vec<Rect> = pending
+                .buffer_damage
+                .iter()
+                .filter_map(|rect| rect.intersect(whole(buffer)?))
+                .chain(
+                    pending
+                        .damage
+                        .iter()
+                        .filter_map(|rect| mapping.to_buffer(*rect, surface_size)),
+                )
+                .collect();
+            let on_surface: Vec<Rect> = pending
+                .damage
+                .iter()
+                .filter_map(|rect| rect.intersect(whole(surface_size)?))
+                .chain(
+                    pending
+                        .buffer_damage
+                        .iter()
+                        .filter_map(|rect| mapping.to_surface(*rect, buffer)),
+                )
+                .collect();
+            (in_buffer, on_surface)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    Some((mapping != old_mapping, buffer_damage, damage))
+}
+
+/// Adds a damage rectangle a surface collects before its commit.
+fn add_damage(damage: &mut Vec<Rect>, x: i32, y: i32, width: i32, height: i32) {
+    let Some(rect) = Rect::new(x, y, width, height) else {
+        return;
+    };
+    if damage.len() < MAX_PENDING_DAMAGE {
+        damage.push(rect);
+    } else if let Some(all) = Rect::new(0, 0, i32::MAX, i32::MAX) {
+        // Too many pieces: the whole surface changed.
+        damage.clear();
+        damage.push(all);
     }
 }
 
@@ -298,13 +389,13 @@ impl State {
         let Some(surface) = self.surfaces.get_mut(&id) else {
             return;
         };
-        let pending = std::mem::take(&mut surface.pending);
+        let mut pending = std::mem::take(&mut surface.pending);
         let children = surface.children.clone();
         if matches!(surface.role, Role::Cursor) {
             self.cursor_dirty = true;
         }
         let time = self.time();
-        for callback in pending.frame {
+        for callback in std::mem::take(&mut pending.frame) {
             if self.frame_callbacks.len() < MAX_FRAME_CALLBACKS {
                 self.frame_callbacks.push(callback);
             } else {
@@ -344,17 +435,21 @@ impl State {
             }
         }
 
-        let mut damage = pending.damage;
-        let mut resized = false;
+        let Some((remapped, buffer_damage, mut damage)) = map_commit(surface, &pending) else {
+            return;
+        };
+        let mut resized = remapped;
         let detached = matches!(pending.buffer, Some(BufferChange::Detach));
         match pending.buffer {
-            Some(BufferChange::Attach(buffer)) => match self.copy_buffer(&id, &buffer, &damage) {
-                Ok(new_size) => {
-                    resized = new_size;
-                    buffer.release();
+            Some(BufferChange::Attach(buffer)) => {
+                match self.copy_buffer(&id, &buffer, &buffer_damage) {
+                    Ok(new_size) => {
+                        resized |= new_size;
+                        buffer.release();
+                    }
+                    Err(()) => return,
                 }
-                Err(()) => return,
-            },
+            }
             Some(BufferChange::Detach) => {
                 if let Some(surface) = self.surfaces.get_mut(&id) {
                     resized = surface.pixels.take().is_some();
@@ -390,9 +485,9 @@ impl State {
         }
     }
 
-    /// Copies a committed buffer's damaged rows into the surface's pixels.
-    /// Returns whether the surface changed size; `Err` when the app was
-    /// disconnected for a bad buffer.
+    /// Copies a committed buffer's damaged rows, `damage` being in buffer
+    /// pixels, into the surface's pixels. Returns whether the buffer changed
+    /// size; `Err` when the app was disconnected for a bad buffer.
     fn copy_buffer(
         &mut self,
         id: &wayland_server::backend::ObjectId,
@@ -887,7 +982,7 @@ impl Dispatch<WlSeat, ()> for State {
                 if let Some(focus) = state.keyboard.focus.clone()
                     && focus.id().same_client_as(&keyboard.id())
                 {
-                    let serial = state.next_serial();
+                    let serial = state.input_serial(&focus);
                     keyboard.enter(serial, &focus, Vec::new());
                 }
                 state.keyboards.push(keyboard);

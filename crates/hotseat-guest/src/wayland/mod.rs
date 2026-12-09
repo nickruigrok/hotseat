@@ -15,11 +15,12 @@
 
 mod data;
 mod keys;
+mod mapping;
 mod protocol;
 mod shm;
 mod xdg;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -37,12 +38,12 @@ use hotseat_proto::{
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use thiserror::Error;
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use tiny_skia::Pixmap;
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
 use wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup;
 use wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
-use wayland_server::backend::ObjectId;
+use wayland_server::backend::{ClientId, ObjectId};
 use wayland_server::protocol::wl_buffer::WlBuffer;
 use wayland_server::protocol::wl_callback::WlCallback;
 use wayland_server::protocol::wl_data_device::WlDataDevice;
@@ -51,8 +52,9 @@ use wayland_server::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_server::protocol::wl_output::WlOutput;
 use wayland_server::protocol::wl_pointer::{self, WlPointer};
 use wayland_server::protocol::wl_surface::WlSurface;
-use wayland_server::{Display, DisplayHandle, ListeningSocket, Resource};
+use wayland_server::{Client, Display, DisplayHandle, ListeningSocket, Resource};
 
+use self::mapping::Mapping;
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
 use crate::shell::{ShellAction, ShellRenderer, WindowId, WindowManager};
@@ -86,6 +88,9 @@ const MAX_SURFACE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CLIPBOARD_WRITES: usize = 16;
 /// How long a paste may wait on an app that doesn't read it.
 const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most recent input serials remembered, any app's, for checking the
+/// serial an app copies with.
+const MAX_INPUT_SERIALS: usize = 64;
 /// Linux evdev button codes.
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -159,6 +164,8 @@ pub struct Compositor {
     damage: Vec<Rect>,
     last_frame: Option<Instant>,
     cursor: Option<StreamFrame>,
+    /// The next frame starts a new viewer's stream.
+    restart_stream: bool,
 }
 
 impl fmt::Debug for Compositor {
@@ -213,6 +220,7 @@ impl Compositor {
             damage: Vec::new(),
             last_frame: None,
             cursor: None,
+            restart_stream: false,
         })
     }
 
@@ -396,6 +404,7 @@ impl Compositor {
                 pixmap: self.renderer.frame().clone(),
                 damage,
                 at: now,
+                restart: std::mem::take(&mut self.restart_stream),
             });
         }
         let time = self.state.time();
@@ -451,10 +460,12 @@ impl Compositor {
     }
 
     /// Redraws the whole screen and resends the cursor, for a viewer that
-    /// just connected.
+    /// just connected: the video restarts with a keyframe, so it never
+    /// depends on frames sent before.
     pub fn refresh(&mut self) {
         let (width, height) = self.state.wm.size();
         self.damage.push(Rect::new_clamped(0, 0, width, height));
+        self.restart_stream = true;
         self.cursor = None;
     }
 
@@ -709,8 +720,13 @@ enum BufferChange {
 #[derive(Debug, Default)]
 struct Pending {
     buffer: Option<BufferChange>,
+    /// Damage in surface coordinates.
     damage: Vec<Rect>,
+    /// Damage in buffer pixels.
+    buffer_damage: Vec<Rect>,
     frame: Vec<WlCallback>,
+    scale: Option<i32>,
+    transform: Option<wayland_server::protocol::wl_output::Transform>,
 }
 
 #[derive(Debug)]
@@ -719,9 +735,20 @@ struct Surface {
     pending: Pending,
     /// A copy of the last committed buffer.
     pixels: Option<Pixmap>,
+    /// How `pixels` map onto the surface.
+    mapping: Mapping,
     role: Role,
     /// Subsurfaces, bottom to top, all above this surface.
     children: Vec<ObjectId>,
+}
+
+impl Surface {
+    /// The surface's size: its buffer's, turned and scaled down; `None`
+    /// without a buffer.
+    fn size(&self) -> Option<(i32, i32)> {
+        let pixels = self.pixels.as_ref()?;
+        self.mapping.surface_size(pixels.width(), pixels.height())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -786,6 +813,9 @@ pub(crate) struct State {
     selection: Option<WlDataSource>,
     clipboard_reads: Vec<ClipboardRead>,
     clipboard_writes: Vec<ClipboardWrite>,
+    /// Serials of recent key, button and keyboard focus events, with the
+    /// app each went to, oldest first.
+    input_serials: VecDeque<(ClientId, u32)>,
     frame_callbacks: Vec<WlCallback>,
     outbox: Vec<GuestMessage>,
     launches: usize,
@@ -825,6 +855,7 @@ impl State {
             selection: None,
             clipboard_reads: Vec::new(),
             clipboard_writes: Vec::new(),
+            input_serials: VecDeque::new(),
             frame_callbacks: Vec::new(),
             outbox: Vec::new(),
             launches: 0,
@@ -836,6 +867,37 @@ impl State {
     fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial
+    }
+
+    /// A serial for an input event to `surface`'s app, remembered so the
+    /// app may name it when it copies.
+    fn input_serial(&mut self, surface: &WlSurface) -> u32 {
+        let serial = self.next_serial();
+        if let Some(client) = surface.client() {
+            if self.input_serials.len() >= MAX_INPUT_SERIALS {
+                self.input_serials.pop_front();
+            }
+            self.input_serials.push_back((client.id(), serial));
+        }
+        serial
+    }
+
+    /// Whether `client` may set the clipboard in answer to the event with
+    /// `serial`: only the app with keyboard focus, for input it was sent.
+    /// So an app in the background can't replace what was copied.
+    fn may_set_selection(&self, client: &Client, serial: u32) -> bool {
+        let focused = self
+            .keyboard
+            .focus
+            .as_ref()
+            .and_then(Resource::client)
+            .is_some_and(|focus| focus == *client);
+        let id = client.id();
+        focused
+            && self
+                .input_serials
+                .iter()
+                .any(|(owner, sent)| *owner == id && *sent == serial)
     }
 
     /// Milliseconds since the compositor started, as input events carry.
@@ -1005,31 +1067,19 @@ impl State {
         };
         let area = Rect::new_clamped(0, 0, client.width(), client.height());
         for (id, (x, y)) in self.window_surfaces(&root).into_iter().rev() {
-            if let Some(pixels) = self
-                .surfaces
-                .get(&id)
-                .and_then(|surface| surface.pixels.as_ref())
-                // Only what shows is drawn: a surface an app put far
-                // outside its window would overflow the drawing's
-                // coordinates.
-                .filter(|pixels| {
-                    let (width, height) = (
-                        i32::try_from(pixels.width()).unwrap_or(i32::MAX),
-                        i32::try_from(pixels.height()).unwrap_or(i32::MAX),
-                    );
-                    Rect::new_clamped(x, y, width, height)
-                        .intersect(area)
-                        .is_some()
-                })
+            let Some(surface) = self.surfaces.get(&id) else {
+                continue;
+            };
+            let (Some(pixels), Some((width, height))) = (&surface.pixels, surface.size()) else {
+                continue;
+            };
+            // Only what shows is drawn: a surface an app put far outside
+            // its window would overflow the drawing's coordinates.
+            if Rect::new_clamped(x, y, width, height)
+                .intersect(area)
+                .is_some()
             {
-                canvas.draw_pixmap(
-                    x,
-                    y,
-                    pixels.as_ref(),
-                    &PixmapPaint::default(),
-                    Transform::identity(),
-                    None,
-                );
+                surface.mapping.draw(&mut canvas, pixels, x, y);
             }
         }
         self.wm.commit_client_buffer(window, canvas, damage);
@@ -1163,11 +1213,9 @@ impl State {
         let root = self.windows.get(&window)?;
         for (id, (sx, sy)) in self.window_surfaces(root) {
             let surface = self.surfaces.get(&id)?;
-            let Some(pixels) = &surface.pixels else {
+            let Some((width, height)) = surface.size() else {
                 continue;
             };
-            let width = i32::try_from(pixels.width()).unwrap_or(i32::MAX);
-            let height = i32::try_from(pixels.height()).unwrap_or(i32::MAX);
             if Rect::new_clamped(sx, sy, width, height).contains(x, y) {
                 return Some((surface.resource.clone(), offset(x, sx), offset(y, sy)));
             }
@@ -1220,7 +1268,7 @@ impl State {
                         self.pointer.grab = None;
                     }
                 }
-                let serial = self.next_serial();
+                let serial = self.input_serial(&surface);
                 let state = if pressed {
                     wl_pointer::ButtonState::Pressed
                 } else {
@@ -1331,7 +1379,7 @@ impl State {
         } else {
             self.keyboard.pressed.retain(|held| *held != key);
         }
-        let serial = self.next_serial();
+        let serial = self.input_serial(&surface);
         let time = self.time();
         let state = if pressed {
             wl_keyboard::KeyState::Pressed
@@ -1357,7 +1405,7 @@ impl State {
             false
         };
         if mods_changed {
-            let serial = self.next_serial();
+            let serial = self.input_serial(&surface);
             for keyboard in &keyboards {
                 keyboard.modifiers(serial, self.keyboard.depressed, 0, self.keyboard.locked, 0);
             }
@@ -1390,7 +1438,7 @@ impl State {
         let Some(surface) = surface else {
             return;
         };
-        let serial = self.next_serial();
+        let serial = self.input_serial(surface);
         for keyboard in self.client_keyboards(surface) {
             keyboard.enter(serial, surface, Vec::new());
             keyboard.modifiers(serial, self.keyboard.depressed, 0, self.keyboard.locked, 0);
@@ -1447,22 +1495,31 @@ impl State {
         let Some((surface, hot_x, hot_y)) = &self.pointer.cursor else {
             return css(self.wm.cursor());
         };
-        let Some(pixels) = surface
+        let Some((surface, pixels)) = surface
             .as_ref()
             .and_then(|id| self.surfaces.get(id))
-            .and_then(|surface| surface.pixels.as_ref())
+            .and_then(|surface| Some((surface, surface.pixels.as_ref()?)))
         else {
             return css("none");
         };
-        let (Ok(width), Ok(height)) = (
-            u16::try_from(pixels.width()),
-            u16::try_from(pixels.height()),
-        ) else {
+        let side = |value: i32| {
+            u16::try_from(value)
+                .ok()
+                .filter(|&side| u32::from(side) <= MAX_CURSOR_SIDE)
+        };
+        let Some((width, height)) = surface.size() else {
             return css("default");
         };
-        if pixels.width() > MAX_CURSOR_SIDE || pixels.height() > MAX_CURSOR_SIDE {
+        let (Some(width), Some(height)) = (side(width), side(height)) else {
             return css("default");
-        }
+        };
+        // The image viewers see is the surface: the buffer turned and
+        // scaled.
+        let Some(mut image) = Pixmap::new(u32::from(width), u32::from(height)) else {
+            return css("default");
+        };
+        surface.mapping.draw(&mut image, pixels, 0, 0);
+        let pixels = &image;
         let mut rgba = Vec::with_capacity(pixels.data().len());
         for pixel in pixels.pixels() {
             let color = pixel.demultiply();

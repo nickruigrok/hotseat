@@ -9,6 +9,7 @@
 //!   into desktop changes, every one through the [`Arbiter`].
 //! - [`run`] wires the compositor, encoder and I/O threads together.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
@@ -19,6 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver as MessageReceiver, channel};
+use tokio::sync::watch;
 
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
 use crate::encoder::{EncodeError, EncoderPipeline};
@@ -47,8 +50,14 @@ const WAYLAND_SOCKET: &str = "wayland-0";
 /// Bytes read from the host at a time.
 const READ_CHUNK: usize = 64 * 1024;
 /// The most messages waiting for the host. Past this the host isn't
-/// reading, and newer messages are dropped rather than held.
+/// reading: newer messages are dropped rather than held, and a dropped
+/// action result closes the connection rather than leave the host waiting.
 const MAX_QUEUED_MESSAGES: usize = 1024;
+/// The most agent actions a connection may have run whose results haven't
+/// gone back. Past this the guest stops reading the host until they have,
+/// so a burst of actions waits in the host's socket and its results never
+/// overflow the queue.
+const MAX_IN_FLIGHT_ACTIONS: usize = 64;
 /// How long to wait after the host's socket fails to accept, so a lasting
 /// failure (no file descriptors left) doesn't spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -118,8 +127,46 @@ pub struct Link {
     pub frames: Receiver<StreamFrame>,
     /// Notified by the encoder thread when `frames` has more.
     pub frames_ready: Arc<Notify>,
+    /// Set when a message the host waits for (an action's result) didn't
+    /// fit `messages`: the connection then closes instead.
+    pub dropped_reply: Arc<AtomicBool>,
+    /// Closed when the Seat shuts down: the thread stops at once, even in
+    /// the middle of writing to a host that stopped reading.
+    pub shutdown: watch::Receiver<()>,
     /// Reap exited children on `SIGCHLD`, as PID 1 must.
     pub reap_children: bool,
+}
+
+/// Whether the host waits for `message`, so it may never be dropped.
+fn awaited(message: &GuestMessage) -> bool {
+    matches!(
+        message,
+        GuestMessage::Ready { .. } | GuestMessage::ActionResult { .. }
+    )
+}
+
+/// The agent actions a connection sent whose results haven't been written
+/// back yet, up to [`MAX_IN_FLIGHT_ACTIONS`].
+#[derive(Debug, Default)]
+struct InFlight {
+    count: Cell<usize>,
+    replied: Notify,
+}
+
+impl InFlight {
+    /// Waits for room for one more action, and takes it.
+    async fn admit(&self) {
+        while self.count.get() >= MAX_IN_FLIGHT_ACTIONS {
+            self.replied.notified().await;
+        }
+        self.count.set(self.count.get() + 1);
+    }
+
+    /// An action's result went to the host.
+    fn reply(&self) {
+        self.count.set(self.count.get().saturating_sub(1));
+        self.replied.notify_one();
+    }
 }
 
 /// Sends `command` to the compositor and wakes it; `false` when it is gone.
@@ -158,6 +205,8 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         mut messages,
         frames,
         frames_ready,
+        dropped_reply,
+        mut shutdown,
         reap_children,
     } = link;
     #[cfg(target_os = "linux")]
@@ -179,10 +228,12 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
                     return Ok(());
                 },
                 () = frames_ready.notified() => frames.try_iter().for_each(drop),
+                _ = shutdown.changed() => return Ok(()),
             }
         };
         // What was queued for no one is stale: the new host starts at
         // `Ready`.
+        frames.try_iter().for_each(drop);
         loop {
             match messages.try_recv() {
                 Ok(_) => {}
@@ -190,29 +241,46 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
             }
         }
+        dropped_reply.store(false, Ordering::Release);
         if !send(&commands, &wake, Command::Connected) {
             return Ok(());
         }
-        let reading = read_host(&connection, &commands, &wake);
-        let writing = write_guest(&connection, &mut messages, &frames, &frames_ready);
-        tokio::select! {
-            result = reading => match result {
-                Ok(()) => tracing::info!("the host disconnected"),
-                Err(error) => tracing::warn!(%error, "the host connection failed"),
+        let in_flight = InFlight::default();
+        let reading = read_host(&connection, &commands, &wake, &in_flight);
+        let writing = write_guest(
+            &connection,
+            &mut messages,
+            Outgoing {
+                frames: &frames,
+                frames_ready: &frames_ready,
+                in_flight: &in_flight,
+                dropped_reply: &dropped_reply,
             },
+        );
+        // Writing first: on shutdown, what can still go out without
+        // waiting does.
+        tokio::select! {
+            biased;
             result = writing => match result {
                 Ok(()) => return Ok(()),
                 Err(error) => tracing::warn!(%error, "writing to the host failed"),
             },
+            result = reading => match result {
+                Ok(()) => tracing::info!("the host disconnected"),
+                Err(error) => tracing::warn!(%error, "the host connection failed"),
+            },
+            _ = shutdown.changed() => return Ok(()),
         }
     }
 }
 
-/// Reads host messages until the host hangs up.
+/// Reads host messages until the host hangs up, pausing while
+/// [`MAX_IN_FLIGHT_ACTIONS`] actions wait for their results.
 async fn read_host(
     connection: &Connection,
     commands: &Sender<Command>,
     wake: &UnixStream,
+    in_flight: &InFlight,
 ) -> io::Result<()> {
     let mut buffer = Vec::new();
     let mut chunk = vec![0; READ_CHUNK];
@@ -227,6 +295,9 @@ async fn read_host(
             match decode_host_message(&buffer[used..]) {
                 Ok((message, len)) => {
                     used += len;
+                    if matches!(message, HostMessage::Action { .. }) {
+                        in_flight.admit().await;
+                    }
                     if !send(commands, wake, Command::Host(message)) {
                         return Ok(());
                     }
@@ -239,20 +310,43 @@ async fn read_host(
     }
 }
 
+/// What [`write_guest`] sends besides the compositor's messages, and the
+/// connection's bookkeeping.
+#[derive(Debug, Clone, Copy)]
+struct Outgoing<'a> {
+    /// The encoder's stream frames.
+    frames: &'a Receiver<StreamFrame>,
+    /// Notified when `frames` has more.
+    frames_ready: &'a Notify,
+    /// Told of each action result written.
+    in_flight: &'a InFlight,
+    /// Set when an action's result was dropped.
+    dropped_reply: &'a AtomicBool,
+}
+
 /// Writes what the compositor and encoder produce until the compositor
 /// stops, which returns `Ok`. The host hears nothing before `Ready`: what
-/// was meant for an earlier connection is dropped.
+/// was meant for an earlier connection is dropped. Video starts at a
+/// keyframe, so the host's decoder never gets a frame it can't decode.
 ///
 /// Messages go first, and at most one stream frame between them, so a
 /// steady stream of video and audio never holds back an action's result
-/// or a mode change.
+/// or a mode change. When an action's result was dropped because the host
+/// stopped reading, the connection fails instead of carrying on without
+/// it.
 async fn write_guest(
     connection: &Connection,
     messages: &mut MessageReceiver<GuestMessage>,
-    frames: &Receiver<StreamFrame>,
-    frames_ready: &Notify,
+    outgoing: Outgoing<'_>,
 ) -> io::Result<()> {
+    let Outgoing {
+        frames,
+        frames_ready,
+        in_flight,
+        dropped_reply,
+    } = outgoing;
     let mut ready = false;
+    let mut keyframe_sent = false;
     loop {
         tokio::select! {
             biased;
@@ -260,9 +354,17 @@ async fn write_guest(
                 let Some(message) = message else {
                     return Ok(());
                 };
+                if dropped_reply.load(Ordering::Acquire) {
+                    return Err(io::Error::other(
+                        "the host stopped reading and an action's result was dropped",
+                    ));
+                }
                 ready |= matches!(message, GuestMessage::Ready { .. });
                 if ready {
                     write_message(connection, &message).await?;
+                    if matches!(message, GuestMessage::ActionResult { .. }) {
+                        in_flight.reply();
+                    }
                 }
             }
             () = frames_ready.notified() => {
@@ -271,7 +373,10 @@ async fn write_guest(
                     if !frames.is_empty() {
                         frames_ready.notify_one();
                     }
-                    if ready {
+                    let before_keyframe =
+                        !keyframe_sent && matches!(frame, StreamFrame::Video { keyframe: false, .. });
+                    if ready && !before_keyframe {
+                        keyframe_sent |= matches!(frame, StreamFrame::Video { keyframe: true, .. });
                         write_message(connection, &GuestMessage::Stream(frame)).await?;
                     }
                 }
@@ -830,6 +935,8 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let endpoint = config.endpoint.bind()?;
 
     let frames_ready = Arc::new(Notify::new());
+    let dropped_reply = Arc::new(AtomicBool::new(false));
+    let (stop_io, shutdown) = watch::channel(());
     let notify = Arc::clone(&frames_ready);
     let (pipeline, frames) =
         EncoderPipeline::spawn_with_waker(Instant::now(), move || notify.notify_one())?;
@@ -843,6 +950,8 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         messages,
         frames,
         frames_ready,
+        dropped_reply: Arc::clone(&dropped_reply),
+        shutdown,
         reap_children: config.reap_children,
     };
     let io = thread::Builder::new()
@@ -871,8 +980,15 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         },
         Arc::clone(&encoder),
         Box::new(move |message| {
-            if let Err(TrySendError::Full(_)) = messages_out.try_send(message) {
-                tracing::warn!("the host isn't reading; a message for it was dropped");
+            if let Err(TrySendError::Full(message)) = messages_out.try_send(message) {
+                if awaited(&message) {
+                    tracing::warn!(
+                        "the host isn't reading; its connection closes rather than lose an action's result"
+                    );
+                    dropped_reply.store(true, Ordering::Release);
+                } else {
+                    tracing::warn!("the host isn't reading; a message for it was dropped");
+                }
             }
         }),
         Box::new(move |url| launcher.launch(url)),
@@ -886,9 +1002,11 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command)
     });
-    // Stopping the compositor closes the I/O thread's channels.
+    // Stopping the compositor closes the I/O thread's channels, and the
+    // shutdown signal stops it even mid-write to a host that isn't reading.
     drop(session);
     drop(compositor);
+    drop(stop_io);
     match io.join() {
         Ok(Err(error)) => tracing::warn!(%error, "the I/O thread failed"),
         Err(_) => tracing::warn!("the I/O thread panicked"),
@@ -952,15 +1070,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_result_never_waits_behind_a_backlog_of_stream_frames() {
-        let (mut host, guest) = UnixStream::pair().expect("pair");
+    /// `write_guest` on its own thread, and its other ends.
+    struct Writer {
+        host: UnixStream,
+        messages: tokio::sync::mpsc::Sender<GuestMessage>,
+        frames: Sender<StreamFrame>,
+        frames_ready: Arc<Notify>,
+        thread: thread::JoinHandle<io::Result<()>>,
+    }
+
+    fn writer() -> Writer {
+        let (host, guest) = UnixStream::pair().expect("pair");
         guest.set_nonblocking(true).expect("non-blocking");
         let (messages_out, mut messages) = channel(16);
         let (frames_out, frames) = unbounded();
         let frames_ready = Arc::new(Notify::new());
         let ready = Arc::clone(&frames_ready);
-        let writer = thread::spawn(move || {
+        let thread = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .build()
@@ -968,9 +1094,43 @@ mod tests {
             runtime.block_on(async {
                 let connection =
                     Connection::Unix(tokio::net::UnixStream::from_std(guest).expect("socket"));
-                write_guest(&connection, &mut messages, &frames, &ready).await
+                let in_flight = InFlight::default();
+                let dropped_reply = AtomicBool::new(false);
+                let outgoing = Outgoing {
+                    frames: &frames,
+                    frames_ready: &ready,
+                    in_flight: &in_flight,
+                    dropped_reply: &dropped_reply,
+                };
+                write_guest(&connection, &mut messages, outgoing).await
             })
         });
+        Writer {
+            host,
+            messages: messages_out,
+            frames: frames_out,
+            frames_ready,
+            thread,
+        }
+    }
+
+    fn video(keyframe: bool) -> StreamFrame {
+        StreamFrame::Video {
+            ts_us: 0,
+            keyframe,
+            h264: vec![0, 0, 0, 1],
+        }
+    }
+
+    #[test]
+    fn a_result_never_waits_behind_a_backlog_of_stream_frames() {
+        let Writer {
+            mut host,
+            messages: messages_out,
+            frames: frames_out,
+            frames_ready,
+            thread: writer,
+        } = writer();
         let mut received = Vec::new();
         messages_out
             .blocking_send(GuestMessage::Ready {
@@ -1017,5 +1177,104 @@ mod tests {
         drop(messages_out);
         drop(host);
         let _ = writer.join();
+    }
+
+    #[test]
+    fn a_new_host_gets_no_video_before_a_keyframe() {
+        let Writer {
+            mut host,
+            messages: messages_out,
+            frames: frames_out,
+            frames_ready,
+            thread: writer,
+        } = writer();
+        messages_out
+            .blocking_send(GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            })
+            .expect("queued");
+        let mut received = Vec::new();
+        assert!(matches!(
+            next(&mut host, &mut received),
+            GuestMessage::Ready { .. }
+        ));
+        // Deltas encoded before the host connected depend on frames it
+        // never got.
+        for frame in [video(false), video(false), video(true), video(false)] {
+            frames_out.send(frame).expect("queued");
+            frames_ready.notify_one();
+        }
+        assert_eq!(
+            next(&mut host, &mut received),
+            GuestMessage::Stream(video(true))
+        );
+        assert_eq!(
+            next(&mut host, &mut received),
+            GuestMessage::Stream(video(false))
+        );
+        drop(messages_out);
+        assert!(writer.join().expect("no panic").is_ok());
+    }
+
+    #[test]
+    fn shutdown_stops_the_io_thread_while_it_writes_to_a_host_that_stopped_reading() {
+        let path = std::env::temp_dir().join(format!("hotseat-io-{}", std::process::id()));
+        let endpoint = Endpoint::Unix(path.clone()).bind().expect("binds");
+        let (commands, commands_in) = unbounded();
+        let (wake, _wake_in) = UnixStream::pair().expect("pair");
+        let (messages_out, messages) = channel(64);
+        let (_frames_out, frames) = unbounded();
+        let (stop_io, shutdown) = watch::channel(());
+        let link = Link {
+            commands,
+            wake,
+            messages,
+            frames,
+            frames_ready: Arc::new(Notify::new()),
+            dropped_reply: Arc::new(AtomicBool::new(false)),
+            shutdown,
+            reap_children: false,
+        };
+        let io = thread::spawn(move || serve(endpoint, link));
+        let host = UnixStream::connect(&path).expect("connects");
+        assert_eq!(
+            commands_in.recv_timeout(Duration::from_secs(5)),
+            Ok(Command::Connected)
+        );
+        // Far more than the socket holds: the host reads none of it.
+        messages_out
+            .blocking_send(GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            })
+            .expect("queued");
+        for _ in 0..32 {
+            let tile = StreamFrame::Tile {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                webp: vec![0; 1 << 20],
+            };
+            messages_out
+                .blocking_send(GuestMessage::Stream(tile))
+                .expect("queued");
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert!(!io.is_finished(), "the writer must be stuck on the host");
+
+        // The Seat shuts down as `run` does: the compositor's end closes,
+        // then the signal.
+        drop(messages_out);
+        drop(stop_io);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !io.is_finished() {
+            assert!(Instant::now() < deadline, "the I/O thread hung on shutdown");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(io.join().expect("no panic").is_ok());
+        drop(host);
+        let _ = std::fs::remove_file(&path);
     }
 }
