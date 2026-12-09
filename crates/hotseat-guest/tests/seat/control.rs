@@ -18,7 +18,7 @@ use hotseat_proto::{
     Viewport, WindowInfo, decode_guest_message, encode_host_message,
 };
 
-use crate::app::{Client, PointerEvent, decode_webp, open_red_window, pixel};
+use crate::app::{Client, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel};
 
 /// How long the guest may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,6 +70,8 @@ impl Guest {
             user: None,
             reap_children: false,
             xwayland: None,
+            files_dir: Some(dir.join("files")),
+            cdp_port: hotseat_guest::cdp::DEFAULT_CDP_PORT,
         };
         configure(&mut config);
         let thread = thread::spawn(move || control::run(&config));
@@ -122,6 +124,28 @@ impl Guest {
                 .expect("the guest answers in time");
             assert_ne!(read, 0, "the guest hung up");
             self.received.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Takes everything the guest sends until it goes quiet for `quiet`.
+    fn settle(&mut self, quiet: Duration) {
+        self.host.set_read_timeout(Some(quiet)).expect("timeout");
+        let mut chunk = [0; 16 * 1024];
+        loop {
+            match self.host.read(&mut chunk) {
+                Ok(0) => panic!("the guest hung up"),
+                Ok(read) => self.received.extend_from_slice(&chunk[..read]),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("reading the guest failed: {error}"),
+            }
+        }
+        self.host.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+        while let Ok((_, used)) = decode_guest_message(&self.received) {
+            self.received.drain(..used);
         }
     }
 
@@ -648,6 +672,50 @@ fn a_host_that_stops_reading_is_disconnected_rather_than_lose_a_result() {
     assert_eq!(guest.windows(), []);
 }
 
+/// A small change after the screen has been still for a while, as typing
+/// one key is: on a recorded Seat it streams as H.264, so the replay, made
+/// of the video alone, has it, whether or not anyone watches. Otherwise it
+/// is a sharp tile of just what changed.
+#[test]
+fn a_recorded_seat_streams_a_small_change_as_video_with_no_viewer() {
+    for record in [true, false] {
+        let mut guest = Guest::start(Viewport::default());
+        guest.send(&HostMessage::ConfigureSeat {
+            spec: SeatSpec {
+                record,
+                ..SeatSpec::default()
+            },
+        });
+        let mut app = Client::connect(&guest.wayland);
+        let (surface, ..) = open_red_toplevel(&mut app);
+        let (width, height) = app.app.configured.expect("configured");
+        assert_eq!(guest.windows().len(), 1);
+        // Past the update rate's second and the crisp refresh after it.
+        thread::sleep(Duration::from_millis(1100));
+        guest.settle(Duration::from_millis(300));
+
+        let buffer = app.buffer(width, height, [0, 255, 0, 255]);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 8, 8);
+        surface.commit();
+        app.roundtrip();
+        let picture = guest.until(|message| match message {
+            GuestMessage::Stream(
+                frame @ (StreamFrame::Video { .. } | StreamFrame::Tile { .. }),
+            ) => Some(frame),
+            _ => None,
+        });
+        match (record, picture) {
+            (true, StreamFrame::Video { .. }) => {}
+            (false, StreamFrame::Tile { width, height, .. }) => {
+                assert!(width <= 16 && height <= 16, "{width}x{height}");
+            }
+            (record, picture) => panic!("recorded {record}: {picture:?}"),
+        }
+        assert!(guest.shut_down().is_ok());
+    }
+}
+
 #[test]
 fn a_host_asks_for_the_whole_screen_again_for_a_new_viewer() {
     let mut guest = Guest::start(Viewport::default());
@@ -713,7 +781,26 @@ fn apps_reach_the_hosts_egress_proxy_through_the_seats_loopback() {
         .and_then(|flag| flag.strip_prefix("--proxy-server="))
         .expect("the browser is told of the proxy")
         .to_owned();
-    assert_eq!(lines.get(1..3), Some(&["--", "https://example.test/"][..]));
+    // Its DevTools listen on the Seat's loopback alone, on a profile in the
+    // Seat's home, as Chromium 136 and later need for remote debugging.
+    let profile = format!(
+        "--user-data-dir={}",
+        hotseat_guest::init::seat_home(None)
+            .join(".config/hotseat-chromium")
+            .display()
+    );
+    assert_eq!(
+        lines.get(1..6),
+        Some(
+            &[
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=9222",
+                profile.as_str(),
+                "--",
+                "https://example.test/"
+            ][..]
+        )
+    );
     let address = proxy
         .strip_prefix("http://127.0.0.1:")
         .expect("on loopback");

@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use hotseat_guest::cdp::DEFAULT_CDP_PORT;
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
+use hotseat_guest::damage::Rect;
+use hotseat_guest::encoder::{AUDIO_FRAME_SAMPLES, AudioEncoder, VideoEncoder, VideoFrame};
 use hotseat_host::api::{self, ApiConfig};
 use hotseat_host::profiles::{ProfileLease, Profiles};
 use hotseat_host::{
@@ -24,8 +27,8 @@ use hotseat_host::{
     ViewerScope,
 };
 use hotseat_proto::{
-    ActionData, ActionOutcome, GuestMessage, HostMessage, InputEvent, SeatId, SeatMode, SeatSpec,
-    StreamFrame, encode_guest_message, encode_host_message,
+    ActionData, ActionOutcome, GuestMessage, HostMessage, InputEvent, MAX_FILE_BYTES, SeatId,
+    SeatMode, SeatSpec, StreamFrame, Viewport, encode_guest_message, encode_host_message,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderName, HeaderValue};
@@ -38,6 +41,14 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+use fake_cdp::{FakeCdp, page};
+use mp4::{Mp4, avcc_units};
+
+#[path = "../../hotseat-guest/tests/support/cdp.rs"]
+mod fake_cdp;
+#[path = "support/mp4.rs"]
+mod mp4;
 
 /// The test host's token key, so tests can mint tokens of their own.
 const KEY: [u8; 32] = [42; 32];
@@ -53,6 +64,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 struct ThreadDriver {
     profiles: Profiles,
     snapshots: bool,
+    /// Where its guests' browser `DevTools` listen.
+    cdp_port: u16,
     /// How the next resume fails, if it is to.
     fail_resume: Mutex<Option<ResumeFailure>>,
 }
@@ -76,6 +89,13 @@ impl ThreadDriver {
         }
     }
 
+    fn with_cdp(port: u16) -> Self {
+        Self {
+            cdp_port: port,
+            ..Self::new()
+        }
+    }
+
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let data = std::env::temp_dir().join(format!(
@@ -86,6 +106,7 @@ impl ThreadDriver {
         Self {
             profiles: Profiles::new(&data),
             snapshots: false,
+            cdp_port: DEFAULT_CDP_PORT,
             fail_resume: Mutex::new(None),
         }
     }
@@ -137,6 +158,8 @@ impl ThreadDriver {
                 user: None,
                 reap_children: false,
                 xwayland: None,
+                files_dir: Some(dir.join("files")),
+                cdp_port: self.cdp_port,
             };
             std::thread::spawn(move || control::run(&config))
         };
@@ -289,14 +312,24 @@ impl RunningSeat for ThreadSeat {
 
 // ---- A driver whose guest stops reading ---------------------------------------
 
-/// Starts each Seat as a guest that says `Ready`, then reads nothing until
-/// the test hangs it up, as a stalled or crashing guest would.
+/// Starts each Seat as a guest that says `Ready` and what it was given to
+/// say, then reads nothing until the test hangs it up, as a stalled or
+/// crashing guest would.
 #[derive(Default)]
 struct SilentDriver {
     guest: Arc<Mutex<Option<UnixStream>>>,
+    script: Vec<GuestMessage>,
 }
 
 impl SilentDriver {
+    /// A guest that says `script` after `Ready`.
+    fn speaking(script: Vec<GuestMessage>) -> Self {
+        Self {
+            script,
+            ..Self::default()
+        }
+    }
+
     /// The guest goes, without the host asking.
     fn hang_up(&self) {
         drop(self.guest.lock().expect("lock").take());
@@ -337,11 +370,14 @@ impl SeatDriver for SilentDriver {
         std::fs::create_dir_all(&dir)?;
         let socket = dir.join("guest.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
-        let ready = encode_guest_message(&GuestMessage::Ready {
+        let mut ready = encode_guest_message(&GuestMessage::Ready {
             viewport: spec.viewport,
             mode: SeatMode::Agent,
         })
         .expect("encodes");
+        for message in &self.script {
+            ready.extend(encode_guest_message(message).expect("encodes"));
+        }
         let guest = Arc::clone(&self.guest);
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept()
@@ -442,12 +478,38 @@ impl Host {
         self.request(method, path, &headers, body).await
     }
 
+    /// Sends `body` as raw bytes with the host's API key, if it has one.
+    async fn call_bytes(&self, method: Method, path: &str, body: Vec<u8>) -> Answer {
+        let auth = self.api_key.as_ref().map(|key| format!("Bearer {key}"));
+        let mut headers = vec![("content-type", "application/octet-stream")];
+        headers.extend(auth.as_deref().map(|auth| ("authorization", auth)));
+        self.send(method, path, &headers, Bytes::from(body)).await
+    }
+
     async fn request(
         &self,
         method: Method,
         path: &str,
         headers: &[(&str, &str)],
         body: Option<Value>,
+    ) -> Answer {
+        match body {
+            Some(body) => {
+                let mut headers = headers.to_vec();
+                headers.push(("content-type", "application/json"));
+                let body = Bytes::from(serde_json::to_vec(&body).expect("json"));
+                self.send(method, path, &headers, body).await
+            }
+            None => self.send(method, path, headers, Bytes::new()).await,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
     ) -> Answer {
         let stream = TcpStream::connect(self.addr).await.expect("connects");
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -464,13 +526,6 @@ impl Host {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let body = match body {
-            Some(body) => {
-                request = request.header("content-type", "application/json");
-                Bytes::from(serde_json::to_vec(&body).expect("json"))
-            }
-            None => Bytes::new(),
-        };
         let response = tokio::time::timeout(
             TIMEOUT,
             sender.send_request(request.body(Full::new(body)).expect("request")),
@@ -1417,5 +1472,735 @@ async fn a_seat_whose_guest_dies_is_stopped() {
 
     let destroyed = host.call(Method::DELETE, &seat, None).await;
     assert!(destroyed.status.is_success(), "{}", destroyed.text());
+    host.stop().await;
+}
+
+// ---- Replay, files and CDP -------------------------------------------------------
+
+/// What a guest's encoder makes of four moving frames and the sound
+/// between them: real H.264 starting at a keyframe, and real Opus.
+fn recorded_frames() -> Vec<StreamFrame> {
+    let epoch = Instant::now();
+    let mut video = VideoEncoder::new(epoch).expect("an H.264 encoder");
+    let mut audio = AudioEncoder::new(epoch).expect("an Opus encoder");
+    let tone: Vec<i16> = (0..AUDIO_FRAME_SAMPLES)
+        .map(|n| i16::try_from(n % 64 * 400).expect("fits") - 12_800)
+        .collect();
+    let mut frames = Vec::new();
+    for step in 0..4_u8 {
+        let mut pixmap = tiny_skia::Pixmap::new(320, 240).expect("a pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(
+            60 * step,
+            90,
+            200 - 40 * step,
+            255,
+        ));
+        let at = epoch + Duration::from_millis(40 * u64::from(step));
+        frames.extend(
+            video
+                .encode(VideoFrame {
+                    pixmap,
+                    damage: vec![Rect::new(0, 0, 320, 240).expect("a rect")],
+                    at,
+                    restart: step == 0,
+                })
+                .expect("encodes"),
+        );
+        for half in 0..2 {
+            let at = at + Duration::from_millis(20 * half);
+            frames.extend(audio.encode(&tone, at).expect("encodes"));
+        }
+    }
+    assert!(
+        matches!(
+            frames.first(),
+            Some(StreamFrame::Video { keyframe: true, .. })
+        ),
+        "the recording starts at a keyframe"
+    );
+    frames
+}
+
+/// A Seat's replay, once it has video.
+async fn replay_once_recorded(host: &Host, id: &SeatId) -> Answer {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let answer = host
+            .call(Method::GET, &format!("/v1/seats/{id}/replay"), None)
+            .await;
+        if answer.status != StatusCode::NOT_FOUND {
+            return answer;
+        }
+        assert_eq!(answer.error_code(), "replay_empty");
+        assert!(Instant::now() < deadline, "the Seat never recorded video");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A fresh directory for a host's snapshots and replays.
+fn snapshots_root() -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    std::env::temp_dir().join(format!(
+        "hs-api-replays-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Checks `replay` is a fast-start MP4 download of `id`, and returns it.
+fn mp4_download<'a>(replay: &'a Answer, id: &SeatId) -> Mp4<'a> {
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.text());
+    let header = |name: &str| {
+        replay
+            .headers
+            .get(name)
+            .map(|value| value.to_str().expect("ascii").to_owned())
+    };
+    assert_eq!(header("content-type").as_deref(), Some("video/mp4"));
+    assert_eq!(header("x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(
+        header("content-disposition"),
+        Some(format!("attachment; filename=\"{id}.mp4\""))
+    );
+    assert_eq!(
+        header("content-length"),
+        Some(replay.body.len().to_string())
+    );
+    let mp4 = Mp4::parse(&replay.body);
+    assert_eq!(mp4.top_level(), ["ftyp", "moov", "mdat"]);
+    mp4
+}
+
+/// Checks `mp4` holds what [`recorded_frames`] made: 320x240 H.264 from a
+/// keyframe, its parameter sets in `avcC` alone, and `audio_frames` of
+/// Opus.
+fn assert_recorded(mp4: &Mp4<'_>, file: &[u8], audio_frames: usize) {
+    let video = mp4.track("vide");
+    assert_eq!(video.timescale, 90_000);
+    let avc = video.avc.as_ref().expect("an avc1 entry");
+    assert_eq!((avc.width, avc.height), (320, 240));
+    assert_eq!((avc.sps[0] & 0x1f, avc.pps[0] & 0x1f), (7, 8));
+    assert_eq!(
+        (avc.profile, avc.compatibility, avc.level),
+        (avc.sps[1], avc.sps[2], avc.sps[3])
+    );
+    assert_eq!(
+        video.syncs.as_ref().and_then(|syncs| syncs.first()),
+        Some(&1)
+    );
+    assert_eq!(video.edits, None);
+    for sample in video.samples(file) {
+        let units = avcc_units(sample);
+        assert!(
+            units.iter().all(|unit| !matches!(unit[0] & 0x1f, 7..=9)),
+            "parameter sets live in avcC alone"
+        );
+    }
+    let sound = mp4.track("soun");
+    assert_eq!(sound.timescale, 48_000);
+    assert_eq!(sound.opus, Some((2, 312, 48_000, 0, 0)));
+    assert!(sound.durations.iter().all(|&duration| duration == 960));
+    assert_eq!(sound.samples(file).len(), audio_frames);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_downloads_as_an_mp4_until_the_seat_goes() {
+    let frames = recorded_frames();
+    let video_frames = frames
+        .iter()
+        .filter(|frame| matches!(frame, StreamFrame::Video { .. }))
+        .count();
+    let audio_frames = frames
+        .iter()
+        .filter(|frame| matches!(frame, StreamFrame::Audio { .. }))
+        .count();
+    let mut script = vec![GuestMessage::Stream(StreamFrame::Config {
+        viewport: Viewport::default(),
+        video_codec: "avc1.42c01f".to_owned(),
+        audio_codec: "opus".to_owned(),
+        mode: SeatMode::Agent,
+    })];
+    script.extend(frames.into_iter().map(GuestMessage::Stream));
+    let driver = Arc::new(SilentDriver::speaking(script));
+    let root = snapshots_root();
+    let manager = SeatManager::new_with_snapshots_dir(
+        Arc::clone(&driver) as Arc<dyn SeatDriver>,
+        TokenSigner::from_key(KEY),
+        &root,
+    )
+    .expect("a manager");
+    let host = Host::serve(Arc::new(manager), None).await;
+    let id = host.create_seat(json!({ "record": true })).await;
+    let spool = root.join(format!("{id}.replay"));
+    assert_eq!(
+        std::fs::metadata(&spool)
+            .expect("spooled")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "only the host's user reads a recording"
+    );
+
+    // Every frame is in before the answer has as many samples.
+    let replay = loop {
+        let replay = replay_once_recorded(&host, &id).await;
+        let mp4 = mp4_download(&replay, &id);
+        if mp4.track("vide").durations.len() == video_frames
+            && mp4.track("soun").durations.len() == audio_frames
+        {
+            break replay;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_recorded(&mp4_download(&replay, &id), &replay.body, audio_frames);
+
+    // A Seat whose guest went still has its recording.
+    driver.hang_up();
+    let deadline = Instant::now() + TIMEOUT;
+    while host
+        .call(Method::GET, &format!("/v1/seats/{id}"), None)
+        .await
+        .json()["status"]
+        != "stopped"
+    {
+        assert!(Instant::now() < deadline, "the Seat never stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Its last picture shows until the guest went, so the file stays the
+    // same however much later it is fetched, with every sample it had.
+    let stopped = replay_once_recorded(&host, &id).await;
+    let samples = |answer: &Answer| -> Vec<Vec<u8>> {
+        let mp4 = mp4_download(answer, &id);
+        let video = mp4.track("vide");
+        video
+            .samples(&answer.body)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    assert_eq!(samples(&stopped), samples(&replay));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let later = replay_once_recorded(&host, &id).await;
+    assert_eq!(later.body, stopped.body);
+
+    let deleted = host
+        .call(Method::DELETE, &format!("/v1/seats/{id}"), None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert!(!spool.exists(), "the recording goes with the Seat");
+    let gone = host
+        .call(Method::GET, &format!("/v1/seats/{id}/replay"), None)
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.error_code(), "seat_not_found");
+    host.stop().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A recorded Seat's guest typing: a picture, then one key's change a
+/// second, too small and too rare to count as motion.
+fn recorded_typing(keys: u8) -> Vec<StreamFrame> {
+    let epoch = Instant::now();
+    let mut video = VideoEncoder::new(epoch).expect("an H.264 encoder");
+    video.set_recording(true);
+    let mut pixmap = tiny_skia::Pixmap::new(320, 240).expect("a pixmap");
+    pixmap.fill(tiny_skia::Color::WHITE);
+    let mut ink = tiny_skia::Paint::default();
+    ink.set_color(tiny_skia::Color::BLACK);
+    let mut frames = Vec::new();
+    for key in 0..=keys {
+        let damage = if key == 0 {
+            Rect::new(0, 0, 320, 240)
+        } else {
+            let x = f32::from(key) * 8.0;
+            let glyph = tiny_skia::Rect::from_xywh(x, 8.0, 6.0, 10.0).expect("a rect");
+            pixmap.fill_rect(glyph, &ink, tiny_skia::Transform::identity(), None);
+            Rect::new(i32::from(key) * 8, 8, 6, 10)
+        };
+        frames.extend(
+            video
+                .encode(VideoFrame {
+                    pixmap: pixmap.clone(),
+                    damage: vec![damage.expect("a rect")],
+                    at: epoch + Duration::from_secs(u64::from(key)),
+                    restart: key == 0,
+                })
+                .expect("encodes"),
+        );
+    }
+    frames
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_rare_changes_on_a_recorded_seat_land_in_its_replay() {
+    let keys = 3;
+    let frames = recorded_typing(keys);
+    assert_eq!(
+        frames.len(),
+        usize::from(keys) + 1,
+        "one H.264 frame a change: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|frame| matches!(frame, StreamFrame::Video { .. }))
+    );
+    let mut script = vec![GuestMessage::Stream(StreamFrame::Config {
+        viewport: Viewport::default(),
+        video_codec: "avc1.42c01f".to_owned(),
+        audio_codec: "opus".to_owned(),
+        mode: SeatMode::Agent,
+    })];
+    script.extend(frames.into_iter().map(GuestMessage::Stream));
+    let driver = Arc::new(SilentDriver::speaking(script));
+    let root = snapshots_root();
+    let manager = SeatManager::new_with_snapshots_dir(
+        Arc::clone(&driver) as Arc<dyn SeatDriver>,
+        TokenSigner::from_key(KEY),
+        &root,
+    )
+    .expect("a manager");
+    let host = Host::serve(Arc::new(manager), None).await;
+    // Nobody watches it.
+    let id = host.create_seat(json!({ "record": true })).await;
+    let deadline = Instant::now() + TIMEOUT;
+    let (durations, movie_ms, video_ms) = loop {
+        let replay = replay_once_recorded(&host, &id).await;
+        let mp4 = mp4_download(&replay, &id);
+        let video = mp4.track("vide");
+        if video.durations.len() == usize::from(keys) + 1 {
+            break (video.durations, mp4.duration_ms(), video.presented_ms);
+        }
+        assert!(Instant::now() < deadline, "the changes never landed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Each change shows until the next, a second later, and the last one
+    // a frame's time at least.
+    assert_eq!(durations[..usize::from(keys)], [90_000; 3]);
+    assert!(
+        movie_ms > 3_000 && movie_ms == video_ms,
+        "{movie_ms} {video_ms}"
+    );
+    host.stop().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_guest_is_recorded_across_a_pause() {
+    let host = Host::start_on(Arc::new(ThreadDriver::with_snapshots()), None).await;
+    let unrecorded = host.create_seat(json!({})).await;
+    let refused = host
+        .call(Method::GET, &format!("/v1/seats/{unrecorded}/replay"), None)
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND);
+    assert_eq!(refused.error_code(), "recording_disabled");
+
+    // The guest's first picture for a new host is a keyframe: recording
+    // needs nothing more of it.
+    let id = host.create_seat(json!({ "record": true })).await;
+    let running = replay_once_recorded(&host, &id).await;
+    let video = mp4_download(&running, &id).track("vide");
+    let avc = video.avc.as_ref().expect("an avc1 entry");
+    assert_eq!((avc.width, avc.height), (1440, 900));
+    assert_eq!(
+        video.syncs.as_ref().and_then(|syncs| syncs.first()),
+        Some(&1)
+    );
+
+    let paused = host
+        .call(Method::POST, &format!("/v1/seats/{id}/pause"), None)
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    let while_paused = replay_once_recorded(&host, &id).await;
+    let _ = mp4_download(&while_paused, &id);
+    // Time paused isn't in the replay: it doesn't grow.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let later = replay_once_recorded(&host, &id).await;
+    assert_eq!(later.body, while_paused.body);
+
+    // The resumed guest starts again at a keyframe, after what came before.
+    let resumed = host
+        .call(Method::POST, &format!("/v1/seats/{id}/resume"), None)
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text());
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let replay = replay_once_recorded(&host, &id).await;
+        let video = mp4_download(&replay, &id).track("vide");
+        if video.syncs.as_ref().is_some_and(|syncs| syncs.len() >= 2) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the resumed Seat wasn't recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_go_to_the_seat_and_come_back_whoever_drives() {
+    let host = Host::start_on(Arc::new(ThreadDriver::with_snapshots()), None).await;
+    let id = host.create_seat(json!({})).await;
+    let file = |path: &str| format!("/v1/seats/{id}/files/{path}");
+    let contents: Vec<u8> = (0..=255).cycle().take(100_000).collect();
+
+    let put = host
+        .call_bytes(Method::PUT, &file("reports/2026/q1.bin"), contents.clone())
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(
+        put.json(),
+        json!({ "path": "reports/2026/q1.bin", "bytes": 100_000 })
+    );
+    let got = host
+        .call(Method::GET, &file("reports/2026/q1.bin"), None)
+        .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    assert_eq!(
+        got.headers.get("content-type").map(HeaderValue::as_bytes),
+        Some(&b"application/octet-stream"[..])
+    );
+    assert_eq!(
+        got.headers
+            .get("x-content-type-options")
+            .map(HeaderValue::as_bytes),
+        Some(&b"nosniff"[..])
+    );
+    assert_eq!(got.body, contents);
+
+    // Writing again replaces it whole.
+    let put = host
+        .call_bytes(Method::PUT, &file("reports/2026/q1.bin"), b"short".to_vec())
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    let got = host
+        .call(Method::GET, &file("reports/2026/q1.bin"), None)
+        .await;
+    assert_eq!(got.body, &b"short"[..]);
+
+    let missing = host.call(Method::GET, &file("reports/nope"), None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.error_code(), "file_not_found");
+    for path in [
+        "a/%2e%2e/%2e%2e/etc/passwd",
+        "%2E%2E/x",
+        "..%2fx",
+        "a%00b",
+        "a%5c..%5cb",
+        "a//b",
+        "%2fetc/passwd",
+    ] {
+        let refused = host.call(Method::GET, &file(path), None).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(refused.error_code(), "invalid_path", "{path}");
+        let refused = host
+            .call_bytes(Method::PUT, &file(path), b"x".to_vec())
+            .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    let directory = host.call(Method::GET, &file("reports"), None).await;
+    assert_eq!(directory.status, StatusCode::BAD_REQUEST);
+    let too_large = host
+        .call_bytes(Method::PUT, &file("big.bin"), vec![0; MAX_FILE_BYTES + 1])
+        .await;
+    assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(too_large.error_code(), "payload_too_large");
+    let largest = host
+        .call_bytes(Method::PUT, &file("big.bin"), vec![7; MAX_FILE_BYTES])
+        .await;
+    assert_eq!(largest.status, StatusCode::OK, "{}", largest.text());
+    let got = host.call(Method::GET, &file("big.bin"), None).await;
+    assert_eq!(got.body.len(), MAX_FILE_BYTES);
+
+    // Files aren't the agent's actions: a person driving doesn't stop them.
+    let human = host
+        .call(
+            Method::POST,
+            &format!("/v1/seats/{id}/mode"),
+            Some(json!({ "mode": "human", "actorId": "user_1" })),
+        )
+        .await;
+    assert_eq!(human.status, StatusCode::OK, "{}", human.text());
+    let put = host
+        .call_bytes(Method::PUT, &file("while-human.txt"), b"hi".to_vec())
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    let got = host.call(Method::GET, &file("while-human.txt"), None).await;
+    assert_eq!(got.body, &b"hi"[..]);
+
+    let paused = host
+        .call(Method::POST, &format!("/v1/seats/{id}/pause"), None)
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    let refused = host.call(Method::GET, &file("while-human.txt"), None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert_eq!(refused.error_code(), "seat_paused");
+    let unknown = host
+        .call(Method::GET, "/v1/seats/seat_unknown/files/a", None)
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cdp_action_reaches_the_browser_while_the_agent_drives() {
+    let fake = FakeCdp::start(|port| json!([page(port, "A"), page(port, "B")])).await;
+    let host = Host::start_on(Arc::new(ThreadDriver::with_cdp(fake.port)), Some("key")).await;
+    let id = host.create_seat(json!({})).await;
+    let actions = format!("/v1/seats/{id}/actions");
+
+    let echoed = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "cdp", "method": "Fake.echo", "params": { "n": 1 }, "target": "B" })),
+        )
+        .await;
+    assert_eq!(echoed.status, StatusCode::OK, "{}", echoed.text());
+    assert_eq!(
+        echoed.json(),
+        json!({ "result": { "target": "B", "method": "Fake.echo", "params": { "n": 1 } } })
+    );
+    let first_page = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "cdp", "method": "Fake.echo" })),
+        )
+        .await;
+    assert_eq!(
+        first_page.json(),
+        json!({ "result": { "target": "A", "method": "Fake.echo" } })
+    );
+    let failed = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "cdp", "method": "Fake.fail" })),
+        )
+        .await;
+    assert_eq!(failed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(failed.error_code(), "cdp_error");
+    let missing = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "cdp", "method": "Fake.echo", "target": "Z" })),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.error_code(), "target_not_found");
+    assert_eq!(
+        fake.sockets(),
+        3,
+        "one connection per command that found its target"
+    );
+
+    // A person driving refuses the agent's commands.
+    let human = host
+        .call(
+            Method::POST,
+            &format!("/v1/seats/{id}/mode"),
+            Some(json!({ "mode": "human", "actorId": "user_1" })),
+        )
+        .await;
+    assert_eq!(human.status, StatusCode::OK, "{}", human.text());
+    let refused = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "cdp", "method": "Fake.echo" })),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert_eq!(refused.error_code(), "seat_in_human_mode");
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_from_elsewhere_never_opens_a_cdp_session_with_a_made_up_token() {
+    let fake = FakeCdp::start(|port| json!([page(port, "A")])).await;
+    // Without an API key, the origin is all that keeps pages out.
+    let host = Host::start_on(Arc::new(ThreadDriver::with_cdp(fake.port)), None).await;
+    let id = host.create_seat(json!({})).await;
+    let evil = [("origin", "https://evil.example")];
+    assert_eq!(
+        host.websocket(
+            &format!("/v1/seats/{id}/cdp"),
+            Some("hotseat.token.made-up"),
+            &evil
+        )
+        .await
+        .err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    assert_eq!(fake.sockets(), 0);
+    // Where a token is checked, a made-up one is refused as such.
+    assert_eq!(
+        host.websocket(
+            &format!("/v1/seats/{id}/events"),
+            Some("hotseat.v1, hotseat.token.made-up"),
+            &evil
+        )
+        .await
+        .err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_too_large_for_the_host_closes_its_session_and_frees_its_slot() {
+    let fake = FakeCdp::start(|port| json!([page(port, "A")])).await;
+    let host = Host::start_on(Arc::new(ThreadDriver::with_cdp(fake.port)), Some("key")).await;
+    let id = host.create_seat(json!({})).await;
+    let cdp = format!("/v1/seats/{id}/cdp");
+    let key = [("authorization", "Bearer key")];
+    let (mut flooded, _) = host.websocket(&cdp, None, &key).await.expect("upgrades");
+    let flood = json!({ "id": 1, "method": "Fake.flood" });
+    flooded
+        .send(Message::text(flood.to_string()))
+        .await
+        .expect("sends");
+    let frame = closed(&mut flooded, TIMEOUT).await.expect("a close frame");
+    assert_eq!(frame.code, CloseCode::Away);
+    assert!(frame.reason.contains("larger"), "{}", frame.reason);
+    // Every slot opens again: the closed session holds none.
+    let mut sessions = Vec::new();
+    for _ in 0..hotseat_proto::MAX_CDP_SESSIONS {
+        let (session, _) = host.websocket(&cdp, None, &key).await.expect("upgrades");
+        sessions.push(session);
+    }
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_that_falls_behind_closes_its_session_within_the_byte_budget() {
+    let fake = FakeCdp::start(|port| json!([page(port, "A")])).await;
+    let host = Host::start_on(Arc::new(ThreadDriver::with_cdp(fake.port)), Some("key")).await;
+    let id = host.create_seat(json!({})).await;
+    let cdp = format!("/v1/seats/{id}/cdp");
+    let key = [("authorization", "Bearer key")];
+    let (stalled, _) = host.websocket(&cdp, None, &key).await.expect("upgrades");
+    let (mut to_browser, mut from_browser) = stalled.split();
+    // The browser stops reading, then 2 MiB commands follow: far fewer than
+    // the session's count of messages, but far more bytes than the guest
+    // holds for all of a Seat's sessions.
+    let stall = json!({ "id": 1, "method": "Fake.stall" }).to_string();
+    let pad = "x".repeat(2 * 1024 * 1024);
+    let big = json!({ "id": 2, "method": "Fake.echo", "params": { "pad": pad } }).to_string();
+    let sending = tokio::spawn(async move {
+        to_browser.send(Message::text(stall)).await.expect("sends");
+        for _ in 0..64 {
+            if to_browser.send(Message::text(big.clone())).await.is_err() {
+                break;
+            }
+        }
+        to_browser
+    });
+    let frame = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match from_browser.next().await {
+                Some(Ok(Message::Close(frame))) => return frame,
+                Some(Ok(_)) => {}
+                other => panic!("the session ended without a close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("closed in time")
+    .expect("a close frame");
+    assert_eq!(frame.code, CloseCode::Away);
+    assert!(frame.reason.contains("fell behind"), "{}", frame.reason);
+    drop(sending.await.expect("the sender"));
+
+    // What the closed session held is given back: another one carries
+    // messages as large.
+    let (mut session, _) = host
+        .websocket(&format!("{cdp}?target=A"), None, &key)
+        .await
+        .expect("upgrades");
+    let pad = "y".repeat(3 * 1024 * 1024);
+    let command = json!({ "id": 3, "method": "Fake.echo", "params": { "pad": pad } });
+    session
+        .send(Message::text(command.to_string()))
+        .await
+        .expect("sends");
+    assert_eq!(
+        next_event(&mut session).await,
+        json!({ "method": "Fake.event", "params": { "target": "A" } })
+    );
+    let reply = next_event(&mut session).await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(
+        reply["result"]["params"]["pad"].as_str(),
+        Some(pad.as_str())
+    );
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cdp_session_carries_a_clients_messages_to_its_target_and_back() {
+    let fake = FakeCdp::start(|port| json!([page(port, "A"), page(port, "B")])).await;
+    let host = Host::start_on(Arc::new(ThreadDriver::with_cdp(fake.port)), Some("key")).await;
+    let id = host.create_seat(json!({})).await;
+    let cdp = format!("/v1/seats/{id}/cdp");
+    assert_eq!(
+        host.websocket(&cdp, None, &[]).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    let key = [("authorization", "Bearer key")];
+    assert_eq!(
+        host.websocket(&format!("{cdp}?target=Z"), None, &key)
+            .await
+            .err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+    // Without a target the client gets the browser itself, where it finds
+    // and attaches to pages with the browser-wide `Target` commands, even
+    // with pages open.
+    let (mut browser, _) = host.websocket(&cdp, None, &key).await.expect("upgrades");
+    let command = json!({ "id": 1, "method": "Target.getTargets" });
+    browser
+        .send(Message::text(command.to_string()))
+        .await
+        .expect("sends");
+    assert_eq!(
+        next_event(&mut browser).await,
+        json!({ "method": "Fake.event", "params": { "target": "fake" } })
+    );
+    assert_eq!(
+        next_event(&mut browser).await,
+        json!({ "id": 1, "result": { "target": "fake", "method": "Target.getTargets" } })
+    );
+    let (mut session, _) = host
+        .websocket(&format!("{cdp}?target=B"), None, &key)
+        .await
+        .expect("upgrades");
+    for id in [5, 6] {
+        let command = json!({ "id": id, "method": "Fake.echo" });
+        session
+            .send(Message::text(command.to_string()))
+            .await
+            .expect("sends");
+        assert_eq!(
+            next_event(&mut session).await,
+            json!({ "method": "Fake.event", "params": { "target": "B" } })
+        );
+        assert_eq!(
+            next_event(&mut session).await,
+            json!({ "id": id, "result": { "target": "B", "method": "Fake.echo" } })
+        );
+    }
+    let close = json!({ "id": 7, "method": "Fake.close" });
+    session
+        .send(Message::text(close.to_string()))
+        .await
+        .expect("sends");
+    let frame = closed(&mut session, TIMEOUT).await.expect("a close frame");
+    assert_eq!(frame.code, CloseCode::Away);
     host.stop().await;
 }

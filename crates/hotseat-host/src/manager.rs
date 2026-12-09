@@ -6,7 +6,10 @@
 //! outlives a failed start.
 //!
 //! A paused Seat's snapshot sits in its own directory under a snapshot
-//! root only the host's user can read, and goes when the Seat does.
+//! root only the host's user can read, and goes when the Seat does. So does
+//! a recorded Seat's replay spool, beside it as `<id>.replay`: it lasts
+//! across pauses, and the replay can be fetched until the Seat is
+//! destroyed.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -16,14 +19,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hotseat_proto::{
-    ActionOutcome, ControlAction, HostMessage, SeatEvent, SeatId, SeatInfo, SeatMode, SeatSpec,
-    SeatStatus, UpdateSeatSpec,
+    ActionOutcome, CdpTarget, ControlAction, FileOutcome, HostMessage, SeatEvent, SeatId, SeatInfo,
+    SeatMode, SeatSpec, SeatStatus, UpdateSeatSpec, file_path_segments,
 };
 
 use crate::driver::{RunningSeat, SeatDir, SeatDriver, check_egress, remove_all_blocking};
-use crate::guest_conn::GuestConn;
+use crate::guest_conn::{CdpSession, GuestConn};
 use crate::network::{EgressGuard, EgressRules};
 use crate::profiles::{self, ProfileLease};
+use crate::replay::{Replay, ReplayError, ReplayRecorder};
 use crate::tokens::{
     SignedToken, TokenError, TokenSigner, ViewerClaims, ViewerScope, hex, unix_now,
 };
@@ -58,6 +62,8 @@ struct ManagedSeat {
     spec: Mutex<SeatSpec>,
     /// The Seat's egress policy, which its proxy follows live.
     egress: Arc<EgressGuard>,
+    /// Its replay, when it records one.
+    replay: Option<Arc<ReplayRecorder>>,
     live: Mutex<Live>,
     /// The driver's handle; held across a pause, resume or destroy, so those
     /// never overlap.
@@ -232,8 +238,14 @@ impl SeatManager {
             return Err(HostError::ShuttingDown);
         }
         let id = new_seat_id()?;
+        let replay = if spec.record {
+            Some(Arc::new(self.replay_recorder(&id).await?))
+        } else {
+            None
+        };
         let running = self.driver.create(&spec, &egress).await?;
-        let conn = match boot(running.as_ref(), &spec).await {
+        let tap = replay.as_ref().map(|replay| replay.tap());
+        let conn = match boot(running.as_ref(), &spec, tap).await {
             Ok(conn) => conn,
             Err(error) => {
                 if let Err(cleanup) = running.destroy().await {
@@ -247,6 +259,7 @@ impl SeatManager {
             id: id.clone(),
             spec: Mutex::new(spec),
             egress,
+            replay,
             live: Mutex::new(Live {
                 status: SeatStatus::Running,
                 conn: Some(Arc::new(conn)),
@@ -273,6 +286,19 @@ impl SeatManager {
         }
         tracing::info!(seat = %id, "seat started");
         Ok(info)
+    }
+
+    /// A fresh replay spool for `id`, replacing one a host that stopped
+    /// without cleaning up left.
+    async fn replay_recorder(&self, id: &SeatId) -> Result<ReplayRecorder> {
+        let dir = self.snapshots.path().join(format!("{id}.replay"));
+        tokio::task::spawn_blocking(move || {
+            crate::driver::remove_all(&dir)?;
+            ReplayRecorder::create(&dir)
+        })
+        .await
+        .map_err(|error| HostError::Io(std::io::Error::other(error)))?
+        .map_err(HostError::from)
     }
 
     /// Every Seat, by id.
@@ -382,6 +408,71 @@ impl SeatManager {
     /// When there is no such running Seat, or its guest is gone or slow.
     pub async fn act(&self, id: &SeatId, action: ControlAction) -> Result<ActionOutcome> {
         self.guest(id)?.act(action).await
+    }
+
+    /// The Seat's replay so far, as an MP4: running, paused or stopped,
+    /// until it is destroyed.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::RecordingDisabled`] when the Seat doesn't record,
+    /// [`HostError::ReplayEmpty`] before its first video, and
+    /// [`HostError::Replay`] when the spool can't be read.
+    pub async fn replay(&self, id: &SeatId) -> Result<Replay> {
+        let seat = self.seat(id)?;
+        let recorder = seat
+            .replay
+            .clone()
+            .ok_or_else(|| HostError::RecordingDisabled(id.clone()))?;
+        recorder.snapshot().await.map_err(|error| match error {
+            ReplayError::Empty => HostError::ReplayEmpty(id.clone()),
+            other => HostError::Replay(other.to_string()),
+        })
+    }
+
+    /// Writes `data` to `path` under the running Seat's files directory,
+    /// in any mode; the bytes written.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::File`] with `invalid_path` for a path that leaves the
+    /// directory, or the guest's code, and as [`SeatManager::act`].
+    pub async fn put_file(&self, id: &SeatId, path: &str, data: Vec<u8>) -> Result<u64> {
+        check_file_path(path)?;
+        match self.guest(id)?.put_file(path.to_owned(), data).await? {
+            FileOutcome::PutOk { bytes } => Ok(bytes),
+            FileOutcome::Err { code, message } => Err(HostError::File { code, message }),
+            FileOutcome::GetOk { .. } => Err(HostError::GuestProtocol(
+                "the guest answered a write with a read".to_owned(),
+            )),
+        }
+    }
+
+    /// Reads `path` under the running Seat's files directory, in any mode.
+    ///
+    /// # Errors
+    ///
+    /// As [`SeatManager::put_file`].
+    pub async fn get_file(&self, id: &SeatId, path: &str) -> Result<Vec<u8>> {
+        check_file_path(path)?;
+        match self.guest(id)?.get_file(path.to_owned()).await? {
+            FileOutcome::GetOk { data } => Ok(data),
+            FileOutcome::Err { code, message } => Err(HostError::File { code, message }),
+            FileOutcome::PutOk { .. } => Err(HostError::GuestProtocol(
+                "the guest answered a read with a write".to_owned(),
+            )),
+        }
+    }
+
+    /// Opens a CDP session to the running Seat's browser: to `target`, or
+    /// to the browser itself, as CDP clients expect.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Cdp`] when the guest can't open it, and as
+    /// [`SeatManager::act`].
+    pub async fn open_cdp(&self, id: &SeatId, target: Option<CdpTarget>) -> Result<CdpSession> {
+        self.guest(id)?.open_cdp(target).await
     }
 
     /// Mints a viewer token for an existing Seat.
@@ -499,7 +590,8 @@ impl SeatManager {
         if let Some(lease) = restored.take_profile_lease() {
             handover.lease = Some(lease);
         }
-        let conn = match boot(restored.as_ref(), &spec).await {
+        let tap = seat.replay.as_ref().map(|replay| replay.tap());
+        let conn = match boot(restored.as_ref(), &spec, tap).await {
             Ok(conn) => conn,
             Err(error) => {
                 if let Err(cleanup) = restored.destroy().await {
@@ -592,17 +684,37 @@ async fn stop(seat: &ManagedSeat) -> Result<()> {
     };
     // Deleted off the async worker, even when the VM couldn't be destroyed.
     let removed = remove_all_blocking(seat.snapshot.clone()).await;
+    if let Some(replay) = &seat.replay {
+        replay.discard().await;
+    }
     destroyed?;
     removed?;
     Ok(())
 }
 
-/// Connects to a booted Seat's guest and gives it its settings.
-async fn boot(running: &dyn RunningSeat, spec: &SeatSpec) -> Result<GuestConn> {
-    let (conn, _ready) = GuestConn::connect(running.transport(), STARTUP_TIMEOUT).await?;
+/// Connects to a booted Seat's guest, recording into `tap` if it records,
+/// and gives it its settings.
+async fn boot(
+    running: &dyn RunningSeat,
+    spec: &SeatSpec,
+    tap: Option<crate::replay::ReplayTap>,
+) -> Result<GuestConn> {
+    let (conn, _ready) =
+        GuestConn::connect_recording(running.transport(), STARTUP_TIMEOUT, tap).await?;
     conn.send(&HostMessage::ConfigureSeat { spec: spec.clone() })
         .await?;
     Ok(conn)
+}
+
+/// Refuses a file path that would leave the Seat's files directory before
+/// it reaches the guest, which checks it again.
+fn check_file_path(path: &str) -> Result<()> {
+    file_path_segments(path)
+        .map(drop)
+        .map_err(|error| HostError::File {
+            code: "invalid_path".to_owned(),
+            message: error.to_string(),
+        })
 }
 
 /// A fresh, unguessable Seat id: `seat_` and 16 hex digits.

@@ -619,9 +619,111 @@ impl From<ClickAction> for RawClickAction {
     }
 }
 
+/// The longest [`CdpMethod`], in bytes.
+pub const CDP_METHOD_MAX_LEN: usize = 256;
+/// The longest [`CdpTarget`], in bytes.
+pub const CDP_TARGET_MAX_LEN: usize = 128;
+
+/// A Chrome `DevTools` Protocol method, such as `Runtime.evaluate`: 1 to
+/// [`CDP_METHOD_MAX_LEN`] bytes with no control characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CdpMethod(String);
+
+/// A string that is not a valid [`CdpMethod`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("a CDP method is 1 to 256 bytes with no control characters")]
+pub struct InvalidCdpMethod;
+
+impl CdpMethod {
+    /// The method as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CdpMethod {
+    type Error = InvalidCdpMethod;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let valid = !value.is_empty()
+            && value.len() <= CDP_METHOD_MAX_LEN
+            && !value.chars().any(char::is_control);
+        if valid {
+            Ok(Self(value))
+        } else {
+            Err(InvalidCdpMethod)
+        }
+    }
+}
+
+impl From<CdpMethod> for String {
+    fn from(method: CdpMethod) -> Self {
+        method.0
+    }
+}
+
+/// A browser target's id, as `/json/list` names it: 1 to
+/// [`CDP_TARGET_MAX_LEN`] characters of `A-Z`, `a-z`, `0-9`, `.`, `_` or
+/// `-`, so it is safe in a query string and a URL path as is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CdpTarget(String);
+
+/// A string that is not a valid [`CdpTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("a CDP target id is 1 to 128 characters of A-Z, a-z, 0-9, '.', '_' or '-'")]
+pub struct InvalidCdpTarget;
+
+impl CdpTarget {
+    /// The id as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CdpTarget {
+    type Error = InvalidCdpTarget;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let valid = !value.is_empty()
+            && value.len() <= CDP_TARGET_MAX_LEN
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+        if valid {
+            Ok(Self(value))
+        } else {
+            Err(InvalidCdpTarget)
+        }
+    }
+}
+
+impl FromStr for CdpTarget {
+    type Err = InvalidCdpTarget;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl From<CdpTarget> for String {
+    fn from(target: CdpTarget) -> Self {
+        target.0
+    }
+}
+
+impl fmt::Display for CdpTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// One agent action (`POST /v1/seats/:id/actions`, or an MCP tool). Input
 /// actions fail with `seat_in_human_mode` while a person drives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -691,10 +793,23 @@ pub enum ControlAction {
         /// Why, shown to the person.
         reason: String,
     },
+    /// Run one Chrome `DevTools` Protocol command in the Seat's browser,
+    /// such as `Runtime.evaluate`. It can change anything in the browser,
+    /// so it runs only while the agent drives.
+    Cdp {
+        /// The method.
+        method: CdpMethod,
+        /// Its parameters: an object, or nothing.
+        #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+        params: serde_json::Value,
+        /// The target to run it in; the first page without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<CdpTarget>,
+    },
 }
 
 /// One event on `WS /v1/seats/:id/events`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -898,6 +1013,27 @@ mod tests {
                 },
                 json!({ "type": "request_human", "reason": "MFA code" }),
             ),
+            (
+                ControlAction::Cdp {
+                    method: CdpMethod::try_from("Runtime.evaluate".to_owned()).expect("valid"),
+                    params: json!({ "expression": "1+1" }),
+                    target: Some("ABC123".parse().expect("valid")),
+                },
+                json!({
+                    "type": "cdp",
+                    "method": "Runtime.evaluate",
+                    "params": { "expression": "1+1" },
+                    "target": "ABC123"
+                }),
+            ),
+            (
+                ControlAction::Cdp {
+                    method: CdpMethod::try_from("Page.reload".to_owned()).expect("valid"),
+                    params: Value::Null,
+                    target: None,
+                },
+                json!({ "type": "cdp", "method": "Page.reload" }),
+            ),
         ];
         for (action, wire) in cases {
             assert_eq!(to_json(&action), wire);
@@ -941,6 +1077,12 @@ mod tests {
             json!({ "type": "click", "x": 70000, "y": 0 }),
             json!({ "type": "explode" }),
             json!({ "type": "type", "text": "a", "extra": true }),
+            json!({ "type": "cdp" }),
+            json!({ "type": "cdp", "method": "" }),
+            json!({ "type": "cdp", "method": "Runtime.evaluate\n" }),
+            json!({ "type": "cdp", "method": "x".repeat(CDP_METHOD_MAX_LEN + 1) }),
+            json!({ "type": "cdp", "method": "Page.reload", "target": "../x" }),
+            json!({ "type": "cdp", "method": "Page.reload", "target": "" }),
         ] {
             assert!(
                 serde_json::from_value::<ControlAction>(wire.clone()).is_err(),

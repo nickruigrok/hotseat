@@ -11,6 +11,13 @@
 //! - The stream, `WS /v1/seats/:id/stream`, needs a viewer token for that
 //!   Seat as the `hotseat.token.<token>` subprotocol, checked before the
 //!   upgrade. The events take the API key or a viewer token.
+//! - `WS /v1/seats/:id/cdp` proxies the Chrome `DevTools` Protocol of the
+//!   Seat's browser for the API key, as a standard CDP endpoint that
+//!   Playwright or Puppeteer connect to with `Authorization: Bearer <key>`.
+//!   Like the events, it isn't arbitrated: it is the agent's own tool, and
+//!   it stays open while a person drives. The one-shot
+//!   `POST /v1/seats/:id/actions` `{ "type": "cdp" }` is an agent action,
+//!   refused by the arbiter unless the agent drives.
 //! - A browser page from another origin gets nothing without one of those:
 //!   its requests are refused by their `Origin`. Without an API key the
 //!   host answers only requests addressed to an IP address or `localhost`,
@@ -25,6 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
@@ -38,8 +46,8 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hotseat_proto::{
-    ActionData, ActionOutcome, ControlAction, HostMessage, MAX_PAYLOAD_LEN, SeatId, SeatMode,
-    SeatSpec, StreamFrame, UpdateSeatSpec,
+    ActionData, ActionOutcome, CdpTarget, ControlAction, HostMessage, MAX_CDP_MESSAGE_BYTES,
+    MAX_FILE_BYTES, MAX_PAYLOAD_LEN, SeatId, SeatMode, SeatSpec, StreamFrame, UpdateSeatSpec,
 };
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
@@ -56,7 +64,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 
-use crate::guest_conn::GuestConn;
+use crate::guest_conn::{CdpEvent, CdpSession, GuestConn};
 use crate::manager::SeatManager;
 use crate::tokens::{DEFAULT_TTL_SECONDS, ViewerClaims, ViewerScope};
 use crate::{HostError, viewer_page};
@@ -128,6 +136,14 @@ pub fn router(manager: Arc<SeatManager>, config: ApiConfig) -> Router {
         .route("/v1/seats/{id}/viewer-tokens", post(create_viewer_token))
         .route("/v1/seats/{id}/pause", post(pause_seat))
         .route("/v1/seats/{id}/resume", post(resume_seat))
+        .route("/v1/seats/{id}/replay", get(replay))
+        .route(
+            "/v1/seats/{id}/files/{*path}",
+            get(get_file)
+                .put(put_file)
+                .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
+        )
+        .route("/v1/seats/{id}/cdp", get(cdp))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
@@ -226,9 +242,24 @@ impl From<HostError> for ApiError {
                 (StatusCode::SERVICE_UNAVAILABLE, "seat_unavailable")
             }
             HostError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, "shutting_down"),
+            HostError::RecordingDisabled(_) => (StatusCode::NOT_FOUND, "recording_disabled"),
+            HostError::ReplayEmpty(_) => (StatusCode::NOT_FOUND, "replay_empty"),
+            HostError::File { ref code, .. } => match code.as_str() {
+                "invalid_path" => (StatusCode::BAD_REQUEST, "invalid_path"),
+                "file_not_found" => (StatusCode::NOT_FOUND, "file_not_found"),
+                "payload_too_large" => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+                "permission_denied" => (StatusCode::FORBIDDEN, "permission_denied"),
+                _ => (StatusCode::BAD_GATEWAY, "file_failed"),
+            },
+            HostError::Cdp { ref code, .. } => match code.as_str() {
+                "target_not_found" => (StatusCode::NOT_FOUND, "target_not_found"),
+                "too_many_sessions" => (StatusCode::TOO_MANY_REQUESTS, "too_many_cdp_sessions"),
+                _ => (StatusCode::BAD_GATEWAY, "cdp_unavailable"),
+            },
             HostError::UnknownDriver(_)
             | HostError::UnsupportedPlatform(_)
             | HostError::Random(_)
+            | HostError::Replay(_)
             | HostError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
         Self::new(status, code, message)
@@ -274,6 +305,33 @@ fn json_rejection(rejection: &JsonRejection) -> ApiError {
     )
 }
 
+fn invalid_seat_id() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_seat_id",
+        "a seat id is 1 to 64 characters of a-z, 0-9, '-' or '_'",
+    )
+}
+
+/// The route's parameters, percent-decoded.
+async fn path_params<S: Send + Sync>(
+    parts: &mut Parts,
+    state: &S,
+) -> Option<Vec<(String, String)>> {
+    Path::<Vec<(String, String)>>::from_request_parts(parts, state)
+        .await
+        .ok()
+        .map(|Path(params)| params)
+}
+
+fn seat_id(params: &[(String, String)]) -> ApiResult<SeatId> {
+    params
+        .iter()
+        .find(|(name, _)| name == "id")
+        .and_then(|(_, id)| id.parse().ok())
+        .ok_or_else(invalid_seat_id)
+}
+
 /// The `:id` of a Seat route.
 struct SeatPath(SeatId);
 
@@ -281,17 +339,39 @@ impl<S: Send + Sync> FromRequestParts<S> for SeatPath {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
-        let invalid = || {
+        let params = path_params(parts, state)
+            .await
+            .ok_or_else(invalid_seat_id)?;
+        seat_id(&params).map(Self)
+    }
+}
+
+/// The `:id` and `*path` of a file route. The path is percent-decoded, so
+/// `%2e%2e` is `..` and is refused like it.
+struct SeatFile {
+    id: SeatId,
+    path: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for SeatFile {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+        let invalid_path = || {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "invalid_seat_id",
-                "a seat id is 1 to 64 characters of a-z, 0-9, '-' or '_'",
+                "invalid_path",
+                "the file path isn't valid UTF-8",
             )
         };
-        let Path(id) = Path::<String>::from_request_parts(parts, state)
-            .await
-            .map_err(|_| invalid())?;
-        id.parse().map(Self).map_err(|_| invalid())
+        let params = path_params(parts, state).await.ok_or_else(invalid_path)?;
+        let id = seat_id(&params)?;
+        let path = params
+            .into_iter()
+            .find(|(name, _)| name == "path")
+            .map(|(_, path)| path)
+            .ok_or_else(invalid_path)?;
+        Ok(Self { id, path })
     }
 }
 
@@ -363,6 +443,14 @@ fn is_local_or_ip(host: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// Whether `path` is a route that checks a viewer token: a Seat's stream
+/// or events.
+fn takes_viewer_token(path: &str) -> bool {
+    path.strip_prefix("/v1/seats/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(id, route)| !id.is_empty() && matches!(route, "stream" | "events"))
+}
+
 /// Refuses what a browser page from elsewhere sends on its own, and, with
 /// no API key, requests addressed to a name that could be rebound.
 async fn guard_browsers(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -383,9 +471,11 @@ async fn guard_browsers(State(state): State<AppState>, request: Request, next: N
         .iter()
         .any(|origin| !same_origin(origin, host));
     // A page can't set `Authorization` across origins without a preflight,
-    // which the host never grants, nor name a token it doesn't hold.
-    let credentialed =
-        headers.contains_key(header::AUTHORIZATION) || offered_token(headers).is_some();
+    // which the host never grants, nor name a token it doesn't hold. A
+    // token counts only where one is checked: anywhere else a made-up one
+    // would pass for a credential.
+    let token = takes_viewer_token(request.uri().path()) && offered_token(headers).is_some();
+    let credentialed = headers.contains_key(header::AUTHORIZATION) || token;
     if cross_origin && !credentialed {
         return ApiError::new(
             StatusCode::FORBIDDEN,
@@ -505,6 +595,7 @@ fn action_data(data: ActionData) -> Response {
         ActionData::A11yTree { tree } => Json(tree).into_response(),
         ActionData::Windows { windows } => Json(json!({ "windows": windows })).into_response(),
         ActionData::Clipboard { text } => Json(json!({ "text": text })).into_response(),
+        ActionData::Json { value } => Json(json!({ "result": value })).into_response(),
         ActionData::Empty => Json(json!({ "ok": true })).into_response(),
     }
 }
@@ -519,6 +610,10 @@ fn action_error(code: &str, message: String) -> ApiError {
         "unsupported" => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
         "invalid_input" => (StatusCode::BAD_REQUEST, "invalid_input"),
         "window_not_found" => (StatusCode::BAD_REQUEST, "window_not_found"),
+        "target_not_found" => (StatusCode::NOT_FOUND, "target_not_found"),
+        // The browser refused the command as given.
+        "cdp_error" => (StatusCode::BAD_REQUEST, "cdp_error"),
+        "cdp_unavailable" => (StatusCode::BAD_GATEWAY, "cdp_unavailable"),
         _ => (StatusCode::BAD_GATEWAY, "action_failed"),
     };
     ApiError::new(status, code, message)
@@ -578,6 +673,72 @@ async fn resume_seat(State(state): State<AppState>, SeatPath(id): SeatPath) -> A
     Ok(Json(state.manager.resume_seat(&id).await?).into_response())
 }
 
+/// `GET /v1/seats/:id/replay`: the recorded Seat's replay so far, as a
+/// fast-start MP4 to download.
+async fn replay(State(state): State<AppState>, SeatPath(id): SeatPath) -> ApiResult<Response> {
+    let replay = state.manager.replay(&id).await?;
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{id}.mp4\""))
+        .map_err(|_| ApiError::from(HostError::Replay("unnamable seat".to_owned())))?;
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static("video/mp4")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+        (header::CONTENT_DISPOSITION, disposition),
+        (header::CONTENT_LENGTH, HeaderValue::from(replay.len())),
+    ];
+    Ok((headers, Body::from_stream(replay.into_stream())).into_response())
+}
+
+/// `PUT /v1/seats/:id/files/*path`: writes the body to the file, in any
+/// mode.
+async fn put_file(
+    State(state): State<AppState>,
+    SeatFile { id, path }: SeatFile,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<Response> {
+    let body = body.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("a file is at most {MAX_FILE_BYTES} bytes"),
+            )
+        } else {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                rejection.body_text(),
+            )
+        }
+    })?;
+    let bytes = state.manager.put_file(&id, &path, body.to_vec()).await?;
+    Ok(Json(json!({ "path": path, "bytes": bytes })).into_response())
+}
+
+/// `GET /v1/seats/:id/files/*path`: the file's bytes, in any mode.
+async fn get_file(
+    State(state): State<AppState>,
+    SeatFile { id, path }: SeatFile,
+) -> ApiResult<Response> {
+    let data = state.manager.get_file(&id, &path).await?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        data,
+    )
+        .into_response())
+}
+
 async fn viewer(SeatPath(_id): SeatPath, headers: HeaderMap) -> Response {
     viewer_page::page(request_host(&headers))
 }
@@ -608,8 +769,9 @@ struct Handshake {
 }
 
 /// Checks that `request` opens a WebSocket, as RFC 6455 has it: an
-/// HTTP/1.1 `GET` with a 16-byte key.
-fn handshake(request: &mut Request) -> ApiResult<Handshake> {
+/// HTTP/1.1 `GET` with a 16-byte key. With a `protocol`, a client that
+/// offers subprotocols must offer it; without one, none is chosen.
+fn handshake(request: &mut Request, protocol: Option<&str>) -> ApiResult<Handshake> {
     let bad = |message: &str| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", message);
     let headers = request.headers();
     let upgrade = headers
@@ -644,8 +806,8 @@ fn handshake(request: &mut Request) -> ApiResult<Handshake> {
     }
     let accept = HeaderValue::from_str(&derive_accept_key(key.as_bytes()))
         .map_err(|_| bad("the WebSocket key is malformed"))?;
-    let offered = offered_protocols(headers).next().is_some();
-    if offered && !offered_protocols(headers).any(|protocol| protocol == STREAM_PROTOCOL) {
+    let offered = protocol.is_some() && offered_protocols(headers).next().is_some();
+    if offered && !offered_protocols(headers).any(|offered| Some(offered) == protocol) {
         return Err(bad("offer the hotseat.v1 subprotocol"));
     }
     let on_upgrade = request
@@ -725,7 +887,7 @@ async fn stream(
         ));
     }
     let conn = state.manager.guest(&id)?;
-    let handshake = handshake(&mut request)?;
+    let handshake = handshake(&mut request, Some(STREAM_PROTOCOL))?;
     // Only a driver's frames reach the guest; an observer's are dropped.
     let max_message = match claims.mode {
         ViewerScope::Human => MAX_VIEWER_MESSAGE_LEN,
@@ -908,7 +1070,7 @@ async fn events(
         }
     };
     let conn = state.manager.guest(&id)?;
-    let handshake = handshake(&mut request)?;
+    let handshake = handshake(&mut request, Some(STREAM_PROTOCOL))?;
     Ok(upgrade(
         handshake,
         MAX_LISTENER_MESSAGE_LEN,
@@ -962,6 +1124,100 @@ async fn events_session(viewer: &mut Viewer, conn: &GuestConn) {
             () = expired(&mut viewer.expiry) => return,
         }
     }
+}
+
+/// `WS /v1/seats/:id/cdp[?target=<id>]`: a CDP session to the Seat's
+/// browser (the browser target without `target`, as CDP clients expect),
+/// for the API key. The session opens before the handshake is
+/// answered, so a Seat that is paused, has no browser or no such target
+/// gets an HTTP error instead of a socket that closes at once.
+async fn cdp(
+    State(state): State<AppState>,
+    SeatPath(id): SeatPath,
+    mut request: Request,
+) -> ApiResult<Response> {
+    let target = cdp_target(request.uri().query())?;
+    let handshake = handshake(&mut request, None)?;
+    let session = state.manager.open_cdp(&id, target).await?;
+    Ok(upgrade(
+        handshake,
+        MAX_CDP_MESSAGE_BYTES,
+        move |socket| async move {
+            cdp_session(Viewer::new(socket, None), session).await;
+        },
+    ))
+}
+
+/// The `target` of a CDP route's query, if it names one. Target ids need
+/// no escaping, so an escaped one is refused rather than decoded.
+fn cdp_target(query: Option<&str>) -> ApiResult<Option<CdpTarget>> {
+    let mut targets = query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("target="));
+    let target = targets.next();
+    if targets.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "name one target",
+        ));
+    }
+    target
+        .map(|target| {
+            target
+                .parse()
+                .map_err(|error: hotseat_proto::InvalidCdpTarget| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        error.to_string(),
+                    )
+                })
+        })
+        .transpose()
+}
+
+/// The longest close reason a WebSocket close frame carries, in bytes.
+const MAX_CLOSE_REASON: usize = 123;
+
+/// Passes text messages both ways until the client, the target or the
+/// guest goes, then closes the socket, saying why when the guest did.
+async fn cdp_session(mut client: Viewer, mut session: CdpSession) {
+    let reason = loop {
+        tokio::select! {
+            event = session.recv() => match event {
+                Some(CdpEvent::Message(text)) => {
+                    if !client.send(Message::text(text), std::future::pending()).await {
+                        return;
+                    }
+                }
+                Some(CdpEvent::Closed(reason)) => {
+                    break reason.unwrap_or_else(|| "the CDP target closed".to_owned());
+                }
+                None => break "the seat stopped".to_owned(),
+            },
+            message = client.socket.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    if session.send(text.as_str().to_owned()).await.is_err() {
+                        break "the seat stopped".to_owned();
+                    }
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                // CDP is text; pings are answered by the socket itself.
+                Some(Ok(_)) => {}
+            },
+        }
+    };
+    let mut cut = reason.len().min(MAX_CLOSE_REASON);
+    while !reason.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let frame = CloseFrame {
+        code: CloseCode::Away,
+        reason: reason[..cut].into(),
+    };
+    let _ = tokio::time::timeout(VIEWER_CLOSE_TIMEOUT, client.socket.close(Some(frame))).await;
 }
 
 #[cfg(test)]
@@ -1120,6 +1376,28 @@ mod tests {
             let data = Bytes::from(frame.encode().expect("encodes"));
             assert_eq!(viewer_frame(&data, ViewerScope::Observe, "viewer_x"), None);
             assert!(viewer_frame(&data, ViewerScope::Human, "viewer_x").is_some());
+        }
+    }
+
+    #[test]
+    fn a_cdp_route_names_at_most_one_plain_target() {
+        assert_eq!(cdp_target(None).ok(), Some(None));
+        assert_eq!(cdp_target(Some("x=1")).ok(), Some(None));
+        assert_eq!(
+            cdp_target(Some("target=ABC-1.2_3"))
+                .ok()
+                .flatten()
+                .as_ref()
+                .map(CdpTarget::as_str),
+            Some("ABC-1.2_3")
+        );
+        for bad in [
+            "target=",
+            "target=a%2Fb",
+            "target=../x",
+            "target=a&target=b",
+        ] {
+            assert!(cdp_target(Some(bad)).is_err(), "{bad}");
         }
     }
 

@@ -9,8 +9,15 @@
 //!   into desktop changes, every one through the [`Arbiter`].
 //! - [`run`] wires the compositor, encoder and I/O threads together, and
 //!   points the apps at the egress [`Bridge`] the I/O thread serves.
+//!
+//! Files and CDP sessions never reach the compositor: the I/O thread serves
+//! them itself, file I/O on Tokio's blocking pool, in any mode. A `cdp`
+//! action is the arbiter's like any other: the [`Session`] admits it, then
+//! hands it back to the I/O thread as a [`CdpJob`] to run against the
+//! browser.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
@@ -26,22 +33,29 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use hotseat_proto::{
-    ActionData, ActionOutcome, ClickTarget, ControlAction, GuestMessage, HostMessage, InputEvent,
-    Launch, MouseButton, Point, RpcError, SeatEvent, SeatMode, StreamFrame, Theme, Viewport,
-    decode_host_message, encode_guest_message,
+    ActionData, ActionOutcome, BudgetedSender, ByteBudget, ClickTarget, ControlAction, FileOutcome,
+    GuestMessage, HostMessage, InputEvent, Launch, MAX_CDP_QUEUED_BYTES, MAX_CDP_SESSIONS,
+    MouseButton, Point, RpcError, SeatEvent, SeatMode, StreamFrame, Theme, Viewport,
+    budgeted_queue, charge_evicting, decode_host_message, encode_guest_message, largest_queue,
 };
 use thiserror::Error;
 #[cfg(target_os = "linux")]
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::mpsc::{Receiver as MessageReceiver, channel};
+use tokio::sync::mpsc::{
+    Receiver as MessageReceiver, Sender as MessageSender, UnboundedReceiver, UnboundedSender,
+    channel,
+};
 use tokio::sync::watch;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
+use crate::cdp::{self, Browser, DefaultTarget};
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
-use crate::init::{AppLauncher, SeatUser};
+use crate::files::FilesRoot;
+use crate::init::{AppLauncher, SeatUser, seat_home};
 use crate::wayland::{Compositor, CompositorError, Desktop};
 use crate::xwayland::{X11Socket, XWayland, XWaylandConfig};
 
@@ -63,6 +77,15 @@ const MAX_IN_FLIGHT_ACTIONS: usize = 64;
 /// How long to wait after the host's socket fails to accept, so a lasting
 /// failure (no file descriptors left) doesn't spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// The most messages a CDP session holds for the browser. Past this the
+/// browser has fallen behind and the session closes; past
+/// [`MAX_CDP_QUEUED_BYTES`] held for every session together, the session
+/// holding the most closes.
+const CDP_QUEUE: usize = 256;
+/// The browser's flag naming its profile directory.
+const USER_DATA_DIR: &str = "--user-data-dir";
+/// The browser's profile, in the Seat's home.
+const BROWSER_PROFILE: &str = ".config/hotseat-chromium";
 
 /// What the I/O thread hands the compositor's thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +94,17 @@ pub enum Command {
     Connected,
     /// A message from the host.
     Host(HostMessage),
+}
+
+/// A `cdp` action the [`Session`] admitted, for the I/O thread to run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CdpJob {
+    /// The host connection it came on: a later one never hears of it.
+    epoch: u64,
+    /// The action's id.
+    id: u64,
+    /// The action.
+    action: ControlAction,
 }
 
 /// Where the host connects.
@@ -139,13 +173,24 @@ pub struct Link {
     pub reap_children: bool,
     /// The apps' way out, served beside the host's link until shutdown.
     pub egress: Option<Bridge>,
+    /// Where files go to and come from.
+    pub files: FilesRoot,
+    /// The browser's `DevTools`.
+    pub browser: Browser,
+    /// The `cdp` actions the session admitted.
+    pub cdp_jobs: UnboundedReceiver<CdpJob>,
 }
 
 /// Whether the host waits for `message`, so it may never be dropped.
 fn awaited(message: &GuestMessage) -> bool {
+    matches!(message, GuestMessage::Ready { .. }) || answers(message)
+}
+
+/// Whether `message` answers a request counted in [`InFlight`].
+fn answers(message: &GuestMessage) -> bool {
     matches!(
         message,
-        GuestMessage::Ready { .. } | GuestMessage::ActionResult { .. }
+        GuestMessage::ActionResult { .. } | GuestMessage::FileResult { .. }
     )
 }
 
@@ -171,6 +216,29 @@ impl InFlight {
         self.count.set(self.count.get().saturating_sub(1));
         self.replied.notify_one();
     }
+}
+
+/// A connection's own tasks (file transfers, CDP sessions and commands),
+/// aborted when it ends.
+#[derive(Debug, Default)]
+struct Tasks(RefCell<JoinSet<()>>);
+
+impl Tasks {
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
+        let mut tasks = self.0.borrow_mut();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(task)
+    }
+}
+
+/// What a connection's requests are served with.
+#[derive(Debug, Clone, Copy)]
+struct Serving<'a> {
+    files: &'a FilesRoot,
+    browser: Browser,
+    /// The connection's replies, written once `Ready` is.
+    replies: &'a MessageSender<GuestMessage>,
+    tasks: &'a Tasks,
 }
 
 /// Sends `command` to the compositor and wakes it; `false` when it is gone.
@@ -213,6 +281,9 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         mut shutdown,
         reap_children,
         egress,
+        files,
+        browser,
+        mut cdp_jobs,
     } = link;
     if let Some(bridge) = egress {
         let shutdown = shutdown.clone();
@@ -226,6 +297,7 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
     tokio::spawn(signals(commands.clone(), wake.try_clone()?, reap_children));
     #[cfg(not(target_os = "linux"))]
     let _ = reap_children;
+    let mut epoch = 0_u64;
     loop {
         // Nobody listens until the host connects: drop what comes out.
         let connection = loop {
@@ -241,6 +313,7 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
                     return Ok(());
                 },
                 () = frames_ready.notified() => frames.try_iter().for_each(drop),
+                Some(_) = cdp_jobs.recv() => {}
                 _ = shutdown.changed() => return Ok(()),
             }
         };
@@ -255,14 +328,25 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
             }
         }
         dropped_reply.send_replace(false);
+        epoch = epoch.wrapping_add(1);
         if !send(&commands, &wake, Command::Connected) {
             return Ok(());
         }
         let in_flight = InFlight::default();
-        let reading = read_host(&connection, &commands, &wake, &in_flight);
+        let (replies_out, mut replies) = channel(MAX_QUEUED_MESSAGES);
+        let tasks = Tasks::default();
+        let serving = Serving {
+            files: &files,
+            browser,
+            replies: &replies_out,
+            tasks: &tasks,
+        };
+        let reading = read_host(&connection, &commands, &wake, &in_flight, serving);
+        let jobs = run_cdp_jobs(&mut cdp_jobs, epoch, serving);
         let writing = write_guest(
             &connection,
             &mut messages,
+            &mut replies,
             Outgoing {
                 frames: &frames,
                 frames_ready: &frames_ready,
@@ -282,19 +366,234 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
                 Ok(()) => tracing::info!("the host disconnected"),
                 Err(error) => tracing::warn!(%error, "the host connection failed"),
             },
+            () = jobs => {}
             _ = shutdown.changed() => return Ok(()),
         }
     }
 }
 
+/// Runs the `cdp` actions the session admitted for this connection, each
+/// on its own task; those for an earlier connection are dropped. Never
+/// returns: the jobs end with the connection.
+async fn run_cdp_jobs(jobs: &mut UnboundedReceiver<CdpJob>, epoch: u64, serving: Serving<'_>) {
+    while let Some(job) = jobs.recv().await {
+        if job.epoch != epoch {
+            continue;
+        }
+        let browser = serving.browser;
+        let replies = serving.replies.clone();
+        let _ = serving.tasks.spawn(async move {
+            let CdpJob { id, action, .. } = job;
+            let ControlAction::Cdp {
+                method,
+                params,
+                target,
+            } = &action
+            else {
+                return;
+            };
+            let result = match browser.command(method, params, target.as_ref()).await {
+                Ok(value) => ok(ActionData::Json { value }),
+                Err(failure) => error(failure.code, failure.message),
+            };
+            let ran = matches!(result, ActionOutcome::Ok { .. });
+            let answered = replies
+                .send(GuestMessage::ActionResult { id, result })
+                .await
+                .is_ok();
+            if answered && ran {
+                let event = SeatEvent::ActionPerformed {
+                    actor_id: AGENT_ACTOR.to_owned(),
+                    action,
+                };
+                let _ = replies.send(GuestMessage::Event { event }).await;
+            }
+        });
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Serves a file transfer on the blocking pool and replies with its
+/// outcome.
+fn transfer(
+    serving: Serving<'_>,
+    id: u64,
+    run: impl FnOnce(&FilesRoot) -> FileOutcome + Send + 'static,
+) {
+    let files = serving.files.clone();
+    let replies = serving.replies.clone();
+    let _ = serving.tasks.spawn(async move {
+        let result = tokio::task::spawn_blocking(move || run(&files))
+            .await
+            .unwrap_or_else(|failure| FileOutcome::Err {
+                code: "file_failed".to_owned(),
+                message: failure.to_string(),
+            });
+        let _ = replies.send(GuestMessage::FileResult { id, result }).await;
+    });
+}
+
+/// One CDP session: its queue for the browser target, and the task that
+/// relays it.
+#[derive(Debug)]
+struct CdpSession {
+    queue: BudgetedSender,
+    relay: AbortHandle,
+}
+
+impl CdpSession {
+    /// Stops the session at once: what is queued for the browser goes,
+    /// giving its bytes back before this returns, and the relay is
+    /// cancelled, even mid-send to a browser that stopped reading. Its
+    /// task may run once more to drop, but holds nothing of the budget.
+    fn stop(self) {
+        self.queue.close_and_clear(None);
+        self.relay.abort();
+    }
+}
+
+/// The connection's CDP sessions, and the bytes queued for their browser
+/// targets.
+#[derive(Debug)]
+struct CdpSessions {
+    open: HashMap<u64, CdpSession>,
+    budget: Arc<ByteBudget>,
+}
+
+impl Default for CdpSessions {
+    fn default() -> Self {
+        Self {
+            open: HashMap::new(),
+            budget: ByteBudget::new(MAX_CDP_QUEUED_BYTES),
+        }
+    }
+}
+
+impl CdpSessions {
+    /// Opens `session` to `target`, unless [`MAX_CDP_SESSIONS`] are open.
+    async fn open(
+        &mut self,
+        serving: Serving<'_>,
+        session: u64,
+        target: Option<hotseat_proto::CdpTarget>,
+    ) {
+        self.open.retain(|_, open| !open.queue.is_closed());
+        self.close(session);
+        if self.open.len() >= MAX_CDP_SESSIONS {
+            let closed = GuestMessage::CdpClosed {
+                session,
+                code: Some("too_many_sessions".to_owned()),
+                reason: Some(format!(
+                    "at most {MAX_CDP_SESSIONS} CDP sessions are open at once"
+                )),
+            };
+            let _ = serving.replies.send(closed).await;
+            return;
+        }
+        let (queue, from_host) = budgeted_queue(CDP_QUEUE);
+        let browser = serving.browser;
+        let replies = serving.replies.clone();
+        let relay = serving.tasks.spawn(async move {
+            match browser
+                .connect(target.as_ref(), DefaultTarget::Browser)
+                .await
+            {
+                Ok((target_url, socket)) => {
+                    let opened = GuestMessage::CdpOpened {
+                        session,
+                        target_url,
+                    };
+                    if replies.send(opened).await.is_ok() {
+                        cdp::relay(socket, session, from_host, &replies).await;
+                    }
+                }
+                Err(failure) => {
+                    let closed = GuestMessage::CdpClosed {
+                        session,
+                        code: Some(failure.code.to_owned()),
+                        reason: Some(failure.message),
+                    };
+                    let _ = replies.send(closed).await;
+                }
+            }
+        });
+        self.open.insert(session, CdpSession { queue, relay });
+    }
+
+    /// Passes `text` on to the session's target. A session whose browser
+    /// has fallen [`CDP_QUEUE`] messages behind closes; when `text`
+    /// doesn't fit in the byte budget, the session holding the most of it
+    /// closes, whichever that is. A closed session stops at once
+    /// ([`CdpSession::stop`]), and the host hears it was overloaded.
+    async fn send(&mut self, serving: Serving<'_>, session: u64, text: String) {
+        let Some(open) = self.open.get(&session) else {
+            return;
+        };
+        if open.queue.is_closed() {
+            // Its relay ended, and the host hears so from its task.
+            self.open.remove(&session);
+            return;
+        }
+        let mut overloaded = Vec::new();
+        let open = &mut self.open;
+        let mut evict = |open: &mut HashMap<u64, CdpSession>, id: u64| {
+            if let Some(session) = open.remove(&id) {
+                session.stop();
+                overloaded.push(id);
+            }
+        };
+        if open.get(&session).is_some_and(|open| open.queue.has_room()) {
+            let charged = charge_evicting(&self.budget, text, &session, || {
+                let queues = open.iter().map(|(&id, open)| (id, &open.queue));
+                let largest = largest_queue(queues, session)?;
+                evict(open, largest);
+                Some(largest)
+            });
+            match (charged, open.get(&session)) {
+                // Closed only by its relay ending, which the host hears of.
+                (Some(message), Some(target)) => {
+                    let _ = target.queue.push(message);
+                }
+                (None, Some(_)) => evict(open, session),
+                _ => {}
+            }
+        } else {
+            evict(open, session);
+        }
+        for session in overloaded {
+            tracing::warn!(
+                session,
+                "a browser fell behind its CDP client; its session closes"
+            );
+            let closed = GuestMessage::CdpClosed {
+                session,
+                code: Some("overloaded".to_owned()),
+                reason: Some("the browser fell behind the client".to_owned()),
+            };
+            let _ = serving.replies.send(closed).await;
+        }
+    }
+
+    /// Stops `session` at once, as the host closed it.
+    fn close(&mut self, session: u64) {
+        if let Some(open) = self.open.remove(&session) {
+            open.stop();
+        }
+    }
+}
+
 /// Reads host messages until the host hangs up, pausing while
-/// [`MAX_IN_FLIGHT_ACTIONS`] actions wait for their results.
+/// [`MAX_IN_FLIGHT_ACTIONS`] actions and file transfers wait for their
+/// results. Files and CDP sessions are served here; the rest goes to the
+/// compositor.
 async fn read_host(
     connection: &Connection,
     commands: &Sender<Command>,
     wake: &UnixStream,
     in_flight: &InFlight,
+    serving: Serving<'_>,
 ) -> io::Result<()> {
+    let mut sessions = CdpSessions::default();
     let mut buffer = Vec::new();
     let mut chunk = vec![0; READ_CHUNK];
     loop {
@@ -308,11 +607,30 @@ async fn read_host(
             match decode_host_message(&buffer[used..]) {
                 Ok((message, len)) => {
                     used += len;
-                    if matches!(message, HostMessage::Action { .. }) {
-                        in_flight.admit().await;
-                    }
-                    if !send(commands, wake, Command::Host(message)) {
-                        return Ok(());
+                    match message {
+                        HostMessage::FilePut { id, path, data } => {
+                            in_flight.admit().await;
+                            transfer(serving, id, move |files| files.put(&path, &data));
+                        }
+                        HostMessage::FileGet { id, path } => {
+                            in_flight.admit().await;
+                            transfer(serving, id, move |files| files.get(&path));
+                        }
+                        HostMessage::CdpOpen { session, target } => {
+                            sessions.open(serving, session, target).await;
+                        }
+                        HostMessage::CdpSend { session, text } => {
+                            sessions.send(serving, session, text).await;
+                        }
+                        HostMessage::CdpClose { session } => sessions.close(session),
+                        message => {
+                            if matches!(message, HostMessage::Action { .. }) {
+                                in_flight.admit().await;
+                            }
+                            if !send(commands, wake, Command::Host(message)) {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 Err(RpcError::Incomplete { .. }) => break,
@@ -351,21 +669,24 @@ struct Outgoing<'a> {
 async fn write_guest(
     connection: &Connection,
     messages: &mut MessageReceiver<GuestMessage>,
+    replies: &mut MessageReceiver<GuestMessage>,
     outgoing: Outgoing<'_>,
 ) -> io::Result<()> {
     let mut dropped = outgoing.dropped_reply.subscribe();
     tokio::select! {
-        result = write_messages(connection, messages, outgoing) => result,
+        result = write_messages(connection, messages, replies, outgoing) => result,
         _ = dropped.wait_for(|dropped| *dropped) => Err(io::Error::other(
             "the host stopped reading and an action's result was dropped",
         )),
     }
 }
 
-/// [`write_guest`]'s loop.
+/// [`write_guest`]'s loop. The I/O thread's own `replies` (files, CDP)
+/// come after the compositor's messages and before stream frames.
 async fn write_messages(
     connection: &Connection,
     messages: &mut MessageReceiver<GuestMessage>,
+    replies: &mut MessageReceiver<GuestMessage>,
     outgoing: Outgoing<'_>,
 ) -> io::Result<()> {
     let Outgoing {
@@ -386,9 +707,15 @@ async fn write_messages(
                 ready |= matches!(message, GuestMessage::Ready { .. });
                 if ready {
                     write_message(connection, &message).await?;
-                    if matches!(message, GuestMessage::ActionResult { .. }) {
+                    if answers(&message) {
                         in_flight.reply();
                     }
+                }
+            }
+            Some(message) = replies.recv(), if ready => {
+                write_message(connection, &message).await?;
+                if answers(&message) {
+                    in_flight.reply();
                 }
             }
             () = frames_ready.notified() => {
@@ -410,22 +737,33 @@ async fn write_messages(
 }
 
 /// Writes one message. A result too large to send is answered with
-/// `payload_too_large`, so the host never waits on it; anything else that
-/// can't be encoded is dropped.
+/// `payload_too_large`, and a CDP message too large closes its session, so
+/// the host never waits on either; anything else that can't be encoded is
+/// dropped.
 async fn write_message(connection: &Connection, message: &GuestMessage) -> io::Result<()> {
     let bytes = match encode_guest_message(message) {
         Ok(bytes) => bytes,
         Err(failure) => {
             tracing::warn!(%failure, "a message for the host couldn't be encoded");
-            let GuestMessage::ActionResult { id, .. } = message else {
-                return Ok(());
-            };
-            let refusal = GuestMessage::ActionResult {
-                id: *id,
-                result: error(
-                    "payload_too_large",
-                    format!("the action's result is too large to send: {failure}"),
-                ),
+            let why = format!("too large to send: {failure}");
+            let refusal = match message {
+                GuestMessage::ActionResult { id, .. } => GuestMessage::ActionResult {
+                    id: *id,
+                    result: error("payload_too_large", why),
+                },
+                GuestMessage::FileResult { id, .. } => GuestMessage::FileResult {
+                    id: *id,
+                    result: FileOutcome::Err {
+                        code: "payload_too_large".to_owned(),
+                        message: why,
+                    },
+                },
+                GuestMessage::CdpMessage { session, .. } => GuestMessage::CdpClosed {
+                    session: *session,
+                    code: Some("payload_too_large".to_owned()),
+                    reason: Some(why),
+                },
+                _ => return Ok(()),
             };
             match encode_guest_message(&refusal) {
                 Ok(bytes) => bytes,
@@ -598,6 +936,9 @@ async fn signals(commands: Sender<Command>, wake: UnixStream, reap_children: boo
 pub struct Session {
     arbiter: Arc<Arbiter>,
     audio: Box<dyn FnMut(bool)>,
+    cdp: Option<UnboundedSender<CdpJob>>,
+    /// Counts host connections, as the I/O thread does.
+    epoch: u64,
 }
 
 impl fmt::Debug for Session {
@@ -613,13 +954,27 @@ impl Session {
     /// through `audio`.
     #[must_use]
     pub fn new(arbiter: Arc<Arbiter>, audio: Box<dyn FnMut(bool)>) -> Self {
-        Self { arbiter, audio }
+        Self {
+            arbiter,
+            audio,
+            cdp: None,
+            epoch: 0,
+        }
+    }
+
+    /// Hands the `cdp` actions it admits to `jobs`, which the I/O thread
+    /// runs. Without, they fail with `cdp_unavailable`.
+    #[must_use]
+    pub fn with_cdp(mut self, jobs: UnboundedSender<CdpJob>) -> Self {
+        self.cdp = Some(jobs);
+        self
     }
 
     /// Handles one command; breaks on `Shutdown`.
     pub fn handle(&mut self, compositor: &mut Compositor, command: Command) -> ControlFlow<()> {
         let message = match command {
             Command::Connected => {
+                self.epoch = self.epoch.wrapping_add(1);
                 compositor.emit(GuestMessage::Ready {
                     viewport: compositor.viewport(),
                     mode: self.arbiter.mode(),
@@ -638,6 +993,7 @@ impl Session {
                     tracing::warn!(viewport = ?spec.viewport, "the host asked for a screen the Seat can't show; it keeps its size");
                 }
                 (self.audio)(spec.audio);
+                compositor.set_recording(spec.record);
                 compositor.emit(GuestMessage::Stream(compositor.config_frame()));
             }
             HostMessage::UpdateSeat { update } => {
@@ -658,6 +1014,10 @@ impl Session {
                 note.clone(),
                 note,
             ),
+            HostMessage::Action {
+                id,
+                action: action @ ControlAction::Cdp { .. },
+            } => self.cdp_action(compositor, id, &action),
             HostMessage::Action { id, action } => {
                 let result = self.action(compositor, &action);
                 let ran = matches!(result, ActionOutcome::Ok { .. });
@@ -673,6 +1033,12 @@ impl Session {
             }
             HostMessage::Refresh => compositor.refresh(),
             HostMessage::Shutdown => return ControlFlow::Break(()),
+            // The I/O thread serves these itself.
+            HostMessage::FilePut { .. }
+            | HostMessage::FileGet { .. }
+            | HostMessage::CdpOpen { .. }
+            | HostMessage::CdpSend { .. }
+            | HostMessage::CdpClose { .. } => {}
         }
         ControlFlow::Continue(())
     }
@@ -717,6 +1083,29 @@ impl Session {
             | StreamFrame::Cursor { .. }
             | StreamFrame::Audio { .. } => {}
         }
+    }
+
+    /// Admits a `cdp` action if the arbiter lets the agent, and hands it to
+    /// the I/O thread, which answers it. The browser runs it after the
+    /// admission: a person taking over then doesn't recall it.
+    fn cdp_action(&self, compositor: &mut Compositor, id: u64, action: &ControlAction) {
+        let epoch = self.epoch;
+        let queued = self.arbiter.dispatch_agent_action(action, || {
+            self.cdp.as_ref().is_some_and(|jobs| {
+                jobs.send(CdpJob {
+                    epoch,
+                    id,
+                    action: action.clone(),
+                })
+                .is_ok()
+            })
+        });
+        let result = match queued {
+            Ok(true) => return,
+            Ok(false) => error("cdp_unavailable", "the Seat has no browser DevTools"),
+            Err(refused) => refusal(refused),
+        };
+        compositor.emit(GuestMessage::ActionResult { id, result });
     }
 
     /// Runs an agent action if the arbiter lets the agent, atomically with
@@ -862,6 +1251,8 @@ fn run_action(
             }
         }
         ControlAction::A11yTree => unsupported("the accessibility tree"),
+        // The session hands these to the I/O thread.
+        ControlAction::Cdp { .. } => error("cdp_unavailable", "the Seat has no browser DevTools"),
         ControlAction::Windows => ok(ActionData::Windows {
             windows: compositor.windows(),
         }),
@@ -942,6 +1333,22 @@ pub struct GuestConfig {
     pub reap_children: bool,
     /// Run X11 apps through Xwayland, started when the first connects.
     pub xwayland: Option<XWaylandConfig>,
+    /// Where files go to and come from: by default `files` in the apps'
+    /// home.
+    pub files_dir: Option<PathBuf>,
+    /// The port the browser's `DevTools` listen on, on the Seat's loopback.
+    pub cdp_port: u16,
+}
+
+impl GuestConfig {
+    /// Where files go to and come from, owned by the apps' user.
+    fn files(&self) -> FilesRoot {
+        let dir = self
+            .files_dir
+            .clone()
+            .unwrap_or_else(|| FilesRoot::default_dir(self.user));
+        FilesRoot::new(dir, self.user)
+    }
 }
 
 /// The Wayland socket apps connect to under `runtime_dir`.
@@ -966,10 +1373,8 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let endpoint = config.endpoint.bind()?;
     let egress = config.egress.clone().map(Bridge::bind).transpose()?;
     let proxy = egress.as_ref().map(|bridge| bridge.url().to_owned());
-    let mut browser_args = config.browser_args.clone();
-    if let Some(url) = &proxy {
-        browser_args.push(format!("--proxy-server={url}").into());
-    }
+    let browser_args = browser_args(config, proxy.as_deref());
+    let (cdp_jobs_out, cdp_jobs) = tokio::sync::mpsc::unbounded_channel();
 
     let frames_ready = Arc::new(Notify::new());
     let dropped_reply = Arc::new(watch::channel(false).0);
@@ -991,6 +1396,9 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         shutdown,
         reap_children: config.reap_children,
         egress,
+        files: config.files(),
+        browser: Browser::new(config.cdp_port),
+        cdp_jobs,
     };
     let io = thread::Builder::new()
         .name("hotseat-control".to_owned())
@@ -1042,7 +1450,8 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         ));
     }
 
-    let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config));
+    let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config))
+        .with_cdp(cdp_jobs_out);
     drop(encoder);
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command)
@@ -1058,6 +1467,33 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         Ok(Ok(())) => {}
     }
     result.map_err(GuestError::from)
+}
+
+/// The browser's arguments: the configured ones, then its way out through
+/// the egress `proxy` and its `DevTools` on the Seat's loopback alone.
+fn browser_args(config: &GuestConfig, proxy: Option<&str>) -> Vec<OsString> {
+    let mut args = config.browser_args.clone();
+    if let Some(url) = proxy {
+        args.push(format!("--proxy-server={url}").into());
+    }
+    args.push("--remote-debugging-address=127.0.0.1".into());
+    args.push(format!("--remote-debugging-port={}", config.cdp_port).into());
+    // Chromium 136 and later refuse remote debugging on their default
+    // profile: the Seat's lives in its home, so it persists with it.
+    let named = config.browser_args.iter().any(|arg| {
+        arg.to_str().is_some_and(|arg| {
+            arg == USER_DATA_DIR
+                || arg
+                    .strip_prefix(USER_DATA_DIR)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    });
+    if !named {
+        let mut flag = OsString::from(format!("{USER_DATA_DIR}="));
+        flag.push(seat_home(config.user).join(BROWSER_PROFILE));
+        args.push(flag);
+    }
+    args
 }
 
 /// What starts apps: the browser, at the Wayland `socket`, the X11
@@ -1142,8 +1578,10 @@ mod tests {
     use std::io::Read;
 
     use hotseat_proto::{RpcError, decode_guest_message};
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::cdp::fake::{FakeCdp, page};
 
     /// Reads the next guest message from `host`.
     fn next(host: &mut UnixStream, received: &mut Vec<u8>) -> GuestMessage {
@@ -1176,6 +1614,7 @@ mod tests {
         let (host, guest) = UnixStream::pair().expect("pair");
         guest.set_nonblocking(true).expect("non-blocking");
         let (messages_out, mut messages) = channel(16);
+        let (_replies_out, mut replies) = channel(16);
         let (frames_out, frames) = unbounded();
         let frames_ready = Arc::new(Notify::new());
         let ready = Arc::clone(&frames_ready);
@@ -1195,7 +1634,7 @@ mod tests {
                     in_flight: &in_flight,
                     dropped_reply: &dropped_reply,
                 };
-                write_guest(&connection, &mut messages, outgoing).await
+                write_guest(&connection, &mut messages, &mut replies, outgoing).await
             })
         });
         Writer {
@@ -1311,6 +1750,46 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_profile_the_image_names_is_kept() {
+        let mut config = GuestConfig {
+            endpoint: Endpoint::Unix(PathBuf::from("/nonexistent")),
+            runtime_dir: PathBuf::from("/nonexistent"),
+            viewport: Viewport::default(),
+            browser: "chromium".into(),
+            browser_args: Vec::new(),
+            egress: None,
+            user: None,
+            reap_children: false,
+            xwayland: None,
+            files_dir: None,
+            cdp_port: cdp::DEFAULT_CDP_PORT,
+        };
+        let profiles = |config: &GuestConfig| -> Vec<OsString> {
+            browser_args(config, None)
+                .into_iter()
+                .filter(|arg| arg.to_string_lossy().starts_with("--user-data-dir"))
+                .collect()
+        };
+        let mut seat = OsString::from("--user-data-dir=");
+        seat.push(seat_home(None).join(".config/hotseat-chromium"));
+        assert_eq!(profiles(&config), [seat.clone()]);
+        for named in [
+            vec!["--user-data-dir=/profile".into()],
+            vec!["--user-data-dir".into(), "/profile".into()],
+        ] {
+            config.browser_args = named;
+            assert_eq!(
+                browser_args(&config, None).len(),
+                config.browser_args.len() + 2
+            );
+            assert!(!profiles(&config).contains(&seat));
+        }
+        // A flag that only starts the same is another flag.
+        config.browser_args = vec!["--user-data-directory=/x".into()];
+        assert!(profiles(&config).contains(&seat));
+    }
+
+    #[test]
     fn shutdown_stops_the_io_thread_while_it_writes_to_a_host_that_stopped_reading() {
         let path = std::env::temp_dir().join(format!("hotseat-io-{}", std::process::id()));
         let endpoint = Endpoint::Unix(path.clone()).bind().expect("binds");
@@ -1329,6 +1808,9 @@ mod tests {
             shutdown,
             reap_children: false,
             egress: None,
+            files: FilesRoot::new(std::env::temp_dir().join("hotseat-io-files"), None),
+            browser: Browser::new(cdp::DEFAULT_CDP_PORT),
+            cdp_jobs: tokio::sync::mpsc::unbounded_channel().1,
         };
         let io = thread::spawn(move || serve(endpoint, link));
         let host = UnixStream::connect(&path).expect("connects");
@@ -1370,5 +1852,172 @@ mod tests {
         assert!(io.join().expect("no panic").is_ok());
         drop(host);
         let _ = std::fs::remove_file(&path);
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A CDP command for the fake browser, `pad` bytes larger than bare.
+    fn command(id: u64, method: &str, pad: usize) -> String {
+        json!({ "id": id, "method": method, "params": { "pad": "x".repeat(pad) } }).to_string()
+    }
+
+    /// What a connection's CDP sessions are served with, beside the fake
+    /// browser, on a runtime of one thread as the guest's I/O thread is.
+    struct CdpHarness {
+        fake: FakeCdp,
+        files: FilesRoot,
+        tasks: Tasks,
+        replies: MessageSender<GuestMessage>,
+        from_guest: MessageReceiver<GuestMessage>,
+        sessions: CdpSessions,
+    }
+
+    impl CdpHarness {
+        async fn start() -> Self {
+            let (replies, from_guest) = channel(64);
+            Self {
+                fake: FakeCdp::start(|port| json!([page(port, "A")])).await,
+                files: FilesRoot::new(std::env::temp_dir().join("hotseat-cdp-files"), None),
+                tasks: Tasks::default(),
+                replies,
+                from_guest,
+                sessions: CdpSessions::default(),
+            }
+        }
+
+        async fn next(&mut self) -> GuestMessage {
+            tokio::time::timeout(Duration::from_secs(10), self.from_guest.recv())
+                .await
+                .expect("in time")
+                .expect("a message")
+        }
+
+        async fn open(&mut self, session: u64, target: Option<&str>) {
+            let target = target.map(|target| target.parse().expect("valid"));
+            let serving = Serving {
+                files: &self.files,
+                browser: Browser::new(self.fake.port),
+                replies: &self.replies,
+                tasks: &self.tasks,
+            };
+            self.sessions.open(serving, session, target).await;
+            assert!(matches!(
+                self.next().await,
+                GuestMessage::CdpOpened { session: opened, .. } if opened == session
+            ));
+        }
+
+        async fn send(&mut self, session: u64, text: String) {
+            let serving = Serving {
+                files: &self.files,
+                browser: Browser::new(self.fake.port),
+                replies: &self.replies,
+                tasks: &self.tasks,
+            };
+            self.sessions.send(serving, session, text).await;
+        }
+
+        /// Stalls `session`'s browser, then sends it commands until more
+        /// than 15 MiB of the 16 MiB budget wait for it, past what the
+        /// sockets between take.
+        async fn stall(&mut self, session: u64) {
+            self.send(session, command(1, "Fake.stall", 0)).await;
+            for id in 2..256 {
+                if self.sessions.budget.used() > 15 * MIB {
+                    assert!(self.from_guest.try_recv().is_err(), "nothing closed");
+                    return;
+                }
+                self.send(session, command(id, "Fake.echo", MIB / 2)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            panic!("the browser never stalled");
+        }
+
+        /// `session`'s messages until the reply to `id`.
+        async fn reply(&mut self, session: u64, id: u64) -> Value {
+            loop {
+                match self.next().await {
+                    GuestMessage::CdpMessage {
+                        session: from,
+                        text,
+                    } if from == session => {
+                        let message: Value = serde_json::from_str(&text).expect("JSON");
+                        if message["id"] == id {
+                            return message;
+                        }
+                    }
+                    other => panic!("expected session {session}'s messages, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    fn cdp_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    #[test]
+    fn a_host_closing_a_stalled_cdp_session_gives_its_bytes_back_at_once() {
+        cdp_runtime().block_on(async {
+            let mut harness = CdpHarness::start().await;
+            harness.open(1, None).await;
+            harness.stall(1).await;
+
+            // The host closes it while its relay waits on the browser.
+            harness.sessions.close(1);
+            assert_eq!(harness.sessions.budget.used(), 0);
+
+            // A new session carries a message as large as the budget had
+            // left before.
+            harness.open(2, Some("A")).await;
+            harness.send(2, command(7, "Fake.echo", 3 * MIB)).await;
+            let reply = harness.reply(2, 7).await;
+            assert_eq!(
+                reply["result"]["params"]["pad"].as_str().map(str::len),
+                Some(3 * MIB)
+            );
+            assert_eq!(harness.sessions.budget.used(), 0);
+        });
+    }
+
+    #[test]
+    fn a_stalled_cdp_session_gives_way_to_a_healthy_one_when_the_budget_is_full() {
+        cdp_runtime().block_on(async {
+            let mut harness = CdpHarness::start().await;
+            harness.open(1, None).await;
+            harness.stall(1).await;
+            harness.open(2, Some("A")).await;
+
+            // The healthy session's message doesn't fit beside the stalled
+            // one's: the stalled one, holding the most, goes.
+            harness.send(2, command(7, "Fake.echo", 3 * MIB)).await;
+            assert!(harness.sessions.budget.used() <= 4 * MIB);
+            assert!(!harness.sessions.open.contains_key(&1));
+            let GuestMessage::CdpClosed {
+                session: 1, code, ..
+            } = harness.next().await
+            else {
+                panic!("expected the stalled session to close");
+            };
+            assert_eq!(code.as_deref(), Some("overloaded"));
+
+            // The healthy one carries on, uninterrupted.
+            for id in 7..10 {
+                if id > 7 {
+                    harness.send(2, command(id, "Fake.echo", 3 * MIB)).await;
+                }
+                let reply = harness.reply(2, id).await;
+                assert_eq!(
+                    reply["result"]["params"]["pad"].as_str().map(str::len),
+                    Some(3 * MIB)
+                );
+            }
+            assert_eq!(harness.sessions.budget.used(), 0);
+        });
     }
 }

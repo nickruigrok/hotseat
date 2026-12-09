@@ -201,7 +201,9 @@ export type ControlAction =
   | { type: "launch"; url: string }
   | { type: "clipboard_get" }
   | { type: "clipboard_set"; text: string }
-  | { type: "request_human"; reason: string };
+  | { type: "request_human"; reason: string }
+  /** A DevTools command to a browser target (the first page by default); answers `{ result }`. */
+  | { type: "cdp"; method: string; params?: unknown; target?: string };
 
 /** A short-lived token that lets one viewer watch, or drive, one Seat. */
 export interface ViewerToken {
