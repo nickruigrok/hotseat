@@ -41,7 +41,7 @@ out='{out}'
 echo "$@" > "$out/args"
 env > "$out/env"
 open=yes
-for fd in "$5" "$7" "$9" "$WAYLAND_SOCKET"; do
+for fd in "$6" "$8" "${{10}}" "$WAYLAND_SOCKET"; do
   [ -e "/dev/fd/$fd" ] || [ -L "/dev/fd/$fd" ] || open=no
 done
 echo "$open" > "$out/fds"
@@ -143,10 +143,13 @@ fn an_x11_app_starts_xwayland_and_only_then() {
     assert_eq!(runs(&out), 1);
     let args = fs::read_to_string(out.join("args")).expect("args");
     let args: Vec<&str> = args.split_whitespace().collect();
-    assert_eq!(args.len(), 9, "{args:?}");
-    assert_eq!(args[..4], [":0", "-rootless", "-terminate", "-listenfd"]);
-    assert_eq!((args[5], args[7]), ("-wm", "-displayfd"));
-    for fd in [args[4], args[6], args[8]] {
+    assert_eq!(args.len(), 10, "{args:?}");
+    assert_eq!(
+        args[..5],
+        [":0", "-rootless", "-terminate", "-shm", "-listenfd"]
+    );
+    assert_eq!((args[6], args[8]), ("-wm", "-displayfd"));
+    for fd in [args[5], args[7], args[9]] {
         assert!(fd.parse::<u32>().is_ok(), "{args:?}");
     }
     assert_eq!(

@@ -349,7 +349,9 @@ impl XWayland {
         let mut command = Command::new(&self.binary);
         command
             .arg(self.display())
-            .args(["-rootless", "-terminate"])
+            // Headless Seats have no GPU or DMA-BUF; `-shm` skips glamor/EGL
+            // probing and sends buffers straight over `wl_shm`.
+            .args(["-rootless", "-terminate", "-shm"])
             .arg("-listenfd")
             .arg(listen.to_string())
             .arg("-wm")
