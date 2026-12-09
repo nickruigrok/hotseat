@@ -7,7 +7,8 @@
 //!   and the encoder produce.
 //! - [`Session`] runs on the compositor's thread and turns host messages
 //!   into desktop changes, every one through the [`Arbiter`].
-//! - [`run`] wires the compositor, encoder and I/O threads together.
+//! - [`run`] wires the compositor, encoder and I/O threads together, and
+//!   points the apps at the egress [`Bridge`] the I/O thread serves.
 
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -38,6 +39,7 @@ use tokio::sync::mpsc::{Receiver as MessageReceiver, channel};
 use tokio::sync::watch;
 
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
+use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::init::{AppLauncher, SeatUser};
 use crate::wayland::{Compositor, CompositorError, Desktop};
@@ -134,6 +136,8 @@ pub struct Link {
     pub shutdown: watch::Receiver<()>,
     /// Reap exited children on `SIGCHLD`, as PID 1 must.
     pub reap_children: bool,
+    /// The apps' way out, served beside the host's link until shutdown.
+    pub egress: Option<Bridge>,
 }
 
 /// Whether the host waits for `message`, so it may never be dropped.
@@ -207,7 +211,16 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         dropped_reply,
         mut shutdown,
         reap_children,
+        egress,
     } = link;
+    if let Some(bridge) = egress {
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(error) = bridge.serve(shutdown).await {
+                tracing::error!(%error, "the apps' egress bridge stopped");
+            }
+        });
+    }
     #[cfg(target_os = "linux")]
     tokio::spawn(signals(commands.clone(), wake.try_clone()?, reap_children));
     #[cfg(not(target_os = "linux"))]
@@ -918,6 +931,10 @@ pub struct GuestConfig {
     pub browser: OsString,
     /// Its arguments, before the page.
     pub browser_args: Vec<OsString>,
+    /// Where the host's egress proxy listens, if the Seat has one: apps,
+    /// the browser first, send their traffic there through a proxy on the
+    /// Seat's loopback.
+    pub egress: Option<Upstream>,
     /// Who apps run as, if not the guest's own user.
     pub user: Option<SeatUser>,
     /// Reap exited children on `SIGCHLD`, as PID 1 must.
@@ -944,6 +961,12 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         std::os::unix::fs::chown(&config.runtime_dir, Some(user.uid), Some(user.gid))?;
     }
     let endpoint = config.endpoint.bind()?;
+    let egress = config.egress.clone().map(Bridge::bind).transpose()?;
+    let proxy = egress.as_ref().map(|bridge| bridge.url().to_owned());
+    let mut browser_args = config.browser_args.clone();
+    if let Some(url) = &proxy {
+        browser_args.push(format!("--proxy-server={url}").into());
+    }
 
     let frames_ready = Arc::new(Notify::new());
     let dropped_reply = Arc::new(watch::channel(false).0);
@@ -964,6 +987,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         dropped_reply: Arc::clone(&dropped_reply),
         shutdown,
         reap_children: config.reap_children,
+        egress,
     };
     let io = thread::Builder::new()
         .name("hotseat-control".to_owned())
@@ -976,12 +1000,16 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let pulse_server = None;
     let launcher = AppLauncher::new(
         config.browser.clone(),
-        config.browser_args.clone(),
+        browser_args,
         &socket,
         &config.runtime_dir,
         pulse_server,
         config.user,
     );
+    let launcher = match &proxy {
+        Some(url) => launcher.with_proxy(url),
+        None => launcher,
+    };
     let mut compositor = Compositor::new(
         &socket,
         Desktop {
@@ -1246,6 +1274,7 @@ mod tests {
             dropped_reply: Arc::new(watch::channel(false).0),
             shutdown,
             reap_children: false,
+            egress: None,
         };
         let io = thread::spawn(move || serve(endpoint, link));
         let host = UnixStream::connect(&path).expect("connects");

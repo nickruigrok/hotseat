@@ -47,6 +47,9 @@ const FRAME_BUFFER: usize = 256;
 const EVENT_BUFFER: usize = 256;
 /// How long an agent action may take.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest answer a vsock bridge gives to `CONNECT`, newline excluded:
+/// `OK ` and a port.
+const MAX_BRIDGE_REPLY: usize = 32;
 
 /// What the guest said when it came up.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -471,6 +474,9 @@ async fn dial_until_ready(
                 }
                 tracing::debug!("the guest hung up before it was ready; dialing again");
             }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(HostError::GuestProtocol(error.to_string()));
+            }
             Err(error) => tracing::trace!(%error, "the guest isn't listening yet"),
         }
         tokio::time::sleep(RETRY_INTERVAL).await;
@@ -556,16 +562,63 @@ async fn write_host(
     let _ = write.shutdown().await;
 }
 
-/// Opens one connection to the guest.
+/// Opens one connection to the guest. A bridge that answers with
+/// something it shouldn't is [`io::ErrorKind::InvalidData`].
 async fn open(transport: &GuestTransport) -> io::Result<UnixStream> {
     match transport {
         GuestTransport::Unix(path) => open_unix(path).await,
+        GuestTransport::VsockUds { path, port } => open_vsock_uds(path, *port).await,
         GuestTransport::Vsock { cid, port } => open_vsock(*cid, *port).await,
     }
 }
 
 async fn open_unix(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(path).await
+}
+
+/// Connects to the guest's vsock `port` through the VM's vsock socket at
+/// `path`: `CONNECT <port>\n`, answered by `OK <host port>\n`. A bridge that
+/// hangs up instead has no guest listening yet.
+async fn open_vsock_uds(path: &Path, port: u32) -> io::Result<UnixStream> {
+    let mut stream = UnixStream::connect(path).await?;
+    stream
+        .write_all(format!("CONNECT {port}\n").as_bytes())
+        .await?;
+    // Byte by byte, so nothing of the guest's own bytes after it is taken.
+    let mut reply = Vec::with_capacity(MAX_BRIDGE_REPLY);
+    loop {
+        let byte = stream.read_u8().await?;
+        if byte == b'\n' {
+            break;
+        }
+        if reply.len() == MAX_BRIDGE_REPLY {
+            return Err(bad_bridge_reply(&reply));
+        }
+        reply.push(byte);
+    }
+    let accepted = reply
+        .strip_prefix(b"OK ")
+        .and_then(|port| std::str::from_utf8(port).ok())
+        .is_some_and(|port| {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u32>().is_ok()
+        });
+    if accepted {
+        Ok(stream)
+    } else {
+        Err(bad_bridge_reply(&reply))
+    }
+}
+
+fn bad_bridge_reply(reply: &[u8]) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "the VM's vsock socket answered {:?} instead of OK",
+            String::from_utf8_lossy(reply)
+        ),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -629,5 +682,153 @@ mod vsock {
         let stream = UnixStream::from(socket);
         stream.set_nonblocking(true)?;
         Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use hotseat_proto::encode_guest_message;
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "hs-conn-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A VM's vsock socket that answers `CONNECT` with `reply` and then,
+    /// when it is `OK`, says `Ready` for the guest.
+    fn bridge(path: &Path, reply: &'static [u8]) -> JoinHandle<String> {
+        let listener = UnixListener::bind(path).expect("binds");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let mut request = Vec::new();
+            while !request.ends_with(b"\n") {
+                request.push(stream.read_u8().await.expect("reads"));
+            }
+            stream.write_all(reply).await.expect("writes");
+            if reply.starts_with(b"OK ") {
+                let ready = encode_guest_message(&GuestMessage::Ready {
+                    viewport: Viewport {
+                        width: 800,
+                        height: 600,
+                        dpr: 2.0,
+                    },
+                    mode: SeatMode::Human,
+                })
+                .expect("encodes");
+                stream.write_all(&ready).await.expect("writes");
+                // Held open, as a guest would.
+                let mut rest = Vec::new();
+                let _ = stream.read_to_end(&mut rest).await;
+            }
+            String::from_utf8(request).expect("utf-8")
+        })
+    }
+
+    #[tokio::test]
+    async fn a_vsock_bridge_connects_to_the_guests_port() {
+        let dir = Dir::new();
+        let path = dir.0.join("vsock.sock");
+        let bridge = bridge(&path, b"OK 1073741824\n");
+        let transport = GuestTransport::VsockUds {
+            path: path.clone(),
+            port: 1024,
+        };
+        let (conn, ready) = GuestConn::connect(&transport, TIMEOUT)
+            .await
+            .expect("connects");
+        assert_eq!(
+            ready,
+            GuestReady {
+                viewport: Viewport {
+                    width: 800,
+                    height: 600,
+                    dpr: 2.0,
+                },
+                mode: SeatMode::Human,
+            }
+        );
+        drop(conn);
+        assert_eq!(bridge.await.expect("bridge"), "CONNECT 1024\n");
+    }
+
+    #[tokio::test]
+    async fn a_vsock_bridge_that_answers_otherwise_is_refused() {
+        for reply in [
+            &b"NOPE\n"[..],
+            b"OK\n",
+            b"OK \n",
+            b"OK port\n",
+            b"OK 99999999999\n",
+            b"ok 1\n",
+            b"OK 1 2\n",
+            b"OK 00000000000000000000000000000001\n",
+        ] {
+            let dir = Dir::new();
+            let path = dir.0.join("vsock.sock");
+            let _bridge = bridge(&path, reply);
+            let transport = GuestTransport::VsockUds { path, port: 1024 };
+            assert!(
+                matches!(
+                    GuestConn::connect(&transport, TIMEOUT).await,
+                    Err(HostError::GuestProtocol(_))
+                ),
+                "{}",
+                String::from_utf8_lossy(reply)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vsock_bridge_with_no_guest_yet_is_dialed_again() {
+        let dir = Dir::new();
+        let path = dir.0.join("vsock.sock");
+        let listener = UnixListener::bind(&path).expect("binds");
+        let bridge = tokio::spawn(async move {
+            // The first connection finds no guest: the bridge hangs up.
+            drop(listener.accept().await.expect("accepts"));
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let mut request = [0; "CONNECT 7\n".len()];
+            stream.read_exact(&mut request).await.expect("reads");
+            stream.write_all(b"OK 5\n").await.expect("writes");
+            let ready = encode_guest_message(&GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            })
+            .expect("encodes");
+            stream.write_all(&ready).await.expect("writes");
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest).await;
+        });
+        let transport = GuestTransport::VsockUds { path, port: 7 };
+        let (conn, ready) = GuestConn::connect(&transport, TIMEOUT)
+            .await
+            .expect("connects");
+        assert_eq!(ready.mode, SeatMode::Agent);
+        drop(conn);
+        bridge.await.expect("bridge");
     }
 }

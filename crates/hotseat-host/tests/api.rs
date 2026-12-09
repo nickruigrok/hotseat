@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,12 +18,14 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
 use hotseat_host::api::{self, ApiConfig};
+use hotseat_host::profiles::{ProfileLease, Profiles};
 use hotseat_host::{
-    DriverKind, GuestTransport, RunningSeat, SeatDriver, SeatManager, TokenSigner, ViewerScope,
+    DriverKind, EgressGuard, GuestTransport, RunningSeat, SeatDriver, SeatManager, TokenSigner,
+    ViewerScope,
 };
 use hotseat_proto::{
-    GuestMessage, HostMessage, InputEvent, SeatId, SeatMode, SeatSpec, StreamFrame,
-    encode_guest_message, encode_host_message,
+    ActionData, ActionOutcome, GuestMessage, HostMessage, InputEvent, SeatId, SeatMode, SeatSpec,
+    StreamFrame, encode_guest_message, encode_host_message,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderName, HeaderValue};
@@ -43,14 +46,119 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 // ---- A driver running the guest on a thread ----------------------------------
 
-/// Starts each Seat as `hotseat-guest`'s control server on its own thread.
-struct ThreadDriver;
+/// Starts each Seat as `hotseat-guest`'s control server on its own thread,
+/// holding its profile, if it has one, as a real driver does. With
+/// snapshots, a pause writes a stand-in snapshot to its target and keeps
+/// the profile, and a restore starts a new guest that takes it over.
+struct ThreadDriver {
+    profiles: Profiles,
+    snapshots: bool,
+    /// How the next resume fails, if it is to.
+    fail_resume: Mutex<Option<ResumeFailure>>,
+}
+
+/// Where a resume fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeFailure {
+    /// The snapshot doesn't load.
+    Restore,
+    /// The restored guest speaks before it is ready.
+    Boot,
+    /// Discarding the pre-resume backup fails after boot.
+    Commit,
+}
+
+impl ThreadDriver {
+    fn with_snapshots() -> Self {
+        Self {
+            snapshots: true,
+            ..Self::new()
+        }
+    }
+
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let data = std::env::temp_dir().join(format!(
+            "hs-api-data-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        Self {
+            profiles: Profiles::new(&data),
+            snapshots: false,
+            fail_resume: Mutex::new(None),
+        }
+    }
+
+    fn fail_next_resume(&self, failure: ResumeFailure) {
+        *self.fail_resume.lock().expect("lock") = Some(failure);
+    }
+
+    /// A Seat holding `lease`, running a real guest or, when `broken`, one
+    /// that speaks before it is ready.
+    fn start(
+        &self,
+        spec: &SeatSpec,
+        lease: Option<ProfileLease>,
+        broken: bool,
+        fail_commit: bool,
+    ) -> hotseat_host::Result<Box<dyn RunningSeat>> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hs-api-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let socket = dir.join("host.sock");
+        let thread = if broken {
+            let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+            let early = encode_guest_message(&GuestMessage::ActionResult {
+                id: 0,
+                result: ActionOutcome::Ok {
+                    data: ActionData::Empty,
+                },
+            })
+            .expect("encodes");
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.write_all(&early);
+                }
+                Ok(())
+            })
+        } else {
+            let config = GuestConfig {
+                endpoint: Endpoint::Unix(socket.clone()),
+                runtime_dir: dir.join("run"),
+                viewport: spec.viewport,
+                browser: "true".into(),
+                browser_args: Vec::new(),
+                egress: None,
+                user: None,
+                reap_children: false,
+            };
+            std::thread::spawn(move || control::run(&config))
+        };
+        Ok(Box::new(ThreadSeat {
+            snapshots: self.snapshots,
+            transport: GuestTransport::Unix(socket.clone()),
+            socket,
+            dir,
+            thread,
+            lease: Mutex::new(lease),
+            fail_commit,
+        }))
+    }
+}
 
 struct ThreadSeat {
+    snapshots: bool,
     transport: GuestTransport,
     socket: PathBuf,
     dir: PathBuf,
     thread: JoinHandle<Result<(), GuestError>>,
+    lease: Mutex<Option<ProfileLease>>,
+    fail_commit: bool,
 }
 
 #[async_trait]
@@ -60,48 +168,57 @@ impl SeatDriver for ThreadDriver {
     }
 
     fn supports_snapshots(&self) -> bool {
-        false
+        self.snapshots
     }
 
     fn supports_egress(&self) -> bool {
         false
     }
 
-    async fn create(&self, spec: &SeatSpec) -> hotseat_host::Result<Box<dyn RunningSeat>> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hs-api-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir)?;
-        let socket = dir.join("host.sock");
-        let config = GuestConfig {
-            endpoint: Endpoint::Unix(socket.clone()),
-            runtime_dir: dir.join("run"),
-            viewport: spec.viewport,
-            browser: "true".into(),
-            browser_args: Vec::new(),
-            user: None,
-            reap_children: false,
-        };
-        let thread = std::thread::spawn(move || control::run(&config));
-        Ok(Box::new(ThreadSeat {
-            transport: GuestTransport::Unix(socket.clone()),
-            socket,
-            dir,
-            thread,
-        }))
+    async fn create(
+        &self,
+        spec: &SeatSpec,
+        _egress: &Arc<EgressGuard>,
+    ) -> hotseat_host::Result<Box<dyn RunningSeat>> {
+        let lease = spec
+            .profile
+            .as_ref()
+            .map(|profile| self.profiles.acquire(profile.as_str()))
+            .transpose()?;
+        self.start(spec, lease, false, false)
     }
 
     async fn restore(
         &self,
         _snapshot: &Path,
-        _spec: &SeatSpec,
+        spec: &SeatSpec,
+        _egress: &Arc<EgressGuard>,
+        lease: &mut Option<ProfileLease>,
     ) -> hotseat_host::Result<Box<dyn RunningSeat>> {
-        Err(hotseat_host::HostError::SnapshotsUnsupported(
-            DriverKind::Libkrun,
-        ))
+        if !self.snapshots {
+            return Err(hotseat_host::HostError::SnapshotsUnsupported(
+                DriverKind::Libkrun,
+            ));
+        }
+        let failure = self.fail_resume.lock().expect("lock").take();
+        if failure == Some(ResumeFailure::Restore) {
+            return Err(hotseat_host::HostError::Driver(
+                "the snapshot didn't load".to_owned(),
+            ));
+        }
+        let lease = match &spec.profile {
+            Some(profile) => Some(match lease.take() {
+                Some(held) => held,
+                None => self.profiles.acquire(profile.as_str())?,
+            }),
+            None => None,
+        };
+        self.start(
+            spec,
+            lease,
+            failure == Some(ResumeFailure::Boot),
+            failure == Some(ResumeFailure::Commit),
+        )
     }
 }
 
@@ -111,10 +228,32 @@ impl RunningSeat for ThreadSeat {
         &self.transport
     }
 
-    async fn pause(&self, _target: &Path) -> hotseat_host::Result<()> {
-        Err(hotseat_host::HostError::SnapshotsUnsupported(
-            DriverKind::Libkrun,
-        ))
+    async fn pause(&self, target: &Path) -> hotseat_host::Result<()> {
+        if !self.snapshots {
+            return Err(hotseat_host::HostError::SnapshotsUnsupported(
+                DriverKind::Libkrun,
+            ));
+        }
+        std::fs::create_dir_all(target)?;
+        std::fs::write(target.join("vm.mem"), "memory")?;
+        Ok(())
+    }
+
+    fn take_profile_lease(&self) -> Option<ProfileLease> {
+        self.lease.lock().expect("lock").take()
+    }
+
+    fn put_profile_lease(&self, lease: ProfileLease) {
+        *self.lease.lock().expect("lock") = Some(lease);
+    }
+
+    fn commit_resume(&self) -> hotseat_host::Result<()> {
+        if self.fail_commit {
+            return Err(hotseat_host::HostError::Driver(
+                "discarding the pre-resume backup failed".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     async fn destroy(self: Box<Self>) -> hotseat_host::Result<()> {
@@ -122,6 +261,7 @@ impl RunningSeat for ThreadSeat {
             socket,
             dir,
             thread,
+            lease,
             ..
         } = *self;
         tokio::task::spawn_blocking(move || {
@@ -141,6 +281,7 @@ impl RunningSeat for ThreadSeat {
         })
         .await
         .expect("joins");
+        drop(lease);
         Ok(())
     }
 }
@@ -181,7 +322,11 @@ impl SeatDriver for SilentDriver {
         false
     }
 
-    async fn create(&self, spec: &SeatSpec) -> hotseat_host::Result<Box<dyn RunningSeat>> {
+    async fn create(
+        &self,
+        spec: &SeatSpec,
+        _egress: &Arc<EgressGuard>,
+    ) -> hotseat_host::Result<Box<dyn RunningSeat>> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
             "hs-silent-{}-{}",
@@ -215,6 +360,8 @@ impl SeatDriver for SilentDriver {
         &self,
         _snapshot: &Path,
         _spec: &SeatSpec,
+        _egress: &Arc<EgressGuard>,
+        _lease: &mut Option<ProfileLease>,
     ) -> hotseat_host::Result<Box<dyn RunningSeat>> {
         Err(hotseat_host::HostError::SnapshotsUnsupported(
             DriverKind::Libkrun,
@@ -251,11 +398,15 @@ struct Host {
 
 impl Host {
     async fn start(api_key: Option<&str>) -> Self {
-        Self::start_on(Arc::new(ThreadDriver), api_key).await
+        Self::start_on(Arc::new(ThreadDriver::new()), api_key).await
     }
 
     async fn start_on(driver: Arc<dyn SeatDriver>, api_key: Option<&str>) -> Self {
-        let manager = Arc::new(SeatManager::new(driver, TokenSigner::from_key(KEY)));
+        let manager = SeatManager::new(driver, TokenSigner::from_key(KEY)).expect("a manager");
+        Self::serve(Arc::new(manager), api_key).await
+    }
+
+    async fn serve(manager: Arc<SeatManager>, api_key: Option<&str>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("binds");
@@ -1005,6 +1156,160 @@ async fn egress_a_driver_cant_enforce_is_refused() {
         .await;
     assert_eq!(seat.json()["spec"]["egress"], json!({ "policy": "deny" }));
     host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_runs_in_one_seat_at_a_time() {
+    let host = Host::start(None).await;
+    let first = host.create_seat(json!({ "profile": "work" })).await;
+    let refused = host
+        .call(
+            Method::POST,
+            "/v1/seats",
+            Some(json!({ "profile": "work" })),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text());
+    assert_eq!(refused.error_code(), "profile_in_use");
+    assert_eq!(host.manager.seat_count(), 1);
+    let _other = host.create_seat(json!({ "profile": "home" })).await;
+
+    let destroyed = host
+        .call(Method::DELETE, &format!("/v1/seats/{first}"), None)
+        .await;
+    assert_eq!(destroyed.status, StatusCode::NO_CONTENT);
+    let _again = host.create_seat(json!({ "profile": "work" })).await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seat_keeps_its_profile_until_it_resumes_or_goes() {
+    let host = Host::start_on(Arc::new(ThreadDriver::with_snapshots()), None).await;
+    let id = host.create_seat(json!({ "profile": "work" })).await;
+    let seat = format!("/v1/seats/{id}");
+    let in_use = async || {
+        let refused = host
+            .call(
+                Method::POST,
+                "/v1/seats",
+                Some(json!({ "profile": "work" })),
+            )
+            .await;
+        refused.status == StatusCode::CONFLICT && refused.error_code() == "profile_in_use"
+    };
+
+    let paused = host
+        .call(Method::POST, &format!("{seat}/pause"), None)
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    assert!(in_use().await, "a paused Seat keeps its profile");
+    let resumed = host
+        .call(Method::POST, &format!("{seat}/resume"), None)
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text());
+    assert_eq!(resumed.json()["status"], "running");
+    assert!(in_use().await, "the resumed Seat holds it");
+
+    let paused = host
+        .call(Method::POST, &format!("{seat}/pause"), None)
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    let deleted = host.call(Method::DELETE, &seat, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    let _again = host.create_seat(json!({ "profile": "work" })).await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_that_fails_leaves_the_seat_paused_with_its_profile() {
+    let driver = Arc::new(ThreadDriver::with_snapshots());
+    let host = Host::start_on(Arc::clone(&driver) as Arc<dyn SeatDriver>, None).await;
+    let id = host.create_seat(json!({ "profile": "work" })).await;
+    let seat = format!("/v1/seats/{id}");
+    let paused = host
+        .call(Method::POST, &format!("{seat}/pause"), None)
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+
+    for failure in [
+        ResumeFailure::Restore,
+        ResumeFailure::Boot,
+        ResumeFailure::Commit,
+    ] {
+        driver.fail_next_resume(failure);
+        let failed = host
+            .call(Method::POST, &format!("{seat}/resume"), None)
+            .await;
+        assert!(
+            !failed.status.is_success(),
+            "{failure:?}: {}",
+            failed.text()
+        );
+        let status = host.call(Method::GET, &seat, None).await;
+        assert_eq!(status.json()["status"], "paused", "{failure:?}");
+        let refused = host
+            .call(
+                Method::POST,
+                "/v1/seats",
+                Some(json!({ "profile": "work" })),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::CONFLICT,
+            "{failure:?}: {}",
+            refused.text()
+        );
+        assert_eq!(refused.error_code(), "profile_in_use", "{failure:?}");
+    }
+
+    let resumed = host
+        .call(Method::POST, &format!("{seat}/resume"), None)
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text());
+    let deleted = host.call(Method::DELETE, &seat, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    let _again = host.create_seat(json!({ "profile": "work" })).await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seat_takes_its_snapshot_when_it_goes() {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "hs-api-snapshots-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let manager = SeatManager::new_with_snapshots_dir(
+        Arc::new(ThreadDriver::with_snapshots()),
+        TokenSigner::from_key(KEY),
+        &root,
+    )
+    .expect("a manager");
+    assert_eq!(
+        std::fs::metadata(&root).expect("made").permissions().mode() & 0o777,
+        0o700,
+        "only the host's user reads snapshots"
+    );
+    let host = Host::serve(Arc::new(manager), None).await;
+    let id = host.create_seat(json!({})).await;
+    let paused = host
+        .call(Method::POST, &format!("/v1/seats/{id}/pause"), None)
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    assert_eq!(paused.json()["status"], "paused");
+    let snapshot = root.join(id.as_str());
+    assert!(snapshot.join("vm.mem").is_file(), "the snapshot is kept");
+
+    let deleted = host
+        .call(Method::DELETE, &format!("/v1/seats/{id}"), None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert!(!snapshot.exists(), "the snapshot goes with the Seat");
+    assert!(root.is_dir(), "the root stays for other Seats");
+    host.stop().await;
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test(flavor = "multi_thread")]

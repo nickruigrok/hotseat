@@ -398,7 +398,9 @@ pub enum EgressPolicy {
     /// No outbound traffic.
     #[default]
     Deny,
-    /// Only these hosts (`app.example.com`, `*.internal.local`) or CIDRs.
+    /// Only these hosts (`app.example.com`, `*.internal.local`) or CIDRs. An
+    /// address or CIDR matches only an address the Seat asks for as such,
+    /// never a name that resolves into it.
     Allowlist {
         /// Allowed host names, wildcards or CIDRs.
         hosts: Vec<String>,

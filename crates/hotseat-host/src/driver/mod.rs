@@ -8,31 +8,77 @@
 //! - [`DriverKind::Libkrun`]: macOS on Hypervisor.framework, for local
 //!   development with no daemon to install.
 //! - [`DriverKind::Gvisor`]: Linux without KVM, `runsc --platform=systrap`.
+//!
+//! The helpers every driver shares sit here too: each Seat's private
+//! directory ([`SeatDir`]) and copying a root file system into it
+//! copy-on-write ([`clone_path`]).
 
+pub mod firecracker;
+pub mod gvisor;
 pub mod libkrun;
 
 use std::fmt;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use hotseat_proto::{EgressPolicy, SeatSpec};
+use tokio::process::{Child, Command};
 
+use crate::network::EgressGuard;
+use crate::profiles::ProfileLease;
+use crate::tokens::hex;
 use crate::{HostError, Result};
 
-/// Makes the driver of `kind`, booting Seats from the root file system at
-/// `rootfs`.
+/// Where the guest binary sits in every root file system.
+pub const GUEST_PATH: &str = "/sbin/hotseat-guest";
+/// The vsock port the guest listens on in a microVM.
+pub const GUEST_VSOCK_PORT: u32 = 1024;
+
+/// How `cp` copies a root file system or disk, tried in order: cloned file
+/// by file with `clonefile` on APFS, else copied.
+#[cfg(target_os = "macos")]
+const COPY_ARGS: &[&[&str]] = &[&["-c", "-a"], &["-a"]];
+/// How `cp` copies a root file system or disk: reflinked where the file
+/// system can (Btrfs, XFS), else copied.
+#[cfg(not(target_os = "macos"))]
+const COPY_ARGS: &[&[&str]] = &[&["-a", "--reflink=auto"]];
+
+/// What the drivers boot Seats from, and where they keep what lasts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverConfig {
+    /// The Seat root file system: a directory for libkrun and gVisor, a
+    /// `rootfs.squashfs` image for Firecracker.
+    pub rootfs: PathBuf,
+    /// The guest kernel Firecracker boots (`image/kernel/build.sh`).
+    pub kernel: PathBuf,
+    /// Where persistent profiles live (`<data_dir>/profiles`).
+    pub data_dir: PathBuf,
+    /// The `firecracker` binary.
+    pub firecracker_bin: PathBuf,
+    /// The `runsc` binary.
+    pub runsc_bin: PathBuf,
+}
+
+/// Makes the driver of `kind`, booting Seats as `config` says.
 ///
 /// # Errors
 ///
-/// [`HostError::DriverNotImplemented`] for Firecracker and gVisor, which
-/// arrive later, and the driver's own error when it can't run here.
-pub fn open_driver(kind: DriverKind, rootfs: &Path) -> Result<Arc<dyn SeatDriver>> {
-    match kind {
-        DriverKind::Libkrun => Ok(Arc::new(libkrun::LibkrunDriver::new(rootfs)?)),
-        DriverKind::Firecracker | DriverKind::Gvisor => Err(HostError::DriverNotImplemented(kind)),
-    }
+/// The driver's own error when it can't run here.
+pub fn open_driver(kind: DriverKind, config: &DriverConfig) -> Result<Arc<dyn SeatDriver>> {
+    Ok(match kind {
+        DriverKind::Firecracker => Arc::new(firecracker::FirecrackerDriver::new(
+            firecracker::FirecrackerConfig::new(config),
+        )?),
+        DriverKind::Libkrun => Arc::new(libkrun::LibkrunDriver::new(&config.rootfs)?),
+        DriverKind::Gvisor => Arc::new(gvisor::GvisorDriver::new(gvisor::GvisorConfig::new(
+            config,
+        ))?),
+    })
 }
 
 /// Boots Seats in one kind of sandbox.
@@ -48,12 +94,30 @@ pub trait SeatDriver: Send + Sync {
     /// without it every Seat must [`EgressPolicy::Deny`].
     fn supports_egress(&self) -> bool;
 
-    /// Cold-boots a Seat.
-    async fn create(&self, spec: &SeatSpec) -> Result<Box<dyn RunningSeat>>;
+    /// Cold-boots a Seat. A driver with egress gives it a proxy that
+    /// follows `egress`, which the host changes live.
+    async fn create(
+        &self,
+        spec: &SeatSpec,
+        egress: &Arc<EgressGuard>,
+    ) -> Result<Box<dyn RunningSeat>>;
 
     /// Starts a Seat from the snapshot in `snapshot`, a directory a pause or
     /// a golden snapshot build wrote.
-    async fn restore(&self, snapshot: &Path, spec: &SeatSpec) -> Result<Box<dyn RunningSeat>>;
+    ///
+    /// `lease` is the profile the paused Seat held, if any
+    /// ([`RunningSeat::take_profile_lease`]). A driver that restores a Seat
+    /// with that profile takes it from `lease` only once the restored Seat
+    /// holds it, so the profile is never free in between, and leaves it in
+    /// `lease` when the restore fails. Without one, the restored Seat takes
+    /// its profile anew.
+    async fn restore(
+        &self,
+        snapshot: &Path,
+        spec: &SeatSpec,
+        egress: &Arc<EgressGuard>,
+        lease: &mut Option<ProfileLease>,
+    ) -> Result<Box<dyn RunningSeat>>;
 }
 
 /// A Seat a driver started.
@@ -62,8 +126,35 @@ pub trait RunningSeat: Send + Sync {
     /// Where the guest inside the Seat listens for the host.
     fn transport(&self) -> &GuestTransport;
 
-    /// Hibernates the Seat into the `target` directory and frees its memory.
+    /// Hibernates the Seat into the `target` directory and frees its
+    /// memory. A paused Seat keeps its profile, if it has one, until it is
+    /// resumed or destroyed: its snapshot holds the profile's disk mounted,
+    /// so no other Seat may change it meanwhile.
     async fn pause(&self, target: &Path) -> Result<()>;
+
+    /// Gives up the profile the Seat holds, if any, for the Seat restored
+    /// from its snapshot to hold on.
+    fn take_profile_lease(&self) -> Option<ProfileLease> {
+        None
+    }
+
+    /// Hands back a profile [`RunningSeat::take_profile_lease`] gave up,
+    /// when the Seat it went to never started. A Seat that holds no
+    /// profile drops it, releasing it.
+    fn put_profile_lease(&self, lease: ProfileLease) {
+        drop(lease);
+    }
+
+    /// Confirms a resumed Seat is up and keeps any writes made to its
+    /// profile disk since restore. Until this runs, a failed or cancelled
+    /// resume can roll the profile disk back to the snapshot's state.
+    ///
+    /// # Errors
+    ///
+    /// When the pre-resume rollback backup can't be discarded.
+    fn commit_resume(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Stops the Seat and deletes its ephemeral disk.
     async fn destroy(self: Box<Self>) -> Result<()>;
@@ -87,15 +178,146 @@ pub(crate) fn check_egress(driver: &dyn SeatDriver, egress: &EgressPolicy) -> Re
 /// How the host reaches the guest inside a Seat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestTransport {
-    /// virtio-vsock: Firecracker and libkrun.
+    /// virtio-vsock through the host's kernel (`vhost-vsock`).
     Vsock {
         /// The guest's context id.
         cid: u32,
         /// The guest's port.
         port: u32,
     },
-    /// A Unix socket bind-mounted into the sandbox: gVisor.
+    /// virtio-vsock bridged to a Unix socket on the host, as Firecracker
+    /// does: the host connects to `path`, sends `CONNECT <port>\n` and
+    /// reads `OK <host port>\n` before the guest's own bytes.
+    VsockUds {
+        /// The VM's vsock socket.
+        path: PathBuf,
+        /// The guest's port.
+        port: u32,
+    },
+    /// A Unix socket the guest listens on directly: bridged by libkrun, or
+    /// bind-mounted into a gVisor sandbox.
     Unix(PathBuf),
+}
+
+/// Copies the file or directory `template` to `target`, which doesn't
+/// exist yet, copy-on-write where the file system can: what one Seat writes
+/// to its copy no other sees.
+///
+/// # Errors
+///
+/// [`HostError::Driver`] when no way of copying worked; nothing is left at
+/// `target` then.
+pub(crate) async fn clone_path(template: &Path, target: &Path) -> Result<()> {
+    let mut failure = Vec::new();
+    for args in COPY_ARGS {
+        let copied = Command::new("cp")
+            .args(*args)
+            .arg(template)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        if copied.status.success() {
+            return Ok(());
+        }
+        failure = copied.stderr;
+        // What a failed copy left, before the next way tries again.
+        remove_any(target)?;
+    }
+    Err(HostError::Driver(format!(
+        "couldn't copy {} for a Seat: {}",
+        template.display(),
+        String::from_utf8_lossy(&failure).trim()
+    )))
+}
+
+/// Deletes the directory `path` and everything in it; nothing there is no
+/// error.
+pub(crate) fn remove_all(path: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Deletes whatever is at `path`, file or directory; nothing there is no
+/// error.
+fn remove_any(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => remove_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Deletes the directory `path` off the async worker; nothing there is no
+/// error.
+pub(crate) async fn remove_all_blocking(path: PathBuf) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || remove_all(&path))
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)))
+}
+
+/// Stops a Seat's process, killing and reaping it unless it already
+/// stopped.
+pub(crate) async fn stop_child(child: &mut Child) -> io::Result<()> {
+    match child.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) | Err(_) => child.kill().await,
+    }
+}
+
+/// A path as the UTF-8 string a sandbox's JSON configuration needs.
+///
+/// # Errors
+///
+/// [`HostError::Driver`] for a path that isn't UTF-8.
+pub(crate) fn utf8(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| HostError::Driver(format!("{} is not a UTF-8 path", path.display())))
+}
+
+/// A fresh directory only this user can read, for one Seat's sockets,
+/// disks and root file system, or a manager's snapshots. Deleted, with
+/// everything in it, when dropped.
+#[derive(Debug)]
+pub(crate) struct SeatDir {
+    path: PathBuf,
+    name: String,
+}
+
+impl SeatDir {
+    /// A new, empty directory under the system's temporary directory, by a
+    /// random name no one can take first.
+    pub(crate) fn create() -> Result<Self> {
+        let mut id = [0; 8];
+        getrandom::fill(&mut id).map_err(|error| HostError::Random(error.to_string()))?;
+        let name = format!("hotseat-{}", hex(&id));
+        let path = std::env::temp_dir().join(&name);
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self { path, name })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The directory's own name, `hotseat-` and 16 hex digits: unique, and
+    /// safe as an id anywhere.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for SeatDir {
+    fn drop(&mut self) {
+        if let Err(error) = remove_all(&self.path) {
+            tracing::warn!(%error, dir = %self.path.display(), "deleting a Seat's directory failed");
+        }
+    }
 }
 
 /// The sandboxes Hotseat runs Seats in.

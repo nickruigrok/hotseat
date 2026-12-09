@@ -24,18 +24,35 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 mod guest {
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
     use std::process::ExitCode;
 
     use clap::Parser;
     use hotseat_guest::control::{self, Endpoint, GuestConfig};
+    use hotseat_guest::egress::Upstream;
     use hotseat_guest::init::SeatUser;
     use hotseat_guest::wayland::MAX_SCREEN_SIDE;
     use hotseat_proto::Viewport;
 
     /// The browser's arguments before the page: draw on Wayland.
     const BROWSER_ARGS: &[&str] = &["--ozone-platform=wayland"];
+    /// Names the sandbox the host runs the Seat in, when it isn't a VM.
+    const SANDBOX_ENV: &str = "HOTSEAT_SANDBOX";
+    /// The browser's arguments in gVisor, which is the sandbox: the
+    /// browser's own needs kernel features gVisor doesn't offer, and its
+    /// `/dev/shm` is small.
+    const GVISOR_BROWSER_ARGS: &[&str] = &["--no-sandbox", "--disable-dev-shm-usage"];
+
+    /// The browser's arguments in the sandbox named by [`SANDBOX_ENV`].
+    fn browser_args(sandbox: Option<&OsStr>) -> Vec<OsString> {
+        let gvisor = sandbox == Some(OsStr::new("gvisor"));
+        BROWSER_ARGS
+            .iter()
+            .chain(if gvisor { GVISOR_BROWSER_ARGS } else { &[] })
+            .map(OsString::from)
+            .collect()
+    }
 
     /// PID 1 inside a Seat: the desktop, its stream and the link to the
     /// host.
@@ -51,6 +68,15 @@ mod guest {
         #[cfg(target_os = "linux")]
         #[arg(long, conflicts_with = "socket")]
         vsock_port: Option<u32>,
+        /// Send the apps' traffic to the host's egress proxy on this Unix
+        /// socket. Without one, the Seat has no way out.
+        #[arg(long)]
+        egress_socket: Option<PathBuf>,
+        /// Send the apps' traffic to the host's egress proxy on this vsock
+        /// port of the host.
+        #[cfg(target_os = "linux")]
+        #[arg(long, conflicts_with = "egress_socket")]
+        egress_vsock_port: Option<u32>,
         /// Screen width until the host configures the Seat.
         #[arg(
             long,
@@ -106,10 +132,11 @@ mod guest {
         };
         control::run(&GuestConfig {
             endpoint,
+            egress: egress(&args),
             runtime_dir: args.runtime_dir,
             viewport,
             browser: args.browser,
-            browser_args: BROWSER_ARGS.iter().map(OsString::from).collect(),
+            browser_args: browser_args(std::env::var_os(SANDBOX_ENV).as_deref()),
             user: SeatUser::from_system(),
             reap_children: pid1,
         })
@@ -134,6 +161,20 @@ mod guest {
     }
 
     #[cfg(target_os = "linux")]
+    fn egress(args: &Args) -> Option<Upstream> {
+        match (&args.egress_socket, args.egress_vsock_port) {
+            (Some(path), _) => Some(Upstream::Unix(path.clone())),
+            (None, Some(port)) => Some(Upstream::Vsock(port)),
+            (None, None) => None,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn egress(args: &Args) -> Option<Upstream> {
+        args.egress_socket.clone().map(Upstream::Unix)
+    }
+
+    #[cfg(target_os = "linux")]
     fn is_pid1() -> bool {
         hotseat_guest::init::is_pid1()
     }
@@ -146,6 +187,8 @@ mod guest {
     #[cfg(target_os = "linux")]
     fn boot() {
         hotseat_guest::init::mount_pseudo_filesystems();
+        hotseat_guest::init::mount_home_disk();
+        hotseat_guest::init::bring_up_loopback();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -175,6 +218,66 @@ mod guest {
         #[test]
         fn the_command_line_is_well_formed() {
             Args::command().debug_assert();
+        }
+
+        #[test]
+        fn in_gvisor_the_browser_runs_without_its_own_sandbox() {
+            assert_eq!(
+                browser_args(Some(OsStr::new("gvisor"))),
+                [
+                    "--ozone-platform=wayland",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage"
+                ]
+            );
+            for sandbox in [None, Some(OsStr::new("")), Some(OsStr::new("firecracker"))] {
+                assert_eq!(browser_args(sandbox), ["--ozone-platform=wayland"]);
+            }
+        }
+
+        #[test]
+        fn the_hosts_egress_proxy_is_named_at_the_command_line() {
+            let args = Args::try_parse_from(["hotseat-guest", "--socket", "/s"]).expect("parses");
+            assert_eq!(egress(&args), None);
+            let args = Args::try_parse_from([
+                "hotseat-guest",
+                "--socket",
+                "/run/hotseat-host/guest.sock",
+                "--egress-socket",
+                "/run/hotseat-egress/egress.sock",
+            ])
+            .expect("parses");
+            assert_eq!(
+                egress(&args),
+                Some(Upstream::Unix("/run/hotseat-egress/egress.sock".into()))
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_microvm_reaches_the_hosts_egress_proxy_over_vsock() {
+            let args = Args::try_parse_from([
+                "hotseat-guest",
+                "--vsock-port",
+                "1024",
+                "--egress-vsock-port",
+                "1080",
+            ])
+            .expect("parses");
+            assert_eq!(egress(&args), Some(Upstream::Vsock(1080)));
+            assert!(
+                Args::try_parse_from([
+                    "hotseat-guest",
+                    "--vsock-port",
+                    "1024",
+                    "--egress-vsock-port",
+                    "1080",
+                    "--egress-socket",
+                    "/e.sock",
+                ])
+                .is_err(),
+                "one way out"
+            );
         }
 
         #[test]
