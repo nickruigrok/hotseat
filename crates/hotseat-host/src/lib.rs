@@ -6,6 +6,7 @@
 //! - [`manager`]: every Seat's lifecycle, above the driver.
 //! - [`network`]: each Seat's egress policy and the proxy enforcing it.
 //! - [`profiles`]: persistent `/home/seat` profiles, one Seat at a time.
+//! - [`replay`]: each recorded Seat's MP4 replay, muxed without re-encoding.
 //! - [`tokens`]: short-lived viewer tokens for one Seat each.
 //! - [`api`]: the Seat API over HTTP and WebSocket.
 
@@ -15,6 +16,7 @@ pub mod guest_conn;
 pub mod manager;
 pub mod network;
 pub mod profiles;
+pub mod replay;
 pub mod tokens;
 mod viewer_page;
 
@@ -67,6 +69,31 @@ pub enum HostError {
     /// The guest sent something it shouldn't.
     #[error("the seat's guest broke protocol: {0}")]
     GuestProtocol(String),
+    /// The Seat doesn't record a replay.
+    #[error("seat {0} doesn't record a replay; create it with record: true")]
+    RecordingDisabled(SeatId),
+    /// The Seat has recorded no video yet.
+    #[error("seat {0} has recorded no video yet")]
+    ReplayEmpty(SeatId),
+    /// The replay couldn't be read or muxed.
+    #[error("the replay couldn't be read: {0}")]
+    Replay(String),
+    /// A file transfer failed in the guest.
+    #[error("{message}")]
+    File {
+        /// The guest's code, such as `invalid_path` or `file_not_found`.
+        code: String,
+        /// Why.
+        message: String,
+    },
+    /// A CDP session couldn't be opened.
+    #[error("{message}")]
+    Cdp {
+        /// The guest's code, such as `target_not_found`.
+        code: String,
+        /// Why.
+        message: String,
+    },
     /// The system has no randomness to give.
     #[error("no randomness available: {0}")]
     Random(String),

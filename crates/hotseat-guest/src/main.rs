@@ -29,6 +29,7 @@ mod guest {
     use std::process::ExitCode;
 
     use clap::Parser;
+    use hotseat_guest::cdp::DEFAULT_CDP_PORT;
     use hotseat_guest::control::{self, Endpoint, GuestConfig};
     use hotseat_guest::egress::Upstream;
     use hotseat_guest::init::SeatUser;
@@ -104,6 +105,13 @@ mod guest {
         /// Where the X11 display's socket goes.
         #[arg(long, default_value = DEFAULT_SOCKET_DIR)]
         x11_dir: PathBuf,
+        /// Where files put on the Seat go; by default `files` in the apps'
+        /// home.
+        #[arg(long)]
+        files_dir: Option<PathBuf>,
+        /// The browser's remote debugging port, on the Seat's loopback.
+        #[arg(long, default_value_t = DEFAULT_CDP_PORT)]
+        cdp_port: u16,
     }
 
     pub(super) fn main() -> ExitCode {
@@ -150,6 +158,8 @@ mod guest {
                 binary: args.xwayland,
                 socket_dir: args.x11_dir,
             }),
+            files_dir: args.files_dir,
+            cdp_port: args.cdp_port,
         })
         .map_err(|error| error.to_string())
     }

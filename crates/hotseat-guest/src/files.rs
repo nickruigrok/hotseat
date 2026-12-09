@@ -1,0 +1,531 @@
+//! Files the host puts on the Seat and gets from it, confined to one
+//! directory.
+//!
+//! The guest runs as root while apps, as the `seat` user, own the
+//! directory, so anything in it may be a trap: a symbolic link out of it, a
+//! FIFO that blocks a reader, a hard link to a file only root may read.
+//! Every path is therefore resolved one segment at a time from the
+//! directory's own descriptor, with `*at` calls that never follow a
+//! symbolic link, and only a regular file the `seat` user owns is read. A
+//! file is written under a fresh temporary name and renamed over the
+//! target, so nobody ever reads half of it.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::fchown;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hotseat_proto::{FileOutcome, MAX_FILE_BYTES, file_path_segments};
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, statat, unlinkat,
+};
+use rustix::io::Errno;
+
+use crate::init::{SeatUser, seat_home};
+
+/// The files directory under the apps' home.
+const FILES_DIR: &str = "files";
+/// What a file being written is called until it is renamed into place.
+const TEMP_PREFIX: &str = ".hotseat-upload-";
+/// Temporary names tried before giving up, should something hold them.
+const TEMP_ATTEMPTS: usize = 8;
+/// The largest file, as a file size.
+const MAX_BYTES: u64 = MAX_FILE_BYTES as u64;
+
+/// Tells temporary names apart.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The directory files go to and come from, and who owns what is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesRoot {
+    dir: PathBuf,
+    owner: Option<SeatUser>,
+}
+
+/// Why a transfer failed, as a [`FileOutcome::Err`].
+#[derive(Debug)]
+struct Failure {
+    code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn too_large() -> Self {
+        Self::new(
+            "payload_too_large",
+            format!("a file holds at most {MAX_FILE_BYTES} bytes"),
+        )
+    }
+}
+
+impl From<Errno> for Failure {
+    fn from(errno: Errno) -> Self {
+        match errno {
+            Errno::NOENT => Self::new("file_not_found", "no such file"),
+            Errno::LOOP => Self::new("invalid_path", "the path runs through a symbolic link"),
+            Errno::NOTDIR => Self::new("invalid_path", "a part of the path is not a directory"),
+            Errno::ISDIR => Self::new("invalid_path", "the path names a directory"),
+            Errno::NAMETOOLONG => Self::new("invalid_path", "the path is too long"),
+            Errno::ACCESS | Errno::PERM => {
+                Self::new("permission_denied", io::Error::from(errno).to_string())
+            }
+            _ => Self::new("file_failed", io::Error::from(errno).to_string()),
+        }
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(raw) => Errno::from_raw_os_error(raw).into(),
+            None => Self::new("file_failed", error.to_string()),
+        }
+    }
+}
+
+fn outcome(result: Result<FileOutcome, Failure>) -> FileOutcome {
+    result.unwrap_or_else(|failure| FileOutcome::Err {
+        code: failure.code.to_owned(),
+        message: failure.message,
+    })
+}
+
+/// Opens the directory `path` names in `dir`, refusing a symbolic link.
+fn open_dir(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<OwnedFd, Errno> {
+    openat(
+        dir,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+impl FilesRoot {
+    /// Files in `dir`, owned by `owner` when the guest writes them as root.
+    #[must_use]
+    pub fn new(dir: PathBuf, owner: Option<SeatUser>) -> Self {
+        Self { dir, owner }
+    }
+
+    /// `files` in the apps' home.
+    #[must_use]
+    pub fn default_dir(user: Option<SeatUser>) -> PathBuf {
+        seat_home(user).join(FILES_DIR)
+    }
+
+    /// The directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Writes `data` to `path`, relative to the directory, making the
+    /// directories on the way: all of it or, on failure, nothing.
+    #[must_use]
+    pub fn put(&self, path: &str, data: &[u8]) -> FileOutcome {
+        outcome(
+            self.try_put(path, data)
+                .map(|bytes| FileOutcome::PutOk { bytes }),
+        )
+    }
+
+    /// Reads the regular file at `path`, relative to the directory.
+    #[must_use]
+    pub fn get(&self, path: &str) -> FileOutcome {
+        outcome(self.try_get(path).map(|data| FileOutcome::GetOk { data }))
+    }
+
+    fn try_put(&self, path: &str, data: &[u8]) -> Result<u64, Failure> {
+        let segments = segments(path)?;
+        let Some((name, dirs)) = segments.split_last() else {
+            return Err(Failure::new("invalid_path", "the path is empty"));
+        };
+        if data.len() > MAX_FILE_BYTES {
+            return Err(Failure::too_large());
+        }
+        let dir = self.walk(self.open_root(true)?, dirs, true)?;
+        match statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
+                return Err(Errno::ISDIR.into());
+            }
+            Ok(_) | Err(Errno::NOENT) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        let (temp, mut file) = create_temp(&dir)?;
+        let written = file
+            .write_all(data)
+            .map_err(Failure::from)
+            .and_then(|()| self.chown(&file))
+            .and_then(|()| {
+                // A symbolic link or FIFO there is replaced, never followed.
+                renameat(&dir, temp.as_str(), &dir, *name).map_err(Failure::from)
+            });
+        if written.is_err() {
+            let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
+        }
+        written.map(|()| u64::try_from(data.len()).unwrap_or(MAX_BYTES))
+    }
+
+    fn try_get(&self, path: &str) -> Result<Vec<u8>, Failure> {
+        let segments = segments(path)?;
+        let Some((name, dirs)) = segments.split_last() else {
+            return Err(Failure::new("invalid_path", "the path is empty"));
+        };
+        let dir = self.walk(self.open_root(false)?, dirs, false)?;
+        // Without `NONBLOCK`, opening a FIFO waits for a writer.
+        let fd = openat(
+            &dir,
+            *name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(Failure::new(
+                "invalid_path",
+                "the path is not a regular file",
+            ));
+        }
+        // A hard link to a file the apps can't read stays unread.
+        if let Some(owner) = self.owner
+            && stat.st_uid != owner.uid
+        {
+            return Err(Failure::new(
+                "permission_denied",
+                "the file isn't the Seat user's",
+            ));
+        }
+        if u64::try_from(stat.st_size).map_or(true, |size| size > MAX_BYTES) {
+            return Err(Failure::too_large());
+        }
+        let mut data = Vec::new();
+        File::from(fd).take(MAX_BYTES + 1).read_to_end(&mut data)?;
+        if data.len() > MAX_FILE_BYTES {
+            return Err(Failure::too_large());
+        }
+        Ok(data)
+    }
+
+    /// Opens the directory itself, making it when `create` and it isn't
+    /// there. It is never followed if it is a symbolic link: an app could
+    /// put one in its place.
+    fn open_root(&self, create: bool) -> Result<OwnedFd, Failure> {
+        match open_dir(CWD, &self.dir) {
+            // Only the directory itself: parents made as root would shut
+            // the apps out of their own home.
+            Err(Errno::NOENT) if create => {
+                match mkdirat(CWD, &self.dir, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(errno) => return Err(errno.into()),
+                }
+                let root = open_dir(CWD, &self.dir)?;
+                self.chown(&root)?;
+                Ok(root)
+            }
+            result => Ok(result?),
+        }
+    }
+
+    /// Walks `dirs` down from `root`, making each missing one when
+    /// `create`.
+    fn walk(&self, root: OwnedFd, dirs: &[&str], create: bool) -> Result<OwnedFd, Failure> {
+        let mut dir = root;
+        for name in dirs {
+            let created = create
+                && match mkdirat(&dir, *name, Mode::RWXU) {
+                    Ok(()) => true,
+                    Err(Errno::EXIST) => false,
+                    Err(errno) => return Err(errno.into()),
+                };
+            let next = open_dir(&dir, *name)?;
+            if created {
+                self.chown(&next)?;
+            }
+            dir = next;
+        }
+        Ok(dir)
+    }
+
+    /// Gives what the guest made to the apps' user.
+    fn chown(&self, fd: impl AsFd) -> Result<(), Failure> {
+        if let Some(owner) = self.owner {
+            fchown(fd, Some(owner.uid), Some(owner.gid))?;
+        }
+        Ok(())
+    }
+}
+
+/// The path's segments, or `invalid_path`.
+fn segments(path: &str) -> Result<Vec<&str>, Failure> {
+    file_path_segments(path).map_err(|invalid| Failure::new("invalid_path", invalid.to_string()))
+}
+
+/// A new file under a name nobody had, private to its owner.
+fn create_temp(dir: &OwnedFd) -> Result<(String, File), Failure> {
+    for _ in 0..TEMP_ATTEMPTS {
+        let name = format!(
+            "{TEMP_PREFIX}{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        match openat(
+            dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(fd) => return Ok((name, File::from(fd))),
+            Err(Errno::EXIST) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    Err(Failure::new("file_failed", "no temporary name was free"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// A fresh directory with `files` (not yet made) and `outside` in it.
+    struct Sandbox {
+        base: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "hotseat-files-{name}-{}-{}",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("outside")).expect("outside");
+            std::fs::write(base.join("outside/secret"), b"secret").expect("secret");
+            Self { base }
+        }
+
+        fn root(&self) -> FilesRoot {
+            FilesRoot::new(self.files(), None)
+        }
+
+        fn files(&self) -> PathBuf {
+            self.base.join("files")
+        }
+
+        fn outside(&self) -> PathBuf {
+            self.base.join("outside")
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn code(outcome: &FileOutcome) -> &str {
+        match outcome {
+            FileOutcome::Err { code, .. } => code,
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_goes_in_and_comes_back_out_through_new_directories() {
+        let sandbox = Sandbox::new("round-trip");
+        let root = sandbox.root();
+        assert_eq!(
+            root.put("reports/2026/q1.bin", b"RIFF\0data"),
+            FileOutcome::PutOk { bytes: 9 }
+        );
+        assert_eq!(
+            root.get("reports/2026/q1.bin"),
+            FileOutcome::GetOk {
+                data: b"RIFF\0data".to_vec()
+            }
+        );
+        for dir in ["", "reports", "reports/2026"] {
+            let mode = std::fs::metadata(sandbox.files().join(dir))
+                .expect("made")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{dir:?}");
+        }
+        let mode = std::fs::metadata(sandbox.files().join("reports/2026/q1.bin"))
+            .expect("written")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn writing_again_replaces_the_whole_file_and_leaves_nothing_behind() {
+        let sandbox = Sandbox::new("overwrite");
+        let root = sandbox.root();
+        assert!(matches!(
+            root.put("a.txt", &[b'x'; 4096]),
+            FileOutcome::PutOk { .. }
+        ));
+        assert_eq!(root.put("a.txt", b"short"), FileOutcome::PutOk { bytes: 5 });
+        assert_eq!(
+            root.get("a.txt"),
+            FileOutcome::GetOk {
+                data: b"short".to_vec()
+            }
+        );
+        let names: Vec<_> = std::fs::read_dir(sandbox.files())
+            .expect("listed")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["a.txt"]);
+    }
+
+    #[test]
+    fn a_path_out_of_the_directory_is_refused() {
+        let sandbox = Sandbox::new("traversal");
+        let root = sandbox.root();
+        for path in [
+            "../outside/secret",
+            "a/../../outside/secret",
+            "/etc/passwd",
+            "./a",
+            "a//b",
+            "a\0b",
+            "a\\..\\b",
+            "",
+        ] {
+            assert_eq!(code(&root.put(path, b"x")), "invalid_path", "{path:?}");
+            assert_eq!(code(&root.get(path)), "invalid_path", "{path:?}");
+        }
+        assert_eq!(
+            std::fs::read(sandbox.outside().join("secret")).expect("kept"),
+            b"secret"
+        );
+    }
+
+    #[test]
+    fn a_symbolic_link_on_the_way_is_never_followed() {
+        let sandbox = Sandbox::new("symlink-parent");
+        let root = sandbox.root();
+        assert!(matches!(root.put("keep", b"x"), FileOutcome::PutOk { .. }));
+        symlink(sandbox.outside(), sandbox.files().join("link")).expect("linked");
+        assert_eq!(code(&root.put("link/planted", b"x")), "invalid_path");
+        assert_eq!(code(&root.get("link/secret")), "invalid_path");
+        assert!(!sandbox.outside().join("planted").exists());
+    }
+
+    #[test]
+    fn a_symbolic_link_at_the_file_is_replaced_and_never_read_through() {
+        let sandbox = Sandbox::new("symlink-target");
+        let root = sandbox.root();
+        assert!(matches!(root.put("keep", b"x"), FileOutcome::PutOk { .. }));
+        let target = sandbox.files().join("t");
+        symlink(sandbox.outside().join("secret"), &target).expect("linked");
+        assert_eq!(code(&root.get("t")), "invalid_path");
+        assert_eq!(root.put("t", b"mine"), FileOutcome::PutOk { bytes: 4 });
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .expect("there")
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read(sandbox.outside().join("secret")).expect("kept"),
+            b"secret"
+        );
+    }
+
+    #[test]
+    fn a_directory_that_is_a_symbolic_link_is_refused() {
+        let sandbox = Sandbox::new("symlink-root");
+        symlink(sandbox.outside(), sandbox.files()).expect("linked");
+        let root = sandbox.root();
+        assert_eq!(code(&root.get("secret")), "invalid_path");
+        assert_eq!(code(&root.put("planted", b"x")), "invalid_path");
+        assert!(!sandbox.outside().join("planted").exists());
+    }
+
+    #[test]
+    fn a_fifo_is_refused_without_waiting_for_a_writer() {
+        let sandbox = Sandbox::new("fifo");
+        let root = sandbox.root();
+        assert!(matches!(root.put("keep", b"x"), FileOutcome::PutOk { .. }));
+        let status = std::process::Command::new("mkfifo")
+            .arg(sandbox.files().join("pipe"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success());
+        let started = Instant::now();
+        assert_eq!(code(&root.get("pipe")), "invalid_path");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_file_too_large_goes_neither_way() {
+        let sandbox = Sandbox::new("oversize");
+        let root = sandbox.root();
+        assert_eq!(
+            code(&root.put("big", &vec![0; MAX_FILE_BYTES + 1])),
+            "payload_too_large"
+        );
+        assert!(!sandbox.files().join("big").exists());
+        assert!(matches!(
+            root.put("max", &vec![1; MAX_FILE_BYTES]),
+            FileOutcome::PutOk { .. }
+        ));
+        let file = File::options()
+            .append(true)
+            .open(sandbox.files().join("max"))
+            .expect("opens");
+        file.set_len(MAX_BYTES + 1).expect("grows");
+        assert_eq!(code(&root.get("max")), "payload_too_large");
+    }
+
+    #[test]
+    fn what_isnt_there_or_isnt_a_file_says_so() {
+        let sandbox = Sandbox::new("missing");
+        let root = sandbox.root();
+        assert_eq!(code(&root.get("nothing")), "file_not_found");
+        assert!(matches!(
+            root.put("dir/file", b"x"),
+            FileOutcome::PutOk { .. }
+        ));
+        assert_eq!(code(&root.get("dir/nothing")), "file_not_found");
+        assert_eq!(code(&root.get("nope/file")), "file_not_found");
+        assert_eq!(code(&root.get("dir")), "invalid_path");
+        assert_eq!(code(&root.put("dir", b"x")), "invalid_path");
+        assert_eq!(code(&root.put("dir/file/below", b"x")), "invalid_path");
+    }
+
+    #[test]
+    fn a_file_someone_else_owns_is_not_read_for_the_seat() {
+        let sandbox = Sandbox::new("owner");
+        assert!(matches!(
+            sandbox.root().put("mine", b"x"),
+            FileOutcome::PutOk { .. }
+        ));
+        let uid = std::fs::metadata(sandbox.files().join("mine"))
+            .expect("there")
+            .uid();
+        let stranger = FilesRoot::new(
+            sandbox.files(),
+            Some(SeatUser {
+                uid: uid.wrapping_add(1),
+                gid: 0,
+            }),
+        );
+        assert_eq!(code(&stranger.get("mine")), "permission_denied");
+    }
+}

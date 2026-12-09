@@ -12,16 +12,19 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 crossbeam-channel.workspace = true
+futures-util.workspace = true
 hotseat-proto.workspace = true
 image-webp.workspace = true
 mousiki.workspace = true
 openh264.workspace = true
 # `process` for apps' users and the reaper, on every Unix.
 rustix = { workspace = true, features = ["process"] }
+serde_json.workspace = true
 swash.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true
 tokio = { workspace = true, features = ["io-util", "time"] }
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 wayland-protocols = { workspace = true, features = ["server", "unstable"] }

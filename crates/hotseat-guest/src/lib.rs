@@ -8,6 +8,8 @@
 //! - [`wayland`]: the compositor apps draw into.
 //! - [`audio`]: the speaker, into the encoder.
 //! - [`control`]: the link to the host, and the session behind it.
+//! - [`files`]: files the host puts on the Seat and gets from it.
+//! - [`cdp`]: the browser's `DevTools` protocol, on the Seat's loopback.
 //! - [`egress`]: the apps' way out, through the host's egress proxy.
 //! - [`init`]: PID 1's duties and starting apps.
 //! - [`xwayland`]: X11 apps, through Xwayland started when one connects.
@@ -16,11 +18,15 @@ pub mod arbiter;
 #[cfg(unix)]
 pub mod audio;
 #[cfg(unix)]
+pub mod cdp;
+#[cfg(unix)]
 pub mod control;
 pub mod damage;
 #[cfg(unix)]
 pub mod egress;
 pub mod encoder;
+#[cfg(unix)]
+pub mod files;
 #[cfg(unix)]
 pub mod init;
 #[cfg(target_os = "linux")]

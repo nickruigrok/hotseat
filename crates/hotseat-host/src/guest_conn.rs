@@ -1,9 +1,11 @@
 //! The host's one connection to the guest inside a Seat.
 //!
 //! [`GuestConn::connect`] dials the guest until it answers with `Ready`.
-//! After that a reader task dispatches what the guest sends: action results
-//! to the callers waiting for them, stream frames to every viewer, events to
-//! every listener; a writer task sends what the host has to say. Either
+//! After that a reader task dispatches what the guest sends: action and
+//! file results to the callers waiting for them, stream frames to every
+//! viewer (and a recorded Seat's replay), events to every listener, CDP
+//! messages to their sessions; a writer task sends what the host has to
+//! say. Either
 //! failing closes the connection: callers still waiting hear
 //! [`HostError::GuestDisconnected`], and viewers and listeners are told. A
 //! guest that goes without the host stopping or pausing its Seat is lost:
@@ -14,13 +16,14 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use hotseat_proto::{
-    ActionOutcome, ControlAction, GuestMessage, HostMessage, RpcError, SeatEvent, SeatMode,
-    SeatStatus, StreamFrame, Viewport, decode_guest_message, encode_host_message,
+    ActionOutcome, CdpTarget, ControlAction, FileOutcome, GuestMessage, HostMessage, RpcError,
+    SeatEvent, SeatMode, SeatStatus, StreamFrame, Viewport, decode_guest_message,
+    encode_host_message,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -29,6 +32,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::driver::GuestTransport;
+use crate::replay::ReplayTap;
 use crate::{HostError, Result};
 
 /// The header before every message's payload, `[u8 channel][u32 length]`.
@@ -45,8 +49,14 @@ const OUTGOING_QUEUE: usize = 256;
 const FRAME_BUFFER: usize = 256;
 /// Events a listener may fall behind by before it misses some.
 const EVENT_BUFFER: usize = 256;
-/// How long an agent action may take.
+/// How long an agent action or a file transfer may take.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the guest may take to open a CDP session: finding the target
+/// and connecting to it.
+const CDP_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// CDP messages a session's client may fall behind by; past this the
+/// session closes rather than hold up the guest's connection.
+const CDP_QUEUE: usize = 1024;
 /// The longest answer a vsock bridge gives to `CONNECT`, newline excluded:
 /// `OK ` and a port.
 const MAX_BRIDGE_REPLY: usize = 32;
@@ -88,9 +98,63 @@ enum HangUp {
     Lost,
 }
 
+/// What the guest answered a request with.
+#[derive(Debug)]
+enum Reply {
+    Action(ActionOutcome),
+    File(FileOutcome),
+}
+
+/// Something from a CDP session's target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CdpEvent {
+    /// A message: a response or an event, JSON text.
+    Message(String),
+    /// The session closed, and why, if the guest said.
+    Closed(Option<String>),
+}
+
+/// Why the guest didn't open a CDP session.
+#[derive(Debug)]
+struct CdpRefusal {
+    code: Option<String>,
+    reason: Option<String>,
+}
+
+/// Why a CDP session ended, once it did, beside its queue: a full queue
+/// can't take the reason as well. Unset when the connection closed.
+type CdpEnding = Arc<OnceLock<Option<String>>>;
+
+/// A CDP session's queue of messages from its target.
+#[derive(Debug)]
+struct CdpEvents {
+    messages: mpsc::Sender<String>,
+    ending: CdpEnding,
+}
+
+impl CdpEvents {
+    /// Closes the queue, saying why; the session hears it after what is
+    /// already queued.
+    fn end(self, reason: Option<String>) {
+        let _ = self.ending.set(reason);
+    }
+}
+
+/// Where one CDP session's messages go.
+#[derive(Debug)]
+enum CdpRoute {
+    /// Waiting for `CdpOpened`.
+    Opening {
+        opened: oneshot::Sender<Result<String, CdpRefusal>>,
+        events: CdpEvents,
+    },
+    Open(CdpEvents),
+}
+
 #[derive(Debug)]
 struct ConnState {
-    pending: HashMap<u64, oneshot::Sender<ActionOutcome>>,
+    pending: HashMap<u64, oneshot::Sender<Reply>>,
+    cdp: HashMap<u64, CdpRoute>,
     hang_up: HangUp,
     closed: bool,
 }
@@ -106,6 +170,8 @@ struct Shared {
     mode: watch::Sender<SeatMode>,
     viewport: watch::Sender<Viewport>,
     closed: watch::Sender<bool>,
+    /// The Seat's replay, when it records one.
+    tap: Option<ReplayTap>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,16 +179,40 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    /// Marks the connection closed and fails every action still waiting.
+    /// Marks the connection closed, fails every request still waiting and
+    /// closes every CDP session.
     fn close(&self) {
         let waiting = {
             let mut state = lock(&self.state);
             state.closed = true;
             self.closed.send_replace(true);
-            std::mem::take(&mut state.pending)
+            (
+                std::mem::take(&mut state.pending),
+                std::mem::take(&mut state.cdp),
+            )
         };
         // Dropping the senders wakes each caller with an error.
         drop(waiting);
+    }
+
+    async fn send(&self, message: &HostMessage) -> Result<()> {
+        if *self.closed.borrow() {
+            return Err(HostError::GuestDisconnected);
+        }
+        let bytes = encode_host_message(message)
+            .map_err(|error| HostError::GuestProtocol(error.to_string()))?;
+        self.outgoing
+            .send(bytes)
+            .await
+            .map_err(|_| HostError::GuestDisconnected)
+    }
+
+    /// Asks the guest to close a CDP session without waiting: a guest too
+    /// busy to take it keeps the session until its connection closes.
+    fn close_cdp(&self, session: u64) {
+        if let Ok(bytes) = encode_host_message(&HostMessage::CdpClose { session }) {
+            let _ = self.outgoing.try_send(bytes);
+        }
     }
 
     /// The guest went, by hanging up or failing: unless the host expected
@@ -139,17 +229,39 @@ impl Shared {
             }
             state.closed = true;
             self.closed.send_replace(true);
-            std::mem::take(&mut state.pending)
+            (
+                std::mem::take(&mut state.pending),
+                std::mem::take(&mut state.cdp),
+            )
         };
         drop(waiting);
     }
 
     fn dispatch(&self, message: GuestMessage, raw: &Bytes) {
         match message {
-            GuestMessage::Stream(frame) => self.stream(&frame, raw.slice(MESSAGE_HEADER_LEN..)),
-            GuestMessage::ActionResult { id, result } => {
-                if let Some(caller) = lock(&self.state).pending.remove(&id) {
-                    let _ = caller.send(result);
+            GuestMessage::Stream(frame) => {
+                self.stream(&frame, raw.slice(MESSAGE_HEADER_LEN..));
+                if let Some(tap) = &self.tap {
+                    tap.record(frame);
+                }
+            }
+            GuestMessage::ActionResult { id, result } => self.reply(id, Reply::Action(result)),
+            GuestMessage::FileResult { id, result } => self.reply(id, Reply::File(result)),
+            GuestMessage::CdpOpened { session, .. } | GuestMessage::CdpMessage { session, .. } => {
+                self.cdp(session, message);
+            }
+            GuestMessage::CdpClosed {
+                session,
+                code,
+                reason,
+            } => {
+                let route = lock(&self.state).cdp.remove(&session);
+                match route {
+                    Some(CdpRoute::Opening { opened, .. }) => {
+                        let _ = opened.send(Err(CdpRefusal { code, reason }));
+                    }
+                    Some(CdpRoute::Open(events)) => events.end(reason),
+                    None => {}
                 }
             }
             GuestMessage::Event { event } => {
@@ -162,6 +274,48 @@ impl Shared {
                 self.viewport.send_replace(viewport);
                 self.mode.send_replace(mode);
             }
+        }
+    }
+
+    fn reply(&self, id: u64, reply: Reply) {
+        if let Some(caller) = lock(&self.state).pending.remove(&id) {
+            let _ = caller.send(reply);
+        }
+    }
+
+    /// Hands a CDP session's `CdpOpened` or `CdpMessage` to it. A session
+    /// whose client fell too far behind, or went, is closed.
+    fn cdp(&self, session: u64, message: GuestMessage) {
+        let mut state = lock(&self.state);
+        let Some(route) = state.cdp.remove(&session) else {
+            return;
+        };
+        let kept = match (route, message) {
+            (CdpRoute::Opening { opened, events }, GuestMessage::CdpOpened { target_url, .. }) => {
+                opened
+                    .send(Ok(target_url))
+                    .is_ok()
+                    .then_some(CdpRoute::Open(events))
+            }
+            (CdpRoute::Open(events), GuestMessage::CdpMessage { text, .. }) => {
+                match events.messages.try_send(text) {
+                    Ok(()) => Some(CdpRoute::Open(events)),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(session, "a CDP client fell behind; its session closes");
+                        events.end(Some("the client fell behind".to_owned()));
+                        None
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => None,
+                }
+            }
+            // Out of order: the guest broke the session.
+            _ => None,
+        };
+        if let Some(route) = kept {
+            state.cdp.insert(session, route);
+        } else {
+            drop(state);
+            self.close_cdp(session);
         }
     }
 
@@ -218,6 +372,20 @@ impl GuestConn {
         transport: &GuestTransport,
         timeout: Duration,
     ) -> Result<(Self, GuestReady)> {
+        Self::connect_recording(transport, timeout, None).await
+    }
+
+    /// As [`GuestConn::connect`], handing every video, audio and `Config`
+    /// frame to `tap` as well, from the first one on.
+    ///
+    /// # Errors
+    ///
+    /// As [`GuestConn::connect`].
+    pub async fn connect_recording(
+        transport: &GuestTransport,
+        timeout: Duration,
+        tap: Option<ReplayTap>,
+    ) -> Result<(Self, GuestReady)> {
         let (stream, ready, leftover) = tokio::time::timeout(timeout, dial_until_ready(transport))
             .await
             .map_err(|_| HostError::GuestTimeout)??;
@@ -227,6 +395,7 @@ impl GuestConn {
             outgoing,
             state: Mutex::new(ConnState {
                 pending: HashMap::new(),
+                cdp: HashMap::new(),
                 hang_up: HangUp::Open,
                 closed: false,
             }),
@@ -237,6 +406,7 @@ impl GuestConn {
             mode: watch::channel(ready.mode).0,
             viewport: watch::channel(ready.viewport).0,
             closed: watch::channel(false).0,
+            tap,
         });
         let reader = tokio::spawn(read_guest(read, leftover, Arc::clone(&shared)));
         let writer = tokio::spawn(write_host(write, queue, Arc::clone(&shared)));
@@ -257,16 +427,7 @@ impl GuestConn {
     /// [`HostError::GuestDisconnected`] once the connection closed, and
     /// [`HostError::GuestProtocol`] for a message that can't be encoded.
     pub async fn send(&self, message: &HostMessage) -> Result<()> {
-        if self.is_closed() {
-            return Err(HostError::GuestDisconnected);
-        }
-        let bytes = encode_host_message(message)
-            .map_err(|error| HostError::GuestProtocol(error.to_string()))?;
-        self.shared
-            .outgoing
-            .send(bytes)
-            .await
-            .map_err(|_| HostError::GuestDisconnected)
+        self.shared.send(message).await
     }
 
     /// Runs an agent action and waits for its outcome.
@@ -276,6 +437,96 @@ impl GuestConn {
     /// [`HostError::GuestDisconnected`] when the connection closes first,
     /// and [`HostError::GuestTimeout`] when the guest takes too long.
     pub async fn act(&self, action: ControlAction) -> Result<ActionOutcome> {
+        match self
+            .request(|id| HostMessage::Action { id, action })
+            .await?
+        {
+            Reply::Action(outcome) => Ok(outcome),
+            Reply::File(_) => Err(answered_otherwise()),
+        }
+    }
+
+    /// Writes the file at `path` under the Seat's files directory.
+    ///
+    /// # Errors
+    ///
+    /// As [`GuestConn::act`].
+    pub async fn put_file(&self, path: String, data: Vec<u8>) -> Result<FileOutcome> {
+        match self
+            .request(|id| HostMessage::FilePut { id, path, data })
+            .await?
+        {
+            Reply::File(outcome) => Ok(outcome),
+            Reply::Action(_) => Err(answered_otherwise()),
+        }
+    }
+
+    /// Reads the file at `path` under the Seat's files directory.
+    ///
+    /// # Errors
+    ///
+    /// As [`GuestConn::act`].
+    pub async fn get_file(&self, path: String) -> Result<FileOutcome> {
+        match self.request(|id| HostMessage::FileGet { id, path }).await? {
+            Reply::File(outcome) => Ok(outcome),
+            Reply::Action(_) => Err(answered_otherwise()),
+        }
+    }
+
+    /// Opens a CDP session to `target`, or the browser's first page.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Cdp`] when the guest can't open it, and as
+    /// [`GuestConn::act`].
+    pub async fn open_cdp(&self, target: Option<CdpTarget>) -> Result<CdpSession> {
+        let session = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let (opened, answer) = oneshot::channel();
+        let (messages, incoming) = mpsc::channel(CDP_QUEUE);
+        let ending = CdpEnding::default();
+        let events = CdpEvents {
+            messages,
+            ending: Arc::clone(&ending),
+        };
+        {
+            let mut state = lock(&self.shared.state);
+            if state.closed {
+                return Err(HostError::GuestDisconnected);
+            }
+            state
+                .cdp
+                .insert(session, CdpRoute::Opening { opened, events });
+        }
+        // Closes the session however this ends, unless it opens.
+        let mut cdp = CdpSession {
+            shared: Arc::clone(&self.shared),
+            session,
+            incoming,
+            ending,
+            ended: false,
+            target_url: String::new(),
+        };
+        let answered = tokio::time::timeout(CDP_OPEN_TIMEOUT, async {
+            self.send(&HostMessage::CdpOpen { session, target }).await?;
+            answer.await.map_err(|_| HostError::GuestDisconnected)
+        })
+        .await
+        .unwrap_or(Err(HostError::GuestTimeout))?;
+        match answered {
+            Ok(target_url) => {
+                cdp.target_url = target_url;
+                Ok(cdp)
+            }
+            Err(CdpRefusal { code, reason }) => Err(HostError::Cdp {
+                code: code.unwrap_or_else(|| "cdp_unavailable".to_owned()),
+                message: reason.unwrap_or_else(|| "the browser's CDP isn't reachable".to_owned()),
+            }),
+        }
+    }
+
+    /// Sends the guest the request `make` builds with a fresh id, and waits
+    /// for the answer with that id.
+    async fn request(&self, make: impl FnOnce(u64) -> HostMessage) -> Result<Reply> {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (caller, outcome) = oneshot::channel();
         {
@@ -296,7 +547,7 @@ impl GuestConn {
         // The deadline covers the send too: a guest that stopped reading
         // fills the queue.
         let answered = tokio::time::timeout(ACTION_TIMEOUT, async {
-            self.send(&HostMessage::Action { id, action }).await?;
+            self.send(&make(id)).await?;
             outcome.await.map_err(|_| HostError::GuestDisconnected)
         })
         .await;
@@ -441,6 +692,69 @@ impl GuestConn {
             }
         })
         .await;
+    }
+}
+
+fn answered_otherwise() -> HostError {
+    HostError::GuestProtocol("the guest answered a request with another's result".to_owned())
+}
+
+/// One CDP session through the guest to a browser target. Dropping it
+/// closes it.
+#[derive(Debug)]
+pub struct CdpSession {
+    shared: Arc<Shared>,
+    session: u64,
+    incoming: mpsc::Receiver<String>,
+    ending: CdpEnding,
+    /// Whether [`CdpEvent::Closed`] was taken.
+    ended: bool,
+    target_url: String,
+}
+
+impl CdpSession {
+    /// The target's `DevTools` URL on the Seat's loopback.
+    #[must_use]
+    pub fn target_url(&self) -> &str {
+        &self.target_url
+    }
+
+    /// Sends the target a message.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::GuestDisconnected`] once the guest is gone, and
+    /// [`HostError::GuestProtocol`] for a message too large to send.
+    pub async fn send(&self, text: String) -> Result<()> {
+        self.shared
+            .send(&HostMessage::CdpSend {
+                session: self.session,
+                text,
+            })
+            .await
+    }
+
+    /// The next thing from the target: its messages, then
+    /// [`CdpEvent::Closed`] once if the guest or the host closed the
+    /// session. `None` after that, or once the connection closed and
+    /// everything before was taken.
+    pub async fn recv(&mut self) -> Option<CdpEvent> {
+        if let Some(text) = self.incoming.recv().await {
+            return Some(CdpEvent::Message(text));
+        }
+        if std::mem::replace(&mut self.ended, true) {
+            return None;
+        }
+        self.ending.get().cloned().map(CdpEvent::Closed)
+    }
+}
+
+impl Drop for CdpSession {
+    fn drop(&mut self) {
+        let route = lock(&self.shared.state).cdp.remove(&self.session);
+        if route.is_some() {
+            self.shared.close_cdp(self.session);
+        }
     }
 }
 
@@ -800,6 +1114,85 @@ mod tests {
                 String::from_utf8_lossy(reply)
             );
         }
+    }
+
+    async fn write_guest(stream: &mut UnixStream, message: &GuestMessage) {
+        let bytes = encode_guest_message(message).expect("encodes");
+        stream.write_all(&bytes).await.expect("writes");
+    }
+
+    async fn read_host(stream: &mut UnixStream, buffer: &mut Vec<u8>) -> HostMessage {
+        loop {
+            match hotseat_proto::decode_host_message(buffer) {
+                Ok((message, used)) => {
+                    buffer.drain(..used);
+                    return message;
+                }
+                Err(RpcError::Incomplete { .. }) => {}
+                Err(error) => panic!("bad message: {error}"),
+            }
+            let mut chunk = vec![0; 4096];
+            let read = stream.read(&mut chunk).await.expect("reads");
+            assert_ne!(read, 0, "the host hung up");
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cdp_client_that_falls_behind_hears_why_after_what_it_was_sent() {
+        let dir = Dir::new();
+        let path = dir.0.join("vsock.sock");
+        let listener = UnixListener::bind(&path).expect("binds");
+        // A guest whose browser sends more than the client takes, which
+        // returns the session the host then closes.
+        let guest = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let mut request = [0; "CONNECT 7\n".len()];
+            stream.read_exact(&mut request).await.expect("reads");
+            stream.write_all(b"OK 5\n").await.expect("writes");
+            let ready = GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            };
+            write_guest(&mut stream, &ready).await;
+            let mut buffer = Vec::new();
+            loop {
+                match read_host(&mut stream, &mut buffer).await {
+                    HostMessage::CdpOpen { session, .. } => {
+                        let opened = GuestMessage::CdpOpened {
+                            session,
+                            target_url: "ws://127.0.0.1:9222/devtools/page/A".to_owned(),
+                        };
+                        write_guest(&mut stream, &opened).await;
+                        for n in 0..=CDP_QUEUE {
+                            let text = n.to_string();
+                            write_guest(&mut stream, &GuestMessage::CdpMessage { session, text })
+                                .await;
+                        }
+                    }
+                    HostMessage::CdpClose { session } => return (session, stream),
+                    _ => {}
+                }
+            }
+        });
+        let transport = GuestTransport::VsockUds { path, port: 7 };
+        let (conn, _) = GuestConn::connect(&transport, TIMEOUT)
+            .await
+            .expect("connects");
+        let mut session = conn.open_cdp(None).await.expect("opens");
+        let (closed, _stream) = tokio::time::timeout(TIMEOUT, guest)
+            .await
+            .expect("in time")
+            .expect("the guest");
+        assert_eq!(closed, session.session);
+        for n in 0..CDP_QUEUE {
+            assert_eq!(session.recv().await, Some(CdpEvent::Message(n.to_string())));
+        }
+        assert_eq!(
+            session.recv().await,
+            Some(CdpEvent::Closed(Some("the client fell behind".to_owned())))
+        );
+        assert_eq!(session.recv().await, None);
     }
 
     #[tokio::test]

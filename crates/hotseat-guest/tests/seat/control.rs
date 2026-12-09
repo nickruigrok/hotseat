@@ -70,6 +70,8 @@ impl Guest {
             user: None,
             reap_children: false,
             xwayland: None,
+            files_dir: Some(dir.join("files")),
+            cdp_port: hotseat_guest::cdp::DEFAULT_CDP_PORT,
         };
         configure(&mut config);
         let thread = thread::spawn(move || control::run(&config));
@@ -713,7 +715,26 @@ fn apps_reach_the_hosts_egress_proxy_through_the_seats_loopback() {
         .and_then(|flag| flag.strip_prefix("--proxy-server="))
         .expect("the browser is told of the proxy")
         .to_owned();
-    assert_eq!(lines.get(1..3), Some(&["--", "https://example.test/"][..]));
+    // Its DevTools listen on the Seat's loopback alone, on a profile in the
+    // Seat's home, as Chromium 136 and later need for remote debugging.
+    let profile = format!(
+        "--user-data-dir={}",
+        hotseat_guest::init::seat_home(None)
+            .join(".config/hotseat-chromium")
+            .display()
+    );
+    assert_eq!(
+        lines.get(1..6),
+        Some(
+            &[
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=9222",
+                profile.as_str(),
+                "--",
+                "https://example.test/"
+            ][..]
+        )
+    );
     let address = proxy
         .strip_prefix("http://127.0.0.1:")
         .expect("on loopback");

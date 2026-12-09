@@ -70,6 +70,17 @@ impl SeatUser {
     }
 }
 
+/// The home apps run with: [`SEAT_HOME`] for the `seat` user, the
+/// guest's own `HOME` otherwise.
+#[must_use]
+pub fn seat_home(user: Option<SeatUser>) -> PathBuf {
+    if user.is_some() {
+        PathBuf::from(SEAT_HOME)
+    } else {
+        std::env::var_os("HOME").map_or_else(|| PathBuf::from(SEAT_HOME), PathBuf::from)
+    }
+}
+
 /// Starts apps on the Seat's desktop: the browser, at a page or blank.
 #[derive(Debug, Clone)]
 pub struct AppLauncher {
@@ -93,11 +104,7 @@ impl AppLauncher {
         pulse_server: Option<String>,
         user: Option<SeatUser>,
     ) -> Self {
-        let home = if user.is_some() {
-            PathBuf::from(SEAT_HOME)
-        } else {
-            std::env::var_os("HOME").map_or_else(|| PathBuf::from(SEAT_HOME), PathBuf::from)
-        };
+        let home = seat_home(user);
         let display = match (wayland_display.parent(), wayland_display.file_name()) {
             (Some(parent), Some(name)) if parent == runtime_dir => name.to_owned(),
             _ => wayland_display.as_os_str().to_owned(),

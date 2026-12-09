@@ -38,6 +38,7 @@ rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 hotseat-guest.workspace = true
+tiny-skia.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]

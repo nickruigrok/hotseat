@@ -18,7 +18,7 @@ use thiserror::Error;
 
 use crate::frame::{MAX_PAYLOAD_LEN, ProtocolError, StreamFrame};
 use crate::seat::{
-    A11yTree, ControlAction, SeatEvent, SeatMode, SeatSpec, UpdateSeatSpec, Viewport,
+    A11yTree, CdpTarget, ControlAction, SeatEvent, SeatMode, SeatSpec, UpdateSeatSpec, Viewport,
 };
 
 /// The channel of a message holding one stream frame.
@@ -31,6 +31,13 @@ const HEADER_LEN: usize = 5;
 /// The largest payload a message may carry: a stream frame of
 /// [`MAX_PAYLOAD_LEN`] with its own header.
 pub const MAX_MESSAGE_LEN: usize = MAX_PAYLOAD_LEN + HEADER_LEN;
+
+/// The largest Chrome `DevTools` Protocol message either way through a CDP
+/// session: 4 MiB, which stays inside [`MAX_MESSAGE_LEN`] once escaped as a
+/// JSON string.
+pub const MAX_CDP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// The most CDP sessions one Seat holds open at once.
+pub const MAX_CDP_SESSIONS: usize = 16;
 
 /// Why a message could not be encoded or decoded.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -100,6 +107,46 @@ pub enum HostMessage {
     Refresh,
     /// Stop the Seat.
     Shutdown,
+    /// Write a file under the Seat's files directory, replacing it whole,
+    /// answered by [`GuestMessage::FileResult`] with the same `id`.
+    FilePut {
+        /// The host's id for the transfer, shared with actions.
+        id: u64,
+        /// The file, relative to the files directory.
+        path: String,
+        /// Its contents, base64 on the wire.
+        #[serde(with = "base64_bytes")]
+        data: Vec<u8>,
+    },
+    /// Read a file under the Seat's files directory, answered by
+    /// [`GuestMessage::FileResult`] with the same `id`.
+    FileGet {
+        /// The host's id for the transfer, shared with actions.
+        id: u64,
+        /// The file, relative to the files directory.
+        path: String,
+    },
+    /// Open a CDP session to a browser target, answered by
+    /// [`GuestMessage::CdpOpened`] or [`GuestMessage::CdpClosed`].
+    CdpOpen {
+        /// The host's id for the session.
+        session: u64,
+        /// The target; the first page without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<CdpTarget>,
+    },
+    /// A CDP message for the session's target.
+    CdpSend {
+        /// The session.
+        session: u64,
+        /// The message, JSON text as the client sent it.
+        text: String,
+    },
+    /// Close a CDP session.
+    CdpClose {
+        /// The session.
+        session: u64,
+    },
 }
 
 /// A message from the guest to the host.
@@ -134,10 +181,73 @@ pub enum GuestMessage {
         /// What happened.
         event: SeatEvent,
     },
+    /// The outcome of [`HostMessage::FilePut`] or [`HostMessage::FileGet`]
+    /// with the same `id`.
+    FileResult {
+        /// The host's id for the transfer.
+        id: u64,
+        /// What happened.
+        result: FileOutcome,
+    },
+    /// The CDP session is open.
+    CdpOpened {
+        /// The session.
+        session: u64,
+        /// The target's `DevTools` WebSocket URL on the Seat's loopback.
+        target_url: String,
+    },
+    /// A CDP message from the session's target: a response or an event.
+    CdpMessage {
+        /// The session.
+        session: u64,
+        /// The message, JSON text as the browser sent it.
+        text: String,
+    },
+    /// The CDP session closed, or never opened.
+    CdpClosed {
+        /// The session.
+        session: u64,
+        /// A stable code for why, such as `target_not_found`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// Why, for people.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// What a file transfer did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FileOutcome {
+    /// The file was written.
+    PutOk {
+        /// How many bytes it holds.
+        bytes: u64,
+    },
+    /// The file was read.
+    GetOk {
+        /// Its contents, base64 on the wire.
+        #[serde(with = "base64_bytes")]
+        data: Vec<u8>,
+    },
+    /// It failed.
+    Err {
+        /// A stable code, such as `invalid_path`, `file_not_found` or
+        /// `payload_too_large`.
+        code: String,
+        /// A message for people.
+        message: String,
+    },
 }
 
 /// What an agent action did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -160,7 +270,7 @@ pub enum ActionOutcome {
 }
 
 /// What an action returned.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -196,6 +306,11 @@ pub enum ActionData {
     A11yTree {
         /// The tree.
         tree: A11yTree,
+    },
+    /// A JSON result, such as a CDP command's.
+    Json {
+        /// The result.
+        value: serde_json::Value,
     },
 }
 
@@ -393,6 +508,24 @@ mod tests {
             },
             HostMessage::Refresh,
             HostMessage::Shutdown,
+            HostMessage::FilePut {
+                id: 8,
+                path: "reports/q1.bin".to_owned(),
+                data: vec![0, 1, 2, 255],
+            },
+            HostMessage::FileGet {
+                id: 9,
+                path: "reports/q1.bin".to_owned(),
+            },
+            HostMessage::CdpOpen {
+                session: 10,
+                target: Some("ABC".parse().expect("valid")),
+            },
+            HostMessage::CdpSend {
+                session: 10,
+                text: r#"{"id":1,"method":"Page.reload"}"#.to_owned(),
+            },
+            HostMessage::CdpClose { session: 10 },
         ];
         let mut stream = Vec::new();
         for message in &messages {
@@ -499,6 +632,97 @@ mod tests {
             })
         );
         assert_eq!(decode_guest_message(&bytes), Ok((event, bytes.len())));
+    }
+
+    #[test]
+    fn file_and_cdp_messages_are_tagged_snake_case_with_camel_case_fields() {
+        let put = encode_host_message(&HostMessage::FilePut {
+            id: 1,
+            path: "a.bin".to_owned(),
+            data: b"RIFF".to_vec(),
+        })
+        .expect("encodes");
+        assert_eq!(
+            control_payload(&put),
+            json!({ "type": "file_put", "id": 1, "path": "a.bin", "data": "UklGRg==" })
+        );
+        let messages = [
+            (
+                GuestMessage::FileResult {
+                    id: 2,
+                    result: FileOutcome::GetOk {
+                        data: vec![0xff, 0xff],
+                    },
+                },
+                json!({ "type": "file_result", "id": 2, "result": { "type": "get_ok", "data": "//8=" } }),
+            ),
+            (
+                GuestMessage::FileResult {
+                    id: 3,
+                    result: FileOutcome::PutOk { bytes: 4 },
+                },
+                json!({ "type": "file_result", "id": 3, "result": { "type": "put_ok", "bytes": 4 } }),
+            ),
+            (
+                GuestMessage::CdpOpened {
+                    session: 4,
+                    target_url: "ws://127.0.0.1:9222/devtools/page/A".to_owned(),
+                },
+                json!({ "type": "cdp_opened", "session": 4, "targetUrl": "ws://127.0.0.1:9222/devtools/page/A" }),
+            ),
+            (
+                GuestMessage::CdpClosed {
+                    session: 4,
+                    code: Some("target_not_found".to_owned()),
+                    reason: None,
+                },
+                json!({ "type": "cdp_closed", "session": 4, "code": "target_not_found" }),
+            ),
+            (
+                GuestMessage::ActionResult {
+                    id: 5,
+                    result: ActionOutcome::Ok {
+                        data: ActionData::Json {
+                            value: json!({ "result": { "value": 2 } }),
+                        },
+                    },
+                },
+                json!({
+                    "type": "action_result",
+                    "id": 5,
+                    "result": { "type": "ok", "data": { "type": "json", "value": { "result": { "value": 2 } } } }
+                }),
+            ),
+        ];
+        for (message, wire) in messages {
+            let bytes = encode_guest_message(&message).expect("encodes");
+            assert_eq!(control_payload(&bytes), wire);
+            assert_eq!(decode_guest_message(&bytes), Ok((message, bytes.len())));
+        }
+    }
+
+    #[test]
+    fn the_largest_file_fits_a_message_once_base64() {
+        let message = HostMessage::FilePut {
+            id: u64::MAX,
+            path: "a/".repeat(crate::files::MAX_FILE_PATH_LEN / 2 - 1) + "b",
+            data: vec![0xff; crate::files::MAX_FILE_BYTES],
+        };
+        let bytes = encode_host_message(&message).expect("fits");
+        assert_eq!(decode_host_message(&bytes), Ok((message, bytes.len())));
+        let result = GuestMessage::FileResult {
+            id: u64::MAX,
+            result: FileOutcome::GetOk {
+                data: vec![0xff; crate::files::MAX_FILE_BYTES],
+            },
+        };
+        assert!(encode_guest_message(&result).is_ok());
+        // A CDP message of quotes escapes to twice its size, and still fits.
+        let cdp = GuestMessage::CdpMessage {
+            session: u64::MAX,
+            text: "\"".repeat(MAX_CDP_MESSAGE_BYTES),
+        };
+        assert!(encode_guest_message(&cdp).is_ok());
     }
 
     #[test]
