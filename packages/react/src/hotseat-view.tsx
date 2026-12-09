@@ -1,4 +1,4 @@
-import { HotseatViewer } from "@hotseat/viewer";
+import { HotseatViewer, SeatClipboardEvent } from "@hotseat/viewer";
 import type { SeatMode } from "@hotseat/viewer";
 import { useEffect, useEffectEvent, useImperativeHandle, useRef } from "react";
 import type { ComponentProps, Ref, RefObject } from "react";
@@ -20,6 +20,8 @@ export interface HotseatViewProps extends Omit<
   muted?: boolean | undefined;
   /** Called when someone else drives the Seat. */
   onModeChange?: ((mode: SeatMode) => void) | undefined;
+  /** Called when the Seat's clipboard changes. */
+  onClipboard?: ((clipboard: SeatClipboardEvent) => void) | undefined;
 }
 
 /** The view's one viewer, made the first time an effect or ref needs it. */
@@ -38,12 +40,41 @@ export const HotseatView = ({
   token,
   muted,
   onModeChange,
+  onClipboard,
   ...canvasProps
 }: HotseatViewProps) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewerRef = useRef<HotseatViewer>(null);
 
   useImperativeHandle(ref, () => viewerIn(viewerRef), []);
+
+  const modeChanged = useEffectEvent((mode: SeatMode) => onModeChange?.(mode));
+  const clipboardChanged = useEffectEvent((event: SeatClipboardEvent) =>
+    onClipboard?.(event)
+  );
+  // Declared before the connection's effect, so on unmount the listeners
+  // go first and closing reports no mode change to a page that is gone.
+  useEffect(() => {
+    const viewer = viewerIn(viewerRef);
+    let { mode } = viewer.state;
+    const changeListener = () => {
+      if (viewer.state.mode !== mode) {
+        ({ mode } = viewer.state);
+        modeChanged(mode);
+      }
+    };
+    const clipboardListener = (event: Event) => {
+      if (event instanceof SeatClipboardEvent) {
+        clipboardChanged(event);
+      }
+    };
+    viewer.addEventListener("change", changeListener);
+    viewer.addEventListener("clipboard", clipboardListener);
+    return () => {
+      viewer.removeEventListener("change", changeListener);
+      viewer.removeEventListener("clipboard", clipboardListener);
+    };
+  }, []);
 
   useEffect(() => {
     const viewer = viewerIn(viewerRef);
@@ -61,22 +92,6 @@ export const HotseatView = ({
       viewerIn(viewerRef).setMuted(muted);
     }
   }, [muted]);
-
-  const modeChanged = useEffectEvent((mode: SeatMode) => onModeChange?.(mode));
-  useEffect(() => {
-    const viewer = viewerIn(viewerRef);
-    let { mode } = viewer.state;
-    const listener = () => {
-      if (viewer.state.mode !== mode) {
-        ({ mode } = viewer.state);
-        modeChanged(mode);
-      }
-    };
-    viewer.addEventListener("change", listener);
-    return () => {
-      viewer.removeEventListener("change", listener);
-    };
-  }, []);
 
   return <canvas ref={canvasRef} {...canvasProps} />;
 };

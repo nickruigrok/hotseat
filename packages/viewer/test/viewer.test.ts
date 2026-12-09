@@ -7,9 +7,13 @@ import {
   vi,
 } from "vite-plus/test";
 
+import { SeatClipboardEvent } from "../src/clipboard-event.ts";
 import { decodeFrame, encodeFrame } from "../src/frames.ts";
 import { HotseatViewer, INITIAL_VIEWER_STATE } from "../src/viewer.ts";
+import { stub2dContext } from "./fake-media.ts";
+import { FakeResizeObserver } from "./fake-resize-observer.ts";
 import { FakeSocket, lastSocket } from "./fake-socket.ts";
+import { config, connectedSeat, sentFrames } from "./seat.ts";
 
 const URL = "wss://hotseat.test/v1/seats/seat_1/stream";
 
@@ -32,6 +36,7 @@ describe(HotseatViewer, () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     FakeSocket.opened.length = 0;
   });
@@ -78,17 +83,201 @@ describe(HotseatViewer, () => {
     expect(viewer.state.mode).toBe("human");
   });
 
-  it("applies the host's CSS cursor to the canvas", () => {
+  it("applies the host's CSS cursor to the canvas, and only a keyword", () => {
     const { canvas, socket } = connected();
+    const cursor = (name: string): string => {
+      socket.receive(
+        encodeFrame({
+          hotX: 0,
+          hotY: 0,
+          image: { kind: "css", name },
+          type: "cursor",
+        })
+      );
+      return canvas.style.cursor;
+    };
+
+    expect(cursor("text")).toBe("text");
+    expect(cursor("nwse-resize")).toBe("nwse-resize");
+    expect(cursor("url(https://evil.test/x.png), auto")).toBe("default");
+    expect(cursor("pointer; background: red")).toBe("default");
+    expect(cursor("TEXT")).toBe("default");
+  });
+
+  it("draws an RGBA cursor as an image with its hotspot inside it", () => {
+    const canvas2d = stub2dContext();
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+      "data:image/png;base64,Y3Vyc29y"
+    );
+    try {
+      const { canvas, socket } = connected();
+      const pixels = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 128]);
+      socket.receive(
+        encodeFrame({
+          hotX: 1,
+          hotY: 9,
+          image: { height: 1, kind: "rgba", pixels, width: 2 },
+          type: "cursor",
+        })
+      );
+
+      expect(canvas.style.cursor).toBe(
+        "url(data:image/png;base64,Y3Vyc29y) 1 0, auto"
+      );
+      const [image] = canvas2d.putImageData.mock.calls[0] ?? [];
+      expect(image).toMatchObject({ height: 1, width: 2 });
+      expect(image).toHaveProperty("data", new Uint8ClampedArray(pixels));
+    } finally {
+      canvas2d.restore();
+    }
+  });
+
+  it("shows the default cursor for an RGBA image larger than 128 pixels", () => {
+    const canvas2d = stub2dContext();
+    try {
+      const { canvas, socket } = connected();
+      socket.receive(
+        encodeFrame({
+          hotX: 0,
+          hotY: 0,
+          image: {
+            height: 1,
+            kind: "rgba",
+            pixels: new Uint8Array(129 * 4),
+            width: 129,
+          },
+          type: "cursor",
+        })
+      );
+
+      expect(canvas.style.cursor).toBe("default");
+      expect(canvas2d.putImageData).not.toHaveBeenCalled();
+    } finally {
+      canvas2d.restore();
+    }
+  });
+
+  it("bounds the canvas a config frame asks for", () => {
+    const { canvas, socket } = connected();
+    socket.receive(
+      encodeFrame(config("agent", { dpr: 100, height: 2, width: 1280 }))
+    );
+    expect([canvas.width, canvas.height]).toStrictEqual([16_384, 200]);
+  });
+
+  it("drops a tile decoded for the Seat's screen before a new config", async () => {
+    const canvas2d = stub2dContext();
+    const bitmaps = [
+      { close: vi.fn<() => void>() },
+      { close: vi.fn<() => void>() },
+    ] as const;
+    const stale = Promise.withResolvers<(typeof bitmaps)[0]>();
+    const fresh = Promise.withResolvers<(typeof bitmaps)[1]>();
+    const decoding = [stale, fresh];
+    vi.stubGlobal(
+      "createImageBitmap",
+      async () => await decoding.shift()?.promise
+    );
+    try {
+      const { socket } = connectedSeat("agent");
+      const tile = encodeFrame({
+        height: 1,
+        type: "tile",
+        webp: new Uint8Array([1]),
+        width: 1,
+        x: 3,
+        y: 4,
+      });
+      socket.receive(tile);
+      socket.receive(
+        encodeFrame(config("agent", { dpr: 1, height: 600, width: 800 }))
+      );
+      socket.receive(tile);
+      stale.resolve(bitmaps[0]);
+      fresh.resolve(bitmaps[1]);
+      await vi.waitFor(() => {
+        expect(bitmaps[1].close).toHaveBeenCalledOnce();
+      });
+
+      expect(canvas2d.drawImage.mock.calls).toStrictEqual([[bitmaps[1], 3, 4]]);
+      expect(bitmaps[0].close).toHaveBeenCalledOnce();
+    } finally {
+      canvas2d.restore();
+    }
+  });
+
+  it("hides the cursor for an empty RGBA image and resets it on close", () => {
+    const { canvas, socket, viewer } = connected();
     socket.receive(
       encodeFrame({
         hotX: 0,
         hotY: 0,
-        image: { kind: "css", name: "text" },
+        image: { height: 0, kind: "rgba", pixels: new Uint8Array(), width: 0 },
         type: "cursor",
       })
     );
-    expect(canvas.style.cursor).toBe("text");
+    expect(canvas.style.cursor).toBe("none");
+    viewer.close();
+    expect(canvas.style.cursor).toBe("");
+  });
+
+  it("reports the Seat's clipboard, as text when it is text", () => {
+    const { viewer, socket } = connected();
+    const events: SeatClipboardEvent[] = [];
+    viewer.addEventListener("clipboard", (event) => {
+      if (event instanceof SeatClipboardEvent) {
+        events.push(event);
+      }
+    });
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    socket.receive(
+      encodeFrame({
+        data: new TextEncoder().encode("héllo 👋"),
+        mime: "text/plain;charset=utf-8",
+        type: "clipboard",
+      })
+    );
+    socket.receive(
+      encodeFrame({ data: png, mime: "image/png", type: "clipboard" })
+    );
+    socket.receive(
+      encodeFrame({
+        data: new Uint8Array([0xff]),
+        mime: "text/plain",
+        type: "clipboard",
+      })
+    );
+
+    expect(
+      events.map(({ mime, data, text }) => ({ data, mime, text }))
+    ).toStrictEqual([
+      {
+        data: new TextEncoder().encode("héllo 👋"),
+        mime: "text/plain;charset=utf-8",
+        text: "héllo 👋",
+      },
+      { data: png, mime: "image/png", text: null },
+      { data: new Uint8Array([0xff]), mime: "text/plain", text: null },
+    ]);
+  });
+
+  it("puts text on the Seat's clipboard", () => {
+    const { viewer, socket } = connected();
+    viewer.sendClipboard("héllo");
+    viewer.sendClipboard("<b>hi</b>", "text/html");
+
+    expect(socket.sent.map((frame) => decodeFrame(frame).frame)).toStrictEqual([
+      {
+        data: new TextEncoder().encode("héllo"),
+        mime: "text/plain;charset=utf-8",
+        type: "clipboard",
+      },
+      {
+        data: new TextEncoder().encode("<b>hi</b>"),
+        mime: "text/html",
+        type: "clipboard",
+      },
+    ]);
   });
 
   it("asks for takeover and hand back with mode frames", () => {
@@ -155,6 +344,22 @@ describe(HotseatViewer, () => {
     });
   });
 
+  it("gives the page its canvas back when the host disconnects", () => {
+    const { canvas, socket, viewer } = connectedSeat("human");
+    canvas.style.cursor = "text";
+    socket.close();
+    const keydown = new KeyboardEvent("keydown", {
+      cancelable: true,
+      code: "KeyA",
+      key: "a",
+    });
+    canvas.dispatchEvent(keydown);
+
+    expect(viewer.state.connected).toBeFalsy();
+    expect(canvas.style.cursor).toBe("");
+    expect(keydown.defaultPrevented).toBeFalsy();
+  });
+
   it("ignores late events from a superseded socket", () => {
     const { viewer, socket: first } = connected();
     viewer.connect({
@@ -169,5 +374,145 @@ describe(HotseatViewer, () => {
       connected: false,
       mode: INITIAL_VIEWER_STATE.mode,
     });
+  });
+});
+
+const resizes = (socket: FakeSocket): unknown[] =>
+  sentFrames(socket).flatMap((frame) =>
+    frame.type === "resize" ? [frame.viewport] : []
+  );
+
+/** The page lays the last connected canvas out at a new CSS size. */
+const layout = (width: number, height: number): void => {
+  FakeResizeObserver.made.at(-1)?.resize(width, height);
+};
+
+describe("the Seat's screen size", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    FakeSocket.opened.length = 0;
+    FakeResizeObserver.made.length = 0;
+  });
+
+  it("follows the canvas's CSS size once it settles for 150 ms", () => {
+    vi.stubGlobal("devicePixelRatio", 1.5);
+    const { socket } = connectedSeat("agent");
+    layout(900.4, 500);
+    vi.advanceTimersByTime(100);
+    layout(1000.6, 700.2);
+    vi.advanceTimersByTime(149);
+    expect(resizes(socket)).toStrictEqual([]);
+
+    vi.advanceTimersByTime(1);
+    expect(resizes(socket)).toStrictEqual([
+      { dpr: 1.5, height: 700, width: 1001 },
+    ]);
+  });
+
+  it("resizes once the Seat's screen is known, and not to the size it has", () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const viewer = new HotseatViewer();
+    viewer.connect({
+      canvas: document.createElement("canvas"),
+      token: "t",
+      url: URL,
+    });
+    const socket = lastSocket();
+    socket.open();
+    layout(1280, 800);
+    vi.advanceTimersByTime(150);
+    expect(resizes(socket)).toStrictEqual([]);
+
+    socket.receive(encodeFrame(config("agent")));
+    expect(resizes(socket)).toStrictEqual([]);
+
+    socket.receive(
+      encodeFrame(config("agent", { dpr: 1, height: 600, width: 800 }))
+    );
+    expect(resizes(socket)).toStrictEqual([
+      { dpr: 2, height: 800, width: 1280 },
+    ]);
+  });
+
+  it("asks once for a size the host clamps, and again once the canvas changes", () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const { socket } = connectedSeat("agent");
+    layout(2000, 1000);
+    vi.advanceTimersByTime(150);
+    const clamped = { dpr: 2, height: 1000, width: 1920 };
+    socket.receive(encodeFrame(config("agent", clamped)));
+    socket.receive(encodeFrame(config("agent", clamped)));
+    layout(1920, 1000);
+    vi.advanceTimersByTime(150);
+    layout(2000, 1000);
+    vi.advanceTimersByTime(150);
+
+    expect(resizes(socket)).toStrictEqual([
+      { dpr: 2, height: 1000, width: 2000 },
+      { dpr: 2, height: 1000, width: 2000 },
+    ]);
+  });
+
+  it("leaves an unstyled canvas alone when the first config sizes it", () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const viewer = new HotseatViewer();
+    const canvas = document.createElement("canvas");
+    viewer.connect({ canvas, token: "t", url: URL });
+    const socket = lastSocket();
+    socket.open();
+    layout(canvas.width, canvas.height);
+    vi.advanceTimersByTime(150);
+    socket.receive(encodeFrame(config("agent")));
+    layout(canvas.width, canvas.height);
+    vi.advanceTimersByTime(150);
+
+    expect(resizes(socket)).toStrictEqual([]);
+  });
+
+  it("takes a Seat at 1x to the screen's density once", () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const viewer = new HotseatViewer();
+    viewer.connect({
+      canvas: document.createElement("canvas"),
+      token: "t",
+      url: URL,
+    });
+    const socket = lastSocket();
+    socket.open();
+    const seat = { dpr: 1, height: 800, width: 1280 };
+    socket.receive(encodeFrame(config("agent", seat)));
+    layout(1280, 800);
+    vi.advanceTimersByTime(150);
+    socket.receive(encodeFrame(config("agent", { ...seat, dpr: 2 })));
+    layout(2560, 1600);
+    vi.advanceTimersByTime(150);
+
+    expect(resizes(socket)).toStrictEqual([{ ...seat, dpr: 2 }]);
+  });
+
+  it("leaves an unstyled canvas alone, which takes its size from its pixels", () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const { socket } = connectedSeat("agent");
+    layout(2560, 1600);
+    vi.advanceTimersByTime(150);
+    expect(resizes(socket)).toStrictEqual([]);
+  });
+
+  it("stops watching on close, dropping a resize still waiting", () => {
+    const { socket, viewer } = connectedSeat("agent");
+    const observer = FakeResizeObserver.made.at(-1);
+    layout(640, 480);
+    viewer.close();
+
+    expect(vi.getTimerCount()).toBe(0);
+    expect(observer?.observed).toBeNull();
+    expect(resizes(socket)).toStrictEqual([]);
   });
 });

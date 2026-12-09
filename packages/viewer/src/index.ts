@@ -1,3 +1,4 @@
+export { SeatClipboardEvent } from "./clipboard-event.ts";
 export {
   decodeFrame,
   encodeFrame,

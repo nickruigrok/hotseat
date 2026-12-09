@@ -1,0 +1,453 @@
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
+
+import { encodeFrame } from "../src/frames.ts";
+import { FakeAudioContext } from "./fake-audio-context.ts";
+import { FakeAudioWorkletNode } from "./fake-audio-node.ts";
+import { FakeDecoder, lastDecoder } from "./fake-decoder.ts";
+import {
+  audioData,
+  decodedFrame,
+  resetMedia,
+  stub2dContext,
+  stubMedia,
+} from "./fake-media.ts";
+import { FakeSocket } from "./fake-socket.ts";
+import { config, connectedSeat } from "./seat.ts";
+
+const video = (keyframe: boolean, tsUs: bigint): Uint8Array =>
+  encodeFrame({
+    h264: new Uint8Array([0, 0, 0, 1, 0x65]),
+    keyframe,
+    tsUs,
+    type: "video",
+  });
+
+const audio = (tsUs: bigint): Uint8Array =>
+  encodeFrame({
+    opus: new Uint8Array([0xfc, 0xff, 0xfe]),
+    tsUs,
+    type: "audio",
+  });
+
+const chunkTypes = (decoder: FakeDecoder): string[] =>
+  decoder.chunks.map(({ type }) => type);
+
+/** Each decoder made, with its state and the chunks it took. */
+const decodersMade = (): [string, string[]][] =>
+  FakeDecoder.made.map((made) => [made.state, chunkTypes(made)]);
+
+/** The worklet processor, as the audio thread drives it. */
+interface Processor {
+  port: { onmessage: (event: { data: unknown }) => void };
+  process: (inputs: unknown[], outputs: Float32Array[][]) => boolean;
+}
+
+/** Runs the module the viewer hands the audio worklet, and makes its processor. */
+const workletProcessor = async (): Promise<Processor> => {
+  const createUrl = vi.spyOn(URL, "createObjectURL");
+  await unmuted();
+  const [module] = createUrl.mock.calls.at(-1) ?? [];
+  if (!(module instanceof Blob)) {
+    throw new TypeError("the viewer loaded no worklet module");
+  }
+  const made: Processor[] = [];
+  vi.stubGlobal(
+    "AudioWorkletProcessor",
+    class {
+      port = { onmessage: () => null };
+    }
+  );
+  vi.stubGlobal(
+    "registerProcessor",
+    (_name: string, JitterBuffer: new () => Processor) => {
+      made.push(new JitterBuffer());
+    }
+  );
+  const source = Buffer.from(await module.text()).toString("base64");
+  // The module is the worklet's own code, run as the audio thread would.
+  const url = `data:text/javascript;base64,${source}`;
+  await import(url);
+  const [processor] = made;
+  if (!processor) {
+    throw new TypeError("the worklet registered no processor");
+  }
+  return processor;
+};
+
+/** Unmutes and waits for the worklet to load and play into the speakers. */
+const unmuted = async (): Promise<ReturnType<typeof connectedSeat>> => {
+  const seat = connectedSeat("agent");
+  seat.viewer.setMuted(false);
+  await vi.waitFor(() => {
+    expect(FakeAudioWorkletNode.made).toHaveLength(1);
+  });
+  return seat;
+};
+
+describe("a Seat's media", () => {
+  let canvas2d: ReturnType<typeof stub2dContext>;
+
+  beforeEach(() => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    stubMedia();
+    canvas2d = stub2dContext();
+  });
+
+  afterEach(() => {
+    canvas2d.restore();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    resetMedia();
+    FakeSocket.opened.length = 0;
+  });
+
+  describe("H.264 video", () => {
+    it("waits for a keyframe, then decodes with the Seat's codec", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(false, 1n));
+      expect(FakeDecoder.made).toStrictEqual([]);
+
+      socket.receive(video(true, 2n));
+      socket.receive(video(false, 3n));
+
+      const decoder = lastDecoder();
+      expect(decoder.config).toStrictEqual({
+        codec: "avc1.42E01F",
+        hardwareAcceleration: "prefer-hardware",
+        optimizeForLatency: true,
+      });
+      expect(
+        decoder.chunks.map(({ type, timestamp }) => [type, timestamp])
+      ).toStrictEqual([
+        ["key", 2],
+        ["delta", 3],
+      ]);
+    });
+
+    it.each([
+      ["h264", "avc1.42001f"],
+      ["avc3.640028", "avc3.640028"],
+    ])("takes the codec %s as %s", (codec, used) => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(encodeFrame(config("agent", undefined, codec)));
+      socket.receive(video(true, 1n));
+      expect(lastDecoder().config).toMatchObject({ codec: used });
+    });
+
+    it("starts a new decoder at a keyframe once the browser closed the last", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const reclaimed = lastDecoder();
+      reclaimed.state = "closed";
+      socket.receive(video(false, 2n));
+      socket.receive(video(true, 3n));
+
+      expect(chunkTypes(reclaimed)).toStrictEqual(["key"]);
+      expect(chunkTypes(lastDecoder())).toStrictEqual(["key"]);
+      expect(FakeDecoder.made).toHaveLength(2);
+    });
+
+    it("draws each picture over the canvas and closes it", () => {
+      const { canvas, socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const picture = decodedFrame();
+      lastDecoder().output(picture);
+
+      expect(canvas2d.drawImage).toHaveBeenCalledExactlyOnceWith(
+        picture,
+        0,
+        0,
+        2560,
+        1600
+      );
+      expect(canvas.width).toBe(2560);
+      expect(picture.closed).toBeTruthy();
+    });
+
+    it("starts over at the next keyframe after a decoder error", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const broken = lastDecoder();
+      broken.fail();
+      socket.receive(video(false, 2n));
+      socket.receive(video(true, 3n));
+
+      const next = lastDecoder();
+      expect(next).not.toBe(broken);
+      expect(chunkTypes(broken)).toStrictEqual(["key"]);
+      expect(chunkTypes(next)).toStrictEqual(["key"]);
+    });
+
+    it("drops a backed-up queue and starts over at the next keyframe", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      lastDecoder().decodeQueueSize = 4;
+      socket.receive(video(false, 2n));
+      socket.receive(video(false, 3n));
+      expect(decodersMade()).toStrictEqual([["closed", ["key"]]]);
+
+      // A keyframe arriving behind starts a fresh decoder with it at once.
+      socket.receive(video(true, 4n));
+      lastDecoder().decodeQueueSize = 4;
+      socket.receive(video(true, 5n));
+      socket.receive(video(false, 6n));
+
+      expect(decodersMade()).toStrictEqual([
+        ["closed", ["key"]],
+        ["closed", ["key"]],
+        ["configured", ["key", "delta"]],
+      ]);
+    });
+
+    it("starts over at the next keyframe on a new config", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const first = lastDecoder();
+      socket.receive(
+        encodeFrame(config("agent", { dpr: 1, height: 600, width: 800 }))
+      );
+      socket.receive(video(false, 2n));
+
+      expect(first.state).toBe("closed");
+      expect(FakeDecoder.made).toStrictEqual([first]);
+    });
+
+    it("draws nothing once the viewer closes, and still closes the picture", () => {
+      const { socket, viewer } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const decoder = lastDecoder();
+      viewer.close();
+      const late = decodedFrame();
+      decoder.output(late);
+
+      expect(decoder.state).toBe("closed");
+      expect(canvas2d.drawImage).not.toHaveBeenCalled();
+      expect(late.closed).toBeTruthy();
+    });
+
+    it("skips video where the browser can't decode it", () => {
+      vi.stubGlobal("VideoDecoder", undefined);
+      const { socket, viewer } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      expect(viewer.state.connected).toBeTruthy();
+    });
+  });
+
+  describe("Opus audio", () => {
+    it("stays silent and decodes nothing while muted", () => {
+      const { socket, viewer } = connectedSeat("agent");
+      socket.receive(audio(1n));
+      expect(viewer.state.muted).toBeTruthy();
+      expect(FakeDecoder.made).toStrictEqual([]);
+      expect(FakeAudioContext.made).toStrictEqual([]);
+    });
+
+    it("unmuting starts a 48 kHz stereo worklet playing to the speakers", async () => {
+      await unmuted();
+      const [context] = FakeAudioContext.made;
+      const [node] = FakeAudioWorkletNode.made;
+      expect(context?.options).toStrictEqual({
+        latencyHint: "interactive",
+        sampleRate: 48_000,
+      });
+      expect(context?.state).toBe("running");
+      expect(node?.output).toBe(context?.destination);
+      expect(node?.options).toMatchObject({ outputChannelCount: [2] });
+    });
+
+    it("decodes Opus and hands both channels to the worklet", async () => {
+      const { socket } = await unmuted();
+      const [node] = FakeAudioWorkletNode.made;
+      socket.receive(audio(20_000n));
+      const decoder = lastDecoder();
+      expect(decoder.config).toStrictEqual({
+        codec: "opus",
+        numberOfChannels: 2,
+        sampleRate: 48_000,
+      });
+      expect(
+        decoder.chunks.map(({ type, timestamp }) => [type, timestamp])
+      ).toStrictEqual([["key", 20_000]]);
+
+      const sound = audioData([0.5, -0.5], [0.25, -0.25]);
+      decoder.output(sound);
+      expect(node?.messages).toStrictEqual([
+        [new Float32Array([0.5, -0.5]), new Float32Array([0.25, -0.25])],
+      ]);
+      expect(sound.closed).toBeTruthy();
+    });
+
+    it("mutes by suspending, emptying the worklet and closing the decoder", async () => {
+      const { socket, viewer } = await unmuted();
+      const [context] = FakeAudioContext.made;
+      const [node] = FakeAudioWorkletNode.made;
+      socket.receive(audio(1n));
+      const decoder = lastDecoder();
+
+      viewer.setMuted(true);
+      socket.receive(audio(2n));
+      const muted = audioData([1], [1]);
+      decoder.output(muted);
+
+      expect(context?.state).toBe("suspended");
+      expect(node?.messages).toStrictEqual(["reset"]);
+      expect(decoder.state).toBe("closed");
+      expect(decoder.chunks).toHaveLength(1);
+      expect(muted.closed).toBeTruthy();
+    });
+
+    it("unmutes again into the same context, worklet and a new decoder", async () => {
+      const { socket, viewer } = await unmuted();
+      const [context] = FakeAudioContext.made;
+      socket.receive(audio(1n));
+      const first = lastDecoder();
+      for (let round = 0; round < 3; round += 1) {
+        viewer.setMuted(true);
+        viewer.setMuted(false);
+      }
+      await Promise.resolve();
+      socket.receive(audio(2n));
+
+      expect(FakeAudioContext.made).toStrictEqual([context]);
+      expect(FakeAudioWorkletNode.made).toHaveLength(1);
+      expect(context?.state).toBe("running");
+      expect(lastDecoder()).not.toBe(first);
+      expect(lastDecoder().chunks).toHaveLength(1);
+    });
+
+    it("turns sound off for the connection when the page refuses the worklet", async () => {
+      const revoke = vi.spyOn(URL, "revokeObjectURL");
+      vi.spyOn(FakeAudioContext.prototype, "resume").mockRejectedValue(
+        new Error("autoplay blocked")
+      );
+      FakeAudioContext.refuseWorklet = true;
+      const { socket, viewer } = connectedSeat("agent");
+      viewer.setMuted(false);
+      const [context] = FakeAudioContext.made;
+      await vi.waitFor(() => {
+        expect(context?.state).toBe("closed");
+      });
+      socket.receive(audio(1n));
+      viewer.setMuted(true);
+      viewer.setMuted(false);
+
+      expect(revoke).toHaveBeenCalledWith(context?.modules[0]);
+      expect(FakeAudioContext.made).toStrictEqual([context]);
+      expect(FakeAudioWorkletNode.made).toStrictEqual([]);
+      expect(FakeDecoder.made).toStrictEqual([]);
+    });
+
+    it("releases the decoder, worklet and context on close", async () => {
+      const revoke = vi.spyOn(URL, "revokeObjectURL");
+      const { socket, viewer } = await unmuted();
+      socket.receive(audio(1n));
+      const [context] = FakeAudioContext.made;
+      const decoder = lastDecoder();
+      viewer.close();
+
+      expect(decoder.state).toBe("closed");
+      expect(context?.state).toBe("closed");
+      expect(FakeAudioWorkletNode.made.at(-1)?.output).toBeNull();
+      expect(revoke).toHaveBeenCalledWith(context?.modules[0]);
+    });
+
+    it("releases video and sound when the host disconnects", async () => {
+      const { socket } = await unmuted();
+      socket.receive(video(true, 1n));
+      socket.receive(audio(2n));
+      const decoders = [...FakeDecoder.made];
+      socket.close();
+
+      expect(decoders.map(({ state }) => state)).toStrictEqual([
+        "closed",
+        "closed",
+      ]);
+      expect(FakeAudioContext.made[0]?.state).toBe("closed");
+    });
+
+    it("keeps the person's unmute across reconnects", async () => {
+      const { viewer } = await unmuted();
+      const [first] = FakeAudioContext.made;
+      connectedSeat("agent", document.createElement("canvas"), viewer);
+
+      await vi.waitFor(() => {
+        expect(FakeAudioWorkletNode.made).toHaveLength(2);
+      });
+      expect(first?.state).toBe("closed");
+      expect(FakeAudioContext.made.at(-1)?.state).toBe("running");
+    });
+
+    it("makes no node for a viewer that closed while the worklet loaded", async () => {
+      const { viewer } = connectedSeat("agent");
+      viewer.setMuted(false);
+      viewer.close();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(FakeAudioContext.made[0]?.state).toBe("closed");
+      expect(FakeAudioWorkletNode.made).toStrictEqual([]);
+    });
+
+    it("skips audio where the browser can't play it", () => {
+      vi.stubGlobal("AudioWorkletNode", undefined);
+      const { socket, viewer } = connectedSeat("agent");
+      viewer.setMuted(false);
+      socket.receive(audio(1n));
+
+      expect(viewer.state.muted).toBeFalsy();
+      expect(FakeAudioContext.made).toStrictEqual([]);
+      expect(FakeDecoder.made).toStrictEqual([]);
+    });
+
+    it("buffers 50 ms in the worklet, plays in order, trims to 50 ms and refills", async () => {
+      const processor = await workletProcessor();
+      let sent = 0;
+      const push = (count: number): void => {
+        const left = Float32Array.from({ length: count }, (_, i) => sent + i);
+        sent += count;
+        processor.port.onmessage({ data: [left, left.map((v) => v * 2)] });
+      };
+      /** One render quantum's first frame, left and right; null for silence. */
+      const play = (): number[] | null => {
+        const [left, right] = [new Float32Array(128), new Float32Array(128)];
+        processor.process([], [[left, right]]);
+        return left.some((v) => v !== 0) ? [left[0] ?? 0, right[0] ?? 0] : null;
+      };
+
+      push(2399);
+      const waiting = play();
+      push(1);
+      // 100 quanta through a 12,000-sample ring: it wraps around, in order.
+      const played = Array.from({ length: 100 }, () => {
+        push(128);
+        return play()?.[0];
+      });
+      push(6000);
+      const newest = sent;
+      const trimmed = play()?.[0];
+      const drained = Array.from({ length: 18 }, play).at(-1)?.[0];
+      push(2399);
+      const underrun = play();
+      processor.port.onmessage({ data: "reset" });
+      push(2400);
+      const reset = play();
+
+      expect([waiting, underrun]).toStrictEqual([null, null]);
+      expect(played).toStrictEqual(
+        Array.from({ length: 100 }, (_, i) => i * 128)
+      );
+      expect([trimmed, drained]).toStrictEqual([
+        newest - 2400,
+        newest - 2400 + 18 * 128,
+      ]);
+      expect(reset).toStrictEqual([sent - 2400, (sent - 2400) * 2]);
+    });
+  });
+});
