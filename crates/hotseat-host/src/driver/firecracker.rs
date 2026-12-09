@@ -180,8 +180,12 @@ impl FirecrackerDriver {
                     (lease.home_disk(), HomeLease::New(lease))
                 }
             };
-            if !disk.exists() {
+            restore_profile_backup(&disk)?;
+            if !ensure_regular_file_if_exists(&disk)? {
                 self.format(&disk).await?;
+            }
+            if snapshot.is_some() {
+                stage_profile_backup(&disk).await?;
             }
             return Ok(Home {
                 drive: disk,
@@ -467,14 +471,11 @@ impl SeatDriver for FirecrackerDriver {
             .await?;
         let proxy = Self::proxy(&dir, egress)?;
         let vmm = self.start_vmm(&dir).await?;
-        // A profile snapshot mounts `home.ext4` in place, so once vCPUs
-        // resume it may only ever be loaded once: load paused, unlink the
-        // snapshot files while Firecracker still holds `vm.mem` mapped
-        // `MAP_PRIVATE`, and then resume vCPUs. That way a failed or
-        // cancelled boot can never replay stale memory over a disk the VM
-        // already modified. Scratch-disk snapshots keep their files so
-        // golden snapshots can be restored repeatedly.
-        let has_profile = spec.profile.is_some();
+        // The memory file is mapped private, copy-on-write: every clone
+        // reads the snapshot's pages and writes only its own. For a
+        // profile Seat, `home()` staged a backup of `home.ext4` beside it,
+        // so `vm.state` and `vm.mem` stay intact and a failed or cancelled
+        // resume rolls the profile disk back before the next attempt.
         vmm.api
             .put(
                 "/snapshot/load",
@@ -485,14 +486,10 @@ impl SeatDriver for FirecrackerDriver {
                         "backend_type": "File",
                     },
                     "enable_diff_snapshots": true,
-                    "resume_vm": !has_profile,
+                    "resume_vm": true,
                 }),
             )
             .await?;
-        if has_profile {
-            remove_snapshot_files(snapshot)?;
-            vmm.api.patch("/vm", &json!({ "state": "Resumed" })).await?;
-        }
         Ok(Box::new(vmm.into_seat(home, lease, proxy, dir)))
     }
 }
@@ -535,6 +532,11 @@ impl RunningSeat for FirecrackerSeat {
 
     async fn pause(&self, target: &Path) -> Result<()> {
         let mut child = self.child.lock().await;
+        // Clear any uncommitted pre-resume backup before taking a fresh
+        // snapshot so an older backup can never be rolled back over this one.
+        if let Some(disk) = lock(&self.lease).as_ref().map(ProfileLease::home_disk) {
+            discard_profile_backup(&disk)?;
+        }
         prepare_snapshot_dir(target)?;
         let target = &target.canonicalize()?;
         self.api.patch("/vm", &json!({ "state": "Paused" })).await?;
@@ -571,13 +573,28 @@ impl RunningSeat for FirecrackerSeat {
         *lock(&self.lease) = Some(lease);
     }
 
+    fn commit_resume(&self) -> Result<()> {
+        if let Some(disk) = lock(&self.lease).as_ref().map(ProfileLease::home_disk) {
+            discard_profile_backup(&disk)?;
+        }
+        Ok(())
+    }
+
     async fn destroy(mut self: Box<Self>) -> Result<()> {
         let stopped = stop_child(self.child.get_mut()).await;
         drop(lock(&self.proxy).take());
+        // If this Seat owns its profile and an uncommitted resume left a
+        // pre-resume backup behind, roll `home.ext4` back before releasing
+        // the lease so a failed resume never leaves dirty writes on disk.
+        let rolled_back = lock(&self.lease)
+            .as_ref()
+            .map(|lease| restore_profile_backup(&lease.home_disk()))
+            .transpose();
         drop(lock(&self.lease).take());
         // Deleted off the async worker even when the VM couldn't be stopped.
         let removed = remove_all_blocking(self.dir.path().to_path_buf()).await;
         stopped?;
+        rolled_back?;
         removed?;
         Ok(())
     }
@@ -644,6 +661,91 @@ async fn save_disk(from: &Path, to: &Path) -> Result<()> {
         return Ok(());
     }
     clone_path(from, to).await
+}
+
+/// The clean pre-resume copy of a profile's `home.ext4`, kept beside it in
+/// the same directory so rollback is a single atomic rename.
+fn resume_backup_path(disk: &Path) -> PathBuf {
+    let mut path = disk.as_os_str().to_owned();
+    path.push(".pre-resume");
+    PathBuf::from(path)
+}
+
+/// Staging path used while cloning `home.ext4` before atomically publishing
+/// [`resume_backup_path`].
+fn resume_backup_tmp_path(disk: &Path) -> PathBuf {
+    let mut path = disk.as_os_str().to_owned();
+    path.push(".pre-resume.tmp");
+    PathBuf::from(path)
+}
+
+/// Removes `path` if present, ignoring `NotFound`.
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Checks that `path`, if it exists, is a regular file (never a symlink or
+/// directory), returning whether it exists.
+fn ensure_regular_file_if_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(HostError::Driver(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Rolls `disk` back to its pre-resume backup if an earlier resume failed
+/// or was cancelled before committing, and clears any half-written staging
+/// file.
+fn restore_profile_backup(disk: &Path) -> Result<()> {
+    remove_if_exists(&resume_backup_tmp_path(disk))?;
+    let backup = resume_backup_path(disk);
+    if !ensure_regular_file_if_exists(&backup)? {
+        return Ok(());
+    }
+    std::fs::rename(&backup, disk)?;
+    Ok(())
+}
+
+/// Atomically clones `disk` to its pre-resume backup before a restored VM
+/// mounts it.
+async fn stage_profile_backup(disk: &Path) -> Result<()> {
+    if !ensure_regular_file_if_exists(disk)? {
+        return Err(HostError::Driver(format!("{} is missing", disk.display())));
+    }
+    let tmp = resume_backup_tmp_path(disk);
+    let backup = resume_backup_path(disk);
+    remove_if_exists(&tmp)?;
+    if let Err(error) = clone_path(disk, &tmp).await {
+        let _ = remove_if_exists(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = ensure_regular_file_if_exists(&tmp)
+        .and_then(|_| {
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(HostError::from)
+        })
+        .and_then(|()| std::fs::rename(&tmp, &backup).map_err(HostError::from))
+    {
+        let _ = remove_if_exists(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Deletes any pre-resume backup once a resumed Seat has booted and taken
+/// ownership of `disk`.
+fn discard_profile_backup(disk: &Path) -> Result<()> {
+    remove_if_exists(&resume_backup_tmp_path(disk))?;
+    remove_if_exists(&resume_backup_path(disk))?;
+    Ok(())
 }
 
 /// Firecracker's REST API on its Unix socket.
@@ -1268,43 +1370,16 @@ mod tests {
         ));
 
         // The restored Seat takes over the very lease the paused one held.
-        // Because the profile disk is mounted in place, restoring consumes
-        // the snapshot files before vCPUs resume, so stale memory can never
-        // be replayed over a modified disk.
         let mut lease = seat.take_profile_lease();
         assert!(lease.is_some());
         assert!(!profile_free(&mock, "work"));
-        mock.take_calls();
         let restored = driver
             .restore(&snapshot, &spec, &deny(), &mut lease)
             .await
             .expect("restores");
         assert!(lease.is_none(), "the restored Seat holds it");
         assert!(!profile_free(&mock, "work"));
-        assert!(!snapshot.join(SNAPSHOT_STATE).exists());
-        assert!(!snapshot.join(SNAPSHOT_MEMORY).exists());
-        let calls = mock.take_calls();
-        let load = calls
-            .iter()
-            .find(|call| call.path == "/snapshot/load")
-            .expect("snapshot load");
-        assert_eq!(load.body["resume_vm"], json!(false));
-        assert_eq!(
-            calls.last(),
-            Some(&call(Method::PATCH, "/vm", json!({ "state": "Resumed" })))
-        );
-        // A second restore of the consumed snapshot is refused even if the
-        // lease is returned after a failed boot.
-        let mut replay_lease = restored.take_profile_lease();
-        let replay = driver
-            .restore(&snapshot, &spec, &deny(), &mut replay_lease)
-            .await;
-        assert!(
-            matches!(&replay, Err(HostError::Driver(message)) if message.contains("no Firecracker snapshot")),
-            "{:?}",
-            replay.err()
-        );
-        restored.put_profile_lease(replay_lease.expect("lease returned"));
+        restored.commit_resume().expect("commits resume");
         seat.destroy().await.expect("destroys the paused Seat");
         assert!(!profile_free(&mock, "work"), "still the restored Seat's");
         restored.destroy().await.expect("destroys");
@@ -1324,6 +1399,157 @@ mod tests {
         assert!(!profile_free(&mock, "work"));
         seat.destroy().await.expect("destroys the paused Seat");
         assert!(profile_free(&mock, "work"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_profile_resume_rolls_back_the_disk_and_stays_resumable() {
+        let mock = MockFirecracker::start("1.12.0");
+        let driver = mock.driver();
+        let spec = SeatSpec {
+            profile: Some("work".parse().expect("a name")),
+            ..SeatSpec::default()
+        };
+        let seat = driver.create(&spec, &deny()).await.expect("boots");
+        let disk = mock.dir.join("data/profiles/work/home.ext4");
+        let snapshot = mock.dir.join("snapshot");
+        seat.pause(&snapshot).await.expect("pauses");
+
+        // Restoring stages a backup of `home.ext4` beside it, so the snapshot
+        // stays recoverable if resume fails, while a retry or destroy rolls
+        // back any partial writes from the aborted VM.
+        std::fs::write(&disk, b"paused-disk-state").expect("writes paused state");
+        let mut lease = seat.take_profile_lease();
+        let aborted = driver
+            .restore(&snapshot, &spec, &deny(), &mut lease)
+            .await
+            .expect("restores");
+        assert!(snapshot.join(SNAPSHOT_STATE).is_file());
+        assert!(snapshot.join(SNAPSHOT_MEMORY).is_file());
+        let backup = resume_backup_path(&disk);
+        assert!(backup.is_file());
+        assert_eq!(
+            std::fs::symlink_metadata(&backup)
+                .expect("backup metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the pre-resume backup is owner-only"
+        );
+
+        // Simulate dirty writes before `boot()` fails or is cancelled.
+        std::fs::write(&disk, b"aborted-dirty-writes").expect("simulates dirty writes");
+        let mut retry_lease = aborted.take_profile_lease();
+        aborted.destroy().await.expect("destroys aborted VM");
+        assert!(resume_backup_path(&disk).is_file());
+
+        // Retrying rolls `home.ext4` back before launching the new VM, and
+        // `commit_resume()` keeps subsequent live writes.
+        let restored = driver
+            .restore(&snapshot, &spec, &deny(), &mut retry_lease)
+            .await
+            .expect("retry restores");
+        assert_eq!(
+            std::fs::read(&disk).expect("reads rolled-back disk"),
+            b"paused-disk-state"
+        );
+        std::fs::write(&disk, b"committed-live-writes").expect("simulates live writes");
+        restored.commit_resume().expect("commits resume");
+        assert!(!resume_backup_path(&disk).exists());
+        seat.destroy().await.expect("destroys the paused Seat");
+        restored.destroy().await.expect("destroys");
+        assert_eq!(
+            std::fs::read(&disk).expect("reads committed disk"),
+            b"committed-live-writes"
+        );
+
+        // Destroying a paused Seat after a failed resume also rolls back.
+        let seat = driver.create(&spec, &deny()).await.expect("boots");
+        seat.pause(&snapshot).await.expect("pauses");
+        let mut aborted_lease = seat.take_profile_lease();
+        let aborted = driver
+            .restore(&snapshot, &spec, &deny(), &mut aborted_lease)
+            .await
+            .expect("restores");
+        std::fs::write(&disk, b"dirty-before-delete").expect("simulates dirty writes");
+        seat.put_profile_lease(aborted.take_profile_lease().expect("lease"));
+        aborted.destroy().await.expect("destroys aborted VM");
+        seat.destroy().await.expect("destroys the paused Seat");
+        assert!(!resume_backup_path(&disk).exists());
+        assert_eq!(
+            std::fs::read(&disk).expect("reads rolled-back disk"),
+            b"committed-live-writes"
+        );
+
+        // A leftover backup from a host crash is rolled back on the next create.
+        std::fs::write(resume_backup_path(&disk), b"crash-safe-state").expect("writes backup");
+        std::fs::write(&disk, b"dirty-crash-writes").expect("writes dirty");
+        let recovered = driver.create(&spec, &deny()).await.expect("boots");
+        assert_eq!(
+            std::fs::read(&disk).expect("reads recovered disk"),
+            b"crash-safe-state"
+        );
+        assert!(!resume_backup_path(&disk).exists());
+        recovered.destroy().await.expect("destroys");
+    }
+
+    #[tokio::test]
+    async fn profile_symlinks_are_refused_and_pause_clears_stale_backup_before_pausing() {
+        let mock = MockFirecracker::start("1.12.0");
+        let driver = mock.driver();
+        let spec = SeatSpec {
+            profile: Some("work".parse().expect("a name")),
+            ..SeatSpec::default()
+        };
+        let outside = mock.dir.join("outside.txt");
+        std::fs::write(&outside, b"secret").expect("writes outside");
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644))
+            .expect("sets outside mode");
+
+        // A symlink at `home.ext4` is refused without changing the target.
+        let profile_dir = mock.dir.join("data/profiles/work");
+        std::fs::create_dir_all(&profile_dir).expect("mkdir");
+        let disk = profile_dir.join("home.ext4");
+        std::os::unix::fs::symlink(&outside, &disk).expect("symlink home.ext4");
+        assert!(matches!(
+            driver.create(&spec, &deny()).await.err(),
+            Some(HostError::Driver(message)) if message.contains("regular file")
+        ));
+        assert_eq!(
+            std::fs::metadata(&outside)
+                .expect("outside metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        std::fs::remove_file(&disk).expect("removes symlink");
+
+        // A symlink at `home.ext4.pre-resume` is also refused on create.
+        let backup = resume_backup_path(&disk);
+        std::os::unix::fs::symlink(&outside, &backup).expect("symlink backup");
+        assert!(matches!(
+            driver.create(&spec, &deny()).await.err(),
+            Some(HostError::Driver(message)) if message.contains("regular file")
+        ));
+        std::fs::remove_file(&backup).expect("removes backup symlink");
+
+        // If `pause()` cannot discard a stale `.pre-resume` (e.g. a directory
+        // in its place), it fails before pausing the VM or writing a snapshot.
+        let seat = driver.create(&spec, &deny()).await.expect("boots");
+        mock.take_calls();
+        std::fs::create_dir(&backup).expect("unremovable backup dir");
+        let snapshot = mock.dir.join("snapshot");
+        assert!(seat.pause(&snapshot).await.is_err());
+        assert!(mock.take_calls().is_empty(), "VM was never paused");
+        assert!(!snapshot.join(SNAPSHOT_STATE).exists());
+        std::fs::remove_dir(&backup).expect("removes dir");
+
+        // A normal stale `.pre-resume` file is cleared before snapshotting.
+        std::fs::write(&backup, b"stale").expect("writes stale backup");
+        seat.pause(&snapshot).await.expect("pauses cleanly");
+        assert!(!backup.exists());
+        seat.destroy().await.expect("destroys");
     }
 
     #[tokio::test]

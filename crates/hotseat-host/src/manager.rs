@@ -511,16 +511,29 @@ impl SeatManager {
         if let Some(lease) = handover.lease.take() {
             restored.put_profile_lease(lease);
         }
-        drop(handover);
-        if let Some(paused) = running.replace(restored)
-            && let Err(error) = paused.destroy().await
-        {
-            tracing::warn!(%error, seat = %id, "destroying the paused Seat failed");
+        if let Err(error) = restored.commit_resume() {
+            // Reclaim the lease before any `.await` so a cancelled failure
+            // still returns it to the paused Seat without dropping the lock.
+            if let Some(lease) = restored.take_profile_lease() {
+                handover.lease = Some(lease);
+            }
+            conn.close();
+            if let Err(cleanup) = restored.destroy().await {
+                tracing::warn!(%cleanup, seat = %id, "destroying a Seat whose resume didn't commit failed");
+            }
+            return Err(error);
         }
+        drop(handover);
+        let paused = running.replace(restored);
         {
             let mut live = lock(&seat.live);
             live.status = SeatStatus::Running;
             live.conn = Some(Arc::new(conn));
+        }
+        if let Some(paused) = paused
+            && let Err(error) = paused.destroy().await
+        {
+            tracing::warn!(%error, seat = %id, "destroying the paused Seat failed");
         }
         Ok(seat.info())
     }

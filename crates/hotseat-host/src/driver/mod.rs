@@ -145,6 +145,17 @@ pub trait RunningSeat: Send + Sync {
         drop(lease);
     }
 
+    /// Confirms a resumed Seat is up and keeps any writes made to its
+    /// profile disk since restore. Until this runs, a failed or cancelled
+    /// resume can roll the profile disk back to the snapshot's state.
+    ///
+    /// # Errors
+    ///
+    /// When the pre-resume rollback backup can't be discarded.
+    fn commit_resume(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Stops the Seat and deletes its ephemeral disk.
     async fn destroy(self: Box<Self>) -> Result<()>;
 }

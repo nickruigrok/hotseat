@@ -64,6 +64,8 @@ enum ResumeFailure {
     Restore,
     /// The restored guest speaks before it is ready.
     Boot,
+    /// Discarding the pre-resume backup fails after boot.
+    Commit,
 }
 
 impl ThreadDriver {
@@ -99,6 +101,7 @@ impl ThreadDriver {
         spec: &SeatSpec,
         lease: Option<ProfileLease>,
         broken: bool,
+        fail_commit: bool,
     ) -> hotseat_host::Result<Box<dyn RunningSeat>> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -143,6 +146,7 @@ impl ThreadDriver {
             dir,
             thread,
             lease: Mutex::new(lease),
+            fail_commit,
         }))
     }
 }
@@ -154,6 +158,7 @@ struct ThreadSeat {
     dir: PathBuf,
     thread: JoinHandle<Result<(), GuestError>>,
     lease: Mutex<Option<ProfileLease>>,
+    fail_commit: bool,
 }
 
 #[async_trait]
@@ -180,7 +185,7 @@ impl SeatDriver for ThreadDriver {
             .as_ref()
             .map(|profile| self.profiles.acquire(profile.as_str()))
             .transpose()?;
-        self.start(spec, lease, false)
+        self.start(spec, lease, false, false)
     }
 
     async fn restore(
@@ -208,7 +213,12 @@ impl SeatDriver for ThreadDriver {
             }),
             None => None,
         };
-        self.start(spec, lease, failure == Some(ResumeFailure::Boot))
+        self.start(
+            spec,
+            lease,
+            failure == Some(ResumeFailure::Boot),
+            failure == Some(ResumeFailure::Commit),
+        )
     }
 }
 
@@ -235,6 +245,15 @@ impl RunningSeat for ThreadSeat {
 
     fn put_profile_lease(&self, lease: ProfileLease) {
         *self.lease.lock().expect("lock") = Some(lease);
+    }
+
+    fn commit_resume(&self) -> hotseat_host::Result<()> {
+        if self.fail_commit {
+            return Err(hotseat_host::HostError::Driver(
+                "discarding the pre-resume backup failed".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     async fn destroy(self: Box<Self>) -> hotseat_host::Result<()> {
@@ -1212,7 +1231,11 @@ async fn a_resume_that_fails_leaves_the_seat_paused_with_its_profile() {
         .await;
     assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
 
-    for failure in [ResumeFailure::Restore, ResumeFailure::Boot] {
+    for failure in [
+        ResumeFailure::Restore,
+        ResumeFailure::Boot,
+        ResumeFailure::Commit,
+    ] {
         driver.fail_next_resume(failure);
         let failed = host
             .call(Method::POST, &format!("{seat}/resume"), None)
