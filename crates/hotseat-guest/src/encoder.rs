@@ -6,6 +6,9 @@
 //! - Motion (a quarter of the screen or more, or 8 updates a second or
 //!   more) sends whole H.264 frames; 150 ms after it stops, one lossless
 //!   tile of the whole screen makes text crisp again.
+//! - A recorded Seat sends every change as H.264, small ones too, since its
+//!   replay keeps the video alone; the crisp tile still follows for
+//!   viewers.
 //! - Audio sends 20 ms Opus packets, and nothing while the speaker is
 //!   silent.
 //!
@@ -120,6 +123,8 @@ pub struct VideoEncoder {
     last_motion: Option<Instant>,
     last_frame: Option<Pixmap>,
     last_ts: Option<u64>,
+    /// Every change goes out as H.264, for the Seat's replay.
+    recording: bool,
 }
 
 impl VideoEncoder {
@@ -136,11 +141,23 @@ impl VideoEncoder {
             last_motion: None,
             last_frame: None,
             last_ts: None,
+            recording: false,
         })
     }
 
+    /// Sends every change as H.264 while `on`, small or infrequent ones
+    /// too, so a replay made of the video misses none. Switching on makes
+    /// the next H.264 frame a keyframe, where a replay can start.
+    pub fn set_recording(&mut self, on: bool) {
+        if on && !self.recording {
+            self.h264.encoder.force_intra_frame();
+        }
+        self.recording = on;
+    }
+
     /// Encodes `frame`: nothing without damage, tiles for small or
-    /// infrequent changes, one H.264 frame for motion.
+    /// infrequent changes, one H.264 frame for motion or while
+    /// [recording](VideoEncoder::set_recording).
     ///
     /// # Errors
     ///
@@ -171,7 +188,7 @@ impl VideoEncoder {
         let motion = area_ratio(&damage, frame.pixmap.width(), frame.pixmap.height())
             >= MOTION_AREA
             || self.recent.len() >= MOTION_RATE;
-        let result = if motion && fits_h264(&frame.pixmap) {
+        let result = if (motion || self.recording) && fits_h264(&frame.pixmap) {
             self.last_motion = Some(at);
             let ts_us = self.timestamp(at);
             self.h264.encode(&frame.pixmap, ts_us).map(Vec::from_iter)
@@ -549,6 +566,8 @@ pub struct EncoderPipeline {
     stop: Option<Sender<()>>,
     /// Cleared when the thread exits, however it exits.
     running: Arc<AtomicBool>,
+    /// Whether the Seat records, read before each frame.
+    recording: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -582,8 +601,10 @@ impl EncoderPipeline {
         let (output_out, output) = bounded(OUTPUT_QUEUE);
         let (stop, stop_in) = bounded(0);
         let running = Arc::new(AtomicBool::new(true));
+        let recording = Arc::new(AtomicBool::new(false));
         let stale = frames_in.clone();
         let exited = ClearOnExit(Arc::clone(&running));
+        let recorded = Arc::clone(&recording);
         let worker = thread::Builder::new()
             .name("hotseat-encoder".to_owned())
             .spawn(move || {
@@ -591,9 +612,12 @@ impl EncoderPipeline {
                 run(
                     video,
                     audio,
-                    &frames_in,
-                    audio_in,
-                    &stop_in,
+                    Inputs {
+                        frames: &frames_in,
+                        pcm: audio_in,
+                        recording: &recorded,
+                        stop: &stop_in,
+                    },
                     &output_out,
                     &wake,
                 );
@@ -604,9 +628,16 @@ impl EncoderPipeline {
             audio: Some(audio_out),
             stop: Some(stop),
             running,
+            recording,
             worker: Some(worker),
         };
         Ok((pipeline, output))
+    }
+
+    /// Sends every change from the next frame on as H.264 while `on`, for
+    /// the Seat's replay ([`VideoEncoder::set_recording`]).
+    pub fn set_recording(&self, on: bool) {
+        self.recording.store(on, Ordering::Release);
     }
 
     /// Queues a frame without blocking. When two are already waiting, the
@@ -698,15 +729,28 @@ fn take_over(frame: &mut VideoFrame, stale: VideoFrame) {
     frame.damage = coalesce(&frame.pixmap, &damage).unwrap_or_default();
 }
 
+/// What the encoder thread takes in.
+struct Inputs<'a> {
+    frames: &'a Receiver<VideoFrame>,
+    pcm: Receiver<(Vec<i16>, Instant)>,
+    recording: &'a AtomicBool,
+    /// Never sent on: disconnects when the thread is to stop.
+    stop: &'a Receiver<()>,
+}
+
 fn run(
     mut video: VideoEncoder,
     mut audio: AudioEncoder,
-    frames: &Receiver<VideoFrame>,
-    mut pcm: Receiver<(Vec<i16>, Instant)>,
-    stop: &Receiver<()>,
+    inputs: Inputs<'_>,
     output: &Sender<StreamFrame>,
     wake: &dyn Fn(),
 ) {
+    let Inputs {
+        frames,
+        mut pcm,
+        recording,
+        stop,
+    } = inputs;
     loop {
         let idle = video.idle_deadline().map_or_else(never, at);
         let encoded = select! {
@@ -715,6 +759,7 @@ fn run(
                 let Ok(frame) = frame else {
                     return;
                 };
+                video.set_recording(recording.load(Ordering::Acquire));
                 video.encode(frame)
             },
             recv(pcm) -> chunk => {
@@ -1003,6 +1048,107 @@ mod tests {
         let mut expected = vec![false; MOTION_RATE - 1];
         expected.resize(10, true);
         assert_eq!(kinds, expected);
+    }
+
+    #[test]
+    fn a_recorded_seat_sends_small_rare_changes_as_h264_and_then_a_crisp_tile() {
+        let start = Instant::now();
+        let mut recorded = VideoEncoder::new(start).expect("encoder");
+        recorded.set_recording(true);
+        let mut unrecorded = VideoEncoder::new(start).expect("encoder");
+        let mut screen = pixmap(64, 48, ColorU8::from_rgba(240, 240, 240, 255));
+        let full = rect(0, 0, 64, 48);
+        let mut decoder = openh264::decoder::Decoder::new().expect("decoder");
+        for video in [&mut recorded, &mut unrecorded] {
+            let first = video
+                .encode(frame(&screen, vec![full], start))
+                .expect("encodes");
+            let [
+                StreamFrame::Video {
+                    keyframe: true,
+                    h264,
+                    ..
+                },
+            ] = first.as_slice()
+            else {
+                panic!("expected a keyframe, got {first:?}");
+            };
+            if video.recording {
+                assert!(decoder.decode(h264).expect("decodes").is_some());
+            }
+        }
+
+        // A keystroke's worth, seconds apart: neither large nor frequent.
+        let mut at = start;
+        for key in 0..3_u8 {
+            at += Duration::from_secs(2);
+            let typed = rect(4 + i32::from(key) * 6, 4, 5, 8);
+            paint(
+                &mut screen,
+                typed,
+                ColorU8::from_rgba(20, 20, 20, 255).premultiply(),
+            );
+            let small = unrecorded
+                .encode(frame(&screen, vec![typed], at))
+                .expect("encodes");
+            assert!(
+                matches!(small.as_slice(), [StreamFrame::Tile { .. }]),
+                "an unrecorded Seat sends a tile: {small:?}"
+            );
+            let video = recorded
+                .encode(frame(&screen, vec![typed], at))
+                .expect("encodes");
+            let [
+                StreamFrame::Video {
+                    keyframe: false,
+                    h264,
+                    ..
+                },
+            ] = video.as_slice()
+            else {
+                panic!("a recorded Seat sends an H.264 delta: {video:?}");
+            };
+            assert!(decoder.decode(h264).expect("decodes").is_some());
+            // Viewers get the screen crisp again once it settles.
+            assert_eq!(
+                recorded
+                    .poll_idle_refresh(at + IDLE_REFRESH / 2)
+                    .expect("polls"),
+                []
+            );
+            let refresh = recorded
+                .poll_idle_refresh(at + IDLE_REFRESH)
+                .expect("polls");
+            let [StreamFrame::Tile { webp, .. }] = refresh.as_slice() else {
+                panic!("expected one full tile, got {refresh:?}");
+            };
+            assert_eq!(decode_webp(webp), straight(&screen, full));
+        }
+    }
+
+    #[test]
+    fn recording_from_mid_stream_starts_at_a_keyframe() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let screen = pixmap(64, 48, ColorU8::from_rgba(1, 2, 3, 255));
+        let full = rect(0, 0, 64, 48);
+        let kinds: Vec<Option<bool>> = (0..4_u64)
+            .map(|i| {
+                if i == 2 {
+                    video.set_recording(true);
+                }
+                let at = start + Duration::from_millis(16 * i);
+                match video
+                    .encode(frame(&screen, vec![full], at))
+                    .expect("encodes")
+                    .as_slice()
+                {
+                    [StreamFrame::Video { keyframe, .. }] => Some(*keyframe),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(kinds, [Some(true), Some(false), Some(true), Some(false)]);
     }
 
     #[test]

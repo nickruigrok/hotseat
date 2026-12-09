@@ -33,9 +33,10 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use hotseat_proto::{
-    ActionData, ActionOutcome, ClickTarget, ControlAction, FileOutcome, GuestMessage, HostMessage,
-    InputEvent, Launch, MAX_CDP_SESSIONS, MouseButton, Point, RpcError, SeatEvent, SeatMode,
-    StreamFrame, Theme, Viewport, decode_host_message, encode_guest_message,
+    ActionData, ActionOutcome, BudgetedSender, ByteBudget, ClickTarget, ControlAction, FileOutcome,
+    GuestMessage, HostMessage, InputEvent, Launch, MAX_CDP_QUEUED_BYTES, MAX_CDP_SESSIONS,
+    MouseButton, Point, RpcError, SeatEvent, SeatMode, StreamFrame, Theme, Viewport,
+    budgeted_queue, charge_evicting, decode_host_message, encode_guest_message, largest_queue,
 };
 use thiserror::Error;
 #[cfg(target_os = "linux")]
@@ -47,10 +48,10 @@ use tokio::sync::mpsc::{
     channel,
 };
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
-use crate::cdp::{self, Browser};
+use crate::cdp::{self, Browser, DefaultTarget};
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::files::FilesRoot;
@@ -77,7 +78,9 @@ const MAX_IN_FLIGHT_ACTIONS: usize = 64;
 /// failure (no file descriptors left) doesn't spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// The most messages a CDP session holds for the browser. Past this the
-/// browser has fallen behind and the session closes.
+/// browser has fallen behind and the session closes; past
+/// [`MAX_CDP_QUEUED_BYTES`] held for every session together, the session
+/// holding the most closes.
 const CDP_QUEUE: usize = 256;
 /// The browser's flag naming its profile directory.
 const USER_DATA_DIR: &str = "--user-data-dir";
@@ -221,10 +224,10 @@ impl InFlight {
 struct Tasks(RefCell<JoinSet<()>>);
 
 impl Tasks {
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
         let mut tasks = self.0.borrow_mut();
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(task);
+        tasks.spawn(task)
     }
 }
 
@@ -379,7 +382,7 @@ async fn run_cdp_jobs(jobs: &mut UnboundedReceiver<CdpJob>, epoch: u64, serving:
         }
         let browser = serving.browser;
         let replies = serving.replies.clone();
-        serving.tasks.spawn(async move {
+        let _ = serving.tasks.spawn(async move {
             let CdpJob { id, action, .. } = job;
             let ControlAction::Cdp {
                 method,
@@ -419,7 +422,7 @@ fn transfer(
 ) {
     let files = serving.files.clone();
     let replies = serving.replies.clone();
-    serving.tasks.spawn(async move {
+    let _ = serving.tasks.spawn(async move {
         let result = tokio::task::spawn_blocking(move || run(&files))
             .await
             .unwrap_or_else(|failure| FileOutcome::Err {
@@ -430,9 +433,41 @@ fn transfer(
     });
 }
 
-/// The connection's CDP sessions: what goes to each one's browser target.
-#[derive(Debug, Default)]
-struct CdpSessions(HashMap<u64, MessageSender<String>>);
+/// One CDP session: its queue for the browser target, and the task that
+/// relays it.
+#[derive(Debug)]
+struct CdpSession {
+    queue: BudgetedSender,
+    relay: AbortHandle,
+}
+
+impl CdpSession {
+    /// Stops the session at once: what is queued for the browser goes,
+    /// giving its bytes back before this returns, and the relay is
+    /// cancelled, even mid-send to a browser that stopped reading. Its
+    /// task may run once more to drop, but holds nothing of the budget.
+    fn stop(self) {
+        self.queue.close_and_clear(None);
+        self.relay.abort();
+    }
+}
+
+/// The connection's CDP sessions, and the bytes queued for their browser
+/// targets.
+#[derive(Debug)]
+struct CdpSessions {
+    open: HashMap<u64, CdpSession>,
+    budget: Arc<ByteBudget>,
+}
+
+impl Default for CdpSessions {
+    fn default() -> Self {
+        Self {
+            open: HashMap::new(),
+            budget: ByteBudget::new(MAX_CDP_QUEUED_BYTES),
+        }
+    }
+}
 
 impl CdpSessions {
     /// Opens `session` to `target`, unless [`MAX_CDP_SESSIONS`] are open.
@@ -442,9 +477,9 @@ impl CdpSessions {
         session: u64,
         target: Option<hotseat_proto::CdpTarget>,
     ) {
-        self.0.retain(|_, sender| !sender.is_closed());
-        self.0.remove(&session);
-        if self.0.len() >= MAX_CDP_SESSIONS {
+        self.open.retain(|_, open| !open.queue.is_closed());
+        self.close(session);
+        if self.open.len() >= MAX_CDP_SESSIONS {
             let closed = GuestMessage::CdpClosed {
                 session,
                 code: Some("too_many_sessions".to_owned()),
@@ -455,12 +490,14 @@ impl CdpSessions {
             let _ = serving.replies.send(closed).await;
             return;
         }
-        let (sender, from_host) = channel(CDP_QUEUE);
-        self.0.insert(session, sender);
+        let (queue, from_host) = budgeted_queue(CDP_QUEUE);
         let browser = serving.browser;
         let replies = serving.replies.clone();
-        serving.tasks.spawn(async move {
-            match browser.connect(target.as_ref()).await {
+        let relay = serving.tasks.spawn(async move {
+            match browser
+                .connect(target.as_ref(), DefaultTarget::Browser)
+                .await
+            {
                 Ok((target_url, socket)) => {
                     let opened = GuestMessage::CdpOpened {
                         session,
@@ -480,29 +517,67 @@ impl CdpSessions {
                 }
             }
         });
+        self.open.insert(session, CdpSession { queue, relay });
     }
 
     /// Passes `text` on to the session's target. A session whose browser
-    /// has fallen behind closes.
+    /// has fallen [`CDP_QUEUE`] messages behind closes; when `text`
+    /// doesn't fit in the byte budget, the session holding the most of it
+    /// closes, whichever that is. A closed session stops at once
+    /// ([`CdpSession::stop`]), and the host hears it was overloaded.
     async fn send(&mut self, serving: Serving<'_>, session: u64, text: String) {
-        let Some(sender) = self.0.get(&session) else {
+        let Some(open) = self.open.get(&session) else {
             return;
         };
-        match sender.try_send(text) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                self.0.remove(&session);
-                let closed = GuestMessage::CdpClosed {
-                    session,
-                    code: Some("overloaded".to_owned()),
-                    reason: Some("the browser fell behind the client".to_owned()),
-                };
-                let _ = serving.replies.send(closed).await;
+        if open.queue.is_closed() {
+            // Its relay ended, and the host hears so from its task.
+            self.open.remove(&session);
+            return;
+        }
+        let mut overloaded = Vec::new();
+        let open = &mut self.open;
+        let mut evict = |open: &mut HashMap<u64, CdpSession>, id: u64| {
+            if let Some(session) = open.remove(&id) {
+                session.stop();
+                overloaded.push(id);
             }
-            // It closed, and the host hears so from its task.
-            Err(TrySendError::Closed(_)) => {
-                self.0.remove(&session);
+        };
+        if open.get(&session).is_some_and(|open| open.queue.has_room()) {
+            let charged = charge_evicting(&self.budget, text, &session, || {
+                let queues = open.iter().map(|(&id, open)| (id, &open.queue));
+                let largest = largest_queue(queues, session)?;
+                evict(open, largest);
+                Some(largest)
+            });
+            match (charged, open.get(&session)) {
+                // Closed only by its relay ending, which the host hears of.
+                (Some(message), Some(target)) => {
+                    let _ = target.queue.push(message);
+                }
+                (None, Some(_)) => evict(open, session),
+                _ => {}
             }
+        } else {
+            evict(open, session);
+        }
+        for session in overloaded {
+            tracing::warn!(
+                session,
+                "a browser fell behind its CDP client; its session closes"
+            );
+            let closed = GuestMessage::CdpClosed {
+                session,
+                code: Some("overloaded".to_owned()),
+                reason: Some("the browser fell behind the client".to_owned()),
+            };
+            let _ = serving.replies.send(closed).await;
+        }
+    }
+
+    /// Stops `session` at once, as the host closed it.
+    fn close(&mut self, session: u64) {
+        if let Some(open) = self.open.remove(&session) {
+            open.stop();
         }
     }
 }
@@ -547,9 +622,7 @@ async fn read_host(
                         HostMessage::CdpSend { session, text } => {
                             sessions.send(serving, session, text).await;
                         }
-                        HostMessage::CdpClose { session } => {
-                            sessions.0.remove(&session);
-                        }
+                        HostMessage::CdpClose { session } => sessions.close(session),
                         message => {
                             if matches!(message, HostMessage::Action { .. }) {
                                 in_flight.admit().await;
@@ -920,6 +993,7 @@ impl Session {
                     tracing::warn!(viewport = ?spec.viewport, "the host asked for a screen the Seat can't show; it keeps its size");
                 }
                 (self.audio)(spec.audio);
+                compositor.set_recording(spec.record);
                 compositor.emit(GuestMessage::Stream(compositor.config_frame()));
             }
             HostMessage::UpdateSeat { update } => {
@@ -1504,8 +1578,10 @@ mod tests {
     use std::io::Read;
 
     use hotseat_proto::{RpcError, decode_guest_message};
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::cdp::fake::{FakeCdp, page};
 
     /// Reads the next guest message from `host`.
     fn next(host: &mut UnixStream, received: &mut Vec<u8>) -> GuestMessage {
@@ -1776,5 +1852,172 @@ mod tests {
         assert!(io.join().expect("no panic").is_ok());
         drop(host);
         let _ = std::fs::remove_file(&path);
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A CDP command for the fake browser, `pad` bytes larger than bare.
+    fn command(id: u64, method: &str, pad: usize) -> String {
+        json!({ "id": id, "method": method, "params": { "pad": "x".repeat(pad) } }).to_string()
+    }
+
+    /// What a connection's CDP sessions are served with, beside the fake
+    /// browser, on a runtime of one thread as the guest's I/O thread is.
+    struct CdpHarness {
+        fake: FakeCdp,
+        files: FilesRoot,
+        tasks: Tasks,
+        replies: MessageSender<GuestMessage>,
+        from_guest: MessageReceiver<GuestMessage>,
+        sessions: CdpSessions,
+    }
+
+    impl CdpHarness {
+        async fn start() -> Self {
+            let (replies, from_guest) = channel(64);
+            Self {
+                fake: FakeCdp::start(|port| json!([page(port, "A")])).await,
+                files: FilesRoot::new(std::env::temp_dir().join("hotseat-cdp-files"), None),
+                tasks: Tasks::default(),
+                replies,
+                from_guest,
+                sessions: CdpSessions::default(),
+            }
+        }
+
+        async fn next(&mut self) -> GuestMessage {
+            tokio::time::timeout(Duration::from_secs(10), self.from_guest.recv())
+                .await
+                .expect("in time")
+                .expect("a message")
+        }
+
+        async fn open(&mut self, session: u64, target: Option<&str>) {
+            let target = target.map(|target| target.parse().expect("valid"));
+            let serving = Serving {
+                files: &self.files,
+                browser: Browser::new(self.fake.port),
+                replies: &self.replies,
+                tasks: &self.tasks,
+            };
+            self.sessions.open(serving, session, target).await;
+            assert!(matches!(
+                self.next().await,
+                GuestMessage::CdpOpened { session: opened, .. } if opened == session
+            ));
+        }
+
+        async fn send(&mut self, session: u64, text: String) {
+            let serving = Serving {
+                files: &self.files,
+                browser: Browser::new(self.fake.port),
+                replies: &self.replies,
+                tasks: &self.tasks,
+            };
+            self.sessions.send(serving, session, text).await;
+        }
+
+        /// Stalls `session`'s browser, then sends it commands until more
+        /// than 15 MiB of the 16 MiB budget wait for it, past what the
+        /// sockets between take.
+        async fn stall(&mut self, session: u64) {
+            self.send(session, command(1, "Fake.stall", 0)).await;
+            for id in 2..256 {
+                if self.sessions.budget.used() > 15 * MIB {
+                    assert!(self.from_guest.try_recv().is_err(), "nothing closed");
+                    return;
+                }
+                self.send(session, command(id, "Fake.echo", MIB / 2)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            panic!("the browser never stalled");
+        }
+
+        /// `session`'s messages until the reply to `id`.
+        async fn reply(&mut self, session: u64, id: u64) -> Value {
+            loop {
+                match self.next().await {
+                    GuestMessage::CdpMessage {
+                        session: from,
+                        text,
+                    } if from == session => {
+                        let message: Value = serde_json::from_str(&text).expect("JSON");
+                        if message["id"] == id {
+                            return message;
+                        }
+                    }
+                    other => panic!("expected session {session}'s messages, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    fn cdp_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    #[test]
+    fn a_host_closing_a_stalled_cdp_session_gives_its_bytes_back_at_once() {
+        cdp_runtime().block_on(async {
+            let mut harness = CdpHarness::start().await;
+            harness.open(1, None).await;
+            harness.stall(1).await;
+
+            // The host closes it while its relay waits on the browser.
+            harness.sessions.close(1);
+            assert_eq!(harness.sessions.budget.used(), 0);
+
+            // A new session carries a message as large as the budget had
+            // left before.
+            harness.open(2, Some("A")).await;
+            harness.send(2, command(7, "Fake.echo", 3 * MIB)).await;
+            let reply = harness.reply(2, 7).await;
+            assert_eq!(
+                reply["result"]["params"]["pad"].as_str().map(str::len),
+                Some(3 * MIB)
+            );
+            assert_eq!(harness.sessions.budget.used(), 0);
+        });
+    }
+
+    #[test]
+    fn a_stalled_cdp_session_gives_way_to_a_healthy_one_when_the_budget_is_full() {
+        cdp_runtime().block_on(async {
+            let mut harness = CdpHarness::start().await;
+            harness.open(1, None).await;
+            harness.stall(1).await;
+            harness.open(2, Some("A")).await;
+
+            // The healthy session's message doesn't fit beside the stalled
+            // one's: the stalled one, holding the most, goes.
+            harness.send(2, command(7, "Fake.echo", 3 * MIB)).await;
+            assert!(harness.sessions.budget.used() <= 4 * MIB);
+            assert!(!harness.sessions.open.contains_key(&1));
+            let GuestMessage::CdpClosed {
+                session: 1, code, ..
+            } = harness.next().await
+            else {
+                panic!("expected the stalled session to close");
+            };
+            assert_eq!(code.as_deref(), Some("overloaded"));
+
+            // The healthy one carries on, uninterrupted.
+            for id in 7..10 {
+                if id > 7 {
+                    harness.send(2, command(id, "Fake.echo", 3 * MIB)).await;
+                }
+                let reply = harness.reply(2, id).await;
+                assert_eq!(
+                    reply["result"]["params"]["pad"].as_str().map(str::len),
+                    Some(3 * MIB)
+                );
+            }
+            assert_eq!(harness.sessions.budget.used(), 0);
+        });
     }
 }

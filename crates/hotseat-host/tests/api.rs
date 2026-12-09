@@ -1667,9 +1667,22 @@ async fn a_recording_downloads_as_an_mp4_until_the_seat_goes() {
         assert!(Instant::now() < deadline, "the Seat never stopped");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Its last picture shows until the guest went, so the file stays the
+    // same however much later it is fetched, with every sample it had.
     let stopped = replay_once_recorded(&host, &id).await;
-    let _ = mp4_download(&stopped, &id);
-    assert_eq!(stopped.body, replay.body);
+    let samples = |answer: &Answer| -> Vec<Vec<u8>> {
+        let mp4 = mp4_download(answer, &id);
+        let video = mp4.track("vide");
+        video
+            .samples(&answer.body)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    assert_eq!(samples(&stopped), samples(&replay));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let later = replay_once_recorded(&host, &id).await;
+    assert_eq!(later.body, stopped.body);
 
     let deleted = host
         .call(Method::DELETE, &format!("/v1/seats/{id}"), None)
@@ -1681,6 +1694,94 @@ async fn a_recording_downloads_as_an_mp4_until_the_seat_goes() {
         .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
     assert_eq!(gone.error_code(), "seat_not_found");
+    host.stop().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A recorded Seat's guest typing: a picture, then one key's change a
+/// second, too small and too rare to count as motion.
+fn recorded_typing(keys: u8) -> Vec<StreamFrame> {
+    let epoch = Instant::now();
+    let mut video = VideoEncoder::new(epoch).expect("an H.264 encoder");
+    video.set_recording(true);
+    let mut pixmap = tiny_skia::Pixmap::new(320, 240).expect("a pixmap");
+    pixmap.fill(tiny_skia::Color::WHITE);
+    let mut ink = tiny_skia::Paint::default();
+    ink.set_color(tiny_skia::Color::BLACK);
+    let mut frames = Vec::new();
+    for key in 0..=keys {
+        let damage = if key == 0 {
+            Rect::new(0, 0, 320, 240)
+        } else {
+            let x = f32::from(key) * 8.0;
+            let glyph = tiny_skia::Rect::from_xywh(x, 8.0, 6.0, 10.0).expect("a rect");
+            pixmap.fill_rect(glyph, &ink, tiny_skia::Transform::identity(), None);
+            Rect::new(i32::from(key) * 8, 8, 6, 10)
+        };
+        frames.extend(
+            video
+                .encode(VideoFrame {
+                    pixmap: pixmap.clone(),
+                    damage: vec![damage.expect("a rect")],
+                    at: epoch + Duration::from_secs(u64::from(key)),
+                    restart: key == 0,
+                })
+                .expect("encodes"),
+        );
+    }
+    frames
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_rare_changes_on_a_recorded_seat_land_in_its_replay() {
+    let keys = 3;
+    let frames = recorded_typing(keys);
+    assert_eq!(
+        frames.len(),
+        usize::from(keys) + 1,
+        "one H.264 frame a change: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|frame| matches!(frame, StreamFrame::Video { .. }))
+    );
+    let mut script = vec![GuestMessage::Stream(StreamFrame::Config {
+        viewport: Viewport::default(),
+        video_codec: "avc1.42c01f".to_owned(),
+        audio_codec: "opus".to_owned(),
+        mode: SeatMode::Agent,
+    })];
+    script.extend(frames.into_iter().map(GuestMessage::Stream));
+    let driver = Arc::new(SilentDriver::speaking(script));
+    let root = snapshots_root();
+    let manager = SeatManager::new_with_snapshots_dir(
+        Arc::clone(&driver) as Arc<dyn SeatDriver>,
+        TokenSigner::from_key(KEY),
+        &root,
+    )
+    .expect("a manager");
+    let host = Host::serve(Arc::new(manager), None).await;
+    // Nobody watches it.
+    let id = host.create_seat(json!({ "record": true })).await;
+    let deadline = Instant::now() + TIMEOUT;
+    let (durations, movie_ms, video_ms) = loop {
+        let replay = replay_once_recorded(&host, &id).await;
+        let mp4 = mp4_download(&replay, &id);
+        let video = mp4.track("vide");
+        if video.durations.len() == usize::from(keys) + 1 {
+            break (video.durations, mp4.duration_ms(), video.presented_ms);
+        }
+        assert!(Instant::now() < deadline, "the changes never landed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Each change shows until the next, a second later, and the last one
+    // a frame's time at least.
+    assert_eq!(durations[..usize::from(keys)], [90_000; 3]);
+    assert!(
+        movie_ms > 3_000 && movie_ms == video_ms,
+        "{movie_ms} {video_ms}"
+    );
     host.stop().await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1713,6 +1814,10 @@ async fn a_real_guest_is_recorded_across_a_pause() {
     assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
     let while_paused = replay_once_recorded(&host, &id).await;
     let _ = mp4_download(&while_paused, &id);
+    // Time paused isn't in the replay: it doesn't grow.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let later = replay_once_recorded(&host, &id).await;
+    assert_eq!(later.body, while_paused.body);
 
     // The resumed guest starts again at a keyframe, after what came before.
     let resumed = host
@@ -1973,6 +2078,71 @@ async fn a_message_too_large_for_the_host_closes_its_session_and_frees_its_slot(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_browser_that_falls_behind_closes_its_session_within_the_byte_budget() {
+    let fake = FakeCdp::start(|port| json!([page(port, "A")])).await;
+    let host = Host::start_on(Arc::new(ThreadDriver::with_cdp(fake.port)), Some("key")).await;
+    let id = host.create_seat(json!({})).await;
+    let cdp = format!("/v1/seats/{id}/cdp");
+    let key = [("authorization", "Bearer key")];
+    let (stalled, _) = host.websocket(&cdp, None, &key).await.expect("upgrades");
+    let (mut to_browser, mut from_browser) = stalled.split();
+    // The browser stops reading, then 2 MiB commands follow: far fewer than
+    // the session's count of messages, but far more bytes than the guest
+    // holds for all of a Seat's sessions.
+    let stall = json!({ "id": 1, "method": "Fake.stall" }).to_string();
+    let pad = "x".repeat(2 * 1024 * 1024);
+    let big = json!({ "id": 2, "method": "Fake.echo", "params": { "pad": pad } }).to_string();
+    let sending = tokio::spawn(async move {
+        to_browser.send(Message::text(stall)).await.expect("sends");
+        for _ in 0..64 {
+            if to_browser.send(Message::text(big.clone())).await.is_err() {
+                break;
+            }
+        }
+        to_browser
+    });
+    let frame = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match from_browser.next().await {
+                Some(Ok(Message::Close(frame))) => return frame,
+                Some(Ok(_)) => {}
+                other => panic!("the session ended without a close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("closed in time")
+    .expect("a close frame");
+    assert_eq!(frame.code, CloseCode::Away);
+    assert!(frame.reason.contains("fell behind"), "{}", frame.reason);
+    drop(sending.await.expect("the sender"));
+
+    // What the closed session held is given back: another one carries
+    // messages as large.
+    let (mut session, _) = host
+        .websocket(&format!("{cdp}?target=A"), None, &key)
+        .await
+        .expect("upgrades");
+    let pad = "y".repeat(3 * 1024 * 1024);
+    let command = json!({ "id": 3, "method": "Fake.echo", "params": { "pad": pad } });
+    session
+        .send(Message::text(command.to_string()))
+        .await
+        .expect("sends");
+    assert_eq!(
+        next_event(&mut session).await,
+        json!({ "method": "Fake.event", "params": { "target": "A" } })
+    );
+    let reply = next_event(&mut session).await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(
+        reply["result"]["params"]["pad"].as_str(),
+        Some(pad.as_str())
+    );
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cdp_session_carries_a_clients_messages_to_its_target_and_back() {
     let fake = FakeCdp::start(|port| json!([page(port, "A"), page(port, "B")])).await;
     let host = Host::start_on(Arc::new(ThreadDriver::with_cdp(fake.port)), Some("key")).await;
@@ -1988,6 +2158,23 @@ async fn a_cdp_session_carries_a_clients_messages_to_its_target_and_back() {
             .await
             .err(),
         Some(StatusCode::NOT_FOUND)
+    );
+    // Without a target the client gets the browser itself, where it finds
+    // and attaches to pages with the browser-wide `Target` commands, even
+    // with pages open.
+    let (mut browser, _) = host.websocket(&cdp, None, &key).await.expect("upgrades");
+    let command = json!({ "id": 1, "method": "Target.getTargets" });
+    browser
+        .send(Message::text(command.to_string()))
+        .await
+        .expect("sends");
+    assert_eq!(
+        next_event(&mut browser).await,
+        json!({ "method": "Fake.event", "params": { "target": "fake" } })
+    );
+    assert_eq!(
+        next_event(&mut browser).await,
+        json!({ "id": 1, "result": { "target": "fake", "method": "Target.getTargets" } })
     );
     let (mut session, _) = host
         .websocket(&format!("{cdp}?target=B"), None, &key)

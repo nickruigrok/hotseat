@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use hotseat_proto::{
-    CdpMethod, CdpTarget, GuestMessage, MAX_CDP_MESSAGE_BYTES, MAX_MESSAGE_LEN,
-    encode_guest_message,
+    BudgetedReceiver, CdpMethod, CdpTarget, GuestMessage, MAX_CDP_MESSAGE_BYTES, MAX_MESSAGE_LEN,
+    Received, encode_guest_message,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -84,6 +84,18 @@ impl From<WsError> for CdpFailure {
     }
 }
 
+/// What a connection that names no target reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultTarget {
+    /// The browser itself, from `/json/version`: a CDP client's session,
+    /// which finds and attaches to pages with the browser-wide `Target`
+    /// commands.
+    Browser,
+    /// The first page, or the browser when there is none: a one-shot
+    /// command, which runs where a page is.
+    FirstPage,
+}
+
 /// The browser's `DevTools` on the Seat's loopback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Browser {
@@ -103,44 +115,59 @@ impl Browser {
         self.port
     }
 
-    /// The `DevTools` WebSocket URL of `target` or, without one, of the
-    /// first page, or the browser itself when there is no page.
+    /// The `DevTools` WebSocket URL of `target` or, without one, of what
+    /// `default` names.
     ///
     /// # Errors
     ///
     /// `target_not_found` when there is no such target; `cdp_unavailable`
     /// when the browser can't be reached, answers nonsense or names an
     /// address off the Seat's loopback.
-    pub async fn target_url(self, target: Option<&CdpTarget>) -> Result<String, CdpFailure> {
-        let list = self.get_json("/json/list").await?;
-        let targets = list
-            .as_array()
-            .ok_or_else(|| CdpFailure::unavailable("the browser's target list isn't a list"))?;
-        let version;
-        let found = if let Some(target) = target {
-            targets
-                .iter()
+    pub async fn target_url(
+        self,
+        target: Option<&CdpTarget>,
+        default: DefaultTarget,
+    ) -> Result<String, CdpFailure> {
+        let found = match (target, default) {
+            (Some(target), _) => self
+                .targets()
+                .await?
+                .into_iter()
                 .find(|entry| entry.get("id").and_then(Value::as_str) == Some(target.as_str()))
                 .ok_or_else(|| {
                     CdpFailure::new(
                         "target_not_found",
                         format!("the browser has no target {target}"),
                     )
-                })?
-        } else if let Some(page) = targets
-            .iter()
-            .find(|entry| entry.get("type").and_then(Value::as_str) == Some("page"))
-        {
-            page
-        } else {
-            version = self.get_json("/json/version").await?;
-            &version
+                })?,
+            (None, DefaultTarget::FirstPage) => {
+                let page = self
+                    .targets()
+                    .await?
+                    .into_iter()
+                    .find(|entry| entry.get("type").and_then(Value::as_str) == Some("page"));
+                match page {
+                    Some(page) => page,
+                    None => self.get_json("/json/version").await?,
+                }
+            }
+            (None, DefaultTarget::Browser) => self.get_json("/json/version").await?,
         };
         let url = found
             .get("webSocketDebuggerUrl")
             .and_then(Value::as_str)
             .ok_or_else(|| CdpFailure::unavailable("the target has no DevTools address"))?;
         self.check_url(url)
+    }
+
+    /// The browser's targets, from `/json/list`.
+    async fn targets(self) -> Result<Vec<Value>, CdpFailure> {
+        match self.get_json("/json/list").await? {
+            Value::Array(targets) => Ok(targets),
+            _ => Err(CdpFailure::unavailable(
+                "the browser's target list isn't a list",
+            )),
+        }
     }
 
     /// Opens a WebSocket to `target`, as [`Browser::target_url`] finds it.
@@ -152,8 +179,9 @@ impl Browser {
     pub async fn connect(
         self,
         target: Option<&CdpTarget>,
+        default: DefaultTarget,
     ) -> Result<(String, CdpSocket), CdpFailure> {
-        let url = self.target_url(target).await?;
+        let url = self.target_url(target, default).await?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_CDP_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_CDP_MESSAGE_BYTES));
@@ -170,8 +198,9 @@ impl Browser {
         Ok((url, socket))
     }
 
-    /// Sends `method` with `params` to `target` on a connection of its own
-    /// and returns its result, skipping the events that come before it.
+    /// Sends `method` with `params` to `target`, or the first page, on a
+    /// connection of its own and returns its result, skipping the events
+    /// that come before it.
     ///
     /// # Errors
     ///
@@ -200,7 +229,7 @@ impl Browser {
         params: &Value,
         target: Option<&CdpTarget>,
     ) -> Result<Value, CdpFailure> {
-        let (_, mut socket) = self.connect(target).await?;
+        let (_, mut socket) = self.connect(target, DefaultTarget::FirstPage).await?;
         let mut request = serde_json::Map::new();
         request.insert("id".to_owned(), COMMAND_ID.into());
         request.insert("method".to_owned(), method.as_str().into());
@@ -390,16 +419,19 @@ enum BodyEnd {
 pub async fn relay(
     mut socket: CdpSocket,
     session: u64,
-    mut from_host: mpsc::Receiver<String>,
+    mut from_host: BudgetedReceiver,
     to_host: &mpsc::Sender<GuestMessage>,
 ) {
     let failure = loop {
         tokio::select! {
             text = from_host.recv() => {
-                let Some(text) = text else {
+                let Some(Received::Message(text)) = text else {
                     let _ = socket.close(None).await;
                     return;
                 };
+                // Its bytes go back to the budget before the send waits on
+                // a browser that fell behind.
+                let text = text.into_text();
                 if let Err(error) = socket.send(Message::text(text)).await {
                     break Some(CdpFailure::from(error));
                 }
@@ -448,7 +480,7 @@ pub async fn relay(
 
 #[cfg(test)]
 #[path = "../tests/support/cdp.rs"]
-mod fake;
+pub(crate) mod fake;
 
 #[cfg(test)]
 mod tests {
@@ -469,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_page_is_the_default_target_and_a_named_one_is_found() {
+    fn a_session_reaches_the_browser_and_a_command_the_first_page_unless_one_is_named() {
         runtime().block_on(async {
             let fake = FakeCdp::start(|port| {
                 json!([
@@ -480,32 +512,59 @@ mod tests {
             })
             .await;
             let browser = Browser::new(fake.port);
+            let url = |path: &str| Ok(format!("ws://127.0.0.1:{}/devtools/{path}", fake.port));
+            // A client's session finds pages itself, through the browser.
             assert_eq!(
-                browser.target_url(None).await,
-                Ok(format!("ws://127.0.0.1:{}/devtools/page/A", fake.port))
+                browser.target_url(None, DefaultTarget::Browser).await,
+                url("browser/fake")
+            );
+            assert_eq!(
+                browser.target_url(None, DefaultTarget::FirstPage).await,
+                url("page/A")
             );
             let b: CdpTarget = "B".parse().expect("valid");
-            assert_eq!(
-                browser.target_url(Some(&b)).await,
-                Ok(format!("ws://127.0.0.1:{}/devtools/page/B", fake.port))
-            );
             let missing: CdpTarget = "Z".parse().expect("valid");
-            assert_eq!(
-                browser
-                    .target_url(Some(&missing))
-                    .await
-                    .map_err(|failure| failure.code),
-                Err("target_not_found")
-            );
+            for default in [DefaultTarget::Browser, DefaultTarget::FirstPage] {
+                assert_eq!(browser.target_url(Some(&b), default).await, url("page/B"));
+                assert_eq!(
+                    browser
+                        .target_url(Some(&missing), default)
+                        .await
+                        .map_err(|failure| failure.code),
+                    Err("target_not_found")
+                );
+            }
+            // A session to the browser runs browser-wide commands there.
+            let (_, mut socket) = browser
+                .connect(None, DefaultTarget::Browser)
+                .await
+                .expect("connects");
+            let command = json!({ "id": 1, "method": "Target.getTargets" });
+            socket
+                .send(Message::text(command.to_string()))
+                .await
+                .expect("sends");
+            let reply = loop {
+                let Some(Ok(Message::Text(text))) = socket.next().await else {
+                    panic!("the browser went");
+                };
+                let reply: Value = serde_json::from_str(text.as_str()).expect("JSON");
+                if reply.get("id").is_some() {
+                    break reply;
+                }
+            };
+            assert_eq!(reply["result"]["target"], "fake");
         });
     }
 
     #[test]
-    fn without_a_page_the_browser_itself_is_the_target() {
+    fn without_a_page_a_command_runs_in_the_browser_itself() {
         runtime().block_on(async {
             let fake = FakeCdp::start(|_| json!([])).await;
             assert_eq!(
-                Browser::new(fake.port).target_url(None).await,
+                Browser::new(fake.port)
+                    .target_url(None, DefaultTarget::FirstPage)
+                    .await,
                 Ok(format!(
                     "ws://127.0.0.1:{}/devtools/browser/fake",
                     fake.port
@@ -574,7 +633,7 @@ mod tests {
                 listener.local_addr().expect("address").port()
             };
             let failure = Browser::new(port)
-                .target_url(None)
+                .target_url(None, DefaultTarget::Browser)
                 .await
                 .expect_err("unreachable");
             assert_eq!(failure.code, "cdp_unavailable");
@@ -663,16 +722,17 @@ mod tests {
         runtime().block_on(async {
             let fake = FakeCdp::start(|port| json!([page(port, "A")])).await;
             let (_, socket) = Browser::new(fake.port)
-                .connect(None)
+                .connect(None, DefaultTarget::Browser)
                 .await
                 .expect("connects");
-            let (to_session, from_host) = mpsc::channel(4);
+            let (to_session, from_host) = hotseat_proto::budgeted_queue(4);
             let (to_host, mut replies) = mpsc::channel(4);
             let relay = tokio::spawn(async move { relay(socket, 7, from_host, &to_host).await });
+            let budget = hotseat_proto::ByteBudget::new(MAX_CDP_MESSAGE_BYTES);
+            let flood = json!({ "id": 1, "method": "Fake.flood" }).to_string();
             to_session
-                .send(json!({ "id": 1, "method": "Fake.flood" }).to_string())
-                .await
-                .expect("sends");
+                .push(budget.charge(flood).expect("fits"))
+                .expect("queued");
             let closed = timeout(COMMAND_TIMEOUT, replies.recv())
                 .await
                 .expect("in time")

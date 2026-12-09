@@ -623,6 +623,12 @@ impl Compositor {
         self.state.wm.set_mode(mode);
     }
 
+    /// Sends every change as H.264 while the Seat records, so its replay,
+    /// made of the video alone, misses none.
+    pub fn set_recording(&self, on: bool) {
+        self.encoder.set_recording(on);
+    }
+
     /// Switches the shell's theme live.
     pub fn set_theme(&mut self, theme: Theme) {
         self.state.wm.set_theme(theme);

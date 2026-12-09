@@ -465,7 +465,7 @@ impl SeatManager {
     }
 
     /// Opens a CDP session to the running Seat's browser: to `target`, or
-    /// its first page.
+    /// to the browser itself, as CDP clients expect.
     ///
     /// # Errors
     ///

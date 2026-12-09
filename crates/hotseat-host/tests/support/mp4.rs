@@ -10,6 +10,8 @@ pub(crate) struct Mp4<'a> {
     top: Vec<(String, &'a [u8])>,
     /// Where the `mdat`'s payload lies in the file.
     mdat: std::ops::Range<usize>,
+    /// How long the movie plays, in milliseconds.
+    duration_ms: u64,
 }
 
 /// One `avc1` sample entry.
@@ -40,6 +42,8 @@ pub(crate) struct Track {
     pub(crate) opus: Option<Opus>,
     /// Its edit list, if it has one.
     pub(crate) edits: Option<Vec<Edit>>,
+    /// How long it plays in the movie, in milliseconds.
+    pub(crate) presented_ms: u64,
     sizes: Vec<u32>,
     offsets: Vec<u64>,
 }
@@ -90,6 +94,34 @@ fn full(body: &[u8]) -> (u8, &[u8]) {
     (body[0], &body[4..])
 }
 
+/// A movie, track or media header's version and its body after the
+/// version and flags, `v0_len` bytes long in version 0 and 12 more in
+/// version 1, where its three time fields are 64 bits (ISO/IEC 14496-12,
+/// 8.2.2, 8.3.2, 8.4.2).
+fn header(body: &[u8], v0_len: usize) -> (u8, &[u8]) {
+    let (version, body) = full(body);
+    let len = match version {
+        0 => v0_len,
+        1 => v0_len + 12,
+        _ => panic!("a header of version {version}"),
+    };
+    assert_eq!(body.len(), len, "a version {version} header's length");
+    (version, body)
+}
+
+/// A version 0 or 1 header's duration `at` bytes into its version 0
+/// layout, where its creation and modification times are 32 bits, not 64.
+/// Version 0's all ones would mean the duration is unknown.
+fn header_time(version: u8, body: &[u8], at: usize) -> u64 {
+    if version == 1 {
+        u64_at(body, at + 8)
+    } else {
+        let duration = u32_at(body, at);
+        assert!(duration < u32::MAX, "a version 0 duration of all ones");
+        u64::from(duration)
+    }
+}
+
 fn child<'a>(boxes: &[(String, usize, &'a [u8])], name: &str) -> &'a [u8] {
     let mut found = boxes.iter().filter(|(kind, ..)| kind == name);
     let (_, _, body) = found.next().unwrap_or_else(|| panic!("no {name} box"));
@@ -123,20 +155,27 @@ impl<'a> Mp4<'a> {
             .expect("an mdat");
         let ftyp = child(&boxes, "ftyp");
         assert_eq!(&ftyp[..4], b"isom");
-        let (version, mvhd) = full(child(&split(child(&boxes, "moov")), "mvhd"));
+        let (version, mvhd) = header(child(&split(child(&boxes, "moov")), "mvhd"), 96);
         let timescale = if version == 1 {
             u32_at(mvhd, 16)
         } else {
             u32_at(mvhd, 8)
         };
         assert_eq!(timescale, 1000);
+        let duration_ms = header_time(version, mvhd, 12);
         Self {
+            duration_ms,
             mdat: *mdat_at..*mdat_at + mdat.len(),
             top: boxes
                 .into_iter()
                 .map(|(kind, _, body)| (kind, body))
                 .collect(),
         }
+    }
+
+    /// How long the movie plays, in milliseconds: its longest track.
+    pub(crate) fn duration_ms(&self) -> u64 {
+        self.duration_ms
     }
 
     /// The top-level boxes, in order.
@@ -166,7 +205,7 @@ impl<'a> Mp4<'a> {
     fn read_track(&self, trak: &[u8]) -> (String, Track) {
         let trak = split(trak);
         let mdia = split(child(&trak, "mdia"));
-        let (version, mdhd) = full(child(&mdia, "mdhd"));
+        let (version, mdhd) = header(child(&mdia, "mdhd"), 20);
         let timescale = if version == 1 {
             u32_at(mdhd, 16)
         } else {
@@ -214,7 +253,28 @@ impl<'a> Mp4<'a> {
         let offsets = self.sample_offsets(&stbl, &sizes, entries);
 
         let media_ticks: u64 = durations.iter().map(|&duration| u64::from(duration)).sum();
+        assert_eq!(
+            header_time(version, mdhd, 12),
+            media_ticks,
+            "mdhd and stts agree"
+        );
         let edits = maybe(&trak, "edts").map(|edts| read_edits(&split(edts), media_ticks));
+        let (tkhd_version, tkhd) = header(child(&trak, "tkhd"), 80);
+        let presented_ms = header_time(tkhd_version, tkhd, 16);
+        let expected = edits.as_ref().map_or(
+            u128::from(media_ticks) * 1000 / u128::from(timescale),
+            |edits| {
+                edits
+                    .iter()
+                    .map(|&(duration, _)| u128::from(duration))
+                    .sum()
+            },
+        );
+        assert_eq!(
+            u128::from(presented_ms),
+            expected,
+            "tkhd and the media agree"
+        );
         (
             handler,
             Track {
@@ -224,6 +284,7 @@ impl<'a> Mp4<'a> {
                 avc,
                 opus,
                 edits,
+                presented_ms,
                 sizes,
                 offsets,
             },

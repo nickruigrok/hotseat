@@ -4,6 +4,8 @@
 //!
 //! - `Fake.fail` answers with a CDP error.
 //! - `Fake.close` closes the WebSocket instead of answering.
+//! - `Fake.stall` stops reading the WebSocket, as a browser that fell
+//!   behind, and never answers.
 //! - `Fake.flood` answers with [`FLOOD_BYTES`] of control characters,
 //!   within a CDP message's limit until escaped as JSON.
 //! - Anything else answers `{ target, method, params }`.
@@ -132,6 +134,9 @@ async fn serve(mut stream: TcpStream, list: String, version: String, sockets: Ar
         if method == "Fake.close" {
             let _ = socket.close(None).await;
             return;
+        }
+        if method == "Fake.stall" {
+            std::future::pending::<()>().await;
         }
         if method == "Fake.flood" {
             let flood = "\u{1}".repeat(FLOOD_BYTES);

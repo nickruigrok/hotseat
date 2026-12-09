@@ -16,14 +16,15 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use hotseat_proto::{
-    ActionOutcome, CdpTarget, ControlAction, FileOutcome, GuestMessage, HostMessage, RpcError,
-    SeatEvent, SeatMode, SeatStatus, StreamFrame, Viewport, decode_guest_message,
-    encode_host_message,
+    ActionOutcome, BudgetedReceiver, BudgetedSender, ByteBudget, CdpTarget, ControlAction,
+    FileOutcome, GuestMessage, HostMessage, MAX_CDP_QUEUED_BYTES, Received, RpcError, SeatEvent,
+    SeatMode, SeatStatus, StreamFrame, Viewport, budgeted_queue, charge_evicting,
+    decode_guest_message, encode_host_message, largest_queue,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -55,8 +56,12 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// and connecting to it.
 const CDP_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// CDP messages a session's client may fall behind by; past this the
-/// session closes rather than hold up the guest's connection.
+/// session closes rather than hold up the guest's connection. Past
+/// [`MAX_CDP_QUEUED_BYTES`] queued across the Seat's sessions, the session
+/// holding the most closes.
 const CDP_QUEUE: usize = 1024;
+/// Why the host closes a CDP session whose client fell behind.
+const FELL_BEHIND: &str = "the client fell behind";
 /// The longest answer a vsock bridge gives to `CONNECT`, newline excluded:
 /// `OK ` and a port.
 const MAX_BRIDGE_REPLY: usize = 32;
@@ -121,40 +126,35 @@ struct CdpRefusal {
     reason: Option<String>,
 }
 
-/// Why a CDP session ended, once it did, beside its queue: a full queue
-/// can't take the reason as well. Unset when the connection closed.
-type CdpEnding = Arc<OnceLock<Option<String>>>;
-
-/// A CDP session's queue of messages from its target.
-#[derive(Debug)]
-struct CdpEvents {
-    messages: mpsc::Sender<String>,
-    ending: CdpEnding,
-}
-
-impl CdpEvents {
-    /// Closes the queue, saying why; the session hears it after what is
-    /// already queued.
-    fn end(self, reason: Option<String>) {
-        let _ = self.ending.set(reason);
-    }
-}
-
-/// Where one CDP session's messages go.
+/// Where one CDP session's messages go: its queue of messages from its
+/// target. Dropping it closes the queue silently, as when the connection
+/// closes.
 #[derive(Debug)]
 enum CdpRoute {
     /// Waiting for `CdpOpened`.
     Opening {
         opened: oneshot::Sender<Result<String, CdpRefusal>>,
-        events: CdpEvents,
+        queue: BudgetedSender,
     },
-    Open(CdpEvents),
+    Open(BudgetedSender),
+}
+
+impl CdpRoute {
+    fn queue(&self) -> &BudgetedSender {
+        match self {
+            Self::Opening { queue, .. } | Self::Open(queue) => queue,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct ConnState {
     pending: HashMap<u64, oneshot::Sender<Reply>>,
     cdp: HashMap<u64, CdpRoute>,
+    /// Closed sessions whose clients haven't drained their queued bytes
+    /// yet, kept so budget pressure can drop their unread messages rather
+    /// than evict live sessions.
+    draining: Vec<BudgetedSender>,
     hang_up: HangUp,
     closed: bool,
 }
@@ -170,6 +170,8 @@ struct Shared {
     mode: watch::Sender<SeatMode>,
     viewport: watch::Sender<Viewport>,
     closed: watch::Sender<bool>,
+    /// The bytes queued for every CDP session's client.
+    cdp_budget: Arc<ByteBudget>,
     /// The Seat's replay, when it records one.
     tap: Option<ReplayTap>,
 }
@@ -182,6 +184,7 @@ impl Shared {
     /// Marks the connection closed, fails every request still waiting and
     /// closes every CDP session.
     fn close(&self) {
+        self.end_replay();
         let waiting = {
             let mut state = lock(&self.state);
             state.closed = true;
@@ -189,10 +192,19 @@ impl Shared {
             (
                 std::mem::take(&mut state.pending),
                 std::mem::take(&mut state.cdp),
+                std::mem::take(&mut state.draining),
             )
         };
         // Dropping the senders wakes each caller with an error.
         drop(waiting);
+    }
+
+    /// Ends the connection's segment of the replay: paused or gone, the
+    /// Seat's time stops counting in it here.
+    fn end_replay(&self) {
+        if let Some(tap) = &self.tap {
+            tap.end();
+        }
     }
 
     async fn send(&self, message: &HostMessage) -> Result<()> {
@@ -219,6 +231,7 @@ impl Shared {
     /// it, listeners hear the Seat stopped before the connection closes, so
     /// the event is among the last they get.
     fn lose(&self) {
+        self.end_replay();
         let waiting = {
             let mut state = lock(&self.state);
             if state.hang_up == HangUp::Open {
@@ -232,6 +245,7 @@ impl Shared {
             (
                 std::mem::take(&mut state.pending),
                 std::mem::take(&mut state.cdp),
+                std::mem::take(&mut state.draining),
             )
         };
         drop(waiting);
@@ -247,20 +261,32 @@ impl Shared {
             }
             GuestMessage::ActionResult { id, result } => self.reply(id, Reply::Action(result)),
             GuestMessage::FileResult { id, result } => self.reply(id, Reply::File(result)),
-            GuestMessage::CdpOpened { session, .. } | GuestMessage::CdpMessage { session, .. } => {
-                self.cdp(session, message);
-            }
+            GuestMessage::CdpOpened {
+                session,
+                target_url,
+            } => self.cdp_opened(session, target_url),
+            GuestMessage::CdpMessage { session, text } => self.cdp_message(session, text),
             GuestMessage::CdpClosed {
                 session,
                 code,
                 reason,
             } => {
-                let route = lock(&self.state).cdp.remove(&session);
+                let mut state = lock(&self.state);
+                state.draining.retain(|queue| queue.queued_bytes() > 0);
+                let route = state.cdp.remove(&session);
                 match route {
                     Some(CdpRoute::Opening { opened, .. }) => {
+                        drop(state);
                         let _ = opened.send(Err(CdpRefusal { code, reason }));
                     }
-                    Some(CdpRoute::Open(events)) => events.end(reason),
+                    // The client hears why after what is queued for it; while
+                    // bytes wait, keep the queue evictable under budget pressure.
+                    Some(CdpRoute::Open(queue)) => {
+                        queue.end(reason);
+                        if queue.queued_bytes() > 0 {
+                            state.draining.push(queue);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -283,38 +309,100 @@ impl Shared {
         }
     }
 
-    /// Hands a CDP session's `CdpOpened` or `CdpMessage` to it. A session
-    /// whose client fell too far behind, or went, is closed.
-    fn cdp(&self, session: u64, message: GuestMessage) {
+    /// Hands a CDP session's `CdpOpened` to it. Out of order, or with no
+    /// one waiting any more, the session closes.
+    fn cdp_opened(&self, session: u64, target_url: String) {
         let mut state = lock(&self.state);
-        let Some(route) = state.cdp.remove(&session) else {
-            return;
-        };
-        let kept = match (route, message) {
-            (CdpRoute::Opening { opened, events }, GuestMessage::CdpOpened { target_url, .. }) => {
-                opened
-                    .send(Ok(target_url))
-                    .is_ok()
-                    .then_some(CdpRoute::Open(events))
+        let route = state.cdp.remove(&session);
+        let opened = match route {
+            Some(CdpRoute::Opening { opened, queue }) => opened
+                .send(Ok(target_url))
+                .is_ok()
+                .then_some(CdpRoute::Open(queue)),
+            Some(CdpRoute::Open(queue)) => {
+                queue.close_and_clear(None);
+                None
             }
-            (CdpRoute::Open(events), GuestMessage::CdpMessage { text, .. }) => {
-                match events.messages.try_send(text) {
-                    Ok(()) => Some(CdpRoute::Open(events)),
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        tracing::warn!(session, "a CDP client fell behind; its session closes");
-                        events.end(Some("the client fell behind".to_owned()));
-                        None
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => None,
-                }
-            }
-            // Out of order: the guest broke the session.
-            _ => None,
+            None => return,
         };
-        if let Some(route) = kept {
+        if let Some(route) = opened {
             state.cdp.insert(session, route);
         } else {
             drop(state);
+            self.close_cdp(session);
+        }
+    }
+
+    /// Queues a CDP session's message for its client. A session whose
+    /// client fell [`CDP_QUEUE`] messages behind closes; when the message
+    /// doesn't fit in the Seat's byte budget, the session holding the most
+    /// of it closes, whichever that is. Either way the closed session's
+    /// queue is dropped at once, its bytes with it, and its client hears
+    /// why next.
+    fn cdp_message(&self, session: u64, text: String) {
+        #[derive(PartialEq, Eq)]
+        enum Victim {
+            Draining,
+            Open(u64),
+        }
+
+        let mut closed = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            state.draining.retain(|queue| queue.queued_bytes() > 0);
+            let evict = |cdp: &mut HashMap<u64, CdpRoute>, closed: &mut Vec<u64>, id: u64| {
+                if let Some(route) = cdp.remove(&id) {
+                    tracing::warn!(session = id, "a CDP client fell behind; its session closes");
+                    route.queue().close_and_clear(Some(FELL_BEHIND.to_owned()));
+                    closed.push(id);
+                }
+            };
+            match state.cdp.get(&session) {
+                Some(CdpRoute::Open(queue)) if queue.has_room() => {
+                    let target = Victim::Open(session);
+                    let charged = charge_evicting(&self.cdp_budget, text, &target, || {
+                        if let Some(index) = state
+                            .draining
+                            .iter()
+                            .enumerate()
+                            .map(|(index, queue)| (queue.queued_bytes(), std::cmp::Reverse(index)))
+                            .filter(|&(bytes, _)| bytes > 0)
+                            .max()
+                            .map(|(_, std::cmp::Reverse(index))| index)
+                        {
+                            let queue = state.draining.swap_remove(index);
+                            tracing::warn!(
+                                "a closed CDP client's queue held the Seat's budget; \
+                                 dropping its unread messages"
+                            );
+                            queue.close_and_clear(None);
+                            return Some(Victim::Draining);
+                        }
+                        let queues = state.cdp.iter().map(|(&id, route)| (id, route.queue()));
+                        let largest = largest_queue(queues, session)?;
+                        evict(&mut state.cdp, &mut closed, largest);
+                        Some(Victim::Open(largest))
+                    });
+                    match (charged, state.cdp.get(&session)) {
+                        (Some(message), Some(CdpRoute::Open(queue))) => {
+                            // Closed only by its client going, which closes
+                            // the session itself.
+                            let _ = queue.push(message);
+                        }
+                        (None, Some(_)) => evict(&mut state.cdp, &mut closed, session),
+                        _ => {}
+                    }
+                }
+                Some(CdpRoute::Open(_)) => evict(&mut state.cdp, &mut closed, session),
+                // Before `CdpOpened`: the guest broke the session.
+                Some(CdpRoute::Opening { .. }) => {
+                    state.cdp.remove(&session);
+                    closed.push(session);
+                }
+                None => {}
+            }
+        }
+        for session in closed {
             self.close_cdp(session);
         }
     }
@@ -396,6 +484,7 @@ impl GuestConn {
             state: Mutex::new(ConnState {
                 pending: HashMap::new(),
                 cdp: HashMap::new(),
+                draining: Vec::new(),
                 hang_up: HangUp::Open,
                 closed: false,
             }),
@@ -406,6 +495,7 @@ impl GuestConn {
             mode: watch::channel(ready.mode).0,
             viewport: watch::channel(ready.viewport).0,
             closed: watch::channel(false).0,
+            cdp_budget: ByteBudget::new(MAX_CDP_QUEUED_BYTES),
             tap,
         });
         let reader = tokio::spawn(read_guest(read, leftover, Arc::clone(&shared)));
@@ -473,7 +563,7 @@ impl GuestConn {
         }
     }
 
-    /// Opens a CDP session to `target`, or the browser's first page.
+    /// Opens a CDP session to `target`, or to the browser itself.
     ///
     /// # Errors
     ///
@@ -482,12 +572,7 @@ impl GuestConn {
     pub async fn open_cdp(&self, target: Option<CdpTarget>) -> Result<CdpSession> {
         let session = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (opened, answer) = oneshot::channel();
-        let (messages, incoming) = mpsc::channel(CDP_QUEUE);
-        let ending = CdpEnding::default();
-        let events = CdpEvents {
-            messages,
-            ending: Arc::clone(&ending),
-        };
+        let (queue, incoming) = budgeted_queue(CDP_QUEUE);
         {
             let mut state = lock(&self.shared.state);
             if state.closed {
@@ -495,15 +580,13 @@ impl GuestConn {
             }
             state
                 .cdp
-                .insert(session, CdpRoute::Opening { opened, events });
+                .insert(session, CdpRoute::Opening { opened, queue });
         }
         // Closes the session however this ends, unless it opens.
         let mut cdp = CdpSession {
             shared: Arc::clone(&self.shared),
             session,
             incoming,
-            ending,
-            ended: false,
             target_url: String::new(),
         };
         let answered = tokio::time::timeout(CDP_OPEN_TIMEOUT, async {
@@ -705,10 +788,7 @@ fn answered_otherwise() -> HostError {
 pub struct CdpSession {
     shared: Arc<Shared>,
     session: u64,
-    incoming: mpsc::Receiver<String>,
-    ending: CdpEnding,
-    /// Whether [`CdpEvent::Closed`] was taken.
-    ended: bool,
+    incoming: BudgetedReceiver,
     target_url: String,
 }
 
@@ -739,13 +819,10 @@ impl CdpSession {
     /// session. `None` after that, or once the connection closed and
     /// everything before was taken.
     pub async fn recv(&mut self) -> Option<CdpEvent> {
-        if let Some(text) = self.incoming.recv().await {
-            return Some(CdpEvent::Message(text));
-        }
-        if std::mem::replace(&mut self.ended, true) {
-            return None;
-        }
-        self.ending.get().cloned().map(CdpEvent::Closed)
+        Some(match self.incoming.recv().await? {
+            Received::Message(message) => CdpEvent::Message(message.into_text()),
+            Received::Closed(reason) => CdpEvent::Closed(reason),
+        })
     }
 }
 
@@ -1139,7 +1216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cdp_client_that_falls_behind_hears_why_after_what_it_was_sent() {
+    async fn a_cdp_client_that_falls_behind_hears_why_at_once() {
         let dir = Dir::new();
         let path = dir.0.join("vsock.sock");
         let listener = UnixListener::bind(&path).expect("binds");
@@ -1185,14 +1262,371 @@ mod tests {
             .expect("in time")
             .expect("the guest");
         assert_eq!(closed, session.session);
-        for n in 0..CDP_QUEUE {
-            assert_eq!(session.recv().await, Some(CdpEvent::Message(n.to_string())));
-        }
+        // What was queued for it went with the session: it hears why next.
+        assert_eq!(conn.shared.cdp_budget.used(), 0);
         assert_eq!(
             session.recv().await,
-            Some(CdpEvent::Closed(Some("the client fell behind".to_owned())))
+            Some(CdpEvent::Closed(Some(FELL_BEHIND.to_owned())))
         );
         assert_eq!(session.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_cdp_client_that_falls_behind_gives_the_byte_budget_back_as_it_closes() {
+        const MIB: usize = 1024 * 1024;
+        let dir = Dir::new();
+        let path = dir.0.join("vsock.sock");
+        let listener = UnixListener::bind(&path).expect("binds");
+        let (close_tx, mut close_rx) = mpsc::unbounded_channel();
+        // A guest whose browser sends the first session 1 MiB messages, far
+        // fewer than its count of them but more bytes than the Seat's
+        // budget, and the second one message of 3 MiB.
+        let _guest = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let mut request = [0; "CONNECT 7\n".len()];
+            stream.read_exact(&mut request).await.expect("reads");
+            stream.write_all(b"OK 5\n").await.expect("writes");
+            let ready = GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            };
+            write_guest(&mut stream, &ready).await;
+            let mut buffer = Vec::new();
+            let mut opened = 0;
+            loop {
+                match read_host(&mut stream, &mut buffer).await {
+                    HostMessage::CdpOpen { session, .. } => {
+                        opened += 1;
+                        let reply = GuestMessage::CdpOpened {
+                            session,
+                            target_url: "ws://127.0.0.1:9222/devtools/browser/x".to_owned(),
+                        };
+                        write_guest(&mut stream, &reply).await;
+                        let (count, size) = if opened == 1 { (24, MIB) } else { (1, 3 * MIB) };
+                        for _ in 0..count {
+                            let text = "x".repeat(size);
+                            write_guest(&mut stream, &GuestMessage::CdpMessage { session, text })
+                                .await;
+                        }
+                    }
+                    HostMessage::CdpClose { session } => {
+                        let _ = close_tx.send(session);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let transport = GuestTransport::VsockUds { path, port: 7 };
+        let (conn, _) = GuestConn::connect(&transport, TIMEOUT)
+            .await
+            .expect("connects");
+        let mut slow = conn.open_cdp(None).await.expect("opens");
+        let session = tokio::time::timeout(TIMEOUT, close_rx.recv())
+            .await
+            .expect("in time")
+            .expect("a close");
+        assert_eq!(session, slow.session, "the slow session closes");
+        // What it held went with it, at once: it hears why next.
+        assert_eq!(conn.shared.cdp_budget.used(), 0);
+        assert_eq!(
+            slow.recv().await,
+            Some(CdpEvent::Closed(Some(FELL_BEHIND.to_owned())))
+        );
+
+        // With the budget back, a healthy client gets messages as large.
+        let mut healthy = conn.open_cdp(None).await.expect("opens");
+        let Some(CdpEvent::Message(text)) = healthy.recv().await else {
+            panic!("expected a message");
+        };
+        assert_eq!(text.len(), 3 * MIB);
+        assert_eq!(conn.shared.cdp_budget.used(), 0);
+        drop(healthy);
+
+        // A client that goes with a message untaken gives its bytes back.
+        let untaken = conn.open_cdp(None).await.expect("opens");
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while conn.shared.cdp_budget.used() < 3 * MIB {
+            assert!(tokio::time::Instant::now() < deadline, "nothing arrived");
+            tokio::task::yield_now().await;
+        }
+        drop(untaken);
+        assert_eq!(conn.shared.cdp_budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_slow_cdp_client_gives_way_to_a_healthy_one_when_the_budget_is_full() {
+        const MIB: usize = 1024 * 1024;
+        let dir = Dir::new();
+        let path = dir.0.join("vsock.sock");
+        let listener = UnixListener::bind(&path).expect("binds");
+        let (close_tx, mut close_rx) = mpsc::unbounded_channel();
+        // A guest whose browser sends the first session the whole budget in
+        // 1 MiB messages, then the second three messages as large.
+        let _guest = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let mut request = [0; "CONNECT 7\n".len()];
+            stream.read_exact(&mut request).await.expect("reads");
+            stream.write_all(b"OK 5\n").await.expect("writes");
+            let ready = GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            };
+            write_guest(&mut stream, &ready).await;
+            let mut buffer = Vec::new();
+            let mut opened = 0;
+            loop {
+                match read_host(&mut stream, &mut buffer).await {
+                    HostMessage::CdpOpen { session, .. } => {
+                        opened += 1;
+                        let reply = GuestMessage::CdpOpened {
+                            session,
+                            target_url: "ws://127.0.0.1:9222/devtools/browser/x".to_owned(),
+                        };
+                        write_guest(&mut stream, &reply).await;
+                        let count = if opened == 1 {
+                            MAX_CDP_QUEUED_BYTES / MIB
+                        } else {
+                            3
+                        };
+                        for _ in 0..count {
+                            let text = "x".repeat(MIB);
+                            write_guest(&mut stream, &GuestMessage::CdpMessage { session, text })
+                                .await;
+                        }
+                    }
+                    HostMessage::CdpClose { session } => {
+                        let _ = close_tx.send(session);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let transport = GuestTransport::VsockUds { path, port: 7 };
+        let (conn, _) = GuestConn::connect(&transport, TIMEOUT)
+            .await
+            .expect("connects");
+        // The slow client takes nothing. Its messages come before the
+        // second session opens, so they fill the budget first.
+        let mut slow = conn.open_cdp(None).await.expect("opens");
+        let mut healthy = conn.open_cdp(None).await.expect("opens");
+        let closed = tokio::time::timeout(TIMEOUT, close_rx.recv())
+            .await
+            .expect("in time")
+            .expect("a close");
+        assert_eq!(closed, slow.session, "the session holding the most closes");
+        assert!(conn.shared.cdp_budget.used() <= 3 * MIB);
+        assert_eq!(
+            slow.recv().await,
+            Some(CdpEvent::Closed(Some(FELL_BEHIND.to_owned())))
+        );
+        // The healthy one gets every message, uninterrupted.
+        for _ in 0..3 {
+            let Some(CdpEvent::Message(text)) = healthy.recv().await else {
+                panic!("expected a message");
+            };
+            assert_eq!(text.len(), MIB);
+        }
+        assert_eq!(conn.shared.cdp_budget.used(), 0);
+        assert!(close_rx.try_recv().is_err(), "only the slow session closed");
+        drop(healthy);
+    }
+
+    #[tokio::test]
+    async fn a_closed_slow_cdp_client_cannot_pin_the_budget_for_a_healthy_one() {
+        const MIB: usize = 1024 * 1024;
+        let dir = Dir::new();
+        let path = dir.0.join("vsock.sock");
+        let listener = UnixListener::bind(&path).expect("binds");
+        let (close_tx, mut close_rx) = mpsc::unbounded_channel();
+        // The first session fills the whole budget and is then closed by
+        // the guest before its slow client reads anything; the second
+        // session then receives 3 MiB.
+        let _guest = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let mut request = [0; "CONNECT 7\n".len()];
+            stream.read_exact(&mut request).await.expect("reads");
+            stream.write_all(b"OK 5\n").await.expect("writes");
+            let ready = GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            };
+            write_guest(&mut stream, &ready).await;
+            let mut buffer = Vec::new();
+            let mut opened = 0;
+            loop {
+                match read_host(&mut stream, &mut buffer).await {
+                    HostMessage::CdpOpen { session, .. } => {
+                        opened += 1;
+                        let reply = GuestMessage::CdpOpened {
+                            session,
+                            target_url: "ws://127.0.0.1:9222/devtools/browser/x".to_owned(),
+                        };
+                        write_guest(&mut stream, &reply).await;
+                        if opened == 1 {
+                            for _ in 0..(MAX_CDP_QUEUED_BYTES / MIB) {
+                                let text = "x".repeat(MIB);
+                                write_guest(
+                                    &mut stream,
+                                    &GuestMessage::CdpMessage { session, text },
+                                )
+                                .await;
+                            }
+                            write_guest(
+                                &mut stream,
+                                &GuestMessage::CdpClosed {
+                                    session,
+                                    code: Some("target_closed".to_owned()),
+                                    reason: Some("the page went away".to_owned()),
+                                },
+                            )
+                            .await;
+                        } else {
+                            for _ in 0..3 {
+                                let text = "y".repeat(MIB);
+                                write_guest(
+                                    &mut stream,
+                                    &GuestMessage::CdpMessage { session, text },
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    HostMessage::CdpClose { session } => {
+                        let _ = close_tx.send(session);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let transport = GuestTransport::VsockUds { path, port: 7 };
+        let (conn, _) = GuestConn::connect(&transport, TIMEOUT)
+            .await
+            .expect("connects");
+        let mut slow = conn.open_cdp(None).await.expect("opens");
+        // Wait until the slow session's queue is full and closed (draining).
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while conn.shared.cdp_budget.used() < MAX_CDP_QUEUED_BYTES
+            || !lock(&conn.shared.state).cdp.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline, "never drained");
+            tokio::task::yield_now().await;
+        }
+        let mut healthy = conn.open_cdp(None).await.expect("opens");
+        for _ in 0..3 {
+            let Some(CdpEvent::Message(text)) = tokio::time::timeout(TIMEOUT, healthy.recv())
+                .await
+                .expect("in time")
+            else {
+                panic!("expected a message");
+            };
+            assert_eq!(text.len(), MIB);
+        }
+        // The draining slow session gave back its unread bytes, kept its
+        // original close reason, and didn't trigger a redundant CdpClose.
+        assert_eq!(
+            slow.recv().await,
+            Some(CdpEvent::Closed(Some("the page went away".to_owned())))
+        );
+        assert_eq!(conn.shared.cdp_budget.used(), 0);
+        assert!(
+            close_rx.try_recv().is_err(),
+            "already-closed session needs no CdpClose"
+        );
+        drop(healthy);
+    }
+
+    #[tokio::test]
+    async fn smaller_draining_queues_are_evicted_before_a_larger_live_session() {
+        const MIB: usize = 1024 * 1024;
+        let dir = Dir::new();
+        let path = dir.0.join("vsock.sock");
+        let listener = UnixListener::bind(&path).expect("binds");
+        let (close_tx, mut close_rx) = mpsc::unbounded_channel();
+        // Sessions 1..=4 each hold 3 MiB (12 MiB total) and close unread.
+        // Session 5 stays live holding 4 MiB, then receives 2 MiB more: a
+        // draining queue must give way before the live session is touched.
+        let _guest = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let mut request = [0; "CONNECT 7\n".len()];
+            stream.read_exact(&mut request).await.expect("reads");
+            stream.write_all(b"OK 5\n").await.expect("writes");
+            let ready = GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            };
+            write_guest(&mut stream, &ready).await;
+            let mut buffer = Vec::new();
+            let mut opened = 0;
+            loop {
+                match read_host(&mut stream, &mut buffer).await {
+                    HostMessage::CdpOpen { session, .. } => {
+                        opened += 1;
+                        let target_url = "ws://127.0.0.1:9222/devtools/browser/x".to_owned();
+                        write_guest(
+                            &mut stream,
+                            &GuestMessage::CdpOpened {
+                                session,
+                                target_url,
+                            },
+                        )
+                        .await;
+                        let sizes: &[usize] = if opened <= 4 { &[3] } else { &[4, 2] };
+                        for &mb in sizes {
+                            let text = "x".repeat(mb * MIB);
+                            write_guest(&mut stream, &GuestMessage::CdpMessage { session, text })
+                                .await;
+                        }
+                        if opened <= 4 {
+                            let closed = GuestMessage::CdpClosed {
+                                session,
+                                code: Some("target_closed".to_owned()),
+                                reason: Some("closed".to_owned()),
+                            };
+                            write_guest(&mut stream, &closed).await;
+                        }
+                    }
+                    HostMessage::CdpClose { session } => {
+                        let _ = close_tx.send(session);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let transport = GuestTransport::VsockUds { path, port: 7 };
+        let (conn, _) = GuestConn::connect(&transport, TIMEOUT)
+            .await
+            .expect("connects");
+        let mut draining = Vec::new();
+        for _ in 0..4 {
+            draining.push(conn.open_cdp(None).await.expect("opens"));
+        }
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while conn.shared.cdp_budget.used() < 12 * MIB || !lock(&conn.shared.state).cdp.is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "never drained");
+            tokio::task::yield_now().await;
+        }
+        // Live session holds 4 MiB (larger than each 3 MiB draining queue)
+        // and receives 2 MiB more: wait until a draining queue had to give way.
+        let mut live = conn.open_cdp(None).await.expect("opens");
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while lock(&conn.shared.state).draining.len() == 4 {
+            assert!(tokio::time::Instant::now() < deadline, "never evicted");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(lock(&conn.shared.state).draining.len(), 3);
+        for expected in [4 * MIB, 2 * MIB] {
+            let Some(CdpEvent::Message(text)) = tokio::time::timeout(TIMEOUT, live.recv())
+                .await
+                .expect("in time")
+            else {
+                panic!("expected live message");
+            };
+            assert_eq!(text.len(), expected);
+        }
+        assert!(close_rx.try_recv().is_err(), "live session stayed open");
+        drop(draining);
+        assert_eq!(conn.shared.cdp_budget.used(), 0);
+        drop(live);
     }
 
     #[tokio::test]

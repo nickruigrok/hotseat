@@ -18,7 +18,7 @@ use hotseat_proto::{
     Viewport, WindowInfo, decode_guest_message, encode_host_message,
 };
 
-use crate::app::{Client, PointerEvent, decode_webp, open_red_window, pixel};
+use crate::app::{Client, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel};
 
 /// How long the guest may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -124,6 +124,28 @@ impl Guest {
                 .expect("the guest answers in time");
             assert_ne!(read, 0, "the guest hung up");
             self.received.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Takes everything the guest sends until it goes quiet for `quiet`.
+    fn settle(&mut self, quiet: Duration) {
+        self.host.set_read_timeout(Some(quiet)).expect("timeout");
+        let mut chunk = [0; 16 * 1024];
+        loop {
+            match self.host.read(&mut chunk) {
+                Ok(0) => panic!("the guest hung up"),
+                Ok(read) => self.received.extend_from_slice(&chunk[..read]),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("reading the guest failed: {error}"),
+            }
+        }
+        self.host.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+        while let Ok((_, used)) = decode_guest_message(&self.received) {
+            self.received.drain(..used);
         }
     }
 
@@ -648,6 +670,50 @@ fn a_host_that_stops_reading_is_disconnected_rather_than_lose_a_result() {
     guest.reconnect();
     assert!(matches!(guest.recv(), GuestMessage::Ready { .. }));
     assert_eq!(guest.windows(), []);
+}
+
+/// A small change after the screen has been still for a while, as typing
+/// one key is: on a recorded Seat it streams as H.264, so the replay, made
+/// of the video alone, has it, whether or not anyone watches. Otherwise it
+/// is a sharp tile of just what changed.
+#[test]
+fn a_recorded_seat_streams_a_small_change_as_video_with_no_viewer() {
+    for record in [true, false] {
+        let mut guest = Guest::start(Viewport::default());
+        guest.send(&HostMessage::ConfigureSeat {
+            spec: SeatSpec {
+                record,
+                ..SeatSpec::default()
+            },
+        });
+        let mut app = Client::connect(&guest.wayland);
+        let (surface, ..) = open_red_toplevel(&mut app);
+        let (width, height) = app.app.configured.expect("configured");
+        assert_eq!(guest.windows().len(), 1);
+        // Past the update rate's second and the crisp refresh after it.
+        thread::sleep(Duration::from_millis(1100));
+        guest.settle(Duration::from_millis(300));
+
+        let buffer = app.buffer(width, height, [0, 255, 0, 255]);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 8, 8);
+        surface.commit();
+        app.roundtrip();
+        let picture = guest.until(|message| match message {
+            GuestMessage::Stream(
+                frame @ (StreamFrame::Video { .. } | StreamFrame::Tile { .. }),
+            ) => Some(frame),
+            _ => None,
+        });
+        match (record, picture) {
+            (true, StreamFrame::Video { .. }) => {}
+            (false, StreamFrame::Tile { width, height, .. }) => {
+                assert!(width <= 16 && height <= 16, "{width}x{height}");
+            }
+            (record, picture) => panic!("recorded {record}: {picture:?}"),
+        }
+        assert!(guest.shut_down().is_ok());
+    }
 }
 
 #[test]

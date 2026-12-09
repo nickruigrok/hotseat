@@ -38,6 +38,10 @@ pub const MAX_MESSAGE_LEN: usize = MAX_PAYLOAD_LEN + HEADER_LEN;
 pub const MAX_CDP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The most CDP sessions one Seat holds open at once.
 pub const MAX_CDP_SESSIONS: usize = 16;
+/// The most bytes of CDP messages the host, and the guest, each hold queued
+/// across a Seat's sessions: four of the largest. A message past it closes
+/// the session holding the most bytes, as one whose peer fell behind.
+pub const MAX_CDP_QUEUED_BYTES: usize = 4 * MAX_CDP_MESSAGE_BYTES;
 
 /// Why a message could not be encoded or decoded.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -131,7 +135,8 @@ pub enum HostMessage {
     CdpOpen {
         /// The host's id for the session.
         session: u64,
-        /// The target; the first page without one.
+        /// The target; the browser itself without one, as CDP clients
+        /// expect.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<CdpTarget>,
     },

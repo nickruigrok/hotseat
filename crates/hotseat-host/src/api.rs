@@ -1127,7 +1127,8 @@ async fn events_session(viewer: &mut Viewer, conn: &GuestConn) {
 }
 
 /// `WS /v1/seats/:id/cdp[?target=<id>]`: a CDP session to the Seat's
-/// browser, for the API key. The session opens before the handshake is
+/// browser (the browser target without `target`, as CDP clients expect),
+/// for the API key. The session opens before the handshake is
 /// answered, so a Seat that is paused, has no browser or no such target
 /// gets an HTTP error instead of a socket that closes at once.
 async fn cdp(

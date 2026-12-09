@@ -12,10 +12,17 @@
 //!   size and time.
 //!
 //! The spool holds at most [`MAX_REPLAY_BYTES`]; past that the recorder
-//! keeps what it has and drops the rest. Video starts at a keyframe with its
+//! keeps what it has and drops the rest, its last picture showing until
+//! the moment it stopped. Video starts at a keyframe with its
 //! parameter sets, and each new connection to the guest (a resumed Seat)
 //! starts again at a keyframe, its clock continuing where the last one
 //! stopped, so time in the replay only moves forward.
+//!
+//! The guest sends nothing while the screen is still, so the replay keeps
+//! the time itself: each connection's last picture shows, by the host's
+//! clock from when it arrived, until the connection closes
+//! ([`ReplayTap::end`]), or until now while it is open. A paused Seat's
+//! time between connections is never in the replay.
 //!
 //! [`ReplayRecorder::snapshot`] writes the `ftyp` and `moov` (ISO/IEC
 //! 14496-12, `avc1`/`avcC` from 14496-15, `Opus`/`dOps` from the Opus
@@ -27,7 +34,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::Stream;
@@ -43,7 +51,8 @@ const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
 /// The movie's own ticks per second, for its and the tracks' headers.
 const MOVIE_TIMESCALE: u32 = 1_000;
-/// How long the last video sample shows: one frame at 30 per second.
+/// How long the last video sample shows at least: one frame at 30 per
+/// second.
 const LAST_VIDEO_TICKS: u32 = VIDEO_TIMESCALE / 30;
 /// The time between the end of one connection's samples and the next's.
 const SEGMENT_GAP_US: u64 = 40_000;
@@ -101,23 +110,36 @@ enum Tapped {
     Video { ts_us: u64, h264: Vec<u8> },
     Audio { ts_us: u64, opus: Vec<u8> },
     Viewport { width: u16, height: u16 },
-    Flush(oneshot::Sender<()>),
+}
+
+/// One connection to the guest, as its tap and the spool share it.
+#[derive(Debug)]
+struct Segment {
+    id: u64,
+    /// When the connection closed, by the host's clock.
+    ended: OnceLock<Instant>,
 }
 
 #[derive(Debug)]
-struct TapMessage {
-    /// Which connection to the guest it came over.
-    segment: u64,
-    /// Frames were dropped just before this one.
-    gap: bool,
-    packet: Tapped,
+enum TapMessage {
+    Frame {
+        /// Which connection to the guest it came over.
+        segment: Arc<Segment>,
+        /// Frames were dropped just before this one.
+        gap: bool,
+        /// When it arrived, by the host's clock.
+        at: Instant,
+        packet: Tapped,
+    },
+    /// Answered once everything before it is written.
+    Flush(oneshot::Sender<()>),
 }
 
 /// Hands one guest connection's frames to a Seat's recorder without ever
 /// waiting: a full queue drops frames.
 #[derive(Debug)]
 pub struct ReplayTap {
-    segment: u64,
+    segment: Arc<Segment>,
     sender: mpsc::Sender<TapMessage>,
     gap: AtomicBool,
 }
@@ -125,6 +147,21 @@ pub struct ReplayTap {
 impl ReplayTap {
     /// Records `frame` if it is video, audio or the screen's size.
     pub fn record(&self, frame: StreamFrame) {
+        self.record_at(frame, Instant::now());
+    }
+
+    /// Ends the connection's segment now: the replay's time stops here
+    /// until a later connection starts the next one. Only the first call
+    /// counts.
+    pub fn end(&self) {
+        self.end_at(Instant::now());
+    }
+
+    fn end_at(&self, at: Instant) {
+        let _ = self.segment.ended.set(at);
+    }
+
+    fn record_at(&self, frame: StreamFrame, at: Instant) {
         let packet = match frame {
             StreamFrame::Video { ts_us, h264, .. } => Tapped::Video { ts_us, h264 },
             StreamFrame::Audio { ts_us, opus } => Tapped::Audio { ts_us, opus },
@@ -135,9 +172,10 @@ impl ReplayTap {
             _ => return,
         };
         let gap = self.gap.load(Ordering::Relaxed);
-        let message = TapMessage {
-            segment: self.segment,
+        let message = TapMessage::Frame {
+            segment: Arc::clone(&self.segment),
             gap,
+            at,
             packet,
         };
         match self.sender.try_send(message) {
@@ -149,6 +187,13 @@ impl ReplayTap {
             Err(mpsc::error::TrySendError::Full(_)) => self.gap.store(true, Ordering::Relaxed),
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
+    }
+}
+
+impl Drop for ReplayTap {
+    /// A connection's segment ends with its tap at the latest.
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -201,32 +246,35 @@ impl ReplayRecorder {
     #[must_use]
     pub fn tap(&self) -> ReplayTap {
         ReplayTap {
-            segment: self.segments.fetch_add(1, Ordering::Relaxed) + 1,
+            segment: Arc::new(Segment {
+                id: self.segments.fetch_add(1, Ordering::Relaxed) + 1,
+                ended: OnceLock::new(),
+            }),
             sender: self.sender.clone(),
             gap: AtomicBool::new(false),
         }
     }
 
     /// The replay as recorded up to now: everything tapped before this call
-    /// is in it.
+    /// is in it, and its last picture shows until now, or until the last
+    /// connection closed.
     ///
     /// # Errors
     ///
     /// [`ReplayError::Empty`] before the first video keyframe, or why the
     /// spool couldn't be read.
     pub async fn snapshot(&self) -> Result<Replay, ReplayError> {
+        self.snapshot_at(Instant::now()).await
+    }
+
+    async fn snapshot_at(&self, now: Instant) -> Result<Replay, ReplayError> {
         let (flushed, done) = oneshot::channel();
-        let message = TapMessage {
-            segment: 0,
-            gap: false,
-            packet: Tapped::Flush(flushed),
-        };
-        if self.sender.send(message).await.is_ok() {
+        if self.sender.send(TapMessage::Flush(flushed)).await.is_ok() {
             let _ = done.await;
         }
         let spool = Arc::clone(&self.spool);
         tokio::task::spawn_blocking(move || {
-            let recorded = lock(&spool).snapshot()?;
+            let recorded = lock(&spool).snapshot(now)?;
             recorded.mux()
         })
         .await
@@ -280,8 +328,17 @@ struct AvcConfig {
 /// Maps one connection's timestamps onto the replay's.
 #[derive(Debug, Clone, Copy)]
 struct Clock {
+    /// The guest's timestamp of the connection's first keyframe.
     origin: u64,
+    /// Where in the replay it is, in microseconds.
     base: u64,
+    /// Where in the replay the connection's latest recorded picture is, in
+    /// microseconds, and when it arrived by the host's clock: the screen
+    /// stayed as it was from then on, so the host's clock measures only the
+    /// time since, and the two clocks drifting apart moves the end by no
+    /// more than they drift over that last still stretch.
+    last_us: u64,
+    last_at: Instant,
 }
 
 #[derive(Debug)]
@@ -294,13 +351,18 @@ struct Spool {
     samples_len: u64,
     entries: u64,
     limit: u64,
-    /// No more fits, or the disk failed: nothing more is recorded.
-    stopped: bool,
+    /// No more fits, or the disk failed: nothing more is recorded, and the
+    /// replay ends here, in microseconds, its last picture shown until the
+    /// moment it stopped.
+    stopped_us: Option<u64>,
     configs: Vec<AvcConfig>,
     current: Option<u16>,
     viewport: Option<(u16, u16)>,
-    segment: u64,
+    segment: Option<Arc<Segment>>,
     clock: Option<Clock>,
+    /// Where in the replay earlier connections' segments ended, in
+    /// microseconds: their last pictures show until then.
+    held_us: u64,
     /// Video waits for a keyframe: at the start of each connection, and
     /// after frames were dropped.
     awaiting_keyframe: bool,
@@ -324,12 +386,13 @@ impl Spool {
             samples_len: 0,
             entries: 0,
             limit,
-            stopped: false,
+            stopped_us: None,
             configs: Vec::new(),
             current: None,
             viewport: None,
-            segment: 0,
+            segment: None,
             clock: None,
+            held_us: 0,
             awaiting_keyframe: true,
             end_us: 0,
         })
@@ -340,27 +403,40 @@ impl Spool {
     /// dropped before it; a flush, from no connection, is answered once
     /// everything before it is written.
     fn take(&mut self, message: TapMessage) {
-        let packet = match message.packet {
-            Tapped::Flush(done) => {
+        let (segment, gap, at, packet) = match message {
+            TapMessage::Flush(done) => {
                 let _ = done.send(());
                 return;
             }
-            packet => packet,
+            TapMessage::Frame {
+                segment,
+                gap,
+                at,
+                packet,
+            } => (segment, gap, at, packet),
         };
-        self.enter(message.segment, message.gap);
+        self.enter(segment, gap);
         match packet {
-            Tapped::Video { ts_us, h264 } => self.video(ts_us, &h264),
-            Tapped::Audio { ts_us, opus } => self.audio(ts_us, &opus),
+            Tapped::Video { ts_us, h264 } => self.video(ts_us, &h264, at),
+            Tapped::Audio { ts_us, opus } => self.audio(ts_us, &opus, at),
             Tapped::Viewport { width, height } => self.viewport = Some((width, height)),
-            Tapped::Flush(_) => {}
         }
     }
 
     /// Notes which connection a frame came over: a new one starts its own
-    /// clock at its first keyframe.
-    fn enter(&mut self, segment: u64, gap: bool) {
-        if segment != self.segment {
-            self.segment = segment;
+    /// clock at its first keyframe, after where the last one ended.
+    fn enter(&mut self, segment: Arc<Segment>, gap: bool) {
+        if self
+            .segment
+            .as_ref()
+            .is_none_or(|current| current.id != segment.id)
+        {
+            // A segment that never said it ended is held for no longer than
+            // its samples: its end can't be told from a pause after it.
+            if let Some(ended) = self.segment.as_ref().and_then(|old| old.ended.get()) {
+                self.held_us = self.held_us.max(self.segment_end_us(*ended));
+            }
+            self.segment = Some(segment);
             self.clock = None;
             self.awaiting_keyframe = true;
         }
@@ -369,8 +445,27 @@ impl Spool {
         }
     }
 
-    fn video(&mut self, ts_us: u64, h264: &[u8]) {
-        if self.stopped {
+    /// Where in the replay the current segment ends if it ends at `at`, by
+    /// the host's clock: its latest picture shows until then. Where earlier
+    /// ones ended before its first keyframe.
+    fn segment_end_us(&self, at: Instant) -> u64 {
+        self.clock.map_or(self.held_us, |clock| {
+            let still = at.saturating_duration_since(clock.last_at).as_micros();
+            clock
+                .last_us
+                .saturating_add(u64::try_from(still).unwrap_or(u64::MAX))
+        })
+    }
+
+    /// Stops recording at `at`, by the host's clock, when a frame that
+    /// arrived then can't be: the replay keeps everything before it, the
+    /// still time up to it included.
+    fn stop(&mut self, at: Instant) {
+        self.stopped_us = Some(self.segment_end_us(at).max(self.end_us));
+    }
+
+    fn video(&mut self, ts_us: u64, h264: &[u8], at: Instant) {
+        if self.stopped_us.is_some() {
             return;
         }
         let mut avcc = Vec::with_capacity(h264.len() + 16);
@@ -410,33 +505,41 @@ impl Spool {
         if avcc.is_empty() || (self.awaiting_keyframe && !idr) {
             return;
         }
-        let clock = *self.clock.get_or_insert(Clock {
+        // The segment's clock starts with its first frame recorded, not
+        // one refused: a refused one leaves the replay as it was.
+        let mut clock = self.clock.unwrap_or(Clock {
             origin: ts_us,
             base: if self.entries == 0 {
                 0
             } else {
-                self.end_us.saturating_add(SEGMENT_GAP_US)
+                self.end_us.saturating_add(SEGMENT_GAP_US).max(self.held_us)
             },
+            last_us: 0,
+            last_at: at,
         });
-        self.awaiting_keyframe = false;
-        let at = clock
+        let replay_us = clock
             .base
             .saturating_add(ts_us.saturating_sub(clock.origin));
-        self.append(TRACK_VIDEO, idr, config, &avcc, at);
+        if self.append(TRACK_VIDEO, idr, config, &avcc, replay_us, at) {
+            self.awaiting_keyframe = false;
+            clock.last_us = replay_us;
+            clock.last_at = at;
+            self.clock = Some(clock);
+        }
     }
 
-    fn audio(&mut self, ts_us: u64, opus: &[u8]) {
+    fn audio(&mut self, ts_us: u64, opus: &[u8], at: Instant) {
         // Audio joins once this connection's video has started.
         let Some(clock) = self.clock else {
             return;
         };
-        if self.stopped || opus.is_empty() {
+        if self.stopped_us.is_some() || opus.is_empty() {
             return;
         }
-        let at = clock
+        let replay_us = clock
             .base
             .saturating_add(ts_us.saturating_sub(clock.origin));
-        self.append(TRACK_AUDIO, true, 0, opus, at);
+        self.append(TRACK_AUDIO, true, 0, opus, replay_us, at);
     }
 
     /// Makes the parameter sets current, as a new sample entry if they
@@ -469,9 +572,20 @@ impl Spool {
         self.current.is_some()
     }
 
-    fn append(&mut self, track: u8, sync: bool, config: u16, data: &[u8], at: u64) {
+    /// Appends one sample at `at` microseconds into the replay, which
+    /// arrived at `arrived` by the host's clock; false when it wasn't
+    /// recorded.
+    fn append(
+        &mut self,
+        track: u8,
+        sync: bool,
+        config: u16,
+        data: &[u8],
+        at: u64,
+        arrived: Instant,
+    ) -> bool {
         let Ok(size) = u32::try_from(data.len()) else {
-            return;
+            return false;
         };
         let used = self
             .samples_len
@@ -482,8 +596,8 @@ impl Spool {
                 limit = self.limit,
                 "a replay reached its size limit; later frames aren't recorded"
             );
-            self.stopped = true;
-            return;
+            self.stop(arrived);
+            return false;
         }
         let mut record = [0; INDEX_RECORD];
         record[0] = track;
@@ -500,16 +614,17 @@ impl Spool {
             });
         if let Err(error) = written {
             tracing::warn!(%error, "writing a replay spool failed; recording stops");
-            self.stopped = true;
-            return;
+            self.stop(arrived);
+            return false;
         }
         self.samples_len += u64::from(size);
         self.entries += 1;
         self.end_us = self.end_us.max(at);
+        true
     }
 
-    /// What is recorded now, with its own handle on the samples.
-    fn snapshot(&self) -> Result<Recorded, ReplayError> {
+    /// What is recorded by `now`, with its own handle on the samples.
+    fn snapshot(&self, now: Instant) -> Result<Recorded, ReplayError> {
         let len = usize::try_from(self.entries)
             .ok()
             .and_then(|entries| entries.checked_mul(INDEX_RECORD))
@@ -547,11 +662,21 @@ impl Spool {
                 }
             })
             .collect();
+        let ended = self
+            .segment
+            .as_ref()
+            .and_then(|segment| segment.ended.get().copied())
+            .unwrap_or(now);
         Ok(Recorded {
             configs: self.configs.clone(),
             entries,
             samples: self.samples.try_clone()?,
             samples_len: self.samples_len,
+            // Past its limit the screen went on unrecorded: the replay ends
+            // where it stopped.
+            shown_until_us: self
+                .stopped_us
+                .unwrap_or_else(|| self.segment_end_us(ended)),
         })
     }
 }
@@ -780,6 +905,8 @@ struct Recorded {
     entries: Vec<Entry>,
     samples: File,
     samples_len: u64,
+    /// Until when the last picture shows, in microseconds.
+    shown_until_us: u64,
 }
 
 /// A run of one track's samples, back to back in the `mdat`.
@@ -834,18 +961,20 @@ fn ticks(us: u64, timescale: u32) -> u64 {
     u64::try_from(u128::from(us) * u128::from(timescale) / 1_000_000).unwrap_or(u64::MAX)
 }
 
-/// Sample durations from their times: each lasts until the next, at least
-/// one tick, and the last `last` ticks.
-fn durations(times: &[u64], timescale: u32, last: u32) -> Vec<u32> {
+/// Sample durations from their times: each lasts until the next, and the
+/// last until `until_us`, at least `last` ticks. A sample lasts one tick at
+/// least, and at most what `stts` holds, `u32::MAX` ticks (13 hours at
+/// 90 kHz).
+fn durations(times: &[u64], timescale: u32, until_us: u64, last: u32) -> Vec<u32> {
     let ticks: Vec<u64> = times.iter().map(|&us| ticks(us, timescale)).collect();
+    let delta = |from: u64, to: u64| u32::try_from(to.saturating_sub(from)).unwrap_or(u32::MAX);
+    let tail = ticks
+        .last()
+        .map(|&at| delta(at, self::ticks(until_us, timescale)).max(last));
     ticks
         .windows(2)
-        .map(|pair| {
-            u32::try_from(pair[1].saturating_sub(pair[0]))
-                .unwrap_or(u32::MAX)
-                .max(1)
-        })
-        .chain(std::iter::once(last))
+        .map(|pair| delta(pair[0], pair[1]).max(1))
+        .chain(tail)
         .collect()
 }
 
@@ -930,7 +1059,12 @@ impl Recorded {
             times.push(entry.at);
             offset += u64::from(entry.size);
         }
-        video.durations = durations(&video_times, VIDEO_TIMESCALE, LAST_VIDEO_TICKS);
+        video.durations = durations(
+            &video_times,
+            VIDEO_TIMESCALE,
+            self.shown_until_us,
+            LAST_VIDEO_TICKS,
+        );
         let start_us = video_times.first().copied().unwrap_or_default();
         if start_us > 0 {
             let presented = ticks_to_movie(video.duration(), VIDEO_TIMESCALE);
@@ -1107,7 +1241,9 @@ fn moov(
     let video_ms = video.presented(VIDEO_TIMESCALE);
     let audio_ms = audio.map_or(0, |audio| audio.presented(AUDIO_TIMESCALE));
     let movie = video_ms.max(audio_ms);
-    let long = movie > u64::from(u32::MAX);
+    // Version 0's all-ones duration means "unknown" (ISO/IEC 14496-12,
+    // 8.2.2.3, 8.3.2.3, 8.4.2.3): a duration that long takes version 1.
+    let long = movie >= u64::from(u32::MAX);
     let mut boxes = Boxes::new();
     boxes.begin(*b"moov");
     boxes.begin_full(*b"mvhd", u8::from(long), 0);
@@ -1164,7 +1300,8 @@ fn track(boxes: &mut Boxes, kind: &TrackKind<'_>, track: &Track, base: u64, wide
     };
     let media = track.duration();
     let total = track.presented(timescale);
-    let long = total > u64::from(u32::MAX) || media > u64::from(u32::MAX);
+    // As in the `mvhd`: all ones in version 0 is an unknown duration.
+    let long = total >= u64::from(u32::MAX) || media >= u64::from(u32::MAX);
     boxes.begin(*b"trak");
     // Enabled, in the movie.
     boxes.begin_full(*b"tkhd", u8::from(long), 0x3);
@@ -1583,18 +1720,21 @@ mod tests {
         let dir = Dir::new();
         let recorder = ReplayRecorder::create(&dir.spool()).expect("creates");
         let tap = recorder.tap();
+        // All in a burst by the host's clock, as the guest's times say.
+        let now = Instant::now();
+        let record = |frame| tap.record_at(frame, now);
         // Before the first keyframe: dropped, audio included.
-        tap.record(deltaframe(900, 1));
-        tap.record(audio(950, 1));
-        tap.record(keyframe(1_000, 2));
-        tap.record(audio(1_000, 3));
-        tap.record(audio(21_000, 4));
-        tap.record(deltaframe(41_000, 5));
+        record(deltaframe(900, 1));
+        record(audio(950, 1));
+        record(keyframe(1_000, 2));
+        record(audio(1_000, 3));
+        record(audio(21_000, 4));
+        record(deltaframe(41_000, 5));
         // Silence in the audio, after 40 ms of it.
-        tap.record(audio(81_000, 6));
-        tap.record(deltaframe(81_000, 7));
-        tap.record(keyframe(121_000, 8));
-        let file = bytes(recorder.snapshot().await.expect("muxes")).await;
+        record(audio(81_000, 6));
+        record(deltaframe(81_000, 7));
+        record(keyframe(121_000, 8));
+        let file = bytes(recorder.snapshot_at(now).await.expect("muxes")).await;
 
         let mp4 = Mp4::parse(&file);
         assert_eq!(mp4.top_level(), ["ftyp", "moov", "mdat"]);
@@ -1652,7 +1792,10 @@ mod tests {
             let spool = Spool::create(&dir.spool(), MAX_REPLAY_BYTES).expect("creates");
             let (sender, receiver) = mpsc::channel(TAP_QUEUE);
             let tap = ReplayTap {
-                segment: 1,
+                segment: Arc::new(Segment {
+                    id: 1,
+                    ended: OnceLock::new(),
+                }),
                 sender,
                 gap: AtomicBool::new(false),
             };
@@ -1679,7 +1822,7 @@ mod tests {
         async fn video_samples(&self) -> Vec<Vec<u8>> {
             let replay = self
                 .spool
-                .snapshot()
+                .snapshot(Instant::now())
                 .expect("snapshot")
                 .mux()
                 .expect("muxes");
@@ -1781,17 +1924,20 @@ mod tests {
     async fn a_resumed_seat_continues_the_same_replay_in_order() {
         let dir = Dir::new();
         let recorder = ReplayRecorder::create(&dir.spool()).expect("creates");
+        // All in a burst by the host's clock, as the guest's times say.
+        let now = Instant::now();
         let first = recorder.tap();
-        first.record(keyframe(5_000_000, 1));
-        first.record(deltaframe(5_040_000, 2));
+        first.record_at(keyframe(5_000_000, 1), now);
+        first.record_at(deltaframe(5_040_000, 2), now);
+        first.end_at(now);
         drop(first);
         // The restored guest's clock starts over; its first frames before a
         // keyframe can't be decoded.
         let second = recorder.tap();
-        second.record(deltaframe(10, 3));
-        second.record(keyframe(20, 4));
-        second.record(audio(60_020, 5));
-        let file = bytes(recorder.snapshot().await.expect("muxes")).await;
+        second.record_at(deltaframe(10, 3), now);
+        second.record_at(keyframe(20, 4), now);
+        second.record_at(audio(60_020, 5), now);
+        let file = bytes(recorder.snapshot_at(now).await.expect("muxes")).await;
         let mp4 = Mp4::parse(&file);
         let video = mp4.track("vide");
         assert_eq!(video.durations, [3600, 3600, 3000]);
@@ -1800,6 +1946,214 @@ mod tests {
         // The audio starts 60 ms into the second segment, which starts one
         // gap after the first one's last frame, 40 ms in.
         assert_eq!(sound.edits, Some(vec![(40 + 40 + 60, None), (20, Some(0))]));
+    }
+
+    fn secs(seconds: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(seconds)
+    }
+
+    /// The video's sample durations, and how long the movie and its video
+    /// play in milliseconds, of `recorder`'s replay as it is at `now`.
+    async fn timing(recorder: &ReplayRecorder, now: Instant) -> (Vec<u32>, u64, u64) {
+        let file = bytes(recorder.snapshot_at(now).await.expect("muxes")).await;
+        let mp4 = Mp4::parse(&file);
+        let video = mp4.track("vide");
+        (video.durations, mp4.duration_ms(), video.presented_ms)
+    }
+
+    #[tokio::test]
+    async fn a_still_screen_shows_its_last_picture_until_now() {
+        let dir = Dir::new();
+        let recorder = ReplayRecorder::create(&dir.spool()).expect("creates");
+        let start = Instant::now();
+        let tap = recorder.tap();
+        tap.record_at(config(1440, 900), start);
+        tap.record_at(keyframe(7_000, 1), start);
+        // The guest sends nothing more while the screen stays still.
+        assert_eq!(
+            timing(&recorder, start + secs(10)).await,
+            (vec![10 * VIDEO_TIMESCALE], 10_000, 10_000)
+        );
+        // Changes after a while each show until the next.
+        tap.record_at(deltaframe(12_007_000, 2), start + secs(12));
+        assert_eq!(
+            timing(&recorder, start + secs(15)).await,
+            (
+                vec![12 * VIDEO_TIMESCALE, 3 * VIDEO_TIMESCALE],
+                15_000,
+                15_000
+            )
+        );
+        // The last picture shows a frame's time at least, however late
+        // the host's clock has it.
+        assert_eq!(
+            timing(&recorder, start + secs(1)).await.0,
+            [12 * VIDEO_TIMESCALE, LAST_VIDEO_TICKS]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_seats_time_is_never_in_its_replay() {
+        let dir = Dir::new();
+        let recorder = ReplayRecorder::create(&dir.spool()).expect("creates");
+        let start = Instant::now();
+        let first = recorder.tap();
+        first.record_at(config(1440, 900), start);
+        first.record_at(keyframe(5_000_000, 1), start);
+        // Still for 5 s, then paused for a minute.
+        first.end_at(start + secs(5));
+        drop(first);
+        assert_eq!(
+            timing(&recorder, start + secs(65)).await,
+            (vec![5 * VIDEO_TIMESCALE], 5_000, 5_000)
+        );
+
+        // Resumed: until its first keyframe, the replay still ends where
+        // the pause began.
+        let second = recorder.tap();
+        second.record_at(config(1440, 900), start + secs(65));
+        assert_eq!(timing(&recorder, start + secs(66)).await.1, 5_000);
+        // Its clock starts over, and its first picture follows the last
+        // one's 5 s; it shows for 3 s more.
+        second.record_at(keyframe(20, 2), start + secs(65));
+        let (durations, movie, video) = timing(&recorder, start + secs(68)).await;
+        assert_eq!(
+            durations,
+            [5 * VIDEO_TIMESCALE, 3 * VIDEO_TIMESCALE],
+            "the minute paused isn't in it"
+        );
+        assert_eq!((movie, video), (8_000, 8_000));
+        // Ended, the replay keeps that length however long after it's
+        // fetched.
+        second.end_at(start + secs(68));
+        assert_eq!(timing(&recorder, start + secs(600)).await.1, 8_000);
+    }
+
+    #[tokio::test]
+    async fn a_picture_shown_longer_than_stts_holds_lasts_as_long_as_it_can() {
+        let dir = Dir::new();
+        let recorder = ReplayRecorder::create(&dir.spool()).expect("creates");
+        let start = Instant::now();
+        let tap = recorder.tap();
+        tap.record_at(keyframe(0, 1), start);
+        let longest = u64::from(u32::MAX) * 1000 / u64::from(VIDEO_TIMESCALE);
+        assert_eq!(
+            timing(&recorder, start + secs(20 * 3600)).await,
+            (vec![u32::MAX], longest, longest)
+        );
+    }
+
+    /// 13 hours: a picture shown that long fits in `stts`, just.
+    const THIRTEEN_HOURS: u64 = 13 * 3600;
+
+    #[tokio::test]
+    async fn a_video_longer_than_32_bits_of_its_ticks_has_a_version_1_media_header() {
+        let dir = Dir::new();
+        let recorder = ReplayRecorder::create(&dir.spool()).expect("creates");
+        let start = Instant::now();
+        let tap = recorder.tap();
+        tap.record_at(keyframe(0, 1), start);
+        tap.record_at(
+            deltaframe(THIRTEEN_HOURS * 1_000_000, 2),
+            start + secs(THIRTEEN_HOURS),
+        );
+        // Two pictures of 13 hours: more 90 kHz ticks than 32 bits hold,
+        // which the reader takes only from a version 1 `mdhd`.
+        let shown = THIRTEEN_HOURS * u64::from(VIDEO_TIMESCALE);
+        let (durations, movie, video) = timing(&recorder, start + secs(2 * THIRTEEN_HOURS)).await;
+        assert_eq!(
+            durations,
+            [u32::try_from(shown).expect("fits"); 2],
+            "{} ticks in all",
+            2 * shown
+        );
+        assert!(2 * shown > u64::from(u32::MAX));
+        assert_eq!(
+            (movie, video),
+            (2 * THIRTEEN_HOURS * 1000, 2 * THIRTEEN_HOURS * 1000)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_movie_longer_than_32_bits_of_milliseconds_has_version_1_headers() {
+        let dir = Dir::new();
+        let recorder = ReplayRecorder::create(&dir.spool()).expect("creates");
+        let start = Instant::now();
+        let tap = recorder.tap();
+        tap.record_at(keyframe(0, 0), start);
+        // A picture every 13 hours for 53 days: longer than 32 bits of
+        // milliseconds, which the reader takes only from version 1 `mvhd`
+        // and `tkhd` boxes.
+        let pictures = 100_u64;
+        for n in 1..pictures {
+            let at = n * THIRTEEN_HOURS;
+            tap.record_at(deltaframe(at * 1_000_000, 1), start + secs(at));
+        }
+        let last = (pictures - 1) * THIRTEEN_HOURS;
+        let (durations, movie, video) = timing(&recorder, start + secs(last + 10)).await;
+        assert_eq!(durations.len(), 100);
+        assert_eq!(durations.last(), Some(&(10 * VIDEO_TIMESCALE)));
+        let expected_ms = (last + 10) * 1000;
+        assert!(expected_ms > u64::from(u32::MAX));
+        assert_eq!((movie, video), (expected_ms, expected_ms));
+    }
+
+    /// A spool limit with room for a first keyframe, its SEI and IDR units
+    /// length-prefixed and its index record, and not for another picture.
+    fn first_picture_only() -> u64 {
+        let keyframe = 4 + 3 + 4 + idr(1).len();
+        (keyframe + INDEX_RECORD + 4) as u64
+    }
+
+    #[tokio::test]
+    async fn a_spool_filling_while_the_screen_is_still_keeps_the_still_time() {
+        let dir = Dir::new();
+        let limit = first_picture_only();
+        let recorder = ReplayRecorder::with_limit(&dir.spool(), limit).expect("creates");
+        let start = Instant::now();
+        let tap = recorder.tap();
+        tap.record_at(keyframe(0, 1), start);
+        // Still for 5 minutes, then a change that no longer fits.
+        tap.record_at(deltaframe(300_000_000, 2), start + secs(300));
+        let expected = (vec![300 * VIDEO_TIMESCALE], 300_000, 300_000);
+        assert_eq!(timing(&recorder, start + secs(301)).await, expected);
+        // The replay ends where recording stopped, however long the Seat
+        // runs on.
+        assert_eq!(timing(&recorder, start + secs(3600)).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_spool_filling_at_a_resumed_seats_first_picture_keeps_the_time_before() {
+        let dir = Dir::new();
+        let limit = first_picture_only();
+        let recorder = ReplayRecorder::with_limit(&dir.spool(), limit).expect("creates");
+        let start = Instant::now();
+        let first = recorder.tap();
+        first.record_at(keyframe(0, 1), start);
+        // Still for a minute, then paused.
+        first.end_at(start + secs(60));
+        drop(first);
+        // Resumed, its first keyframe no longer fits.
+        let second = recorder.tap();
+        second.record_at(keyframe(0, 2), start + secs(600));
+        let expected = (vec![60 * VIDEO_TIMESCALE], 60_000, 60_000);
+        assert_eq!(timing(&recorder, start + secs(601)).await, expected);
+        assert_eq!(timing(&recorder, start + secs(3600)).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_still_screens_end_follows_its_last_picture_not_its_first() {
+        let dir = Dir::new();
+        let recorder = ReplayRecorder::create(&dir.spool()).expect("creates");
+        let start = Instant::now();
+        let tap = recorder.tap();
+        tap.record_at(keyframe(0, 1), start);
+        // The guest's clock runs a second fast over the hour: its last
+        // picture is at 3601 s, though it arrived at 3600 s.
+        tap.record_at(deltaframe(3_601_000_000, 2), start + secs(3600));
+        // Still for 10 s after it: the drift before doesn't eat into that.
+        let (durations, ..) = timing(&recorder, start + secs(3610)).await;
+        assert_eq!(durations, [3601 * VIDEO_TIMESCALE, 10 * VIDEO_TIMESCALE]);
     }
 
     #[tokio::test]
@@ -1836,10 +2190,14 @@ mod tests {
         let mp4 = Mp4::parse(&file);
         let kept = mp4.track("vide").samples(&file).len();
         assert!(kept > 10, "{kept}");
-        // More frames after it filled are dropped, quietly.
+        // More frames after it filled are dropped, quietly, and the replay
+        // ends at its last picture however long the Seat runs on.
         tap.record(keyframe(99_000_000, 9));
-        let again = bytes(recorder.snapshot().await.expect("muxes")).await;
-        assert_eq!(Mp4::parse(&again).track("vide").samples(&again).len(), kept);
+        let later = Instant::now() + std::time::Duration::from_secs(3600);
+        let again = bytes(recorder.snapshot_at(later).await.expect("muxes")).await;
+        let video = Mp4::parse(&again).track("vide");
+        assert_eq!(video.samples(&again).len(), kept);
+        assert_eq!(video.durations.last(), Some(&LAST_VIDEO_TICKS));
     }
 
     #[tokio::test]
