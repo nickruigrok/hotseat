@@ -1,7 +1,7 @@
 //! A host driving the whole guest over its control socket: the session,
 //! the arbiter, the compositor and a real Wayland app behind it.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -41,6 +41,8 @@ impl Guest {
         ));
         let socket = dir.join("host.sock");
         let runtime_dir = dir.join("run");
+        // A crashed run's sockets would pass for this guest's.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("test dir");
         let wayland = control::wayland_socket(&runtime_dir);
         let config = GuestConfig {
@@ -54,18 +56,13 @@ impl Guest {
         };
         let thread = thread::spawn(move || control::run(&config));
         let deadline = Instant::now() + TIMEOUT;
-        let host = loop {
-            match UnixStream::connect(&socket) {
-                Ok(host) => break host,
-                Err(error) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the guest never listened: {error}"
-                    );
-                    thread::sleep(Duration::from_millis(10));
-                }
-            }
-        };
+        // The compositor's socket is bound after the host's: once it is,
+        // both host and apps can connect.
+        while !wayland.exists() {
+            assert!(Instant::now() < deadline, "the guest never listened");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let host = UnixStream::connect(&socket).expect("connects");
         host.set_read_timeout(Some(TIMEOUT)).expect("timeout");
         Self {
             dir,
@@ -554,52 +551,76 @@ fn a_burst_of_actions_gets_every_result() {
 #[test]
 fn a_host_that_stops_reading_is_disconnected_rather_than_lose_a_result() {
     let mut guest = Guest::start(Viewport::default());
-    // A viewer's resizes each answer with a config frame. The host reads
-    // none, so the guest's queue for it overflows before the action's
-    // result comes.
+    // The host reads up to the first result, then stops. What comes next
+    // is far larger than the socket holds, the event echoing this text and
+    // the clipboard's: the guest's writer stays on it, so nothing behind it
+    // leaves the queue.
+    let text = "a".repeat(2 << 20);
+    guest.send(&HostMessage::Action {
+        id: 1,
+        action: ControlAction::ClipboardSet { text },
+    });
+    guest.send(&HostMessage::Action {
+        id: 2,
+        action: ControlAction::ClipboardGet,
+    });
+    guest
+        .until(|message| matches!(message, GuestMessage::ActionResult { id: 1, .. }).then_some(()));
+    // A viewer's resizes each answer with a config frame, which overflow
+    // the queue before the last action's result comes.
     let resize = encode_host_message(&HostMessage::Stream(StreamFrame::Resize(
         Viewport::default(),
     )))
     .expect("encodes");
-    let mut writer = guest.host.try_clone().expect("clone");
-    let sending = thread::spawn(move || {
-        for _ in 0..50_000 {
-            writer.write_all(&resize).expect("sends");
-        }
-        let action = HostMessage::Action {
-            id: 1,
-            action: ControlAction::Windows,
-        };
-        writer
-            .write_all(&encode_host_message(&action).expect("encodes"))
-            .expect("sends");
+    for _ in 0..5_000 {
+        guest.host.write_all(&resize).expect("sends");
+    }
+    guest.send(&HostMessage::Action {
+        id: 3,
+        action: ControlAction::Windows,
     });
-    sending.join().expect("sent");
-    thread::sleep(Duration::from_millis(500));
 
-    // The host reads what was sent until the guest hangs up: never the
-    // result, and never a hang waiting for it.
+    // The guest hangs up while the host still reads nothing: writing to it
+    // fails once it has.
+    let deadline = Instant::now() + TIMEOUT;
+    let hung_up = loop {
+        if let Err(error) = guest.host.write_all(&resize) {
+            break error;
+        }
+        assert!(Instant::now() < deadline, "the guest never hung up");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        matches!(
+            hung_up.kind(),
+            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+        ),
+        "{hung_up}"
+    );
+
+    // What it sent before never holds the result.
     let mut received = std::mem::take(&mut guest.received);
+    loop {
+        let mut chunk = [0; 16 * 1024];
+        match guest.host.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => received.extend_from_slice(&chunk[..read]),
+            // Linux resets a socket closed with unread data, once the data
+            // that came before is read.
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("reading what the guest sent failed: {error}"),
+        }
+    }
     let mut answered = false;
     loop {
         match decode_guest_message(&received) {
             Ok((message, used)) => {
                 received.drain(..used);
-                answered |= matches!(message, GuestMessage::ActionResult { .. });
-                continue;
+                answered |= matches!(message, GuestMessage::ActionResult { id: 3, .. });
             }
-            Err(RpcError::Incomplete { .. }) => {}
+            Err(RpcError::Incomplete { .. }) => break,
             Err(error) => panic!("the guest sent a bad message: {error}"),
         }
-        let mut chunk = [0; 16 * 1024];
-        let read = guest
-            .host
-            .read(&mut chunk)
-            .expect("the guest hangs up in time");
-        if read == 0 {
-            break;
-        }
-        received.extend_from_slice(&chunk[..read]);
     }
     assert!(!answered, "the result came after all");
 
@@ -607,4 +628,32 @@ fn a_host_that_stops_reading_is_disconnected_rather_than_lose_a_result() {
     guest.reconnect();
     assert!(matches!(guest.recv(), GuestMessage::Ready { .. }));
     assert_eq!(guest.windows(), []);
+}
+
+#[test]
+fn a_host_asks_for_the_whole_screen_again_for_a_new_viewer() {
+    let mut guest = Guest::start(Viewport::default());
+    // The cursor goes out once a host connects, and again only when it
+    // changes or the host asks for the whole screen.
+    let first_cursor =
+        |message| matches!(message, GuestMessage::Stream(StreamFrame::Cursor { .. }));
+    guest.until(|message| first_cursor(message).then_some(()));
+
+    guest.send(&HostMessage::Refresh);
+    let (mut cursor, mut screen) = (false, false);
+    while !(cursor && screen) {
+        match guest.recv() {
+            GuestMessage::Stream(StreamFrame::Cursor { .. }) => cursor = true,
+            GuestMessage::Stream(StreamFrame::Video { keyframe: true, .. }) => screen = true,
+            GuestMessage::Stream(StreamFrame::Tile {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                ..
+            }) if (width, height) == (1440, 900) => screen = true,
+            _ => {}
+        }
+    }
+    assert!(guest.shut_down().is_ok());
 }

@@ -9,14 +9,31 @@
 //!   development with no daemon to install.
 //! - [`DriverKind::Gvisor`]: Linux without KVM, `runsc --platform=systrap`.
 
+pub mod libkrun;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use hotseat_proto::SeatSpec;
+use hotseat_proto::{EgressPolicy, SeatSpec};
 
 use crate::{HostError, Result};
+
+/// Makes the driver of `kind`, booting Seats from the root file system at
+/// `rootfs`.
+///
+/// # Errors
+///
+/// [`HostError::DriverNotImplemented`] for Firecracker and gVisor, which
+/// arrive later, and the driver's own error when it can't run here.
+pub fn open_driver(kind: DriverKind, rootfs: &Path) -> Result<Arc<dyn SeatDriver>> {
+    match kind {
+        DriverKind::Libkrun => Ok(Arc::new(libkrun::LibkrunDriver::new(rootfs)?)),
+        DriverKind::Firecracker | DriverKind::Gvisor => Err(HostError::DriverNotImplemented(kind)),
+    }
+}
 
 /// Boots Seats in one kind of sandbox.
 #[async_trait]
@@ -26,6 +43,10 @@ pub trait SeatDriver: Send + Sync {
 
     /// Whether [`SeatDriver::restore`] and [`RunningSeat::pause`] work.
     fn supports_snapshots(&self) -> bool;
+
+    /// Whether Seats get a network behind an [`EgressPolicy::Allowlist`];
+    /// without it every Seat must [`EgressPolicy::Deny`].
+    fn supports_egress(&self) -> bool;
 
     /// Cold-boots a Seat.
     async fn create(&self, spec: &SeatSpec) -> Result<Box<dyn RunningSeat>>;
@@ -46,6 +67,21 @@ pub trait RunningSeat: Send + Sync {
 
     /// Stops the Seat and deletes its ephemeral disk.
     async fn destroy(self: Box<Self>) -> Result<()>;
+}
+
+/// Refuses `egress` a driver can't enforce.
+///
+/// # Errors
+///
+/// [`HostError::InvalidSpec`] for an allowlist on a driver without egress.
+pub(crate) fn check_egress(driver: &dyn SeatDriver, egress: &EgressPolicy) -> Result<()> {
+    if *egress != EgressPolicy::Deny && !driver.supports_egress() {
+        return Err(HostError::InvalidSpec(format!(
+            "the {} driver runs Seats without network access; egress must be deny",
+            driver.kind()
+        )));
+    }
+    Ok(())
 }
 
 /// How the host reaches the guest inside a Seat.

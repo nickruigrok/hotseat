@@ -282,7 +282,7 @@ impl Compositor {
     ) -> Result<bool, CompositorError> {
         let now = Instant::now();
         let due = self
-            .frame_deadline()
+            .frame_deadline(now)
             .into_iter()
             .chain(self.state.clipboard_deadline())
             .min()
@@ -368,13 +368,16 @@ impl Compositor {
             }
         }
         self.damage.extend(self.state.wm.take_damage());
-        let now = Instant::now();
-        if self.frame_deadline().is_some_and(|due| due <= now) {
-            self.draw(now);
-        }
         self.update_cursor();
+        // Messages before the frame: a host that just connected hears
+        // `Ready` before the encoder can hand over the frame, which the I/O
+        // thread would otherwise drop as coming before it.
         for message in std::mem::take(&mut self.state.outbox) {
             (self.sink)(message);
+        }
+        let now = Instant::now();
+        if self.frame_deadline(now).is_some_and(|due| due <= now) {
+            self.draw(now);
         }
         if let Err(error) = self.display.flush_clients() {
             tracing::debug!(%error, "couldn't flush a Wayland client");
@@ -382,14 +385,11 @@ impl Compositor {
     }
 
     /// When the next frame is due, if anything waits for one.
-    fn frame_deadline(&self) -> Option<Instant> {
+    fn frame_deadline(&self, now: Instant) -> Option<Instant> {
         let waiting = !self.damage.is_empty()
             || !self.state.frame_callbacks.is_empty()
             || self.state.wm_has_damage;
-        waiting.then(|| {
-            self.last_frame
-                .map_or_else(Instant::now, |last| last + FRAME_INTERVAL)
-        })
+        waiting.then(|| self.last_frame.map_or(now, |last| last + FRAME_INTERVAL))
     }
 
     /// Draws the damage, hands the frame to the encoder and tells apps
@@ -425,7 +425,9 @@ impl Compositor {
         let frame = self.state.cursor_frame();
         if self.cursor.as_ref() != Some(&frame) {
             self.cursor = Some(frame.clone());
-            (self.sink)(GuestMessage::Stream(frame));
+            // Through the outbox, after `Ready` when a host just connected:
+            // the I/O thread drops what reaches a new host before it.
+            self.state.outbox.push(GuestMessage::Stream(frame));
         }
     }
 

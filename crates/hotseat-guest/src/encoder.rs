@@ -249,8 +249,11 @@ impl H264 {
     fn new() -> Result<Self, EncodeError> {
         // Screen content tuning and Baseline (no B-frames), so each frame
         // goes out as soon as it is encoded. Holding the bitrate may skip a
-        // frame; the next one, or the idle refresh, catches up.
+        // frame; the next one, or the idle refresh, catches up. One thread:
+        // left to itself `OpenH264` starts a worker per core (up to four),
+        // beside the guest's own three, and slices frames by the core count.
         let config = EncoderConfig::new()
+            .num_threads(1)
             .usage_type(UsageType::ScreenContentRealTime)
             .profile(Profile::Baseline)
             .rate_control_mode(RateControlMode::Bitrate)

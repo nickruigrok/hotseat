@@ -13,18 +13,36 @@ publish = false
 
 [workspace.dependencies]
 hotseat-host = { path = "crates/hotseat-host" }
+hotseat-guest = { path = "crates/hotseat-guest" }
 hotseat-proto = { path = "crates/hotseat-proto" }
 async-trait = "0.1.92"
+axum = { version = "0.8.9", default-features = false, features = [
+  "http1",
+  "json",
+  "tokio",
+] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-clap = { version = "4.6.10", features = ["derive"] }
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
 crossbeam-channel = "0.5.17"
+futures-util = { version = "0.3.34", default-features = false, features = [
+  "sink",
+] }
+getrandom = "0.4.4"
+hmac = "0.13.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["http1", "tokio"] }
 image-webp = "0.2.5"
 libc = "0.2.191"
+libloading = "0.9.1"
 mousiki = "0.2.1"
 openh264 = "0.9.10"
 rustix = { version = "1.1.6", features = ["event", "fs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = { version = "0.11.3", default-features = false }
+subtle = "2.6.1"
 swash = "0.2.10"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = [
@@ -32,6 +50,9 @@ tokio = { version = "1.54.1", default-features = false, features = [
   "net",
   "rt",
   "sync",
+] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
+  "handshake",
 ] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false }
