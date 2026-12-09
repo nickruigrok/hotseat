@@ -129,6 +129,13 @@ rm -rf "$root"/var/lib/apt/lists/* "$root"/var/cache/apt/* \
 rm -rf "$root"/dev/*
 # Every boot gets its own machine id.
 : >"$root/etc/machine-id"
+# No account has a password: nothing in /etc/shadow is worth reading.
+for file in "$root/etc/shadow" "$root/etc/gshadow"; do
+  if [[ -f $file ]]; then
+    sed -i -E 's/^([^:]*):[^:]*:/\1:*:/' "$file"
+  fi
+done
+rm -f "$root/etc/passwd-" "$root/etc/group-" "$root/etc/shadow-" "$root/etc/gshadow-"
 find "$root" -newermt "@$SOURCE_DATE_EPOCH" -print0 |
   xargs -0r touch --no-dereference --date="@$SOURCE_DATE_EPOCH"
 
@@ -140,6 +147,14 @@ if [[ $format == squashfs ]]; then
   (cd "$out" && sha256sum rootfs.squashfs >rootfs.squashfs.sha256)
   echo "Built $image"
 else
+  # hotseat copies the tree for each Seat as the user running it, who must
+  # read every file: Debian's root-only ones (/root, /etc/shadow) would fail
+  # the copy. The user who ran sudo owns the tree, so it is theirs to copy
+  # and delete; a copy keeps no other owner anyway.
+  chmod -R u+rwX,go+rX "$root"
+  if [[ -n ${SUDO_UID:-} && -n ${SUDO_GID:-} ]]; then
+    chown -hR "$SUDO_UID:$SUDO_GID" "$root"
+  fi
   rm -rf "$out/rootfs"
   mv "$root" "$out/rootfs"
   echo "Built $out/rootfs"

@@ -7,8 +7,8 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,8 @@ use hotseat_host::{
     DriverKind, GuestTransport, RunningSeat, SeatDriver, SeatManager, TokenSigner, ViewerScope,
 };
 use hotseat_proto::{
-    HostMessage, InputEvent, SeatId, SeatMode, SeatSpec, StreamFrame, encode_host_message,
+    GuestMessage, HostMessage, InputEvent, SeatId, SeatMode, SeatSpec, StreamFrame,
+    encode_guest_message, encode_host_message,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderName, HeaderValue};
@@ -144,6 +145,102 @@ impl RunningSeat for ThreadSeat {
     }
 }
 
+// ---- A driver whose guest stops reading ---------------------------------------
+
+/// Starts each Seat as a guest that says `Ready`, then reads nothing until
+/// the test hangs it up, as a stalled or crashing guest would.
+#[derive(Default)]
+struct SilentDriver {
+    guest: Arc<Mutex<Option<UnixStream>>>,
+}
+
+impl SilentDriver {
+    /// The guest goes, without the host asking.
+    fn hang_up(&self) {
+        drop(self.guest.lock().expect("lock").take());
+    }
+}
+
+struct SilentSeat {
+    transport: GuestTransport,
+    dir: PathBuf,
+    guest: Arc<Mutex<Option<UnixStream>>>,
+}
+
+#[async_trait]
+impl SeatDriver for SilentDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::Libkrun
+    }
+
+    fn supports_snapshots(&self) -> bool {
+        false
+    }
+
+    fn supports_egress(&self) -> bool {
+        false
+    }
+
+    async fn create(&self, spec: &SeatSpec) -> hotseat_host::Result<Box<dyn RunningSeat>> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hs-silent-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let socket = dir.join("guest.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        let ready = encode_guest_message(&GuestMessage::Ready {
+            viewport: spec.viewport,
+            mode: SeatMode::Agent,
+        })
+        .expect("encodes");
+        let guest = Arc::clone(&self.guest);
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept()
+                && stream.write_all(&ready).is_ok()
+            {
+                *guest.lock().expect("lock") = Some(stream);
+            }
+        });
+        Ok(Box::new(SilentSeat {
+            transport: GuestTransport::Unix(socket),
+            dir,
+            guest: Arc::clone(&self.guest),
+        }))
+    }
+
+    async fn restore(
+        &self,
+        _snapshot: &Path,
+        _spec: &SeatSpec,
+    ) -> hotseat_host::Result<Box<dyn RunningSeat>> {
+        Err(hotseat_host::HostError::SnapshotsUnsupported(
+            DriverKind::Libkrun,
+        ))
+    }
+}
+
+#[async_trait]
+impl RunningSeat for SilentSeat {
+    fn transport(&self) -> &GuestTransport {
+        &self.transport
+    }
+
+    async fn pause(&self, _target: &Path) -> hotseat_host::Result<()> {
+        Err(hotseat_host::HostError::SnapshotsUnsupported(
+            DriverKind::Libkrun,
+        ))
+    }
+
+    async fn destroy(self: Box<Self>) -> hotseat_host::Result<()> {
+        drop(self.guest.lock().expect("lock").take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+        Ok(())
+    }
+}
+
 // ---- The host on a TCP port ----------------------------------------------------
 
 struct Host {
@@ -154,10 +251,11 @@ struct Host {
 
 impl Host {
     async fn start(api_key: Option<&str>) -> Self {
-        let manager = Arc::new(SeatManager::new(
-            Arc::new(ThreadDriver),
-            TokenSigner::from_key(KEY),
-        ));
+        Self::start_on(Arc::new(ThreadDriver), api_key).await
+    }
+
+    async fn start_on(driver: Arc<dyn SeatDriver>, api_key: Option<&str>) -> Self {
+        let manager = Arc::new(SeatManager::new(driver, TokenSigner::from_key(KEY)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("binds");
@@ -917,4 +1015,101 @@ async fn a_stopping_host_starts_no_seats() {
     assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(refused.error_code(), "shutting_down");
     assert_eq!(host.manager.seat_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_goes_when_its_token_expires_though_the_guest_stopped_reading() {
+    let host = Host::start_on(Arc::new(SilentDriver::default()), None).await;
+    let id = host.create_seat(json!({})).await;
+    let ttl = 2;
+    let token = host.viewer_token_lasting(&id, "human", ttl).await;
+    let connected = Instant::now();
+    let mut stream = host.stream(&id, &token).await;
+    // Far more input than the host queues for a guest, and the guest's
+    // socket holds: the host waits on the guest to take it.
+    let key = StreamFrame::Input(InputEvent::KeyDown {
+        keysym: 0x61,
+        code: "KeyA".to_owned(),
+    });
+    let key = Message::Binary(Bytes::from(key.encode().expect("encodes")));
+    for _ in 0..5_000 {
+        tokio::time::timeout(TIMEOUT, stream.send(key.clone()))
+            .await
+            .expect("sends in time")
+            .expect("sends");
+    }
+
+    let within = Duration::from_secs(ttl + 1);
+    let frame = closed(&mut stream, within).await.expect("a close frame");
+    assert_eq!(frame.code, CloseCode::Policy);
+    assert!(connected.elapsed() <= within);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handover_the_guest_never_confirms_fails() {
+    let driver = Arc::new(SilentDriver::default());
+    let host = Host::start_on(Arc::clone(&driver) as Arc<dyn SeatDriver>, None).await;
+    let id = host.create_seat(json!({})).await;
+    let mode = format!("/v1/seats/{id}/mode");
+    let human = json!({ "mode": "human", "actorId": "user_1" });
+
+    let unconfirmed = host.call(Method::POST, &mode, Some(human.clone())).await;
+    assert_eq!(unconfirmed.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unconfirmed.error_code(), "seat_unavailable");
+    assert_eq!(host.mode(&id).await, "agent");
+
+    let answer = {
+        let host = &host;
+        let mode = &mode;
+        async move { host.call(Method::POST, mode, Some(human)).await }
+    };
+    let (gone, ()) = tokio::join!(answer, async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        driver.hang_up();
+    });
+    assert_eq!(gone.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(gone.error_code(), "guest_unavailable");
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_guest_dies_is_stopped() {
+    let driver = Arc::new(SilentDriver::default());
+    let host = Host::start_on(Arc::clone(&driver) as Arc<dyn SeatDriver>, None).await;
+    let id = host.create_seat(json!({})).await;
+    let (mut events, _) = host
+        .websocket(&format!("/v1/seats/{id}/events"), None, &[])
+        .await
+        .expect("upgrades");
+    let seat = format!("/v1/seats/{id}");
+    let status = |answer: &Answer| answer.json()["status"].clone();
+    assert_eq!(
+        status(&host.call(Method::GET, &seat, None).await),
+        "running"
+    );
+
+    driver.hang_up();
+    assert_eq!(
+        next_event(&mut events).await,
+        json!({ "type": "status_changed", "status": "stopped" })
+    );
+    // Said once: the listener closes after it.
+    let after = tokio::time::timeout(TIMEOUT, events.next())
+        .await
+        .expect("closed in time");
+    assert!(
+        matches!(after, Some(Ok(Message::Close(_)) | Err(_)) | None),
+        "{after:?}"
+    );
+    assert_eq!(
+        status(&host.call(Method::GET, &seat, None).await),
+        "stopped"
+    );
+    let listed = host.call(Method::GET, "/v1/seats", None).await;
+    assert_eq!(listed.json()[0]["status"], "stopped", "{}", listed.text());
+
+    let destroyed = host.call(Method::DELETE, &seat, None).await;
+    assert!(destroyed.status.is_success(), "{}", destroyed.text());
+    host.stop().await;
 }

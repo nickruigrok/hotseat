@@ -67,9 +67,15 @@ struct Live {
 impl ManagedSeat {
     fn info(&self) -> SeatInfo {
         let live = lock(&self.live);
+        // A guest that went without the host stopping it took the Seat
+        // with it.
+        let status = match &live.conn {
+            Some(conn) if conn.is_lost() => SeatStatus::Stopped,
+            _ => live.status,
+        };
         SeatInfo {
             id: self.id.clone(),
-            status: live.status,
+            status,
             mode: live
                 .conn
                 .as_ref()
@@ -251,7 +257,9 @@ impl SeatManager {
     ///
     /// # Errors
     ///
-    /// When there is no such running Seat, or its guest is gone.
+    /// When there is no such running Seat, or its guest is gone or doesn't
+    /// confirm the mode in time: [`HostError::GuestDisconnected`] or
+    /// [`HostError::GuestTimeout`].
     pub async fn set_mode(
         &self,
         id: &SeatId,
@@ -261,13 +269,21 @@ impl SeatManager {
     ) -> Result<SeatInfo> {
         let seat = self.seat(id)?;
         let conn = seat.conn()?;
-        conn.send(&HostMessage::SetMode {
+        let deadline = tokio::time::Instant::now() + MODE_CONFIRM_TIMEOUT;
+        let message = HostMessage::SetMode {
             mode,
             actor_id,
             note,
-        })
-        .await?;
-        conn.wait_for_mode(mode, MODE_CONFIRM_TIMEOUT).await;
+        };
+        tokio::select! {
+            biased;
+            () = conn.closed() => Err(HostError::GuestDisconnected),
+            result = tokio::time::timeout_at(deadline, conn.send(&message)) => {
+                result.map_err(|_| HostError::GuestTimeout)?
+            }
+        }?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        conn.wait_for_mode(mode, remaining).await?;
         Ok(seat.info())
     }
 
@@ -340,7 +356,12 @@ impl SeatManager {
             return Err(HostError::SeatNotFound(id.clone()));
         };
         let conn = seat.conn()?;
-        handle.pause(&snapshot_dir(id)).await?;
+        // Pausing may take the guest's connection down with it.
+        conn.expect_hang_up();
+        if let Err(error) = handle.pause(&snapshot_dir(id)).await {
+            conn.cancel_expected_hang_up();
+            return Err(error);
+        }
         let mut live = lock(&seat.live);
         live.status = SeatStatus::Paused;
         live.paused_mode = conn.mode();
@@ -423,9 +444,9 @@ async fn stop(seat: &ManagedSeat) -> Result<()> {
         live.conn.take()
     };
     if let Some(conn) = conn {
-        conn.publish_event(SeatEvent::StatusChanged {
-            status: SeatStatus::Stopped,
-        });
+        // Claim and publish `Stopped` under the connection lock before
+        // shutting down so `Stopped` always precedes `closed` and fires once.
+        conn.claim_stop();
         conn.shut_down(SHUTDOWN_GRACE).await;
         conn.close();
     }

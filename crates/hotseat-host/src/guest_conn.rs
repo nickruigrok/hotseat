@@ -5,7 +5,9 @@
 //! to the callers waiting for them, stream frames to every viewer, events to
 //! every listener; a writer task sends what the host has to say. Either
 //! failing closes the connection: callers still waiting hear
-//! [`HostError::GuestDisconnected`], and viewers and listeners are told.
+//! [`HostError::GuestDisconnected`], and viewers and listeners are told. A
+//! guest that goes without the host stopping or pausing its Seat is lost:
+//! listeners hear the Seat stopped.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -18,7 +20,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use hotseat_proto::{
     ActionOutcome, ControlAction, GuestMessage, HostMessage, RpcError, SeatEvent, SeatMode,
-    StreamFrame, Viewport, decode_guest_message, encode_host_message,
+    SeatStatus, StreamFrame, Viewport, decode_guest_message, encode_host_message,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -75,10 +77,25 @@ struct LatestFrames {
     cursor: Option<Bytes>,
 }
 
+/// Connection lifecycle for attributing guest hang-ups strictly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HangUp {
+    Open,
+    Expected,
+    Lost,
+}
+
+#[derive(Debug)]
+struct ConnState {
+    pending: HashMap<u64, oneshot::Sender<ActionOutcome>>,
+    hang_up: HangUp,
+    closed: bool,
+}
+
 #[derive(Debug)]
 struct Shared {
     outgoing: mpsc::Sender<Vec<u8>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<ActionOutcome>>>,
+    state: Mutex<ConnState>,
     next_id: AtomicU64,
     latest: Mutex<LatestFrames>,
     frames: broadcast::Sender<Bytes>,
@@ -96,11 +113,31 @@ impl Shared {
     /// Marks the connection closed and fails every action still waiting.
     fn close(&self) {
         let waiting = {
-            let mut pending = lock(&self.pending);
+            let mut state = lock(&self.state);
+            state.closed = true;
             self.closed.send_replace(true);
-            std::mem::take(&mut *pending)
+            std::mem::take(&mut state.pending)
         };
         // Dropping the senders wakes each caller with an error.
+        drop(waiting);
+    }
+
+    /// The guest went, by hanging up or failing: unless the host expected
+    /// it, listeners hear the Seat stopped before the connection closes, so
+    /// the event is among the last they get.
+    fn lose(&self) {
+        let waiting = {
+            let mut state = lock(&self.state);
+            if state.hang_up == HangUp::Open {
+                state.hang_up = HangUp::Lost;
+                let _ = self.events.send(SeatEvent::StatusChanged {
+                    status: SeatStatus::Stopped,
+                });
+            }
+            state.closed = true;
+            self.closed.send_replace(true);
+            std::mem::take(&mut state.pending)
+        };
         drop(waiting);
     }
 
@@ -108,7 +145,7 @@ impl Shared {
         match message {
             GuestMessage::Stream(frame) => self.stream(&frame, raw.slice(MESSAGE_HEADER_LEN..)),
             GuestMessage::ActionResult { id, result } => {
-                if let Some(caller) = lock(&self.pending).remove(&id) {
+                if let Some(caller) = lock(&self.state).pending.remove(&id) {
                     let _ = caller.send(result);
                 }
             }
@@ -159,6 +196,7 @@ pub struct GuestConn {
 
 impl Drop for GuestConn {
     fn drop(&mut self) {
+        self.expect_hang_up();
         self.reader.abort();
         self.writer.abort();
         self.shared.close();
@@ -184,7 +222,11 @@ impl GuestConn {
         let (outgoing, queue) = mpsc::channel(OUTGOING_QUEUE);
         let shared = Arc::new(Shared {
             outgoing,
-            pending: Mutex::new(HashMap::new()),
+            state: Mutex::new(ConnState {
+                pending: HashMap::new(),
+                hang_up: HangUp::Open,
+                closed: false,
+            }),
             next_id: AtomicU64::new(1),
             latest: Mutex::new(LatestFrames::default()),
             frames: broadcast::channel(FRAME_BUFFER).0,
@@ -234,13 +276,13 @@ impl GuestConn {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (caller, outcome) = oneshot::channel();
         {
-            let mut pending = lock(&self.shared.pending);
+            let mut state = lock(&self.shared.state);
             // Checked under the lock `Shared::close` takes, so an action is
             // either failed by it or never registered.
-            if self.is_closed() {
+            if state.closed {
                 return Err(HostError::GuestDisconnected);
             }
-            pending.insert(id, caller);
+            state.pending.insert(id, caller);
         }
         // However this ends, answered, failed or cancelled with the caller,
         // the action stops waiting.
@@ -260,7 +302,7 @@ impl GuestConn {
 
     /// Joins the live stream: the frames to start with, then every frame.
     /// The caller asks the guest for the whole screen with
-    /// [`GuestConn::refresh`] once it is ready to send.
+    /// [`HostMessage::Refresh`] once it is ready to send.
     #[must_use]
     pub fn subscribe_stream(&self) -> StreamSubscription {
         let latest = lock(&self.shared.latest);
@@ -273,15 +315,6 @@ impl GuestConn {
             initial,
             frames: self.shared.frames.subscribe(),
         }
-    }
-
-    /// Asks the guest to send the whole screen and the cursor again.
-    ///
-    /// # Errors
-    ///
-    /// As [`GuestConn::send`].
-    pub async fn refresh(&self) -> Result<()> {
-        self.send(&HostMessage::Refresh).await
     }
 
     /// Every event from now on.
@@ -309,15 +342,78 @@ impl GuestConn {
     }
 
     /// Waits up to `timeout` for the guest to say `mode` drives.
-    pub async fn wait_for_mode(&self, mode: SeatMode, timeout: Duration) {
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::GuestDisconnected`] when the connection closes first,
+    /// and [`HostError::GuestTimeout`] when the guest doesn't say so in
+    /// time.
+    pub async fn wait_for_mode(&self, mode: SeatMode, timeout: Duration) -> Result<()> {
         let mut modes = self.shared.mode.subscribe();
-        let _ = tokio::time::timeout(timeout, modes.wait_for(|current| *current == mode)).await;
+        // The guard `wait_for` returns isn't `Send`: it is dropped inside.
+        let confirmed = async { modes.wait_for(|current| *current == mode).await.is_ok() };
+        tokio::select! {
+            // A mode confirmed just before the guest went still counts.
+            biased;
+            confirmed = tokio::time::timeout(timeout, confirmed) => match confirmed {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(HostError::GuestDisconnected),
+                Err(_) => Err(HostError::GuestTimeout),
+            },
+            () = self.closed() => Err(HostError::GuestDisconnected),
+        }
     }
 
     /// Whether the connection closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         *self.shared.closed.borrow()
+    }
+
+    /// Whether the guest went without the host stopping or pausing the
+    /// Seat: it crashed, or its VM died.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        lock(&self.shared.state).hang_up == HangUp::Lost
+    }
+
+    /// Tells the connection the host is stopping or pausing the Seat: the
+    /// guest going after this is no loss, and the host tells listeners
+    /// why itself.
+    pub fn expect_hang_up(&self) {
+        let mut state = lock(&self.shared.state);
+        if state.hang_up == HangUp::Open {
+            state.hang_up = HangUp::Expected;
+        }
+    }
+
+    /// Claims the Seat's terminal `Stopped` event under the connection lock
+    /// so `Stopped` is published strictly once and before `closed` becomes
+    /// `true`.
+    pub fn claim_stop(&self) {
+        let mut state = lock(&self.shared.state);
+        if state.hang_up == HangUp::Open {
+            state.hang_up = HangUp::Expected;
+            let _ = self.shared.events.send(SeatEvent::StatusChanged {
+                status: SeatStatus::Stopped,
+            });
+        }
+    }
+
+    /// Reverses [`Self::expect_hang_up`] if a pause attempt failed; if the
+    /// connection already closed meanwhile, reports the unexpected loss.
+    pub fn cancel_expected_hang_up(&self) {
+        let mut state = lock(&self.shared.state);
+        if state.hang_up == HangUp::Expected {
+            if state.closed {
+                state.hang_up = HangUp::Lost;
+                let _ = self.shared.events.send(SeatEvent::StatusChanged {
+                    status: SeatStatus::Stopped,
+                });
+            } else {
+                state.hang_up = HangUp::Open;
+            }
+        }
     }
 
     /// Resolves once the connection closes.
@@ -328,12 +424,14 @@ impl GuestConn {
     /// Closes the connection: waiting callers, viewers and listeners are
     /// told at once.
     pub fn close(&self) {
+        self.expect_hang_up();
         self.reader.abort();
         self.shared.close();
     }
 
     /// Asks the guest to stop and waits up to `timeout` for it to hang up.
     pub async fn shut_down(&self, timeout: Duration) {
+        self.expect_hang_up();
         let _ = tokio::time::timeout(timeout, async {
             if self.send(&HostMessage::Shutdown).await.is_ok() {
                 self.closed().await;
@@ -351,7 +449,7 @@ struct Waiting<'a> {
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        lock(&self.shared.pending).remove(&self.id);
+        lock(&self.shared.state).pending.remove(&self.id);
     }
 }
 
@@ -416,7 +514,7 @@ async fn read_guest(mut read: OwnedReadHalf, mut buffer: BytesMut, shared: Arc<S
                 Err(RpcError::Incomplete { .. }) => break,
                 Err(error) => {
                     tracing::warn!(%error, "the guest sent a bad message; closing its connection");
-                    shared.close();
+                    shared.lose();
                     return;
                 }
             }
@@ -434,7 +532,7 @@ async fn read_guest(mut read: OwnedReadHalf, mut buffer: BytesMut, shared: Arc<S
             }
         }
     }
-    shared.close();
+    shared.lose();
 }
 
 async fn write_host(
@@ -448,7 +546,7 @@ async fn write_host(
                 let Some(message) = message else { break };
                 if let Err(error) = write.write_all(&message).await {
                     tracing::warn!(%error, "writing to the guest failed");
-                    shared.close();
+                    shared.lose();
                     break;
                 }
             }

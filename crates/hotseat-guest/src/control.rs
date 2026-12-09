@@ -20,7 +20,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -128,8 +127,8 @@ pub struct Link {
     /// Notified by the encoder thread when `frames` has more.
     pub frames_ready: Arc<Notify>,
     /// Set when a message the host waits for (an action's result) didn't
-    /// fit `messages`: the connection then closes instead.
-    pub dropped_reply: Arc<AtomicBool>,
+    /// fit `messages`: the connection then closes at once instead.
+    pub dropped_reply: Arc<watch::Sender<bool>>,
     /// Closed when the Seat shuts down: the thread stops at once, even in
     /// the middle of writing to a host that stopped reading.
     pub shutdown: watch::Receiver<()>,
@@ -241,7 +240,7 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        dropped_reply.store(false, Ordering::Release);
+        dropped_reply.send_replace(false);
         if !send(&commands, &wake, Command::Connected) {
             return Ok(());
         }
@@ -321,7 +320,7 @@ struct Outgoing<'a> {
     /// Told of each action result written.
     in_flight: &'a InFlight,
     /// Set when an action's result was dropped.
-    dropped_reply: &'a AtomicBool,
+    dropped_reply: &'a watch::Sender<bool>,
 }
 
 /// Writes what the compositor and encoder produce until the compositor
@@ -332,9 +331,25 @@ struct Outgoing<'a> {
 /// Messages go first, and at most one stream frame between them, so a
 /// steady stream of video and audio never holds back an action's result
 /// or a mode change. When an action's result was dropped because the host
-/// stopped reading, the connection fails instead of carrying on without
-/// it.
+/// stopped reading, the connection fails at once, even mid-write, instead
+/// of carrying on without it: the host waiting for the result hears the
+/// guest hang up rather than nothing.
 async fn write_guest(
+    connection: &Connection,
+    messages: &mut MessageReceiver<GuestMessage>,
+    outgoing: Outgoing<'_>,
+) -> io::Result<()> {
+    let mut dropped = outgoing.dropped_reply.subscribe();
+    tokio::select! {
+        result = write_messages(connection, messages, outgoing) => result,
+        _ = dropped.wait_for(|dropped| *dropped) => Err(io::Error::other(
+            "the host stopped reading and an action's result was dropped",
+        )),
+    }
+}
+
+/// [`write_guest`]'s loop.
+async fn write_messages(
     connection: &Connection,
     messages: &mut MessageReceiver<GuestMessage>,
     outgoing: Outgoing<'_>,
@@ -343,7 +358,7 @@ async fn write_guest(
         frames,
         frames_ready,
         in_flight,
-        dropped_reply,
+        ..
     } = outgoing;
     let mut ready = false;
     let mut keyframe_sent = false;
@@ -354,11 +369,6 @@ async fn write_guest(
                 let Some(message) = message else {
                     return Ok(());
                 };
-                if dropped_reply.load(Ordering::Acquire) {
-                    return Err(io::Error::other(
-                        "the host stopped reading and an action's result was dropped",
-                    ));
-                }
                 ready |= matches!(message, GuestMessage::Ready { .. });
                 if ready {
                     write_message(connection, &message).await?;
@@ -936,7 +946,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let endpoint = config.endpoint.bind()?;
 
     let frames_ready = Arc::new(Notify::new());
-    let dropped_reply = Arc::new(AtomicBool::new(false));
+    let dropped_reply = Arc::new(watch::channel(false).0);
     let (stop_io, shutdown) = watch::channel(());
     let notify = Arc::clone(&frames_ready);
     let (pipeline, frames) =
@@ -986,7 +996,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
                     tracing::warn!(
                         "the host isn't reading; its connection closes rather than lose an action's result"
                     );
-                    dropped_reply.store(true, Ordering::Release);
+                    dropped_reply.send_replace(true);
                 } else {
                     tracing::warn!("the host isn't reading; a message for it was dropped");
                 }
@@ -1096,7 +1106,7 @@ mod tests {
                 let connection =
                     Connection::Unix(tokio::net::UnixStream::from_std(guest).expect("socket"));
                 let in_flight = InFlight::default();
-                let dropped_reply = AtomicBool::new(false);
+                let dropped_reply = watch::channel(false).0;
                 let outgoing = Outgoing {
                     frames: &frames,
                     frames_ready: &ready,
@@ -1233,7 +1243,7 @@ mod tests {
             messages,
             frames,
             frames_ready: Arc::new(Notify::new()),
-            dropped_reply: Arc::new(AtomicBool::new(false)),
+            dropped_reply: Arc::new(watch::channel(false).0),
             shutdown,
             reap_children: false,
         };

@@ -58,7 +58,8 @@
       "use strict";
       (() => {
         const MODES = ["agent", "human", "observe"];
-        const BUTTONS = ["left", "middle", "right"];
+        // The Seat's buttons by DOM `button`: each one's `buttons` bit.
+        const BUTTON_BITS = [1, 4, 2];
         const CURSORS = new Set([
           "alias",
           "all-scroll",
@@ -355,12 +356,12 @@
                 ? f.videoCodec
                 : "avc1.42001f";
               resetDecoder();
-              mode = f.mode;
+              setMode(f.mode);
               show();
               break;
             }
             case "mode":
-              mode = f.mode;
+              setMode(f.mode);
               show();
               break;
             case "tile": {
@@ -429,6 +430,7 @@
         // Where on the Seat's screen `event` is; null while the canvas has
         // no size to map it from.
         const point = (event) => {
+          if (viewport === null) return null;
           const rect = canvas.getBoundingClientRect();
           if (rect.width === 0 || rect.height === 0) return null;
           const x = Math.floor(
@@ -460,25 +462,65 @@
             : 0x01000000 + cp;
         };
 
+        // Buttons the Seat holds down, by pointer, and where each pointer
+        // last was. Browsers fire `pointerdown` and `pointerup` only for the
+        // first button down and the last one up; the buttons between change
+        // on `pointermove`.
+        const pressed = new Map();
+        const press = (pointerId, buttons, p) => {
+          const before = pressed.get(pointerId)?.buttons ?? new Set();
+          if (buttons.size === 0) pressed.delete(pointerId);
+          else pressed.set(pointerId, { buttons, p });
+          if (!driving()) return;
+          for (const button of [0, 1, 2]) {
+            if (before.has(button) === buttons.has(button)) continue;
+            input(
+              buttons.has(button) ? 0x02 : 0x03,
+              (w) => (w.u16(p.x), w.u16(p.y), w.u8(button))
+            );
+          }
+        };
+        const buttonsOf = (bits) =>
+          new Set([0, 1, 2].filter((button) => bits & BUTTON_BITS[button]));
+        // Lifts a pointer's buttons where `event` is, or where it last was.
+        const lift = (pointerId, event) => {
+          const last = pressed.get(pointerId);
+          if (last)
+            press(pointerId, new Set(), (event && point(event)) ?? last.p);
+        };
+
         canvas.addEventListener("pointermove", (event) => {
           if (!driving()) return;
           const p = point(event);
           if (!p) return;
           input(0x01, (w) => (w.u16(p.x), w.u16(p.y)));
+          // Only a pointer that went down on the canvas: one pressed
+          // elsewhere and dragged in presses nothing.
+          if (pressed.has(event.pointerId)) {
+            press(event.pointerId, buttonsOf(event.buttons), p);
+          }
         });
-        for (const [type, kind] of [
-          ["pointerdown", 0x02],
-          ["pointerup", 0x03],
-        ]) {
-          canvas.addEventListener(type, (event) => {
-            if (!driving() || !BUTTONS[event.button]) return;
-            event.preventDefault();
-            if (type === "pointerdown") canvas.focus();
-            const p = point(event);
-            if (!p) return;
-            const button = [0, 1, 2][event.button];
-            input(kind, (w) => (w.u16(p.x), w.u16(p.y), w.u8(button)));
-          });
+        canvas.addEventListener("pointerdown", (event) => {
+          if (!driving() || BUTTON_BITS[event.button] === undefined) return;
+          const p = point(event);
+          const before = pressed.get(event.pointerId)?.buttons ?? new Set();
+          if (!p || before.has(event.button)) return;
+          event.preventDefault();
+          canvas.focus();
+          try {
+            // A drag that leaves the canvas still ends on it.
+            canvas.setPointerCapture(event.pointerId);
+          } catch {
+            // The pointer is already gone; its `pointercancel` lifts it.
+          }
+          press(event.pointerId, new Set([...before, event.button]), p);
+        });
+        // `pointerup` ends the pointer's presses: lifting every button keeps
+        // each press paired with a release once pointer capture ends.
+        for (const type of ["pointerup", "pointercancel"]) {
+          canvas.addEventListener(type, (event) =>
+            lift(event.pointerId, event)
+          );
         }
         canvas.addEventListener("contextmenu", (event) => {
           if (driving()) event.preventDefault();
@@ -525,12 +567,28 @@
           event.preventDefault();
           input(0x11, (w) => (w.u32(sym), w.str(event.code)));
         });
-        canvas.addEventListener("blur", () => {
+        // Keys and buttons released outside the canvas, or in another
+        // window, would otherwise stay down.
+        const releaseAll = () => {
           for (const [code, sym] of held) {
             if (driving()) input(0x11, (w) => (w.u32(sym), w.str(code)));
           }
           held.clear();
+          for (const pointerId of [...pressed.keys()]) lift(pointerId);
+        };
+        canvas.addEventListener("blur", releaseAll);
+        window.addEventListener("blur", releaseAll);
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) releaseAll();
         });
+        // Handing the Seat back: it releases what the person held itself.
+        const setMode = (next) => {
+          if (mode === "human" && next !== "human") {
+            held.clear();
+            pressed.clear();
+          }
+          mode = next;
+        };
         show();
       })();
     </script>

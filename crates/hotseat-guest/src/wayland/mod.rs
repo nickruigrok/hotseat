@@ -368,13 +368,16 @@ impl Compositor {
             }
         }
         self.damage.extend(self.state.wm.take_damage());
+        self.update_cursor();
+        // Messages before the frame: a host that just connected hears
+        // `Ready` before the encoder can hand over the frame, which the I/O
+        // thread would otherwise drop as coming before it.
+        for message in std::mem::take(&mut self.state.outbox) {
+            (self.sink)(message);
+        }
         let now = Instant::now();
         if self.frame_deadline().is_some_and(|due| due <= now) {
             self.draw(now);
-        }
-        self.update_cursor();
-        for message in std::mem::take(&mut self.state.outbox) {
-            (self.sink)(message);
         }
         if let Err(error) = self.display.flush_clients() {
             tracing::debug!(%error, "couldn't flush a Wayland client");

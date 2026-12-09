@@ -797,6 +797,18 @@ async fn expired(expiry: &mut Option<Pin<Box<Sleep>>>) {
     }
 }
 
+/// Sends `message` to the guest. False, so the session ends, when the
+/// guest goes or the viewer's token expires first: a guest that stopped
+/// reading fills its queue, and must not hold a viewer past its token.
+async fn to_guest(viewer: &mut Viewer, conn: &GuestConn, message: &HostMessage) -> bool {
+    tokio::select! {
+        biased;
+        () = expired(&mut viewer.expiry) => false,
+        () = conn.closed() => false,
+        sent = conn.send(message) => sent.is_ok(),
+    }
+}
+
 async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerClaims) {
     let subscription = conn.subscribe_stream();
     let mut frames = subscription.frames;
@@ -805,7 +817,7 @@ async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerCl
             return;
         }
     }
-    if conn.refresh().await.is_err() {
+    if !to_guest(viewer, conn, &HostMessage::Refresh).await {
         return;
     }
     let actor = format!("viewer_{}", claims.jti);
@@ -820,7 +832,7 @@ async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerCl
                 // Behind: the frames it missed are gone, so it gets the
                 // whole screen again.
                 Err(RecvError::Lagged(_)) => {
-                    if conn.refresh().await.is_err() {
+                    if !to_guest(viewer, conn, &HostMessage::Refresh).await {
                         return;
                     }
                 }
@@ -829,7 +841,7 @@ async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerCl
             message = viewer.socket.next() => match message {
                 Some(Ok(Message::Binary(data))) => {
                     if let Some(frame) = viewer_frame(&data, claims.mode, &actor)
-                        && conn.send(&HostMessage::Stream(frame)).await.is_err()
+                        && !to_guest(viewer, conn, &HostMessage::Stream(frame)).await
                     {
                         return;
                     }
