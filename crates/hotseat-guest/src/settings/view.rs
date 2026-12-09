@@ -24,6 +24,7 @@ use crate::ui::tokens::{
 use crate::ui::widgets::{PAGE_TITLE_GAP, TOGGLE_SIZE, Ui};
 use crate::ui::window::{AppView, PointerEvent};
 use crate::ui::{pane, wallpaper};
+use crate::wayland::keys::SHIFT;
 
 /// The gap between wallpaper tiles, and between a tile and its name.
 const TILE_GAP: i32 = 16;
@@ -33,6 +34,9 @@ const TILE_NAME_GAP: i32 = 8;
 const SWATCH_RADIUS: i32 = 10;
 const SWATCH_GAP: i32 = 12;
 const SWATCH_RING: i32 = 4;
+/// How much taller the accent row grows with its swatches on a line of
+/// their own.
+const SWATCH_LINE: i32 = 2 * (SWATCH_RADIUS + SWATCH_RING) + 8;
 /// A row's leading icon box, and the gap after it.
 const ROW_ICON: i32 = 28;
 const ROW_ICON_GAP: i32 = 12;
@@ -44,9 +48,16 @@ const HEADER_HEIGHT: i32 = 2 * CARD_INSET + HERO_LINE + 4 + CAPTION_LINE;
 /// How long a toggle's knob slides, and a new accent eases in.
 const SLIDE: Duration = Duration::from_millis(120);
 const ACCENT_FADE: Duration = Duration::from_millis(180);
-/// The Linux input codes of the arrow keys that move between sections.
+/// The Linux input codes of the arrow keys that move between sections,
+/// of Tab that moves between a section's controls, and of Enter and Space
+/// that press the one in focus.
 const KEY_UP: u32 = 103;
 const KEY_DOWN: u32 = 108;
+const KEY_TAB: u32 = 15;
+const KEY_ENTER: u32 = 28;
+const KEY_SPACE: u32 = 57;
+/// The focus ring's width, and how far out of its control it draws.
+const FOCUS_RING: i32 = 2;
 
 /// The accent colors offered: blue, indigo, violet, emerald, amber, rose
 /// and slate.
@@ -117,6 +128,8 @@ pub struct SettingsView {
     /// Why the last change failed.
     notice: Option<&'static str>,
     pointer: Option<(i32, i32)>,
+    /// The control the keyboard moved to, until the pointer presses.
+    focus: Option<Action>,
     hits: Vec<(Rect, Action)>,
     scroll: i32,
     /// The pane's content height and the window's, from the last frame.
@@ -148,6 +161,7 @@ impl SettingsView {
             client: None,
             notice: None,
             pointer: None,
+            focus: None,
             hits: Vec::new(),
             scroll: 0,
             content_height: 0,
@@ -168,6 +182,7 @@ impl SettingsView {
     pub fn show(&mut self, section: Section) {
         self.section = section;
         self.scroll = 0;
+        self.focus = None;
         self.refresh();
     }
 
@@ -212,7 +227,7 @@ impl SettingsView {
                     .and_then(|path| super::read_wallpaper(path))
                 else {
                     self.notice = Some(
-                        "That image can't be used: pick a PNG or WebP image of 512 KiB or less.",
+                        "That image can't be used: pick a PNG or WebP image of at most 512 KiB and 4096×4096 pixels.",
                     );
                     return;
                 };
@@ -232,8 +247,14 @@ impl SettingsView {
             }
             Action::Taskbar(position) => config.taskbar = Some(position),
             Action::Controls(position) => config.window_controls = Some(position),
-            Action::Clock => config.clock = Some(!self.style.clock),
-            Action::ModeIndicator => config.mode_indicator = Some(!self.style.mode_indicator),
+            Action::Clock => {
+                self.refresh();
+                config.clock = Some(!self.style.clock);
+            }
+            Action::ModeIndicator => {
+                self.refresh();
+                config.mode_indicator = Some(!self.style.mode_indicator);
+            }
         }
         let picked = match action {
             Action::Image(index) => self.images.get(index).cloned(),
@@ -300,6 +321,31 @@ impl SettingsView {
             .rev()
             .find(|(rect, _)| rect.contains(x, y))
             .map(|&(_, action)| action)
+    }
+
+    /// Moves the keyboard focus to the next control shown, or the one
+    /// before it `backwards`, round from the last to the first.
+    fn move_focus(&mut self, backwards: bool) -> bool {
+        let controls: Vec<Action> = self
+            .hits
+            .iter()
+            .map(|&(_, action)| action)
+            .filter(|action| !matches!(action, Action::Section(_)))
+            .collect();
+        let count = controls.len();
+        let at = self
+            .focus
+            .and_then(|focus| controls.iter().position(|&action| action == focus));
+        let next = match at {
+            Some(at) if backwards => at + count - 1,
+            Some(at) => at + 1,
+            None if backwards => count.saturating_sub(1),
+            None => 0,
+        };
+        let focus = controls.get(next % count.max(1)).copied();
+        let changed = focus != self.focus;
+        self.focus = focus;
+        changed
     }
 
     fn scroll_by(&mut self, delta: i32) -> bool {
@@ -399,6 +445,10 @@ impl AppView for SettingsView {
         "hotseat-settings"
     }
 
+    fn font(&self) -> Option<&str> {
+        self.style.font.as_deref()
+    }
+
     fn render(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache, width: u32, height: u32) {
         let (width, height) = (
             i32::try_from(width).unwrap_or(i32::MAX),
@@ -406,6 +456,105 @@ impl AppView for SettingsView {
         );
         self.height = height;
         let palette = self.palette(Instant::now());
+        self.draw_frame(pixmap, labels, palette, width, height);
+        let max = (self.content_height - height).max(0);
+        if self.scroll > max {
+            self.scroll = max;
+            self.draw_frame(pixmap, labels, palette, width, height);
+        }
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent) -> bool {
+        let before = self.hovered();
+        let mut unfocused = false;
+        match event {
+            PointerEvent::Motion { x, y } => self.pointer = Some((x, y)),
+            PointerEvent::Leave => self.pointer = None,
+            PointerEvent::Press { x, y } => {
+                self.pointer = Some((x, y));
+                unfocused = self.focus.take().is_some();
+                if let Some(action) = self.hovered() {
+                    self.act(action);
+                    return true;
+                }
+            }
+            PointerEvent::Release { .. } => {}
+        }
+        unfocused || self.hovered() != before
+    }
+
+    fn on_scroll(&mut self, _x: i32, _y: i32, delta: f32) -> bool {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "float to int casts saturate, and a wheel step is small"
+        )]
+        let delta = delta.round() as i32;
+        self.scroll_by(delta)
+    }
+
+    fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
+        let step: isize = match key {
+            _ if !pressed => return false,
+            KEY_UP => -1,
+            KEY_DOWN => 1,
+            KEY_TAB => return self.move_focus(modifiers & SHIFT != 0),
+            KEY_ENTER | KEY_SPACE => {
+                let Some(action) = self.focus else {
+                    return false;
+                };
+                self.act(action);
+                return true;
+            }
+            _ => return false,
+        };
+        let index = Section::ALL
+            .iter()
+            .position(|&section| section == self.section)
+            .unwrap_or(0);
+        match index
+            .checked_add_signed(step)
+            .and_then(|index| Section::ALL.get(index))
+        {
+            Some(&section) => {
+                self.show(section);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn on_resize(&mut self, _width: u32, height: u32) {
+        self.height = i32::try_from(height).unwrap_or(i32::MAX);
+        self.scroll_by(0);
+    }
+
+    fn on_focus(&mut self, focused: bool) -> bool {
+        focused && self.refresh()
+    }
+
+    fn on_configure(&mut self) -> bool {
+        self.refresh()
+    }
+
+    fn animating(&self) -> bool {
+        self.slide.is_some_and(|(_, at)| at.elapsed() < SLIDE)
+            || self.accent.is_active(Instant::now())
+    }
+}
+
+// ---- Drawing ------------------------------------------------------------------
+
+impl SettingsView {
+    /// Draws one frame at the current scroll offset, updating `content_height`
+    /// and `hits`.
+    fn draw_frame(
+        &mut self,
+        pixmap: &mut Pixmap,
+        labels: &mut LabelCache,
+        palette: Palette,
+        width: i32,
+        height: i32,
+    ) {
         let pane = pane::begin(pixmap, &palette, (width, height), true);
         let mut hits = std::mem::take(&mut self.hits);
         hits.clear();
@@ -447,79 +596,22 @@ impl AppView for SettingsView {
         );
         self.content_height = bottom + self.scroll + PAGE_PADDING;
         pane.end(&mut ui, self.scroll, self.content_height);
+        let focused = self
+            .focus
+            .and_then(|focus| hits.iter().find(|&&(_, action)| action == focus));
+        if let Some(&(rect, _)) = focused {
+            draw::stroke_rounded(
+                pixmap,
+                rect.outset(FOCUS_RING),
+                [to_f32(CONTROL_RADIUS + FOCUS_RING); 4],
+                to_f32(FOCUS_RING),
+                palette.accent,
+                Transform::identity(),
+            );
+        }
         self.hits = hits;
-        let max = (self.content_height - height).max(0);
-        if self.scroll > max {
-            self.scroll = max;
-        }
     }
 
-    fn on_pointer(&mut self, event: PointerEvent) -> bool {
-        let before = self.hovered();
-        match event {
-            PointerEvent::Motion { x, y } => self.pointer = Some((x, y)),
-            PointerEvent::Leave => self.pointer = None,
-            PointerEvent::Press { x, y } => {
-                self.pointer = Some((x, y));
-                if let Some(action) = self.hovered() {
-                    self.act(action);
-                    return true;
-                }
-            }
-            PointerEvent::Release { .. } => {}
-        }
-        self.hovered() != before
-    }
-
-    fn on_scroll(&mut self, _x: i32, _y: i32, delta: f32) -> bool {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "float to int casts saturate, and a wheel step is small"
-        )]
-        let delta = delta.round() as i32;
-        self.scroll_by(delta)
-    }
-
-    fn on_key(&mut self, key: u32, pressed: bool, _modifiers: u32) -> bool {
-        let step: isize = match key {
-            KEY_UP if pressed => -1,
-            KEY_DOWN if pressed => 1,
-            _ => return false,
-        };
-        let index = Section::ALL
-            .iter()
-            .position(|&section| section == self.section)
-            .unwrap_or(0);
-        match index
-            .checked_add_signed(step)
-            .and_then(|index| Section::ALL.get(index))
-        {
-            Some(&section) => {
-                self.show(section);
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn on_resize(&mut self, _width: u32, height: u32) {
-        self.height = i32::try_from(height).unwrap_or(i32::MAX);
-        self.scroll_by(0);
-    }
-
-    fn on_focus(&mut self, focused: bool) -> bool {
-        focused && self.refresh()
-    }
-
-    fn animating(&self) -> bool {
-        self.slide.is_some_and(|(_, at)| at.elapsed() < SLIDE)
-            || self.accent.is_active(Instant::now())
-    }
-}
-
-// ---- Drawing ------------------------------------------------------------------
-
-impl SettingsView {
     /// Draws the current section from `top`; returns where it ends.
     fn page(&mut self, ui: &mut Ui<'_, Action>, left: i32, top: i32, width: i32) -> i32 {
         let palette = ui.palette;
@@ -544,7 +636,18 @@ impl SettingsView {
 
     fn appearance(&mut self, ui: &mut Ui<'_, Action>, left: i32, y: i32, width: i32) -> i32 {
         let y = y + PAGE_TITLE_GAP;
-        ui.card(Rect::new_clamped(left, y, width, 2 * TALL_ROW_HEIGHT));
+        let beside = swatches_beside(width);
+        let accent_row = if beside {
+            TALL_ROW_HEIGHT
+        } else {
+            TALL_ROW_HEIGHT + SWATCH_LINE
+        };
+        ui.card(Rect::new_clamped(
+            left,
+            y,
+            width,
+            TALL_ROW_HEIGHT + accent_row,
+        ));
         let (options, glyphs) = (["Light", "Dark"], [Glyph::Sun, Glyph::Moon]);
         let size = (ui.segmented_width(&options, &glyphs), CONTROL_HEIGHT);
         let description = Some("Light or dark, across the seat");
@@ -559,7 +662,7 @@ impl SettingsView {
         });
         let y = y + TALL_ROW_HEIGHT;
         ui.divider(left + CARD_INSET, y, width - 2 * CARD_INSET);
-        let y = accents(ui, left, y, width, self.accent_index());
+        let y = accents(ui, (left, y), width, beside, self.accent_index());
         let y = ui.section("Wallpaper", left, y, width);
         self.wallpapers(ui, left, y, width)
     }
@@ -817,27 +920,59 @@ fn wallpaper_tile(
     );
 }
 
-/// The accent color row from `y`, the swatches at the right with the
-/// `active` one ringed; returns where it ends.
-fn accents(ui: &mut Ui<'_, Action>, left: i32, y: i32, width: i32, active: Option<usize>) -> i32 {
+/// From a swatch's center to its ring's edge, and from one swatch's center
+/// to the next.
+const SWATCH_REACH: i32 = SWATCH_RADIUS + SWATCH_RING;
+const SWATCH_PITCH: i32 = 2 * SWATCH_RADIUS + SWATCH_GAP;
+
+/// The accent swatches' width in a row, their rings included.
+fn swatches_width() -> i32 {
     let count = i32::try_from(ACCENTS.len()).unwrap_or(0);
-    let pitch = 2 * SWATCH_RADIUS + SWATCH_GAP;
-    let size = (
-        count * pitch - SWATCH_GAP + 2 * SWATCH_RING,
-        2 * SWATCH_RADIUS,
-    );
+    (count - 1) * SWATCH_PITCH + 2 * SWATCH_REACH
+}
+
+/// Whether the accent swatches go beside their row's title in a card
+/// `width` wide: not when they'd take more than half of it, which leaves
+/// the title too little room.
+fn swatches_beside(width: i32) -> bool {
+    2 * swatches_width() <= width - 2 * CARD_INSET
+}
+
+/// The accent color row at `at`, the swatches at the right when `beside`
+/// and on a line of their own under the title otherwise, with the
+/// `active` one ringed; returns where it ends.
+fn accents(
+    ui: &mut Ui<'_, Action>,
+    (left, y): (i32, i32),
+    width: i32,
+    beside: bool,
+    active: Option<usize>,
+) -> i32 {
     let description = Some("Selection, focus and highlights");
-    let control = ui.row((left, y), width, "Accent", description, size);
-    for ((index, color), column) in ACCENTS.iter().enumerate().zip(0..) {
-        let color = accent_color(*color);
-        let center = (
-            control.x() + SWATCH_RING + SWATCH_RADIUS + column * pitch,
-            control.y() + SWATCH_RADIUS,
+    let (first, pitch, bottom) = if beside {
+        let size = (swatches_width(), 2 * SWATCH_RADIUS);
+        let control = ui.row((left, y), width, "Accent", description, size);
+        let first = (control.x() + SWATCH_REACH, control.y() + SWATCH_RADIUS);
+        (first, SWATCH_PITCH, y + TALL_ROW_HEIGHT)
+    } else {
+        ui.row((left, y), width, "Accent", description, (0, 0));
+        // Closer together when the card is too narrow even for that.
+        let gaps = i32::try_from(ACCENTS.len() - 1).unwrap_or(1).max(1);
+        let room = width - 2 * CARD_INSET - 2 * SWATCH_REACH;
+        let bottom = y + TALL_ROW_HEIGHT + SWATCH_LINE;
+        let first = (
+            left + CARD_INSET + SWATCH_REACH,
+            bottom - CARD_INSET - SWATCH_REACH,
         );
+        (first, SWATCH_PITCH.min(room.max(0) / gaps), bottom)
+    };
+    for ((index, color), column) in ACCENTS.iter().enumerate().zip(0..) {
+        let center = (first.0 + column * pitch, first.1);
         let chosen = active == Some(index);
+        let color = accent_color(*color);
         ui.swatch(center, SWATCH_RADIUS, color, chosen, Action::Accent(index));
     }
-    y + TALL_ROW_HEIGHT
+    bottom
 }
 
 fn preset_name(preset: WallpaperPreset) -> &'static str {
@@ -1044,6 +1179,47 @@ mod tests {
     }
 
     #[test]
+    fn tab_and_enter_or_space_change_a_setting_without_the_pointer() {
+        let mut view = SettingsView::new(info(), "seat".to_owned());
+        draw(&mut view);
+        // Mode's Light, then Dark: the page's first two controls.
+        assert!(view.on_key(KEY_TAB, true, 0));
+        assert_eq!(view.focus, Some(Action::Mode(ColorScheme::Light)));
+        assert!(view.on_key(KEY_TAB, true, 0));
+        assert!(view.on_key(KEY_ENTER, true, 0));
+        assert_eq!(view.style.scheme, ColorScheme::Dark);
+
+        draw(&mut view);
+        assert!(view.on_key(KEY_TAB, true, SHIFT), "Shift+Tab goes back");
+        assert!(view.on_key(KEY_SPACE, true, 0));
+        assert_eq!(view.style.scheme, ColorScheme::Light);
+
+        assert!(view.on_key(KEY_DOWN, true, 0));
+        assert_eq!(view.focus, None, "a new section starts unfocused");
+        assert!(!view.on_key(KEY_ENTER, true, 0), "nothing to press");
+    }
+
+    #[test]
+    fn accent_swatches_stay_in_their_card_in_the_narrowest_window() {
+        let mut view = SettingsView::new(info(), "seat".to_owned());
+        draw_at(&mut view, (480, 360));
+        // The narrowest window: a 200 pixel sidebar and a 232 pixel card.
+        let (left, right) = (200 + PAGE_PADDING, 480 - PAGE_PADDING);
+        let swatches: Vec<Rect> = view
+            .hits
+            .iter()
+            .filter(|(_, action)| matches!(action, Action::Accent(_)))
+            .map(|&(rect, _)| rect)
+            .collect();
+        assert_eq!(swatches.len(), ACCENTS.len());
+        for rect in swatches {
+            assert!(rect.x() >= left + CARD_INSET, "{rect:?}");
+            assert!(rect.right() <= right - CARD_INSET, "{rect:?}");
+            assert!(rect.bottom() <= 360, "{rect:?}");
+        }
+    }
+
+    #[test]
     fn the_keyboard_moves_between_sections_and_the_wheel_scrolls() {
         let mut view = SettingsView::new(info(), "seat".to_owned());
         assert!(view.on_key(KEY_DOWN, true, 0));
@@ -1061,5 +1237,118 @@ mod tests {
         assert!(view.on_scroll(0, 0, 10_000.0), "a short window scrolls");
         assert_eq!(view.scroll, view.content_height - 360);
         assert!(!view.on_scroll(0, 0, 10.0), "at the end");
+    }
+
+    #[test]
+    fn narrowing_a_scrolled_window_clamps_and_redraws_in_place() {
+        let files = std::env::temp_dir().join(format!("hotseat-resize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&files);
+        std::fs::create_dir_all(&files).expect("files");
+        std::fs::write(files.join("a.png"), "placeholder").expect("file");
+        let mut view = SettingsView::new(
+            ShellInfo {
+                files_dir: files.clone(),
+                ..info()
+            },
+            "seat".to_owned(),
+        );
+        click(&mut view, Action::TogglePicker);
+        draw_at(&mut view, (780, 360));
+        assert!(view.on_scroll(0, 0, 10_000.0), "scrolled to the end");
+        let wide_scroll = view.scroll;
+
+        // Narrowing shrinks the 16:9 wallpaper tiles, reducing content height.
+        let mut first = Pixmap::new(500, 360).expect("pixmap");
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        view.on_resize(500, 360);
+        view.render(&mut first, &mut labels, 500, 360);
+        let first_hits = view.hits.clone();
+        assert!(view.scroll < wide_scroll, "scroll clamped for shorter page");
+        assert_eq!(view.scroll, (view.content_height - 360).max(0));
+
+        // A second render at the same size must match the first frame pixel-for-pixel
+        // and hit-for-hit, proving the first frame already drew at the clamped offset.
+        let mut second = Pixmap::new(500, 360).expect("pixmap");
+        view.render(&mut second, &mut labels, 500, 360);
+        assert_eq!(first_hits, view.hits);
+        assert_eq!(first.data(), second.data());
+        std::fs::remove_dir_all(&files).expect("cleans up");
+    }
+
+    #[test]
+    fn host_theme_updates_refresh_focused_settings_and_toggles() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+
+        use crate::shell_ipc::{ShellResponse, socket_path};
+
+        let dir = std::env::temp_dir().join(format!("hotseat-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = socket_path(&dir);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("binds");
+
+        let host_theme = Theme::Config(Box::new(ThemeConfig {
+            clock: Some(false),
+            font: Some("DejaVu Serif".to_owned()),
+            ..ThemeConfig::default()
+        }));
+        let current = Arc::new(Mutex::new(ShellInfo {
+            theme: host_theme,
+            ..info()
+        }));
+        let received = Arc::new(Mutex::new(Vec::<Theme>::new()));
+        let server_state = Arc::clone(&current);
+        let server_received = Arc::clone(&received);
+        let desktop = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).expect("reads") > 0 {
+                let request: ShellRequest = serde_json::from_str(&line).expect("request");
+                let info = match request {
+                    ShellRequest::GetInfo => server_state.lock().expect("lock").clone(),
+                    ShellRequest::SetTheme { theme } => {
+                        server_received.lock().expect("lock").push(theme.clone());
+                        let mut guard = server_state.lock().expect("lock");
+                        guard.theme = personalize(guard.theme.clone(), Some(&theme));
+                        guard.clone()
+                    }
+                };
+                let mut answer = serde_json::to_vec(&ShellResponse::Info(info)).expect("json");
+                answer.push(b'\n');
+                reader.get_mut().write_all(&answer).expect("answers");
+                line.clear();
+            }
+        });
+
+        // Settings starts with stale local state (clock: true, default font)
+        // while the host already changed to clock: false + DejaVu Serif.
+        let client = ShellClient::connect(&path).expect("connects");
+        let mut view = SettingsView::new(info(), "seat".to_owned()).with_client(client);
+        view.section = Section::Desktop;
+        assert!(view.style.clock);
+        assert_eq!(view.font(), None);
+
+        // Clicking the clock toggle without losing focus must refresh first and
+        // toggle the live `false` to `true`, rather than sending `false` again.
+        click(&mut view, Action::Clock);
+        assert!(view.style.clock);
+        assert_eq!(view.font(), Some("DejaVu Serif"));
+        let sent = received.lock().expect("lock");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(theme_config(&sent[0]).clock, Some(true));
+        drop(sent);
+
+        // A later out-of-band host change is picked up on compositor configure
+        // even while Settings keeps keyboard focus.
+        current.lock().expect("lock").theme = Theme::Mode(ColorScheme::Dark);
+        assert!(view.on_configure(), "refreshed from host update");
+        assert_eq!(view.style.scheme, ColorScheme::Dark);
+        assert!(!view.on_configure(), "unchanged on second configure");
+
+        drop(view);
+        desktop.join().expect("the desktop ran");
+        std::fs::remove_dir_all(&dir).expect("cleans up");
     }
 }

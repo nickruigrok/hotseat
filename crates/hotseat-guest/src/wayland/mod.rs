@@ -550,8 +550,14 @@ impl Compositor {
         self.damage.extend(self.state.wm.take_damage());
         self.damage.extend(self.renderer.tick(&self.state.wm, now));
         let damage = std::mem::take(&mut self.damage);
+        // What the renderer redrew, which can reach past the damage, so
+        // viewers get every pixel that changed.
+        let damage = if damage.is_empty() {
+            damage
+        } else {
+            self.renderer.render(&self.state.wm, &damage)
+        };
         if !damage.is_empty() {
-            self.renderer.render(&self.state.wm, &damage);
             let _ = self.encoder.try_submit(VideoFrame {
                 pixmap: self.renderer.frame().clone(),
                 damage,
@@ -726,6 +732,7 @@ impl Compositor {
     pub fn set_theme(&mut self, theme: Theme) {
         self.state.wm.set_theme(theme);
         self.state.wm_has_damage = true;
+        self.state.sync_windows_inner(true);
     }
 
     /// Resizes the virtual screen; apps and outputs follow. Returns
@@ -1364,6 +1371,13 @@ impl State {
     /// Tells apps their new size, states and focus after the shell moved,
     /// resized, focused or closed windows.
     fn sync_windows(&mut self) {
+        self.sync_windows_inner(false);
+    }
+
+    /// [`Self::sync_windows`], and when `force_configure` is set, sends a
+    /// configure to every mapped toplevel even if its size and states didn't
+    /// change (used when the shell's theme changes so built-in apps refresh).
+    fn sync_windows_inner(&mut self, force_configure: bool) {
         self.sync_keyboard_focus();
         self.sync_x11();
         let focused = self.wm.focused();
@@ -1395,7 +1409,7 @@ impl State {
             let states =
                 xdg::toplevel_states(placement, activated, resizing, toplevel.resource.version());
             let wanted = (client.width(), client.height(), states);
-            if toplevel.configured.as_ref() == Some(&wanted) {
+            if !force_configure && toplevel.configured.as_ref() == Some(&wanted) {
                 continue;
             }
             self.serial = self.serial.wrapping_add(1);

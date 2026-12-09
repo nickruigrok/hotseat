@@ -141,6 +141,7 @@ impl ShellStyle {
             host_surface.map_or(glass, |surface| with_alpha(surface, glass.alpha()))
         };
         let text = host(|palette| palette.text.as_ref()).unwrap_or(base.text);
+        let (sheet, card) = host_surface.map_or((base.sheet, base.card), raised);
         let palette = Palette {
             dark: scheme == ColorScheme::Dark,
             accent,
@@ -149,15 +150,20 @@ impl ShellStyle {
             glass: tint(base.glass),
             popup_glass: tint(base.popup_glass),
             mica: tint(base.mica),
-            sheet: base.sheet,
-            card: base.card,
+            sheet,
+            card,
             border: host_border.unwrap_or(base.border),
             host_border,
             text,
             text_muted: mix(text, surface, 0.45),
             hover: base.hover,
             pressed: base.pressed,
-            window: base.window,
+            // On the host's surface a window opens as a sheet, as in dark.
+            window: if host_surface.is_some() {
+                sheet
+            } else {
+                base.window
+            },
             close: rgb(0xE5, 0x48, 0x4D),
         };
         Self {
@@ -234,16 +240,33 @@ fn parse_hex(color: &HexColor) -> Option<ColorU8> {
     Some(rgb(channel(0)?, channel(2)?, channel(4)?))
 }
 
-/// White or near-black, whichever reads better on `background`.
-fn readable_on(background: ColorU8) -> ColorU8 {
+/// Whether dark text reads better than white on `background`.
+fn is_light(background: ColorU8) -> bool {
     // Rec. 709 luma, in 0..=255.
     let luma = 0.2126 * f32::from(background.red())
         + 0.7152 * f32::from(background.green())
         + 0.0722 * f32::from(background.blue());
-    if luma > 160.0 {
+    luma > 160.0
+}
+
+/// White or near-black, whichever reads better on `background`.
+fn readable_on(background: ColorU8) -> ColorU8 {
+    if is_light(background) {
         rgb(0x11, 0x11, 0x13)
     } else {
         rgb(0xFF, 0xFF, 0xFF)
+    }
+}
+
+/// The sheet and card a step up from a host's `surface`, as the defaults
+/// step up from theirs: towards white, gently on a dark surface so its
+/// light text still reads.
+fn raised(surface: ColorU8) -> (ColorU8, ColorU8) {
+    const WHITE: ColorU8 = rgb(0xFF, 0xFF, 0xFF);
+    if is_light(surface) {
+        (mix(surface, WHITE, 0.65), WHITE)
+    } else {
+        (mix(surface, WHITE, 0.03), mix(surface, WHITE, 0.07))
     }
 }
 
@@ -313,5 +336,24 @@ mod tests {
         assert_eq!(style.palette.accent, rgb(0x11, 0x22, 0x33));
         assert_eq!(style.wallpaper, Wallpaper::Preset(WallpaperPreset::Dunes));
         assert_eq!(style.chrome, WindowChrome::Borderless);
+    }
+
+    #[test]
+    fn a_host_surface_raises_its_own_sheet_and_card() {
+        let theme = Theme::Config(Box::new(ThemeConfig {
+            light: Some(ThemePalette {
+                surface: Some(hex("#111111")),
+                text: Some(hex("#FFFFFF")),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+        let palette = ShellStyle::resolve(&theme).palette;
+        for level in [palette.surface, palette.sheet, palette.card, palette.window] {
+            assert!(!is_light(level), "{level:?} is dark under white text");
+        }
+        assert_ne!(palette.surface, palette.sheet);
+        assert_ne!(palette.sheet, palette.card);
+        assert_eq!(palette.window, palette.sheet);
     }
 }

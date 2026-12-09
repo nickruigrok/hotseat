@@ -30,7 +30,7 @@ export type WallpaperPreset = "mist" | "mesh" | "dunes" | "arcs";
 /**
  * The desktop's wallpaper: a built-in {@link WallpaperPreset}, or a custom
  * PNG or WebP image as a `data:image/png;base64,` or `data:image/webp;base64,`
- * URL of at most 512 KiB.
+ * URL of at most 512 KiB and 4096×4096 pixels.
  */
 export type Wallpaper =
   | WallpaperPreset

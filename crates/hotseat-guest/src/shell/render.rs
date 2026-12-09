@@ -138,6 +138,29 @@ struct CachedWallpaper {
 }
 
 impl CachedWallpaper {
+    /// This wallpaper with `over` drawn on it at `opacity`, as a crossfade
+    /// shows them; its windows' glass is frosted again from the blend.
+    fn blend(self, over: &Self, opacity: f32) -> Self {
+        let paint = PixmapPaint {
+            opacity,
+            ..PixmapPaint::default()
+        };
+        let mix = |under: Option<Pixmap>, over: Option<&Pixmap>| {
+            let mut under = under?;
+            if let Some(over) = over {
+                under.draw_pixmap(0, 0, over.as_ref(), &paint, Transform::identity(), None);
+            }
+            Some(under)
+        };
+        Self {
+            key: over.key.clone(),
+            pixmap: mix(self.pixmap, over.pixmap.as_ref()),
+            small: mix(self.small, over.small.as_ref()),
+            frosted: mix(self.frosted, over.frosted.as_ref()),
+            mica: OnceCell::new(),
+        }
+    }
+
     fn frosted(&self) -> Option<&Pixmap> {
         self.frosted.as_ref()
     }
@@ -275,7 +298,16 @@ impl ShellRenderer {
         {
             let mut fade = Tween::settled(0.0);
             fade.animate_to(1.0, now, WALLPAPER_FADE);
-            self.prev_wallpaper = self.wallpaper.take().map(|cached| (cached, fade));
+            let shown = self
+                .wallpaper
+                .take()
+                .map(|cached| match self.prev_wallpaper.take() {
+                    // Changed again mid-fade: the new one fades in over what
+                    // shows now, not over the one that was fading in.
+                    Some((prev, prev_fade)) => prev.blend(&cached, prev_fade.value(now)),
+                    None => cached,
+                });
+            self.prev_wallpaper = shown.map(|cached| (cached, fade));
         }
         self.accent
             .retarget(wm.style().palette.accent, now, ACCENT_FADE);
@@ -304,9 +336,10 @@ impl ShellRenderer {
         &self.frame
     }
 
-    /// Redraws `damage` from `wm`'s state. After a screen resize, it
-    /// redraws everything.
-    pub fn render(&mut self, wm: &WindowManager, damage: &[Rect]) {
+    /// Redraws `damage` from `wm`'s state, and returns what it redrew: the
+    /// damage on the screen and the popups it drew again whole. After a
+    /// screen resize, it redraws everything.
+    pub fn render(&mut self, wm: &WindowManager, damage: &[Rect]) -> Vec<Rect> {
         let (width, height) = wm.size();
         let screen = Rect::new_clamped(0, 0, width, height);
         let resized = Ok(self.frame.width()) != u32::try_from(width)
@@ -317,7 +350,7 @@ impl ShellRenderer {
                 .zip(u32::try_from(height).ok())
                 .and_then(|(width, height)| Pixmap::new(width, height))
             else {
-                return;
+                return Vec::new();
             };
             self.frame = frame;
         }
@@ -362,7 +395,7 @@ impl ShellRenderer {
             .filter_map(|area| area.intersect(screen))
             .collect();
         rects.extend(popups);
-        for rect in rects {
+        for &rect in &rects {
             let Some(mut canvas) = Canvas::new(rect, &backdrop, palette) else {
                 continue;
             };
@@ -371,6 +404,7 @@ impl ShellRenderer {
         }
         self.wallpaper = Some(wallpaper);
         self.shadows = Some(shadows);
+        rects
     }
 
     /// The wallpaper for the frame's size and `style`, drawn and frosted
@@ -2315,6 +2349,49 @@ mod tests {
         assert_eq!(
             pixel(renderer.frame(), 200, 40),
             pixel(fresh.frame(), 200, 40)
+        );
+    }
+
+    /// A wallpaper changed again mid-fade fades in from what shows, not
+    /// from the one that was fading in.
+    #[test]
+    fn a_wallpaper_changed_mid_fade_fades_from_what_shows() {
+        let mut wm = WindowManager::new(400, 300, Theme::default(), SeatMode::Agent);
+        let mut renderer = renderer(&wm);
+        let start = Instant::now();
+        frame_at(&mut renderer, &mut wm, start);
+        wm.set_theme(Theme::Mode(ColorScheme::Dark));
+        frame_at(&mut renderer, &mut wm, start);
+        let midway_at = start + WALLPAPER_FADE / 2;
+        frame_at(&mut renderer, &mut wm, midway_at);
+        let midway = pixel(renderer.frame(), 200, 40);
+
+        wm.set_theme(Theme::Mode(ColorScheme::Light));
+        frame_at(&mut renderer, &mut wm, midway_at);
+        assert_eq!(pixel(renderer.frame(), 200, 40), midway);
+    }
+
+    /// Damage that touches an open Start menu reports the whole menu
+    /// redrawn, so viewers get all of its glass.
+    #[test]
+    fn damage_touching_the_start_menu_returns_the_whole_menu() {
+        let mut wm = WindowManager::new(800, 600, Theme::default(), SeatMode::Agent);
+        let mut renderer = renderer(&wm);
+        open_menu(&mut wm);
+        renderer.finish_animations();
+        wm.finish_animations();
+        let (width, height) = wm.size();
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, width, height)]);
+        let card = wm.launcher_menu_layout().expect("open").card;
+
+        let part = Rect::new_clamped(card.x() + 8, card.y() + 8, 16, 16);
+        let redrawn = renderer.render(&wm, &[part]);
+        assert!(redrawn.contains(&part), "{redrawn:?}");
+        assert!(
+            redrawn
+                .iter()
+                .any(|rect| rect.intersect(card) == Some(card)),
+            "{redrawn:?} covers {card:?}"
         );
     }
 

@@ -83,6 +83,8 @@ const MAX_IN_FLIGHT_ACTIONS: usize = 64;
 /// How long to wait after the host's socket fails to accept, so a lasting
 /// failure (no file descriptors left) doesn't spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// How long shutdown waits for the person's last choices to be saved.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most messages a CDP session holds for the browser. Past this the
 /// browser has fallen behind and the session closes; past
 /// [`MAX_CDP_QUEUED_BYTES`] held for every session together, the session
@@ -309,7 +311,24 @@ pub fn serve(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
-    runtime.block_on(serve_async(endpoint, link))
+    let saver = link
+        .shell
+        .as_ref()
+        .map(|shell| shell_ipc::save_latest(shell.saves.clone(), shell.home.clone(), shell.user));
+    runtime.block_on(async {
+        let saver = saver.map(tokio::spawn);
+        let result = serve_async(endpoint, link).await;
+        // On a clean stop the compositor dropped the saves' sender first:
+        // what a person chose last is written before the runtime stops,
+        // unless the disk takes too long.
+        if let Some(saver) = saver
+            && result.is_ok()
+            && tokio::time::timeout(SAVE_TIMEOUT, saver).await.is_err()
+        {
+            tracing::warn!("saving the desktop settings outlasted shutdown");
+        }
+        result
+    })
 }
 
 async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
@@ -433,13 +452,7 @@ fn serve_shell(
         let (reply, answer) = oneshot::channel();
         send(&commands, &wake, Command::Shell(request, reply)).then_some(answer)
     });
-    tokio::spawn(shell_ipc::serve(
-        listener,
-        ask,
-        shell.saves,
-        shell.home,
-        shell.user,
-    ));
+    tokio::spawn(shell_ipc::serve(listener, ask));
     Ok(())
 }
 
@@ -1845,8 +1858,10 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command)
     });
-    // Stopping the compositor closes the I/O thread's channels, and the
-    // shutdown signal stops it even mid-write to a host that isn't reading.
+    // Dropping the session drops the saves' sender, so the I/O thread saves
+    // the person's last choices before it stops. Stopping the compositor
+    // closes its channels, and the shutdown signal stops it even mid-write
+    // to a host that isn't reading.
     drop(session);
     drop(compositor);
     drop(stop_io);

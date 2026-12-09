@@ -54,6 +54,10 @@ pub trait AppView {
     fn title(&self) -> &str;
     /// The app's id, matching its desktop entry.
     fn app_id(&self) -> &str;
+    /// A font file path or name for labels, or `None` for the default font.
+    fn font(&self) -> Option<&str> {
+        None
+    }
     /// Draws the whole window, `width` by `height`, into `pixmap`.
     fn render(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache, width: u32, height: u32);
     /// The pointer moved, pressed or left.
@@ -67,6 +71,11 @@ pub trait AppView {
     fn on_resize(&mut self, width: u32, height: u32);
     /// The window gained or lost the keyboard focus.
     fn on_focus(&mut self, _focused: bool) -> bool {
+        false
+    }
+    /// The compositor sent a configure event after the window was shown,
+    /// such as when the desktop's theme changed.
+    fn on_configure(&mut self) -> bool {
         false
     }
     /// Whether something is moving, so the window draws again on the
@@ -143,9 +152,12 @@ pub fn run_on<V: AppView + 'static>(
     }
     surface.commit();
 
+    let font = view.font().map(str::to_owned);
+    let labels = LabelCache::new(TextRenderer::new(font.as_deref()));
     let mut state = State {
         view,
-        labels: LabelCache::new(TextRenderer::new(None)),
+        font,
+        labels,
         surface,
         shm,
         buffers: None,
@@ -192,6 +204,7 @@ impl Drop for Buffers {
 
 struct State<V> {
     view: V,
+    font: Option<String>,
     labels: LabelCache,
     surface: wl_surface::WlSurface,
     shm: wl_shm::WlShm,
@@ -245,6 +258,10 @@ impl<V: AppView + 'static> State<V> {
         let Some(frame) = &mut self.frame else {
             return Ok(());
         };
+        if self.view.font() != self.font.as_deref() {
+            self.font = self.view.font().map(str::to_owned);
+            self.labels = LabelCache::new(TextRenderer::new(self.font.as_deref()));
+        }
         frame.fill(tiny_skia::Color::TRANSPARENT);
         self.view.render(frame, &mut self.labels, width, height);
         // Premultiplied RGBA to the little-endian ARGB words `wl_shm` takes.
@@ -380,6 +397,7 @@ impl<V: AppView + 'static> Dispatch<xdg_surface::XdgSurface, ()> for State<V> {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
+            let mut resized = false;
             if let Some((width, height)) = state.pending.take() {
                 let size = (
                     configured_side(width, state.size.0),
@@ -388,10 +406,15 @@ impl<V: AppView + 'static> Dispatch<xdg_surface::XdgSurface, ()> for State<V> {
                 if size != state.size {
                     state.size = size;
                     state.view.on_resize(size.0, size.1);
+                    resized = true;
                 }
             }
+            let was_configured = state.configured;
             state.configured = true;
-            state.dirty = true;
+            let refreshed = was_configured && state.view.on_configure();
+            if !was_configured || resized || refreshed {
+                state.dirty = true;
+            }
         }
     }
 }

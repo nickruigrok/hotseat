@@ -338,16 +338,8 @@ fn settings_dir(home: &Path, user: Option<SeatUser>, create: bool) -> io::Result
 pub type Ask = Arc<dyn Fn(ShellRequest) -> Option<oneshot::Receiver<ShellInfo>> + Send + Sync>;
 
 /// Serves the built-in apps on `listener` until the runtime stops. Each
-/// request goes to the compositor through `ask`, and the choices the
-/// compositor sends on `saves` are saved in `home` as `user`.
-pub async fn serve(
-    listener: tokio::net::UnixListener,
-    ask: Ask,
-    saves: watch::Receiver<Option<Theme>>,
-    home: PathBuf,
-    user: Option<SeatUser>,
-) {
-    tokio::spawn(save_latest(saves, home, user));
+/// request goes to the compositor through `ask`.
+pub async fn serve(listener: tokio::net::UnixListener, ask: Ask) {
     let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         let stream = match listener.accept().await {
@@ -371,9 +363,11 @@ pub async fn serve(
     }
 }
 
-/// Saves each person's choices, the latest first when they come faster
-/// than the disk.
-async fn save_latest(
+/// Saves in `home`, as `user`, each of the person's choices the compositor
+/// sends on `saves`, the latest first when they come faster than the disk.
+/// Returns once the compositor dropped its sender, after saving what it
+/// sent last: `changed` reports a value not yet seen before the close.
+pub async fn save_latest(
     mut saves: watch::Receiver<Option<Theme>>,
     home: PathBuf,
     user: Option<SeatUser>,
@@ -798,6 +792,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_last_choice_is_saved_when_the_desktop_stops() {
+        let home = home();
+        let (choices, received) = watch::channel(None);
+        let saving = tokio::spawn(save_latest(received, home.clone(), None));
+        choices.send_replace(Some(Theme::Mode(ColorScheme::Light)));
+        // The saver is writing the first choice when the last comes, just
+        // before the desktop stops.
+        tokio::task::yield_now().await;
+        choices.send_replace(Some(Theme::Mode(ColorScheme::Dark)));
+        drop(choices);
+        saving.await.expect("the saver finishes");
+        assert_eq!(
+            load_theme(&home, None),
+            Some(chosen(&Theme::Mode(ColorScheme::Dark)))
+        );
+        std::fs::remove_dir_all(&home).expect("cleans up");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn apps_that_stall_give_their_places_back() {
         use tokio::io::AsyncBufReadExt;
@@ -811,8 +824,7 @@ mod tests {
             reply.send(info()).ok()?;
             Some(answer)
         });
-        let (_saves, saved) = watch::channel(None);
-        tokio::spawn(serve(listener, ask, saved, dir.clone(), None));
+        tokio::spawn(serve(listener, ask));
         let get_info = b"{\"type\":\"get_info\"}\n";
 
         let mut stalled = Vec::new();
@@ -854,8 +866,7 @@ mod tests {
             held.lock().ok()?.push(reply);
             Some(answer)
         });
-        let (_saves, saved) = watch::channel(None);
-        tokio::spawn(serve(listener, ask, saved, dir.clone(), None));
+        tokio::spawn(serve(listener, ask));
 
         let mut app = UnixStream::connect(&path).await.expect("connects");
         app.write_all(b"{\"type\":\"get_info\"}\n")

@@ -1638,6 +1638,10 @@ impl WindowManager {
             rect.width(),
             TITLEBAR_HEIGHT,
         ));
+        // A new title can move the taskbar's pills under the pointer.
+        if matches!(self.hover, Some(Hover::Pill(_))) {
+            self.clear_hover();
+        }
         self.damage_taskbar();
         if self.switcher.is_some() {
             self.damage_switcher();
@@ -3458,6 +3462,19 @@ mod tests {
         let launcher = layout.launcher;
         assert_eq!(desk.down(launcher.x() + 2, launcher.y() + 2), None);
         assert!(desk.wm.launcher_menu().is_some());
+    }
+
+    #[test]
+    fn a_new_title_clears_a_hovered_pill() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("One");
+        let (_, pill) = desk.wm.taskbar_layout().expect("taskbar").pills[0];
+        desk.move_to(pill.x() + 4, pill.y() + 4);
+        assert_eq!(desk.wm.hover(), Some(Hover::Pill(id)));
+
+        desk.wm
+            .set_title(id, "A much longer title that widens the pill");
+        assert_eq!(desk.wm.hover(), None);
     }
 
     fn entry(id: &str, name: &str, comment: Option<&str>, is_browser: bool) -> AppEntry {

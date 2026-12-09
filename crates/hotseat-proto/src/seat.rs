@@ -170,7 +170,9 @@ impl WallpaperPreset {
 
 /// The desktop backdrop: a built-in preset (`"mist"`, `"mesh"`, `"dunes"`,
 /// `"arcs"`), or a custom PNG or WebP image as a `data:image/png;base64,`
-/// or `data:image/webp;base64,` URL of at most [`MAX_WALLPAPER_BYTES`].
+/// or `data:image/webp;base64,` URL of at most [`MAX_WALLPAPER_BYTES`]
+/// and 4096×4096 pixels. The Seat draws a larger image as the default
+/// preset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Wallpaper {
