@@ -12,7 +12,7 @@ pub mod theme;
 pub mod wm;
 
 pub use render::ShellRenderer;
-pub use text::TextRenderer;
+pub use text::{TextRenderer, TextStyle};
 pub use theme::{Palette, ShellStyle};
 pub use wm::{
     Hover, Overlay, Placement, ShellAction, Switcher, TaskbarLayout, TitleButton, Window, WindowId,
@@ -24,7 +24,7 @@ pub use wm::{
     clippy::cast_precision_loss,
     reason = "screen coordinates are far below 2^24, where f32 is exact"
 )]
-const fn to_f32(value: i32) -> f32 {
+pub(crate) const fn to_f32(value: i32) -> f32 {
     value as f32
 }
 
@@ -33,7 +33,7 @@ const fn to_f32(value: i32) -> f32 {
     clippy::cast_possible_truncation,
     reason = "float to int casts saturate, and label measures are small"
 )]
-const fn to_i32(value: f32) -> i32 {
+pub(crate) const fn to_i32(value: f32) -> i32 {
     value as i32
 }
 
@@ -43,6 +43,6 @@ const fn to_i32(value: f32) -> i32 {
     clippy::cast_sign_loss,
     reason = "clamped to the u8 range first"
 )]
-fn to_u8(value: f32) -> u8 {
+pub(crate) fn to_u8(value: f32) -> u8 {
     value.round().clamp(0.0, 255.0) as u8
 }

@@ -1,0 +1,750 @@
+//! Vector icons, drawn at any size from one grid: Hotseat's own apps'
+//! icons, the launcher's glyph, and the 16 pixel line glyphs of sidebars
+//! and search boxes. App icons share one squircle and one light: a soft
+//! fall from top to bottom, a specular rim along the top and a little
+//! depth along the foot. Every other app shows its own PNG icon, scaled
+//! smoothly, or its initial on such a tile.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use tiny_skia::{
+    ColorU8, FilterQuality, LineCap, LineJoin, Path, PathBuilder, Pixmap, Stroke, Transform,
+};
+
+use super::draw::{
+    self, BADGE, HEADING, HERO, LabelCache, WHITE, mix, pixmap_height, pixmap_width, rgb,
+    with_alpha,
+};
+use crate::apps::AppEntry;
+use crate::damage::Rect;
+use crate::shell::{to_f32, to_i32};
+
+/// The grid app icons are drawn on, scaled to their size.
+const GRID: f32 = 40.0;
+/// The largest an app's own icon is kept, on its longer side: more than
+/// any size it is drawn at.
+pub const STORED_ICON: i32 = 64;
+/// The thinnest stroke an app icon draws, in pixels.
+const MIN_STROKE: f32 = 1.25;
+/// The square a 16 pixel glyph is drawn in, its strokes and all.
+const GLYPH_LAYER: i32 = 20;
+/// The stroke of the small glyphs.
+const SMALL_STROKE: f32 = 1.25;
+/// An app tile on the grid: a squircle `TILE_INSET` in from every side,
+/// with corners of `TILE_RADIUS`.
+const TILE_INSET: f32 = 2.5;
+const TILE_RADIUS: f32 = 9.0;
+/// The tiles of apps without an icon of their own, by a stable hue.
+const HUES: [ColorU8; 6] = [
+    rgb(0x25, 0x63, 0xEB),
+    rgb(0x0D, 0x94, 0x88),
+    rgb(0xE1, 0x1D, 0x48),
+    rgb(0x7C, 0x3A, 0xED),
+    rgb(0xD9, 0x77, 0x06),
+    rgb(0x16, 0xA3, 0x4A),
+];
+/// How much lighter an initial's tile is at its top, and darker at its
+/// foot, than its hue.
+const SHEEN: (f32, f32) = (0.12, 0.06);
+const BLACK: ColorU8 = rgb(0, 0, 0);
+/// Files: the folder's back and tab, the sheet in it, and its front, each
+/// from top to bottom.
+const FOLDER_BACK: (ColorU8, ColorU8) = (rgb(0x25, 0x63, 0xEB), rgb(0x1D, 0x4E, 0xD8));
+const FOLDER_SHEET: ColorU8 = rgb(0xF8, 0xFA, 0xFC);
+const FOLDER_FRONT: (ColorU8, ColorU8) = (rgb(0x60, 0xA5, 0xFA), rgb(0x3B, 0x82, 0xF6));
+/// How far below the grid's middle the folder sits, in grid units.
+const FOLDER_DROP: f32 = 1.5;
+/// Settings: the tile and the gear, light and dark, from top to bottom.
+const SETTINGS_TILE: [(ColorU8, ColorU8); 2] = [
+    (rgb(0xE2, 0xE8, 0xF0), rgb(0xCB, 0xD5, 0xE1)),
+    (rgb(0x3E, 0x47, 0x56), rgb(0x29, 0x30, 0x3C)),
+];
+const GEAR: [(ColorU8, ColorU8); 2] = [
+    (rgb(0x47, 0x55, 0x69), rgb(0x33, 0x41, 0x55)),
+    (rgb(0xE2, 0xE8, 0xF0), rgb(0xCB, 0xD5, 0xE1)),
+];
+/// Terminal: the tile from top to bottom, the prompt and the cursor.
+const TERMINAL: (ColorU8, ColorU8) = (rgb(0x23, 0x28, 0x33), rgb(0x13, 0x16, 0x1D));
+const TERMINAL_PROMPT: ColorU8 = rgb(0x34, 0xD3, 0x99);
+const TERMINAL_CURSOR: ColorU8 = rgb(0xF1, 0xF5, 0xF9);
+
+/// An app's icon: one of Hotseat's own apps', the app's own image, or
+/// its initial on a tile.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppIcon {
+    /// The app's own icon, fitted to the square.
+    Image(Arc<Pixmap>),
+    /// A folder.
+    Files,
+    /// A gear.
+    Settings,
+    /// A prompt on a dark tile.
+    Terminal,
+    /// `initial` on a tile in [`HUES`]`[hue]`.
+    Other {
+        /// The name's first letter, in capitals.
+        initial: String,
+        /// The tile's color, stable for the app.
+        hue: u8,
+    },
+}
+
+impl AppIcon {
+    /// The icon of a Start menu app: Hotseat's own app's, the app's own
+    /// image, or its initial on a tile whose hue its id picks.
+    #[must_use]
+    pub fn for_app(app: &AppEntry) -> Self {
+        Self::hotseat(&app.id)
+            .or_else(|| app.icon.as_ref().map(|icon| Self::Image(Arc::clone(icon))))
+            .unwrap_or_else(|| Self::other(&app.name, &app.id))
+    }
+
+    /// The icon of a window no Start menu app claims
+    /// ([`crate::shell::WindowManager::window_icon`] asks the apps first):
+    /// Hotseat's own app's by its `app_id`, or its title's initial on a
+    /// tile whose hue the app id picks, or the title without one.
+    #[must_use]
+    pub fn for_window(app_id: &str, title: &str) -> Self {
+        let key = if app_id.is_empty() { title } else { app_id };
+        Self::hotseat(app_id).unwrap_or_else(|| Self::other(title, key))
+    }
+
+    /// The icon of Hotseat's own app known by `id`, ignoring case.
+    fn hotseat(id: &str) -> Option<Self> {
+        let is = |names: &[&str]| names.iter().any(|name| id.eq_ignore_ascii_case(name));
+        if is(&["hotseat-files", "files"]) {
+            Some(Self::Files)
+        } else if is(&["hotseat-settings"]) {
+            Some(Self::Settings)
+        } else if is(&["foot", "footclient"]) {
+            Some(Self::Terminal)
+        } else {
+            None
+        }
+    }
+
+    fn other(name: &str, key: &str) -> Self {
+        let hue = fnv1a(&key.to_lowercase()) % 6;
+        Self::Other {
+            initial: name.chars().take(1).flat_map(char::to_uppercase).collect(),
+            hue: u8::try_from(hue).unwrap_or(0),
+        }
+    }
+
+    /// Draws the icon filling the square `rect`, on a light or `dark`
+    /// surface, shifted by `transform`'s whole-pixel translation.
+    pub fn draw(
+        &self,
+        pixmap: &mut Pixmap,
+        labels: &mut LabelCache,
+        rect: Rect,
+        dark: bool,
+        transform: Transform,
+    ) {
+        offscreen(pixmap, rect, transform, |icon| {
+            self.paint(icon, labels, dark);
+        });
+    }
+
+    /// Paints the icon filling `pixmap`, a square.
+    fn paint(&self, pixmap: &mut Pixmap, labels: &mut LabelCache, dark: bool) {
+        let side = pixmap_width(pixmap);
+        let scale = to_f32(side) / GRID;
+        let grid = Transform::from_scale(scale, scale);
+        // A stroke `width` grid units wide, but never thinner than
+        // `MIN_STROKE` pixels.
+        let stroke = |width: f32| (width * scale).max(MIN_STROKE) / scale;
+        let mut icon = Icon {
+            pixmap,
+            grid,
+            pixel: 1.0 / scale,
+        };
+        let scheme = usize::from(dark);
+        match self {
+            Self::Image(image) => {
+                if let Some(fitted) = fit(image, side) {
+                    let x = (side - pixmap_width(&fitted)) / 2;
+                    let y = (side - pixmap_height(&fitted)) / 2;
+                    draw::blit(icon.pixmap, &fitted, x, y);
+                }
+            }
+            Self::Files => {
+                // A folder: its back and tab, a sheet peeking out of it,
+                // and its front, lit along its top edge. Its tab draws the
+                // eye up, so it sits a little low to look centered beside
+                // the other icons.
+                icon.grid = icon.grid.pre_translate(0.0, FOLDER_DROP);
+                let (top, bottom) = (6.0, 34.0);
+                let back = |icon: &mut Icon<'_>, path| {
+                    icon.gradient(path, FOLDER_BACK, (top, bottom));
+                };
+                back(&mut icon, round_rect(TILE_INSET, top, 14.5, 8.0, 2.5));
+                back(&mut icon, round_rect(TILE_INSET, 9.0, 35.0, 25.0, 4.0));
+                icon.fill(round_rect(6.0, 11.5, 28.0, 14.0, 1.5), FOLDER_SHEET);
+                let front = |inset: f32| {
+                    round_rect(
+                        TILE_INSET + inset,
+                        15.0 + inset,
+                        35.0 - 2.0 * inset,
+                        19.0 - 2.0 * inset,
+                        4.0 - inset,
+                    )
+                };
+                icon.gradient(front(0.0), FOLDER_FRONT, (15.0, bottom));
+                let edge = (with_alpha(WHITE, 115), with_alpha(WHITE, 0));
+                let pixel = icon.pixel;
+                icon.stroke_lit(front(pixel / 2.0), edge, (15.0, 15.0 + 4.0 * pixel));
+            }
+            Self::Settings => {
+                // A machined tile with a gear on it, around a recessed hub.
+                let tile = SETTINGS_TILE[scheme];
+                icon.tile(tile);
+                let border = if dark {
+                    with_alpha(WHITE, 26)
+                } else {
+                    ColorU8::from_rgba(0x0F, 0x17, 0x2A, 31)
+                };
+                icon.lit(border);
+                icon.gradient(gear(), GEAR[scheme], (7.0, 33.0));
+                icon.fill(PathBuilder::from_circle(20.0, 20.0, 4.25), tile.1);
+                let shade = (
+                    ColorU8::from_rgba(0, 0, 0, 72),
+                    ColorU8::from_rgba(0, 0, 0, 0),
+                );
+                let pixel = icon.pixel;
+                let hub = PathBuilder::from_circle(20.0, 20.0, 4.25 - pixel / 2.0);
+                icon.stroke_lit(hub, shade, (15.75, 20.0));
+            }
+            Self::Terminal => {
+                icon.tile(TERMINAL);
+                icon.lit(with_alpha(WHITE, 61));
+                let mut chevron = PathBuilder::new();
+                chevron.move_to(12.0, 14.0);
+                chevron.line_to(18.0, 20.0);
+                chevron.line_to(12.0, 26.0);
+                icon.stroke(chevron.finish(), stroke(3.0), TERMINAL_PROMPT);
+                let cursor = round_rect(21.0, 24.5, 9.0, 3.0, 1.5);
+                icon.fill(cursor, TERMINAL_CURSOR);
+            }
+            Self::Other { initial, hue } => {
+                let hue = HUES.get(usize::from(*hue)).copied().unwrap_or(HUES[0]);
+                icon.tile((mix(hue, WHITE, SHEEN.0), mix(hue, BLACK, SHEEN.1)));
+                icon.lit(with_alpha(WHITE, 0));
+                let style = if side >= 36 {
+                    HERO
+                } else if side >= 24 {
+                    HEADING
+                } else {
+                    BADGE
+                };
+                if let Some(label) = labels.get(initial, style, WHITE, side) {
+                    let x = (side - pixmap_width(label)) / 2;
+                    let y = side / 2 - pixmap_height(label) / 2;
+                    draw::blit(icon.pixmap, label, x, y);
+                }
+            }
+        }
+    }
+}
+
+/// `image` scaled to fit a `side` pixel square, its shape kept: halved
+/// while it is at least twice too large, so no pixel is skipped, then
+/// smoothly scaled the rest of the way.
+#[must_use]
+pub fn fit(image: &Pixmap, side: i32) -> Option<Pixmap> {
+    let side = side.max(1);
+    let mut image = Cow::Borrowed(image);
+    while pixmap_width(&image).max(pixmap_height(&image)) >= 2 * side {
+        let (width, height) = (image.width() / 2, image.height() / 2);
+        image = Cow::Owned(draw::resample(
+            &image,
+            width,
+            height,
+            FilterQuality::Bilinear,
+        )?);
+    }
+    let (width, height) = (pixmap_width(&image), pixmap_height(&image));
+    let scale = to_f32(side) / to_f32(width.max(height).max(1));
+    let scaled = |pixels: i32| u32::try_from(to_i32((to_f32(pixels) * scale).round())).ok();
+    draw::resample(
+        &image,
+        scaled(width)?,
+        scaled(height)?,
+        FilterQuality::Bicubic,
+    )
+}
+
+/// `image` made no larger than [`STORED_ICON`] on its longer side, to be
+/// kept as an app's icon.
+#[must_use]
+pub fn shrink(image: Pixmap) -> Option<Pixmap> {
+    if pixmap_width(&image).max(pixmap_height(&image)) <= STORED_ICON {
+        Some(image)
+    } else {
+        fit(&image, STORED_ICON)
+    }
+}
+
+/// Paints `paint` into a pixmap of `rect`'s size, then copies it onto
+/// `pixmap` at `rect` shifted by `transform`'s whole-pixel translation:
+/// curves rasterized at one origin come out the same wherever they are
+/// drawn, so a partial redraw matches a full one.
+fn offscreen(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    transform: Transform,
+    paint: impl FnOnce(&mut Pixmap),
+) {
+    let (Ok(width), Ok(height)) = (u32::try_from(rect.width()), u32::try_from(rect.height()))
+    else {
+        return;
+    };
+    let Some(mut layer) = Pixmap::new(width, height) else {
+        return;
+    };
+    paint(&mut layer);
+    let x = rect.x() + to_i32(transform.tx);
+    let y = rect.y() + to_i32(transform.ty);
+    draw::blit(pixmap, &layer, x, y);
+}
+
+/// Paths drawn on an icon's grid.
+struct Icon<'a> {
+    pixmap: &'a mut Pixmap,
+    grid: Transform,
+    /// One pixel, in grid units.
+    pixel: f32,
+}
+
+impl Icon<'_> {
+    fn fill(&mut self, path: Option<Path>, color: ColorU8) {
+        if let Some(path) = path {
+            draw::fill_path(self.pixmap, &path, color, self.grid);
+        }
+    }
+
+    /// Fills `path` from `colors.0` at `span.0` down to `colors.1` at
+    /// `span.1`, in grid units.
+    fn gradient(&mut self, path: Option<Path>, colors: (ColorU8, ColorU8), span: (f32, f32)) {
+        if let Some(path) = path
+            && let Some(shader) = draw::vertical_gradient(span.0, span.1, colors.0, colors.1)
+        {
+            draw::paint_path(self.pixmap, &path, shader, None, self.grid);
+        }
+    }
+
+    /// Strokes `path` one pixel wide, from `colors.0` at `span.0` down to
+    /// `colors.1` at `span.1`, in grid units.
+    fn stroke_lit(&mut self, path: Option<Path>, colors: (ColorU8, ColorU8), span: (f32, f32)) {
+        if let Some(path) = path
+            && let Some(shader) = draw::vertical_gradient(span.0, span.1, colors.0, colors.1)
+        {
+            draw::paint_path(self.pixmap, &path, shader, Some(self.pixel), self.grid);
+        }
+    }
+
+    /// The app tile, lit from `colors.0` at its top to `colors.1` at its
+    /// foot.
+    fn tile(&mut self, colors: (ColorU8, ColorU8)) {
+        self.gradient(tile(0.0), colors, (TILE_INSET, GRID - TILE_INSET));
+    }
+
+    /// The tile's edge, its outermost pixel: `ring` all around, a specular
+    /// rim over it along the top, and a little depth along the foot.
+    fn lit(&mut self, ring: ColorU8) {
+        let edge = tile(self.pixel / 2.0);
+        if let Some(path) = &edge {
+            draw::stroke_path(self.pixmap, path, self.pixel, ring, self.grid);
+        }
+        let light = draw::vertical_ramp(
+            TILE_INSET,
+            GRID - TILE_INSET,
+            &[
+                (0.0, with_alpha(WHITE, 89)),
+                (0.35, with_alpha(WHITE, 0)),
+                (0.7, ColorU8::from_rgba(0, 0, 0, 0)),
+                (1.0, ColorU8::from_rgba(0, 0, 0, 41)),
+            ],
+        );
+        if let (Some(path), Some(light)) = (edge, light) {
+            draw::paint_path(self.pixmap, &path, light, Some(self.pixel), self.grid);
+        }
+    }
+
+    /// Strokes `path` `width` grid units wide, with round caps and joins.
+    fn stroke(&mut self, path: Option<Path>, width: f32, color: ColorU8) {
+        if let Some(path) = path {
+            let stroke = Stroke {
+                width,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            let paint = draw::solid(color);
+            self.pixmap
+                .stroke_path(&path, &paint, &stroke, self.grid, None);
+        }
+    }
+}
+
+fn round_rect(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Option<Path> {
+    draw::rounded_path((x, y), (x + width, y + height), [radius; 4])
+}
+
+/// The app tile's squircle, shrunk by `inset` grid units.
+fn tile(inset: f32) -> Option<Path> {
+    let (from, to) = (TILE_INSET + inset, GRID - TILE_INSET - inset);
+    draw::rounded_path((from, from), (to, to), [TILE_RADIUS - inset; 4])
+}
+
+/// A gear of eight teeth, solid: its hub is drawn over it.
+fn gear() -> Option<Path> {
+    let mut path = PathBuilder::new();
+    let point = |radius: f32, degrees: f32| {
+        let angle = degrees.to_radians();
+        (20.0 + radius * angle.cos(), 20.0 + radius * angle.sin())
+    };
+    for tooth in 0_u8..8 {
+        let at = f32::from(tooth) * 45.0 + 22.5;
+        for (index, (radius, offset)) in [(9.75, -12.0), (12.75, -8.0), (12.75, 8.0), (9.75, 12.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let (x, y) = point(radius, at + offset);
+            if tooth == 0 && index == 0 {
+                path.move_to(x, y);
+            } else {
+                path.line_to(x, y);
+            }
+        }
+    }
+    path.close();
+    path.finish()
+}
+
+/// The 32-bit FNV-1a hash of `text`: a stable pick for an app's hue.
+fn fnv1a(text: &str) -> u32 {
+    text.bytes().fold(0x811C_9DC5, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// The launcher's glyph: a 3 by 3 grid of dots 2.8 pixels across, 5
+/// pixels apart, centered exactly in `button`, so its margins are equal
+/// on every side.
+pub fn launcher_glyph(pixmap: &mut Pixmap, button: Rect, color: ColorU8, t: Transform) {
+    let middle = (to_f32(button.width()) / 2.0, to_f32(button.height()) / 2.0);
+    offscreen(pixmap, button, t, |layer| {
+        for row in [-5.0, 0.0, 5.0] {
+            for column in [-5.0, 0.0, 5.0] {
+                let center = (middle.0 + column, middle.1 + row);
+                draw::fill_circle(layer, center, 1.4, color, Transform::identity());
+            }
+        }
+    });
+}
+
+/// A line glyph: 16 pixels in 1.5 pixel strokes, or, for the small ones
+/// that lead a control's label, 14 pixels in 1.25 pixel strokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glyph {
+    /// A magnifier.
+    Search,
+    /// A circle, half filled: light and dark.
+    Appearance,
+    /// A screen with a taskbar.
+    Desktop,
+    /// An `i` in a circle.
+    About,
+    /// A picture: a frame with a hill and the sun.
+    Image,
+    /// A small sun: light.
+    Sun,
+    /// A small crescent moon: dark.
+    Moon,
+}
+
+/// Draws `kind` centered at `center`, in pixmap coordinates.
+pub fn glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: ColorU8) {
+    let half = GLYPH_LAYER / 2;
+    let layer = Rect::new_clamped(center.0 - half, center.1 - half, GLYPH_LAYER, GLYPH_LAYER);
+    offscreen(pixmap, layer, Transform::identity(), |layer| {
+        paint_glyph(layer, kind, (half, half), color);
+    });
+}
+
+fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: ColorU8) {
+    let (x, y) = (to_f32(center.0), to_f32(center.1));
+    let identity = Transform::identity();
+    match kind {
+        Glyph::Search => {
+            draw::stroke_circle(pixmap, (x - 1.5, y - 1.5), 5.0, 1.5, color, identity);
+            draw::line(
+                pixmap,
+                [(x + 2.0, y + 2.0), (x + 6.0, y + 6.0)],
+                1.5,
+                color,
+                identity,
+            );
+        }
+        Glyph::Appearance => {
+            draw::stroke_circle(pixmap, (x, y), 7.0, 1.5, color, identity);
+            let mut half = PathBuilder::new();
+            half.move_to(x, y - 7.0);
+            half.cubic_to(x - 3.9, y - 7.0, x - 7.0, y - 3.9, x - 7.0, y);
+            half.cubic_to(x - 7.0, y + 3.9, x - 3.9, y + 7.0, x, y + 7.0);
+            half.close();
+            if let Some(path) = half.finish() {
+                draw::fill_path(pixmap, &path, color, identity);
+            }
+        }
+        Glyph::Desktop => {
+            let screen = Rect::new_clamped(center.0 - 8, center.1 - 6, 16, 12);
+            draw::stroke_rounded(pixmap, screen, [2.5; 4], 1.5, color, identity);
+            let bar = Rect::new_clamped(center.0 - 8, center.1 + 2, 16, 4);
+            draw::fill_rect(pixmap, bar, color, identity);
+        }
+        Glyph::About => {
+            draw::stroke_circle(pixmap, (x, y), 7.0, 1.5, color, identity);
+            draw::fill_circle(pixmap, (x, y - 3.5), 1.1, color, identity);
+            draw::line(pixmap, [(x, y - 1.0), (x, y + 4.0)], 1.6, color, identity);
+        }
+        Glyph::Image => {
+            let frame = Rect::new_clamped(center.0 - 7, center.1 - 6, 14, 12);
+            draw::stroke_rounded(pixmap, frame, [2.5; 4], 1.5, color, identity);
+            draw::fill_circle(pixmap, (x - 2.5, y - 2.0), 1.4, color, identity);
+            let mut hill = PathBuilder::new();
+            hill.move_to(x - 6.0, y + 4.5);
+            hill.line_to(x - 1.0, y);
+            hill.line_to(x + 2.0, y + 2.5);
+            hill.line_to(x + 3.5, y + 1.0);
+            hill.line_to(x + 6.0, y + 3.5);
+            if let Some(path) = hill.finish() {
+                draw::stroke_path(pixmap, &path, 1.5, color, identity);
+            }
+        }
+        Glyph::Sun => {
+            draw::stroke_circle(pixmap, (x, y), 2.75, SMALL_STROKE, color, identity);
+            for step in 0_u8..8 {
+                let angle = f32::from(step) * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = angle.sin_cos();
+                let ray = [
+                    (x + 5.0 * cos, y + 5.0 * sin),
+                    (x + 6.5 * cos, y + 6.5 * sin),
+                ];
+                draw::line(pixmap, ray, SMALL_STROKE, color, identity);
+            }
+        }
+        Glyph::Moon => {
+            // A disc with a bite: three quarters of its edge, then the
+            // bite's half circle back across it.
+            let mut moon = PathBuilder::new();
+            let (radius, bite) = (5.75, 4.07);
+            let bite_center = (x + 2.875, y - 2.875);
+            moon.move_to(x + radius, y);
+            for step in 1_u8..=36 {
+                let angle = f32::from(step) / 36.0 * 1.5 * std::f32::consts::PI;
+                moon.line_to(x + radius * angle.cos(), y + radius * angle.sin());
+            }
+            for step in 1_u8..=24 {
+                let angle = (225.0 - 180.0 * f32::from(step) / 24.0).to_radians();
+                moon.line_to(
+                    bite_center.0 + bite * angle.cos(),
+                    bite_center.1 + bite * angle.sin(),
+                );
+            }
+            moon.close();
+            if let Some(path) = moon.finish() {
+                draw::stroke_path(pixmap, &path, SMALL_STROKE, color, identity);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::TextRenderer;
+
+    fn entry(id: &str, name: &str, is_browser: bool) -> AppEntry {
+        AppEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            comment: None,
+            program: id.into(),
+            args: Vec::new(),
+            is_browser,
+            icon: None,
+        }
+    }
+
+    /// A `side` pixel image: blue, with a red square in its top-left
+    /// quarter.
+    fn image(side: u32) -> Arc<Pixmap> {
+        let mut image = Pixmap::new(side, side).expect("pixmap");
+        image.fill(tiny_skia::Color::from_rgba8(0x1A, 0x73, 0xE8, 0xFF));
+        let half = i32::try_from(side / 2).expect("fits");
+        let quarter = Rect::new_clamped(0, 0, half, half);
+        draw::fill_rect(
+            &mut image,
+            quarter,
+            rgb(0xE0, 0x30, 0x30),
+            Transform::identity(),
+        );
+        Arc::new(image)
+    }
+
+    #[test]
+    fn hotseats_apps_match_ignoring_case_and_others_keep_a_stable_hue() {
+        assert_eq!(AppIcon::for_window("Hotseat-Files", "Home"), AppIcon::Files);
+        assert_eq!(AppIcon::for_window("FOOT", "~"), AppIcon::Terminal);
+        assert_eq!(
+            AppIcon::for_app(&entry("Hotseat-Settings", "Settings", false)),
+            AppIcon::Settings
+        );
+        // Other apps are drawn by nobody but themselves.
+        assert!(matches!(
+            AppIcon::for_window("chromium", "Docs"),
+            AppIcon::Other { .. }
+        ));
+        assert!(matches!(
+            AppIcon::for_app(&entry("hotseat-browser", "Web Browser", true)),
+            AppIcon::Other { .. }
+        ));
+
+        let gimp = AppIcon::for_app(&entry("gimp", "GIMP", false));
+        let AppIcon::Other { initial, hue } = &gimp else {
+            panic!("{gimp:?} is a tile");
+        };
+        assert_eq!(initial, "G");
+        assert!(*hue < 6);
+        // The same app, however its id is cased, keeps its hue; a window
+        // without an app id picks one by its title.
+        assert_eq!(AppIcon::for_app(&entry("GIMP", "gimp", false)), gimp);
+        assert_eq!(AppIcon::for_window("Gimp", "GNU Image"), gimp);
+        assert_eq!(AppIcon::for_window("", "Gimp"), gimp);
+        let hues: std::collections::HashSet<u8> = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            .into_iter()
+            .filter_map(|id| match AppIcon::for_window(id, id) {
+                AppIcon::Other { hue, .. } => Some(hue),
+                _ => None,
+            })
+            .collect();
+        assert!(hues.len() > 1, "apps get different hues: {hues:?}");
+    }
+
+    /// Every icon draws at every size, lit from above: lighter at its top
+    /// than at its foot, in light and dark.
+    #[test]
+    fn icons_draw_at_every_size_lit_from_above() {
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        for side in [16, 20, 28, 40] {
+            for icon in [
+                AppIcon::Files,
+                AppIcon::Settings,
+                AppIcon::Terminal,
+                AppIcon::for_window("", "Notes"),
+            ] {
+                let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
+                let rect = Rect::new_clamped(0, 0, side, side);
+                icon.draw(&mut pixmap, &mut labels, rect, true, Transform::identity());
+                assert!(
+                    pixmap.pixels().iter().any(|pixel| pixel.alpha() == 255),
+                    "{icon:?} at {side} draws something"
+                );
+            }
+        }
+        let luma = |pixmap: &Pixmap, (x, y): (u32, u32)| {
+            let pixel = pixmap.pixel(x, y).expect("pixel").demultiply();
+            u32::from(pixel.red()) * 3 + u32::from(pixel.green()) * 6 + u32::from(pixel.blue())
+        };
+        for dark in [false, true] {
+            for (icon, top, foot) in [
+                (AppIcon::Files, (20, 17), (20, 33)),
+                (AppIcon::Settings, (20, 5), (20, 35)),
+                (AppIcon::Terminal, (20, 5), (20, 35)),
+                (AppIcon::for_window("", "Notes"), (8, 8), (8, 32)),
+            ] {
+                let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
+                let rect = Rect::new_clamped(0, 0, 40, 40);
+                icon.draw(&mut pixmap, &mut labels, rect, dark, Transform::identity());
+                assert!(
+                    luma(&pixmap, top) > luma(&pixmap, foot),
+                    "{icon:?} in {dark}: lit from above"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_apps_own_image_wins_over_its_tile_but_not_over_hotseats_icons() {
+        let own = image(48);
+        let app = AppEntry {
+            icon: Some(Arc::clone(&own)),
+            ..entry("org.gimp.GIMP", "GIMP", false)
+        };
+        assert_eq!(AppIcon::for_app(&app), AppIcon::Image(own));
+        let files = AppEntry {
+            icon: Some(image(48)),
+            ..entry("hotseat-files", "Files", false)
+        };
+        assert_eq!(AppIcon::for_app(&files), AppIcon::Files);
+    }
+
+    /// An app's image fills the square, scaled smoothly with its shape
+    /// kept, at every size it is drawn.
+    #[test]
+    fn images_are_fitted_to_the_square_and_centered() {
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        let red = rgb(0xE0, 0x30, 0x30);
+        let blue = rgb(0x1A, 0x73, 0xE8);
+        for (source, side) in [(256, 16), (64, 20), (48, 40), (32, 40), (512, 28)] {
+            let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
+            let rect = Rect::new_clamped(0, 0, side, side);
+            let icon = AppIcon::Image(image(source));
+            icon.draw(&mut pixmap, &mut labels, rect, false, Transform::identity());
+            let at = |x: i32, y: i32| {
+                let (x, y) = (u32::try_from(x).expect("x"), u32::try_from(y).expect("y"));
+                pixmap.pixel(x, y).expect("pixel").demultiply()
+            };
+            let quarter = side / 4;
+            assert_eq!(at(quarter, quarter), red, "{source} at {side}");
+            assert_eq!(
+                at(side - 1 - quarter, side - 1 - quarter),
+                blue,
+                "{source} at {side}"
+            );
+            let past = pixmap.pixel(side.unsigned_abs(), side.unsigned_abs());
+            assert!(
+                past.is_none_or(|pixel| pixel.alpha() == 0),
+                "nothing past the square"
+            );
+        }
+        // A wide image is centered, its shape kept.
+        let mut wide = Pixmap::new(64, 32).expect("pixmap");
+        wide.fill(tiny_skia::Color::from_rgba8(0x1A, 0x73, 0xE8, 0xFF));
+        let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
+        let rect = Rect::new_clamped(0, 0, 40, 40);
+        AppIcon::Image(Arc::new(wide)).draw(
+            &mut pixmap,
+            &mut labels,
+            rect,
+            false,
+            Transform::identity(),
+        );
+        let alpha = |y: u32| pixmap.pixel(20, y).expect("pixel").alpha();
+        assert_eq!(
+            (alpha(9), alpha(10), alpha(29), alpha(30)),
+            (0, 255, 255, 0)
+        );
+    }
+
+    #[test]
+    fn a_large_icon_is_kept_small_and_a_small_one_as_it_is() {
+        let large = shrink(Pixmap::clone(&image(256))).expect("shrinks");
+        assert_eq!((large.width(), large.height()), (64, 64));
+        let small = shrink(Pixmap::clone(&image(32))).expect("kept");
+        assert_eq!(small, *image(32));
+    }
+}

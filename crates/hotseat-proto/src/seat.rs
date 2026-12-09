@@ -5,7 +5,10 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -122,6 +125,146 @@ impl From<HexColor> for String {
 impl fmt::Display for HexColor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// The largest custom [`Wallpaper`] image, in bytes: a light and a dark
+/// one, base64 in one theme, still fit the host API's 2 MiB request body.
+pub const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
+
+/// The data URL prefix of a custom [`Wallpaper`] image.
+const WEBP_DATA_URL: &str = "data:image/webp;base64,";
+
+/// A built-in desktop wallpaper, drawn by the Seat at any size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperPreset {
+    /// Soft gradient with sweeping horizon ribbons.
+    #[default]
+    Mist,
+    /// Blurred color glows.
+    Mesh,
+    /// Layered waves.
+    Dunes,
+    /// Overlapping frosted circles.
+    Arcs,
+}
+
+impl WallpaperPreset {
+    /// Every preset, in the order a picker shows them.
+    pub const ALL: [Self; 4] = [Self::Mist, Self::Mesh, Self::Dunes, Self::Arcs];
+
+    /// Its wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mist => "mist",
+            Self::Mesh => "mesh",
+            Self::Dunes => "dunes",
+            Self::Arcs => "arcs",
+        }
+    }
+}
+
+/// The desktop backdrop: a built-in preset (`"mist"`, `"mesh"`, `"dunes"`,
+/// `"arcs"`), or a custom WebP image as a `data:image/webp;base64,` URL of
+/// at most [`MAX_WALLPAPER_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Wallpaper {
+    /// A built-in wallpaper.
+    Preset(WallpaperPreset),
+    /// A custom image, drawn to cover the screen.
+    Image(WallpaperImage),
+}
+
+impl Default for Wallpaper {
+    fn default() -> Self {
+        Self::Preset(WallpaperPreset::default())
+    }
+}
+
+/// A custom wallpaper's WebP file: 1 to [`MAX_WALLPAPER_BYTES`] bytes with
+/// a WebP header. Cloning and comparing a clone are cheap.
+#[derive(Clone, Eq)]
+pub struct WallpaperImage(Arc<[u8]>);
+
+impl PartialEq for WallpaperImage {
+    fn eq(&self, other: &Self) -> bool {
+        // A clone shares its bytes, so it compares without reading them.
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl WallpaperImage {
+    /// `webp` as a wallpaper image.
+    ///
+    /// # Errors
+    ///
+    /// When it is empty, larger than [`MAX_WALLPAPER_BYTES`] or not WebP.
+    pub fn new(webp: Vec<u8>) -> Result<Self, InvalidWallpaper> {
+        let is_webp = webp.get(..4) == Some(b"RIFF") && webp.get(8..12) == Some(b"WEBP");
+        if is_webp && webp.len() <= MAX_WALLPAPER_BYTES {
+            Ok(Self(webp.into()))
+        } else {
+            Err(InvalidWallpaper)
+        }
+    }
+
+    /// The WebP file.
+    #[must_use]
+    pub fn webp(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for WallpaperImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WallpaperImage({} bytes)", self.0.len())
+    }
+}
+
+/// A string that is not a valid [`Wallpaper`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error(
+    "a wallpaper is \"mist\", \"mesh\", \"dunes\", \"arcs\" or a data:image/webp;base64 URL of a WebP image of at most 512 KiB"
+)]
+pub struct InvalidWallpaper;
+
+impl TryFrom<String> for Wallpaper {
+    type Error = InvalidWallpaper;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if let Some(encoded) = value.strip_prefix(WEBP_DATA_URL) {
+            // Checked before decoding, so an oversized URL allocates nothing.
+            if encoded.len() > MAX_WALLPAPER_BYTES.div_ceil(3) * 4 {
+                return Err(InvalidWallpaper);
+            }
+            let webp = STANDARD.decode(encoded).map_err(|_| InvalidWallpaper)?;
+            return WallpaperImage::new(webp).map(Self::Image);
+        }
+        WallpaperPreset::ALL
+            .into_iter()
+            .find(|preset| preset.as_str() == value)
+            .map(Self::Preset)
+            .ok_or(InvalidWallpaper)
+    }
+}
+
+impl FromStr for Wallpaper {
+    type Err = InvalidWallpaper;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl From<Wallpaper> for String {
+    fn from(wallpaper: Wallpaper) -> Self {
+        match wallpaper {
+            Wallpaper::Preset(preset) => preset.as_str().to_owned(),
+            Wallpaper::Image(image) => format!("{WEBP_DATA_URL}{}", STANDARD.encode(image.webp())),
+        }
     }
 }
 
@@ -245,9 +388,10 @@ pub struct ThemePalette {
     /// Brand accent color (overrides `ThemeConfig::accent` for this scheme).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<HexColor>,
-    /// Desktop backdrop color (`#RRGGBB`).
+    /// Desktop wallpaper: a built-in preset (`"mist"` when unset) or a
+    /// custom WebP data URL.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub wallpaper: Option<HexColor>,
+    pub wallpaper: Option<Wallpaper>,
     /// Titlebar and taskbar surface color.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<HexColor>,
@@ -281,7 +425,7 @@ pub struct ThemeConfig {
     /// Whether the taskbar shows the clock.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clock: Option<bool>,
-    /// Window top corner radius in pixels (`0..=16`).
+    /// Window corner radius in pixels (`0..=16`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub radius: Option<CornerRadius>,
     /// Optional bounded PNG/SVG data URL or asset path for the taskbar launcher button.
@@ -1374,6 +1518,38 @@ mod tests {
     }
 
     #[test]
+    fn wallpapers_are_presets_or_bounded_webp_data_urls() {
+        assert_eq!(
+            Wallpaper::default(),
+            Wallpaper::Preset(WallpaperPreset::Mist)
+        );
+        for preset in WallpaperPreset::ALL {
+            assert_eq!(to_json(&Wallpaper::Preset(preset)), json!(preset.as_str()));
+        }
+        let webp = |len: usize| {
+            let mut bytes = b"RIFF\0\0\0\0WEBP".to_vec();
+            bytes.resize(len, 0);
+            bytes
+        };
+        let url = |bytes: &[u8]| format!("data:image/webp;base64,{}", STANDARD.encode(bytes));
+        let largest = url(&webp(MAX_WALLPAPER_BYTES));
+        let wallpaper: Wallpaper = largest.parse().expect("the largest image");
+        assert_eq!(String::from(wallpaper), largest);
+        for bad in [
+            String::new(),
+            "Mist".to_owned(),
+            "#F6F9FC".to_owned(),
+            "data:image/webp;base64,".to_owned(),
+            "data:image/webp;base64,not base64!".to_owned(),
+            url(&webp(MAX_WALLPAPER_BYTES + 1)),
+            url(b"\x89PNG\r\n\x1a\n0000"),
+            format!("data:image/png;base64,{}", STANDARD.encode(webp(64))),
+        ] {
+            assert_eq!(bad.parse::<Wallpaper>(), Err(InvalidWallpaper), "{bad:.40}");
+        }
+    }
+
+    #[test]
     fn modes_serialize_lowercase() {
         assert_eq!(to_json(&SeatMode::Agent), json!("agent"));
         assert_eq!(to_json(&SeatMode::Human), json!("human"));
@@ -1404,8 +1580,8 @@ mod tests {
                 "windowControls": "right",
                 "radius": 10,
                 "accent": "#635BFF",
-                "light": { "wallpaper": "#F6F9FC", "surface": "#FFFFFF" },
-                "dark": { "wallpaper": "#0B1020", "surface": "#131929", "accent": "#818CF8" }
+                "light": { "wallpaper": "mesh", "surface": "#FFFFFF" },
+                "dark": { "wallpaper": "dunes", "surface": "#131929", "accent": "#818CF8" }
             },
             "resources": { "vcpus": 4, "memoryMb": 2048 },
             "egress": { "policy": "allowlist", "hosts": ["app.example.com", "*.internal.local"] },
@@ -1444,6 +1620,7 @@ mod tests {
             json!({ "theme": { "accent": "red" } }),
             json!({ "theme": { "radius": 24 } }),
             json!({ "theme": { "dark": { "surface": "#fff" } } }),
+            json!({ "theme": { "light": { "wallpaper": "#F6F9FC" } } }),
             json!({ "profile": "../escape" }),
         ] {
             assert!(

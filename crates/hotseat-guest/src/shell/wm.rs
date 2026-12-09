@@ -15,17 +15,20 @@ use tiny_skia::Pixmap;
 
 use super::text::clip_label;
 use super::theme::ShellStyle;
-use crate::apps::AppEntry;
+use super::{to_f32, to_i32};
+use crate::apps::{self, AppEntry};
 use crate::damage::{DamageTracker, Rect};
+use crate::ui::icons::AppIcon;
+use crate::ui::motion::Tween;
+use crate::ui::tokens::{
+    BarAlign, BarSpec, TITLEBAR_BUTTON, TITLEBAR_BUTTON_INSET, TITLEBAR_HEIGHT, TITLEBAR_ICON_GAP,
+    TITLEBAR_ICON_INSET,
+};
 
-/// Height of a window's titlebar.
-pub const TITLEBAR_HEIGHT: i32 = 36;
-/// Height of the taskbar.
-pub const TASKBAR_HEIGHT: i32 = 44;
+/// The taskbar's shape.
+pub const BAR: BarSpec = BarSpec::CLARITY;
 /// How far a window's drop shadow reaches past its frame.
-pub const SHADOW_EXTENT: i32 = 16;
-/// Width of a titlebar button.
-pub const BUTTON_WIDTH: i32 = 46;
+pub const SHADOW_EXTENT: i32 = 36;
 
 /// Resize handles reach this far outside a window's frame...
 const RESIZE_OUTSIDE: i32 = 6;
@@ -39,7 +42,8 @@ const MIN_HEIGHT: i32 = TITLEBAR_HEIGHT + 64;
 const KEEP_VISIBLE: i32 = 64;
 /// Dragging the pointer this close to an edge of the work area snaps.
 const SNAP_EDGE: i32 = 8;
-/// A titlebar press becomes a drag after the pointer moves this far.
+/// A titlebar press becomes a drag after the pointer moves this far, and
+/// a taskbar button press once it travels this far sideways.
 const DRAG_THRESHOLD: i32 = 4;
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_SLOP: i32 = 4;
@@ -47,12 +51,31 @@ const CASCADE_STEP: i32 = 32;
 const CASCADE_SLOTS: i32 = 8;
 const DEFAULT_WIDTH: i32 = 960;
 const DEFAULT_HEIGHT: i32 = 640;
-/// Taskbar parts.
-const LAUNCHER_SIZE: i32 = 32;
+/// A window button: its padding, its app icon and the gap after it.
+pub const PILL_PADDING: i32 = 10;
+pub const PILL_ICON: i32 = 20;
+pub const PILL_ICON_GAP: i32 = 8;
+/// A labeled window button is as wide as its title needs, within these.
+/// When they don't all fit, every button is a compact square of the
+/// bar's item size showing only its icon.
+pub const PILL_MIN_WIDTH: i32 = 72;
 const PILL_MAX_WIDTH: i32 = 200;
-const PILL_GAP: i32 = 4;
-const CLOCK_WIDTH: i32 = 64;
-const MODE_DOT: i32 = 10;
+/// What a pill allows per character of its title: a little over a
+/// 12 pixel label's average advance, so short titles are never cut.
+const PILL_CHAR_WIDTH: i32 = 7;
+/// The mode pill in the tray at the bar's right end: its height, and a
+/// width with room for the longest mode's name, `Observe`; its dot and
+/// the gap after the dot.
+pub const MODE_HEIGHT: i32 = 26;
+const MODE_WIDTH: i32 = 76;
+pub const MODE_DOT: i32 = 7;
+pub const MODE_DOT_GAP: i32 = 6;
+/// The gap between the mode pill and the clock.
+const TRAY_GAP: i32 = 8;
+/// The clock's hover surface, and its inset from the bar's end, which
+/// sets the digits about 12 pixels in.
+const CLOCK_WIDTH: i32 = 44;
+const CLOCK_INSET: i32 = 6;
 /// `Alt+Tab` switcher tiles.
 const SWITCHER_TILE_WIDTH: i32 = 176;
 const SWITCHER_TILE_HEIGHT: i32 = 132;
@@ -60,18 +83,55 @@ const SWITCHER_PADDING: i32 = 16;
 /// Keys whose press was forwarded to a window, so their release returns to
 /// that same window and shell shortcuts never leak unpaired releases.
 const MAX_FORWARDED_KEYS: usize = 32;
-/// The Start menu: its width, its gap to the screen's and taskbar's
-/// edges, its padding, and the most apps it lists at once.
-const MENU_WIDTH: i32 = 320;
+/// The Start menu: its widest, its gap to the screen's and taskbar's
+/// edges, and its padding.
+const MENU_WIDTH: i32 = 432;
 const MENU_MARGIN: i32 = 8;
-const MENU_PADDING: i32 = 8;
+const MENU_INSET: i32 = 16;
 /// Height of the Start menu's search box.
-pub const MENU_SEARCH_HEIGHT: i32 = 36;
-/// Height of one app in the Start menu.
-pub const MENU_ROW_HEIGHT: i32 = 44;
-const MENU_MAX_ROWS: usize = 8;
+const MENU_SEARCH_HEIGHT: i32 = 38;
+/// Where the section header's capitals are centered, and where the body
+/// starts, from the card's top.
+pub const MENU_HEADER_Y: i32 = 78;
+const MENU_BODY_Y: i32 = 94;
+/// How far below its place the Start menu starts rising from.
+pub const MENU_RISE: i32 = 8;
+/// The apps grid: its columns, a tile's height, the gaps between columns
+/// and rows, and how many rows it shows, as the apps need.
+const MENU_COLUMNS: usize = 4;
+const TILE_HEIGHT: i32 = 76;
+const TILE_COLUMN_GAP: i32 = 4;
+const TILE_ROW_GAP: i32 = 4;
+const MENU_MIN_ROWS: i32 = 2;
+const MENU_MAX_ROWS: i32 = 3;
+/// Height of one search result.
+const RESULT_HEIGHT: i32 = 38;
 /// The longest search, in characters.
 const MAX_QUERY_CHARS: usize = 64;
+/// How long the taskbar takes to turn its buttons compact or labeled, the
+/// Start menu to rise and to fade out, and the active window's mark to
+/// glide.
+const COMPACT_GLIDE: Duration = Duration::from_millis(160);
+const MENU_GLIDE: Duration = Duration::from_millis(150);
+const MENU_FADE: Duration = Duration::from_millis(120);
+const MARK_GLIDE: Duration = Duration::from_millis(140);
+/// How long a window button takes to glide into its new place when a
+/// dragged one passes it, and the dragged one to settle when let go.
+const PILL_GLIDE: Duration = Duration::from_millis(140);
+const PILL_SETTLE: Duration = Duration::from_millis(120);
+/// A window opening eases in over this long, from this scale and this
+/// many pixels lower...
+const WINDOW_OPEN: Duration = Duration::from_millis(150);
+const OPEN_SCALE: f32 = 0.97;
+const OPEN_DROP: f32 = 8.0;
+/// ...and one minimizing eases out, or restored eases back in, over this
+/// long, to or from this scale and this many pixels lower.
+const WINDOW_MINIMIZE: Duration = Duration::from_millis(160);
+const MINIMIZE_SCALE: f32 = 0.94;
+const MINIMIZE_DROP: i32 = 24;
+/// A window button's mark: the active window's, a resting open one's.
+const ACTIVE_MARK: f32 = 16.0;
+const RESTING_MARK: f32 = 5.0;
 
 /// A window's stable id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -118,11 +178,15 @@ pub enum Hover {
     Pill(WindowId),
     /// The taskbar launcher.
     Launcher,
+    /// The taskbar's mode pill.
+    Mode,
+    /// The taskbar's clock.
+    Clock,
 }
 
 /// What the shell asks of the compositor after an input event. Events the
 /// shell used itself (chrome, taskbar, shortcuts) produce nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ShellAction {
     /// Forward the pointer event to this window's app, at `x`, `y` in its
     /// client area.
@@ -150,6 +214,8 @@ pub enum ShellAction {
 pub struct Window {
     id: WindowId,
     title: String,
+    /// The app's id: xdg's app id, or X11's `WM_CLASS`; empty when unset.
+    app_id: String,
     /// The frame as drawn now, titlebar included.
     rect: Rect,
     /// The floating frame to restore to.
@@ -157,6 +223,32 @@ pub struct Window {
     placement: Placement,
     minimized: bool,
     buffer: Option<Pixmap>,
+    /// How shown it is, from 0 hidden to 1 shown: it eases in when the
+    /// window opens or is restored, and out when it is minimized.
+    shown: Tween,
+    /// Whether it eases in as a new window does, more subtly than a
+    /// restored one; until it is first minimized.
+    opening: bool,
+}
+
+/// How a window is drawn while it opens, minimizes or is restored: scaled
+/// about its center, `dy` pixels lower, at `opacity`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowMotion {
+    /// Its scale, at most 1.
+    pub scale: f32,
+    /// How far below its place it is.
+    pub dy: f32,
+    /// Its opacity, from 0 to 1.
+    pub opacity: f32,
+}
+
+impl WindowMotion {
+    /// Whether the window is at rest, drawn as it is.
+    #[must_use]
+    pub fn is_rest(self) -> bool {
+        self.scale >= 1.0 && self.opacity >= 1.0
+    }
 }
 
 impl Window {
@@ -170,6 +262,12 @@ impl Window {
     #[must_use]
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Its app's id, empty when the app set none.
+    #[must_use]
+    pub fn app_id(&self) -> &str {
+        &self.app_id
     }
 
     /// Its frame on the screen, titlebar included.
@@ -232,13 +330,14 @@ impl Overlay {
 pub struct TaskbarLayout {
     /// The whole bar.
     pub bar: Rect,
-    /// The launcher button.
+    /// The launcher button, at the left.
     pub launcher: Rect,
-    /// One pill per window, in the order windows opened.
+    /// One button per window after it, in the taskbar's order: the order
+    /// windows opened, as dragging buttons rearranged it.
     pub pills: Vec<(WindowId, Rect)>,
-    /// The mode dot, when shown.
-    pub mode_dot: Option<Rect>,
-    /// The clock, when shown.
+    /// The mode pill, when shown: the mode's dot and name.
+    pub mode: Option<Rect>,
+    /// The clock at the bar's end, when shown.
     pub clock: Option<Rect>,
 }
 
@@ -248,11 +347,13 @@ pub struct LauncherMenu {
     /// What was typed to search the apps.
     pub query: String,
     /// The highlighted app, an index into [`LauncherMenu::matches`]; Enter
-    /// starts it.
-    pub selected: usize,
+    /// starts it. None until an arrow key picks one, or a search is
+    /// typed, which picks the best match.
+    pub selected: Option<usize>,
     /// The app under the pointer, an index into the matches too.
     pub hovered: Option<usize>,
-    /// The first match listed, when there are more than fit.
+    /// The first match listed, when there are more than fit: always at
+    /// the start of a row.
     first: usize,
     /// The apps matching `query`, as indices into
     /// [`WindowManager::apps`], found again only when `query` or the apps
@@ -270,13 +371,12 @@ impl LauncherMenu {
     }
 }
 
-/// An app's text the Start menu searches, in lower case, and the initial
-/// its icon shows, worked out once when the apps are set.
+/// An app's text the Start menu searches, in lower case, worked out once
+/// when the apps are set.
 #[derive(Debug)]
 struct AppKey {
     name: String,
     comment: Option<String>,
-    initial: String,
 }
 
 impl AppKey {
@@ -284,76 +384,124 @@ impl AppKey {
         Self {
             name: app.name.to_lowercase(),
             comment: app.comment.as_deref().map(str::to_lowercase),
-            initial: app
-                .name
-                .chars()
-                .take(1)
-                .flat_map(char::to_uppercase)
-                .collect(),
         }
     }
 
-    /// Whether the lower-case `query` is in the name or description.
-    fn matches(&self, query: &str) -> bool {
-        query.is_empty()
-            || self.name.contains(query)
-            || self
-                .comment
-                .as_ref()
-                .is_some_and(|comment| comment.contains(query))
+    /// How well the lower-case `query` matches, best first: the name
+    /// starts with it, a word of the name does, the name holds it, or the
+    /// description does. `None` when nothing holds it; everything matches
+    /// an empty query alike.
+    fn rank(&self, query: &str) -> Option<u8> {
+        if query.is_empty() || self.name.starts_with(query) {
+            Some(0)
+        } else if self
+            .name
+            .split([' ', '-', '.', '_'])
+            .any(|word| word.starts_with(query))
+        {
+            Some(1)
+        } else if self.name.contains(query) {
+            Some(2)
+        } else if self
+            .comment
+            .as_ref()
+            .is_some_and(|comment| comment.contains(query))
+        {
+            Some(3)
+        } else {
+            None
+        }
     }
 }
 
-/// The Start menu's parts on the screen.
+/// The Start menu's parts on the screen. With nothing typed, its body
+/// shows the apps as a grid; while searching, as a list of results. The
+/// card is as large either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LauncherMenuLayout {
     /// The whole card.
     pub card: Rect,
     /// The search box.
     pub search: Rect,
-    /// Where the apps are listed, or that none match.
-    pub list: Rect,
-    /// The first match listed.
+    /// Where the apps are, or why there are none.
+    pub body: Rect,
+    /// Whether the body is the apps grid rather than search results.
+    pub grid: bool,
+    /// The first match shown.
     first: usize,
-    /// How many matches are listed.
+    /// How many matches the body holds at once.
+    capacity: usize,
+    /// How many matches are shown.
     shown: usize,
 }
 
 impl LauncherMenuLayout {
-    /// One row per app listed: its index among the matches, and where.
-    pub fn rows(&self) -> impl Iterator<Item = (usize, Rect)> + use<> {
-        let list = self.list;
+    /// Each match shown: its index among the matches, and where.
+    pub fn items(&self) -> impl Iterator<Item = (usize, Rect)> + use<> {
+        let layout = *self;
         (self.first..self.first + self.shown)
             .zip(0..)
-            .map(move |(index, row)| (index, Self::row_rect(list, row)))
+            .map(move |(index, slot)| (index, layout.slot(slot)))
     }
 
-    /// Where the `index`th match is listed, if it is.
+    /// Where the `index`th match is shown, if it is.
     #[must_use]
-    pub fn row(&self, index: usize) -> Option<Rect> {
-        let row = index
+    pub fn item(&self, index: usize) -> Option<Rect> {
+        let slot = index
             .checked_sub(self.first)
-            .filter(|&row| row < self.shown)?;
-        Some(Self::row_rect(self.list, i32::try_from(row).ok()?))
+            .filter(|&slot| slot < self.shown)?;
+        Some(self.slot(i32::try_from(slot).ok()?))
     }
 
-    /// The match listed at `x`, `y`.
+    /// The match shown at `x`, `y`.
     #[must_use]
-    pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
-        if !self.list.contains(x, y) {
-            return None;
-        }
-        let row = usize::try_from((y - self.list.y()) / MENU_ROW_HEIGHT).ok()?;
-        (row < self.shown).then_some(self.first + row)
+    pub fn item_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.items()
+            .find(|(_, item)| item.contains(x, y))
+            .map(|(index, _)| index)
     }
 
-    fn row_rect(list: Rect, row: i32) -> Rect {
-        Rect::new_clamped(
-            list.x(),
-            list.y() + row * MENU_ROW_HEIGHT,
-            list.width(),
-            MENU_ROW_HEIGHT,
-        )
+    /// How many matches a row holds: a grid row's tiles, or one result.
+    const fn columns(&self) -> usize {
+        if self.grid { MENU_COLUMNS } else { 1 }
+    }
+
+    /// How many rows the body shows at once.
+    fn rows(&self) -> usize {
+        (self.capacity / self.columns()).max(1)
+    }
+
+    /// The `slot`th place in the body: a tile of the grid, or a result.
+    fn slot(&self, slot: i32) -> Rect {
+        let body = self.body;
+        if self.grid {
+            let columns = i32::try_from(MENU_COLUMNS).unwrap_or(1);
+            let width = (body.width() - (columns - 1) * TILE_COLUMN_GAP) / columns;
+            let (column, row) = (slot % columns, slot / columns);
+            Rect::new_clamped(
+                body.x() + column * (width + TILE_COLUMN_GAP),
+                body.y() + row * (TILE_HEIGHT + TILE_ROW_GAP),
+                width,
+                TILE_HEIGHT,
+            )
+        } else {
+            Rect::new_clamped(
+                body.x(),
+                body.y() + slot * RESULT_HEIGHT,
+                body.width(),
+                RESULT_HEIGHT,
+            )
+        }
+    }
+
+    /// The furthest down the body scrolls for `matches` apps: the first
+    /// match of the last screenful of rows.
+    fn last_first(&self, matches: usize) -> usize {
+        let columns = self.columns();
+        matches
+            .div_ceil(columns)
+            .saturating_sub(self.rows())
+            .saturating_mul(columns)
     }
 }
 
@@ -415,6 +563,8 @@ enum Hit {
     Overlay(WindowId),
     Launcher,
     Pill(WindowId),
+    Mode,
+    Clock,
     Taskbar,
     Window(WindowId, Part),
     Desktop,
@@ -437,6 +587,19 @@ enum Drag {
     },
     /// A titlebar button is held down; it acts on release over it.
     Button(WindowId, TitleButton),
+    /// A taskbar button is held down: released before it travels
+    /// [`DRAG_THRESHOLD`] sideways it is a click; from there, a drag that
+    /// moves it along the taskbar.
+    Pill {
+        id: WindowId,
+        /// Where the pointer pressed it.
+        start_x: i32,
+        /// The pointer's offset from the button's left edge then.
+        grab_x: i32,
+        /// Where the pointer is.
+        current_x: i32,
+        dragging: bool,
+    },
     /// A press in a window's client area: the app keeps the pointer, and
     /// gets every other press and release, until all its buttons are up,
     /// wherever the pointer goes.
@@ -453,6 +616,7 @@ impl Drag {
             Self::Move { id, .. }
             | Self::Resize { id, .. }
             | Self::Button(id, _)
+            | Self::Pill { id, .. }
             | Self::Client { id, .. } => id,
         }
     }
@@ -505,6 +669,16 @@ impl Modifiers {
     }
 }
 
+/// A window button gliding from where it was drawn into its place on the
+/// taskbar: `offset` eases to 0 over `duration` from the tick after it was
+/// set, and until then it is drawn in place.
+#[derive(Debug, Clone, Copy)]
+struct PillGlide {
+    id: WindowId,
+    offset: Tween,
+    duration: Duration,
+}
+
 /// The desktop's windows, taskbar and interaction state.
 #[derive(Debug)]
 pub struct WindowManager {
@@ -515,6 +689,11 @@ pub struct WindowManager {
     mode: SeatMode,
     /// Bottom to top.
     windows: Vec<Window>,
+    /// The windows in the taskbar's order: as they opened, then as
+    /// dragging their buttons rearranged them.
+    taskbar_order: Vec<WindowId>,
+    /// Window buttons gliding into their places.
+    pill_glides: Vec<PillGlide>,
     /// Bottom to top, all above the windows and the taskbar.
     overlays: Vec<Overlay>,
     next_id: u32,
@@ -535,6 +714,21 @@ pub struct WindowManager {
     /// What the Start menu searches, one per app.
     app_keys: Vec<AppKey>,
     launcher_menu: Option<LauncherMenu>,
+    /// The Start menu just closed and its parts, kept only while it fades
+    /// out.
+    closing_menu: Option<(LauncherMenu, LauncherMenuLayout)>,
+    /// When animations are sampled: the last [`WindowManager::tick`].
+    now: Instant,
+    /// The taskbar's window buttons, from 0 labeled to 1 compact.
+    compact: Tween,
+    /// The Start menu, from 0 closed to 1 open in place.
+    menu_rise: Tween,
+    /// The active window's mark, from 0 on the window focused before to 1
+    /// on the one focused now, as `(before, now)`.
+    mark: Tween,
+    mark_windows: (Option<WindowId>, Option<WindowId>),
+    /// Whether the last tick drew a frame of an animation.
+    animating: bool,
 }
 
 impl WindowManager {
@@ -551,6 +745,8 @@ impl WindowManager {
             theme,
             mode,
             windows: Vec::new(),
+            taskbar_order: Vec::new(),
+            pill_glides: Vec::new(),
             overlays: Vec::new(),
             next_id: 1,
             damage,
@@ -567,6 +763,13 @@ impl WindowManager {
             apps: Vec::new(),
             app_keys: Vec::new(),
             launcher_menu: None,
+            closing_menu: None,
+            now: Instant::now(),
+            compact: Tween::settled(0.0),
+            menu_rise: Tween::settled(0.0),
+            mark: Tween::settled(1.0),
+            mark_windows: (None, None),
+            animating: false,
         }
     }
 
@@ -638,6 +841,34 @@ impl WindowManager {
             .filter(move |window| !window.minimized && (!borderless || Some(window.id) == focused))
     }
 
+    /// The windows to draw, bottom to top: the visible ones, then over
+    /// them those still easing out as they minimize, which nothing else
+    /// sees.
+    pub fn drawn_windows(&self) -> impl Iterator<Item = &Window> {
+        let borderless = self.is_borderless();
+        let minimizing = self.windows.iter().filter(move |window| {
+            window.minimized && !borderless && window.shown.toward(0.0, self.now) > 0.0
+        });
+        self.visible_windows().chain(minimizing)
+    }
+
+    /// How `window` is drawn now: at rest, or on its way in or out.
+    #[must_use]
+    pub fn window_motion(&self, window: &Window) -> WindowMotion {
+        let target = if window.minimized { 0.0 } else { 1.0 };
+        let shown = window.shown.toward(target, self.now);
+        let (scale, drop) = if window.opening {
+            (OPEN_SCALE, OPEN_DROP)
+        } else {
+            (MINIMIZE_SCALE, to_f32(MINIMIZE_DROP))
+        };
+        WindowMotion {
+            scale: scale + (1.0 - scale) * shown,
+            dy: drop * (1.0 - shown),
+            opacity: shown,
+        }
+    }
+
     /// The window with keyboard focus: the topmost one not minimized.
     #[must_use]
     pub fn focused(&self) -> Option<WindowId> {
@@ -705,17 +936,145 @@ impl WindowManager {
         self.launcher_menu.as_ref()
     }
 
-    /// The capital the Start menu's icon for `apps()[app]` shows.
+    /// The Start menu to draw and its parts: the open one, or the one
+    /// just closed while it fades out.
     #[must_use]
-    pub fn app_initial(&self, app: usize) -> &str {
-        self.app_keys
-            .get(app)
-            .map_or("", |key| key.initial.as_str())
+    pub fn drawn_launcher_menu(&self) -> Option<(&LauncherMenu, LauncherMenuLayout)> {
+        match &self.launcher_menu {
+            Some(menu) => Some((menu, self.launcher_menu_layout()?)),
+            None => self
+                .closing_menu
+                .as_ref()
+                .map(|(menu, layout)| (menu, *layout)),
+        }
+    }
+
+    /// How far the Start menu has risen into place, from 0 closed, just
+    /// opened or faded out, to 1 in place.
+    #[must_use]
+    pub fn menu_rise(&self) -> f32 {
+        let target = if self.launcher_menu.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        self.menu_rise.toward(target, self.now)
+    }
+
+    /// Whether an animation is running, so frames should keep coming.
+    #[must_use]
+    pub const fn has_active_animations(&self) -> bool {
+        self.animating
+    }
+
+    /// Moves animations on to `now`, before a frame is drawn: those that
+    /// something changed since the last tick set off from here, and while
+    /// any runs, and for the frame it ends on, what they move is redrawn.
+    /// Returns whether one still runs.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let before = std::mem::replace(&mut self.now, now);
+        let compact = self.compact_target();
+        self.compact.retarget(compact, now, COMPACT_GLIDE);
+        let (rise, glide) = if self.launcher_menu.is_some() {
+            (1.0, MENU_GLIDE)
+        } else {
+            (0.0, MENU_FADE)
+        };
+        self.menu_rise.retarget(rise, now, glide);
+        let focused = self.focused();
+        if focused != self.mark_windows.1 {
+            self.mark_windows = (self.mark_windows.1, focused);
+            self.mark = Tween::settled(0.0);
+            self.mark.animate_to(1.0, now, MARK_GLIDE);
+        }
+        for glide in &mut self.pill_glides {
+            glide.offset.retarget(0.0, now, glide.duration);
+        }
+        self.pill_glides.retain(|glide| glide.offset.is_active(now));
+        // Each window moving, and each that stopped since the last tick
+        // for its last frame, is redrawn.
+        let mut moving = Vec::new();
+        for window in &mut self.windows {
+            let (shown, duration) = match (window.minimized, window.opening) {
+                (true, _) => (0.0, WINDOW_MINIMIZE),
+                (false, true) => (1.0, WINDOW_OPEN),
+                (false, false) => (1.0, WINDOW_MINIMIZE),
+            };
+            window.shown.retarget(shown, now, duration);
+            if window.shown.is_active(now) || window.shown.is_active(before) {
+                moving.push(window.rect);
+            }
+        }
+        for rect in moving {
+            let area = rect.outset(SHADOW_EXTENT);
+            let area = Rect::new_clamped(
+                area.x(),
+                area.y(),
+                area.width(),
+                area.height() + MINIMIZE_DROP,
+            );
+            self.damage.add(area);
+        }
+        let active = self.compact.is_active(now)
+            || self.mark.is_active(now)
+            || self.menu_rise.is_active(now)
+            || !self.pill_glides.is_empty()
+            || self
+                .windows
+                .iter()
+                .any(|window| window.shown.is_active(now));
+        if active || self.animating {
+            self.damage_taskbar();
+            self.damage_menu_card();
+        }
+        if self.launcher_menu.is_none() && !self.menu_rise.is_active(now) {
+            self.closing_menu = None;
+        }
+        self.animating = active;
+        active
+    }
+
+    /// Ends every animation where it is heading, as a screenshot shows the
+    /// desktop: settled. All of it is redrawn.
+    pub fn finish_animations(&mut self) {
+        self.compact.finish();
+        self.menu_rise.finish();
+        self.mark.finish();
+        self.pill_glides.clear();
+        for window in &mut self.windows {
+            window.shown.finish();
+        }
+        if self.launcher_menu.is_none() {
+            self.closing_menu = None;
+        }
+        self.damage.add_all();
+    }
+
+    /// A window's icon: that of the Start menu app its app id names,
+    /// ignoring case, or of the browser when it names the browser's
+    /// program, or else one from its app id and title.
+    #[must_use]
+    pub fn window_icon(&self, window: &Window) -> AppIcon {
+        let id = window.app_id.as_str();
+        let program = std::ffi::OsString::from(id.to_ascii_lowercase());
+        let named = || self.apps.iter().find(|app| app.id.eq_ignore_ascii_case(id));
+        let browser = || {
+            self.apps
+                .iter()
+                .find(|app| app.is_browser && apps::is_browser(&program, &app.program))
+        };
+        let app = if id.is_empty() {
+            None
+        } else {
+            named().or_else(browser)
+        };
+        app.map_or_else(|| AppIcon::for_window(id, &window.title), AppIcon::for_app)
     }
 
     /// The apps matching the Start menu's search, in the menu's order:
-    /// those whose name or description holds it, ignoring case. All of
-    /// them while the menu is closed or nothing is typed.
+    /// those whose name or description holds it, ignoring case, the best
+    /// matches first. All of them while the menu is closed or nothing is
+    /// typed.
     pub fn launcher_matches(&self) -> impl Iterator<Item = &AppEntry> {
         let menu = self.launcher_menu.as_ref();
         let all = menu.is_none().then(|| self.apps.iter());
@@ -736,14 +1095,11 @@ impl WindowManager {
         if self.is_borderless() {
             return full;
         }
+        let taken = BAR.height + BAR.margin;
         match self.style.taskbar {
             TaskbarPosition::Hidden => full,
-            TaskbarPosition::Bottom => {
-                Rect::new_clamped(0, 0, self.width, self.height - TASKBAR_HEIGHT)
-            }
-            TaskbarPosition::Top => {
-                Rect::new_clamped(0, TASKBAR_HEIGHT, self.width, self.height - TASKBAR_HEIGHT)
-            }
+            TaskbarPosition::Bottom => Rect::new_clamped(0, 0, self.width, self.height - taken),
+            TaskbarPosition::Top => Rect::new_clamped(0, taken, self.width, self.height - taken),
         }
     }
 
@@ -771,11 +1127,12 @@ impl WindowManager {
         }
         let button = |index: i32, from_right: bool| {
             let x = if from_right {
-                frame.right() - (index + 1) * BUTTON_WIDTH
+                frame.right() - TITLEBAR_BUTTON_INSET - (index + 1) * TITLEBAR_BUTTON
             } else {
-                frame.x() + index * BUTTON_WIDTH
+                frame.x() + TITLEBAR_BUTTON_INSET + index * TITLEBAR_BUTTON
             };
-            Rect::new_clamped(x, frame.y(), BUTTON_WIDTH, TITLEBAR_HEIGHT)
+            let y = frame.y() + TITLEBAR_BUTTON_INSET;
+            Rect::new_clamped(x, y, TITLEBAR_BUTTON, TITLEBAR_BUTTON)
         };
         match self.style.window_controls {
             WindowControlsPosition::Hidden => None,
@@ -792,15 +1149,16 @@ impl WindowManager {
         }
     }
 
-    /// Where a window's title goes, between the buttons.
+    /// Where a window's app icon and title go, clear of the buttons: from
+    /// the icon's inset, or, with the buttons on the left, as wide on both
+    /// sides so they center in the frame.
     #[must_use]
     pub fn title_area(&self, frame: Rect) -> Rect {
-        const PADDING: i32 = 12;
-        let buttons = 3 * BUTTON_WIDTH;
+        let buttons = TITLEBAR_BUTTON_INSET + 3 * TITLEBAR_BUTTON + TITLEBAR_ICON_GAP;
         let (left, right) = match self.style.window_controls {
-            WindowControlsPosition::Right => (PADDING, buttons + PADDING),
-            WindowControlsPosition::Left => (buttons + PADDING, PADDING),
-            WindowControlsPosition::Hidden => (PADDING, PADDING),
+            WindowControlsPosition::Right => (TITLEBAR_ICON_INSET, buttons),
+            WindowControlsPosition::Left => (buttons, buttons),
+            WindowControlsPosition::Hidden => (TITLEBAR_ICON_INSET, TITLEBAR_ICON_INSET),
         };
         Rect::new_clamped(
             frame.x() + left,
@@ -815,85 +1173,196 @@ impl WindowManager {
         let y = match self.style.taskbar {
             _ if self.is_borderless() => return None,
             TaskbarPosition::Hidden => return None,
-            TaskbarPosition::Bottom => self.height - TASKBAR_HEIGHT,
-            TaskbarPosition::Top => 0,
+            TaskbarPosition::Bottom => self.height - BAR.height - BAR.margin,
+            TaskbarPosition::Top => BAR.margin,
         };
-        Some(Rect::new_clamped(0, y, self.width, TASKBAR_HEIGHT))
+        Some(Rect::new_clamped(
+            BAR.margin,
+            y,
+            self.width - 2 * BAR.margin,
+            BAR.height,
+        ))
     }
 
     /// The taskbar's launcher button, or `None` when the taskbar is hidden.
     fn launcher_rect(&self) -> Option<Rect> {
-        let bar = self.taskbar_bar()?;
-        let inset = (TASKBAR_HEIGHT - LAUNCHER_SIZE) / 2;
-        Some(Rect::new_clamped(
-            inset,
-            bar.y() + inset,
-            LAUNCHER_SIZE,
-            LAUNCHER_SIZE,
-        ))
+        self.taskbar_layout().map(|layout| layout.launcher)
     }
 
-    /// The taskbar's parts, or `None` when it is hidden.
+    /// The tray at the bar's end, each part when shown: the mode pill,
+    /// and right of it the clock. Whichever is last keeps to the bar's end.
+    fn tray(&self, bar: Rect) -> (Option<Rect>, Option<Rect>) {
+        let clock = self.style.clock.then(|| {
+            Rect::new_clamped(
+                bar.right() - CLOCK_INSET - CLOCK_WIDTH,
+                item_y(bar, BAR.item),
+                CLOCK_WIDTH,
+                BAR.item,
+            )
+        });
+        let mode = self.style.mode_indicator.then(|| {
+            let right = clock.map_or(bar.right() - BAR.edge, |clock| clock.x() - TRAY_GAP);
+            Rect::new_clamped(
+                right - MODE_WIDTH,
+                item_y(bar, MODE_HEIGHT),
+                MODE_WIDTH,
+                MODE_HEIGHT,
+            )
+        });
+        (mode, clock)
+    }
+
+    /// The launcher, and the room after it for window buttons, from its
+    /// left edge to its right, before the tray.
+    fn launcher_and_room(&self, bar: Rect) -> (Rect, i32, i32) {
+        let y = item_y(bar, BAR.item);
+        let start = match BAR.align {
+            BarAlign::Start => bar.x() + BAR.edge,
+        };
+        let launcher = Rect::new_clamped(start, y, BAR.item, BAR.item);
+        let (mode, clock) = self.tray(bar);
+        let right = mode.or(clock).map_or(bar.right(), Rect::x) - BAR.edge;
+        (launcher, launcher.right() + BAR.edge, right)
+    }
+
+    /// Where the taskbar's buttons are going: 0 labeled, when every window
+    /// fits with its whole title, else 1, compact.
+    fn compact_target(&self) -> f32 {
+        let Some(bar) = self.taskbar_bar() else {
+            return 0.0;
+        };
+        let (_, left, right) = self.launcher_and_room(bar);
+        let gaps = BAR
+            .gap
+            .saturating_mul(i32::try_from(self.windows.len()).unwrap_or(i32::MAX));
+        let wanted = self.windows.iter().fold(0_i32, |sum, window| {
+            sum.saturating_add(pill_width(&window.title))
+        });
+        if wanted.saturating_add(gaps) - BAR.gap <= right - left {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    /// How compact the taskbar's buttons are now, from 0 labeled to 1
+    /// compact squares.
+    #[must_use]
+    pub fn taskbar_compact(&self) -> f32 {
+        self.compact.toward(self.compact_target(), self.now)
+    }
+
+    /// The taskbar's parts, or `None` when it is hidden: the launcher at
+    /// the left, then one button per window, and the tray at the right. Every button shows its whole title while they all fit, else
+    /// they are all compact squares; as many squares as fit are shown.
+    /// Hit testing and drawing both use it.
     #[must_use]
     pub fn taskbar_layout(&self) -> Option<TaskbarLayout> {
         let bar = self.taskbar_bar()?;
-        let y = bar.y();
-        let inset = (TASKBAR_HEIGHT - LAUNCHER_SIZE) / 2;
-        let launcher = Rect::new_clamped(inset, y + inset, LAUNCHER_SIZE, LAUNCHER_SIZE);
-
-        let mut right = self.width - 8;
-        let clock = self.style.clock.then(|| {
-            right -= CLOCK_WIDTH;
-            Rect::new_clamped(right, y, CLOCK_WIDTH, TASKBAR_HEIGHT)
-        });
-        let mode_dot = self.style.mode_indicator.then(|| {
-            right -= MODE_DOT + 12;
-            Rect::new_clamped(
-                right + 6,
-                y + (TASKBAR_HEIGHT - MODE_DOT) / 2,
-                MODE_DOT,
-                MODE_DOT,
-            )
-        });
-
-        let mut ids: Vec<WindowId> = self.windows.iter().map(|window| window.id).collect();
-        ids.sort_unstable();
-        let start = launcher.right() + 8;
-        let available = right - 8 - start;
-        let count = i32::try_from(ids.len()).unwrap_or(i32::MAX).max(1);
-        let width = ((available - PILL_GAP * (count - 1)) / count).min(PILL_MAX_WIDTH);
-        let pills = if width < 8 {
-            Vec::new()
-        } else {
-            (0..)
-                .zip(ids)
-                .map(|(index, id)| {
-                    let x = start + index * (width + PILL_GAP);
-                    (id, Rect::new_clamped(x, launcher.y(), width, LAUNCHER_SIZE))
-                })
-                .collect()
-        };
+        let (mode, clock) = self.tray(bar);
+        let (launcher, left, right) = self.launcher_and_room(bar);
+        let compact = self.taskbar_compact();
+        let mut x = left;
+        let mut pills = Vec::new();
+        for window in self.taskbar_order.iter().filter_map(|&id| self.window(id)) {
+            let labeled = to_f32(pill_width(&window.title));
+            let width = to_i32((labeled + (to_f32(BAR.item) - labeled) * compact).round());
+            if x + width > right {
+                break;
+            }
+            pills.push((
+                window.id,
+                Rect::new_clamped(x, launcher.y(), width, BAR.item),
+            ));
+            x += width + BAR.gap;
+        }
         Some(TaskbarLayout {
             bar,
             launcher,
             pills,
-            mode_dot,
+            mode,
             clock,
         })
     }
 
-    /// The open Start menu's parts, just off the taskbar at the launcher's
-    /// end, or `None` when it is closed. Hit testing and drawing both use
-    /// it.
+    /// The taskbar's window buttons where they are drawn now, the one being
+    /// dragged last, over the others: it follows the pointer, and the
+    /// others glide into their places.
+    #[must_use]
+    pub fn drawn_pills(&self, layout: &TaskbarLayout) -> Vec<(WindowId, Rect)> {
+        let dragged = match self.drag {
+            Some(Drag::Pill {
+                id,
+                grab_x,
+                current_x,
+                dragging: true,
+                ..
+            }) => Some((id, grab_x, current_x)),
+            _ => None,
+        };
+        let mut pills: Vec<(WindowId, Rect)> = (0..)
+            .zip(&layout.pills)
+            .map(|(index, &(id, slot))| match dragged {
+                Some((dragged, grab_x, current_x)) if dragged == id => (
+                    id,
+                    dragged_pill(layout, index, grab_x, current_x).unwrap_or(slot),
+                ),
+                _ => {
+                    let offset = self
+                        .pill_glides
+                        .iter()
+                        .find(|glide| glide.id == id)
+                        .map_or(0.0, |glide| glide.offset.toward(0.0, self.now));
+                    (id, slot.translate(to_i32(offset.round()), 0))
+                }
+            })
+            .collect();
+        pills.sort_by_key(|&(id, _)| dragged.is_some_and(|(dragged, ..)| dragged == id));
+        pills
+    }
+
+    /// A window's taskbar mark now: its width, and how much of the active
+    /// window's accent it takes, from 0 to 1. The active window's is wide,
+    /// a resting open one's narrow, a minimized one's gone; when focus
+    /// moves, the two windows' marks glide between the two.
+    #[must_use]
+    pub fn taskbar_mark(&self, window: &Window) -> (f32, f32) {
+        let resting = |id: Option<WindowId>| {
+            let minimized = id
+                .and_then(|id| self.window(id))
+                .is_none_or(|window| window.minimized);
+            if minimized { 0.0 } else { RESTING_MARK }
+        };
+        let focused = self.focused();
+        let (before, now) = self.mark_windows;
+        let glide = if now == focused {
+            self.mark.value(self.now)
+        } else {
+            1.0
+        };
+        let id = Some(window.id);
+        if id == focused {
+            let from = resting(id);
+            (from + (ACTIVE_MARK - from) * glide, glide)
+        } else if id == before && now == focused {
+            let to = resting(id);
+            (ACTIVE_MARK + (to - ACTIVE_MARK) * glide, 1.0 - glide)
+        } else {
+            (resting(id), 0.0)
+        }
+    }
+
+    /// The open Start menu's parts, or `None` when it is closed: a card at
+    /// the screen's left, just off the taskbar, as large whatever is
+    /// typed. Hit testing and drawing both use it.
     #[must_use]
     pub fn launcher_menu_layout(&self) -> Option<LauncherMenuLayout> {
         let menu = self.launcher_menu.as_ref()?;
         let bar = self.taskbar_bar()?;
-        let matches = menu.matches.len();
-        let shown = self.menu_rows(matches);
+        let rows = self.menu_rows();
+        let body_height = rows * TILE_HEIGHT + (rows - 1) * TILE_ROW_GAP;
         let width = MENU_WIDTH.min(self.width - 2 * MENU_MARGIN);
-        let list_height = i32::try_from(shown.max(1)).unwrap_or(1) * MENU_ROW_HEIGHT;
-        let height = MENU_SEARCH_HEIGHT + list_height + 3 * MENU_PADDING;
+        let height = MENU_BODY_Y + body_height + MENU_INSET;
         // On a screen too short for it, it keeps its top on the screen.
         let y = if bar.y() == 0 {
             bar.bottom() + MENU_MARGIN
@@ -901,35 +1370,45 @@ impl WindowManager {
             (bar.y() - MENU_MARGIN - height).max(0)
         };
         let card = Rect::new_clamped(MENU_MARGIN, y, width, height);
-        let inner = card.width() - 2 * MENU_PADDING;
+        let inner = card.width() - 2 * MENU_INSET;
         let search = Rect::new_clamped(
-            card.x() + MENU_PADDING,
-            card.y() + MENU_PADDING,
+            card.x() + MENU_INSET,
+            card.y() + MENU_INSET,
             inner,
             MENU_SEARCH_HEIGHT,
         );
-        let list = Rect::new_clamped(
-            search.x(),
-            search.bottom() + MENU_PADDING,
+        let body = Rect::new_clamped(
+            card.x() + MENU_INSET,
+            card.y() + MENU_BODY_Y,
             inner,
-            list_height,
+            body_height,
         );
+        let grid = menu.query.is_empty();
+        let capacity = if grid {
+            usize::try_from(rows).unwrap_or(1) * MENU_COLUMNS
+        } else {
+            usize::try_from(body_height / RESULT_HEIGHT).unwrap_or(1)
+        };
         Some(LauncherMenuLayout {
             card,
             search,
-            list,
+            body,
+            grid,
             first: menu.first,
-            shown: shown.min(matches.saturating_sub(menu.first)),
+            capacity,
+            shown: capacity.min(menu.matches.len().saturating_sub(menu.first)),
         })
     }
 
-    /// How many of `matches` apps the Start menu lists at once: up to
-    /// [`MENU_MAX_ROWS`], as many as fit in the work area.
-    fn menu_rows(&self, matches: usize) -> usize {
-        let room =
-            self.work_area().height() - 2 * MENU_MARGIN - MENU_SEARCH_HEIGHT - 3 * MENU_PADDING;
-        let fit = usize::try_from(room / MENU_ROW_HEIGHT).unwrap_or(0);
-        matches.min(MENU_MAX_ROWS).min(fit)
+    /// How many rows of tiles the Start menu's grid shows: as many as all
+    /// the apps take, from [`MENU_MIN_ROWS`] to [`MENU_MAX_ROWS`], but no
+    /// more than fit in the work area, and at least one.
+    fn menu_rows(&self) -> i32 {
+        let apps = i32::try_from(self.apps.len().div_ceil(MENU_COLUMNS)).unwrap_or(i32::MAX);
+        let chrome = MENU_BODY_Y + MENU_INSET;
+        let room = self.work_area().height() - 2 * MENU_MARGIN - chrome;
+        let fit = (room + TILE_ROW_GAP) / (TILE_HEIGHT + TILE_ROW_GAP);
+        apps.clamp(MENU_MIN_ROWS, MENU_MAX_ROWS).min(fit).max(1)
     }
 
     /// The `Alt+Tab` card and one tile per window, or `None` when closed.
@@ -988,12 +1467,22 @@ impl WindowManager {
         self.windows.push(Window {
             id,
             title: label(title),
+            app_id: String::new(),
             rect: normal,
             normal,
             placement: Placement::Normal,
             minimized: false,
             buffer: None,
+            // It eases in from the next tick; drawn without one, it is
+            // shown at once.
+            shown: Tween::settled(0.0),
+            opening: true,
         });
+        self.taskbar_order.push(id);
+        // A new window's button appears already marked: the mark glides
+        // only when focus moves between open windows.
+        self.mark_windows = (self.mark_windows.1, Some(id));
+        self.mark = Tween::settled(1.0);
         self.relayout();
         self.damage_all_windows_and_taskbar();
         id
@@ -1077,7 +1566,19 @@ impl WindowManager {
         // The taskbar's pills move, so no hover stays where it was.
         self.clear_hover();
         let window = self.windows.remove(index);
-        self.damage_frame(window.rect);
+        self.taskbar_order.retain(|&other| other != id);
+        self.pill_glides.retain(|glide| glide.id != id);
+        if window.minimized {
+            let area = window.rect.outset(SHADOW_EXTENT);
+            self.damage.add(Rect::new_clamped(
+                area.x(),
+                area.y(),
+                area.width(),
+                area.height() + MINIMIZE_DROP,
+            ));
+        } else {
+            self.damage_frame(window.rect);
+        }
         if let Some(switcher) = &mut self.switcher {
             switcher.order.retain(|&other| other != id);
             switcher.selected = switcher
@@ -1092,6 +1593,32 @@ impl WindowManager {
         self.forwarded_keys.retain(|(_, owner)| *owner != id);
         self.damage_focus_and_taskbar();
         true
+    }
+
+    /// Sets a window's app id, which picks its icon.
+    pub fn set_app_id(&mut self, id: WindowId, app_id: &str) {
+        let Some(window) = self.windows.iter_mut().find(|window| window.id == id) else {
+            return;
+        };
+        if window.app_id == app_id {
+            return;
+        }
+        app_id.clone_into(&mut window.app_id);
+        let (rect, minimized) = (window.rect, window.minimized);
+        if !minimized && !self.is_borderless() {
+            self.damage.add(Rect::new_clamped(
+                rect.x(),
+                rect.y(),
+                rect.width(),
+                TITLEBAR_HEIGHT,
+            ));
+        }
+        if let Some(rect) = self.hover_rect(Hover::Pill(id)) {
+            self.damage.add(rect);
+        }
+        if self.switcher.is_some() {
+            self.damage_switcher();
+        }
     }
 
     /// Sets a window's title.
@@ -1213,12 +1740,12 @@ impl WindowManager {
         self.damage.add_all();
     }
 
-    /// Updates the taskbar's mode dot.
+    /// Updates the taskbar's mode pill.
     pub fn set_mode(&mut self, mode: SeatMode) {
         if self.mode != mode {
             self.mode = mode;
-            if let Some(dot) = self.taskbar_layout().and_then(|layout| layout.mode_dot) {
-                self.damage.add(dot);
+            if let Some(pill) = self.taskbar_layout().and_then(|layout| layout.mode) {
+                self.damage.add(pill);
             }
         }
     }
@@ -1277,8 +1804,10 @@ impl WindowManager {
             self.damage.add_all();
         }
         self.close_launcher_menu();
-        if let Some(Drag::Button(id, button)) = self.drag {
-            self.damage_button(id, button);
+        match self.drag {
+            Some(Drag::Button(id, button)) => self.damage_button(id, button),
+            Some(Drag::Pill { dragging: true, .. }) => self.damage_taskbar(),
+            _ => {}
         }
         self.drag = None;
         self.set_snap_preview(None);
@@ -1314,6 +1843,8 @@ impl WindowManager {
         // at moved or is gone. An app keeps the pointer it holds.
         self.switcher = None;
         self.launcher_menu = None;
+        self.closing_menu = None;
+        self.menu_rise = Tween::settled(0.0);
         self.snap_preview = None;
         self.hover = None;
         self.cursor = DEFAULT_CURSOR;
@@ -1339,7 +1870,7 @@ impl WindowManager {
             InputEvent::PointerUp { x, y, button } => {
                 self.pointer_up(i32::from(*x), i32::from(*y), *button)
             }
-            InputEvent::Wheel { x, y, .. } => self.forward_pointer(i32::from(*x), i32::from(*y)),
+            InputEvent::Wheel { x, y, dy, .. } => self.wheel(i32::from(*x), i32::from(*y), *dy),
             InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym),
             InputEvent::KeyUp { code, .. } => self.key_up(code),
         }
@@ -1362,6 +1893,10 @@ impl WindowManager {
                 None
             }
             Some(Drag::Button(..)) => None,
+            Some(Drag::Pill { .. }) => {
+                self.drag_pill(x);
+                None
+            }
             Some(Drag::Client { id, .. }) => self.pointer_action(id, x, y),
             None => {
                 let hit = self.hit_test(x, y);
@@ -1426,10 +1961,19 @@ impl WindowManager {
                 None
             }
             Hit::Pill(id) => {
-                self.click_pill(id);
+                let (_, pill) = self.pill_slot(id)?;
+                self.drag = Some(Drag::Pill {
+                    id,
+                    start_x: x,
+                    grab_x: x - pill.x(),
+                    current_x: x,
+                    dragging: false,
+                });
                 None
             }
             Hit::Menu
+            | Hit::Mode
+            | Hit::Clock
             | Hit::Taskbar
             | Hit::Desktop
             | Hit::Window(_, Part::Client)
@@ -1506,6 +2050,20 @@ impl WindowManager {
                 None
             }
             Some(Drag::Resize { .. } | Drag::Client { .. }) | None => None,
+            Some(Drag::Pill {
+                id,
+                grab_x,
+                current_x,
+                dragging,
+                ..
+            }) => {
+                if dragging {
+                    self.settle_pill(id, grab_x, current_x);
+                } else {
+                    self.click_pill(id);
+                }
+                None
+            }
             Some(Drag::Button(id, button)) => {
                 self.damage_button(id, button);
                 let released_over = self.hit_test(x, y) == Hit::Window(id, Part::Button(button));
@@ -1519,6 +2077,18 @@ impl WindowManager {
         let hit = self.hit_test(x, y);
         self.update_hover(hit);
         action
+    }
+
+    /// A wheel turned at `x`, `y`: over the open Start menu it scrolls its
+    /// apps by a row; elsewhere it goes to the app under it.
+    fn wheel(&mut self, x: i32, y: i32, dy: i32) -> Option<ShellAction> {
+        if self.drag.is_none() && self.hit_test(x, y) == Hit::Menu {
+            if dy != 0 {
+                self.scroll_menu(dy > 0);
+            }
+            return None;
+        }
+        self.forward_pointer(x, y)
     }
 
     fn forward_pointer(&self, x: i32, y: i32) -> Option<ShellAction> {
@@ -1631,6 +2201,12 @@ impl WindowManager {
             if layout.launcher.contains(x, y) {
                 return Hit::Launcher;
             }
+            if layout.mode.is_some_and(|mode| mode.contains(x, y)) {
+                return Hit::Mode;
+            }
+            if layout.clock.is_some_and(|clock| clock.contains(x, y)) {
+                return Hit::Clock;
+            }
             return layout
                 .pills
                 .iter()
@@ -1675,6 +2251,8 @@ impl WindowManager {
         let hover = match hit {
             Hit::Launcher => Some(Hover::Launcher),
             Hit::Pill(id) => Some(Hover::Pill(id)),
+            Hit::Mode => Some(Hover::Mode),
+            Hit::Clock => Some(Hover::Clock),
             Hit::Window(id, Part::Button(button)) => Some(Hover::Button(id, button)),
             _ => None,
         };
@@ -1695,6 +2273,8 @@ impl WindowManager {
     fn hover_rect(&self, hover: Hover) -> Option<Rect> {
         match hover {
             Hover::Launcher => self.taskbar_layout().map(|layout| layout.launcher),
+            Hover::Mode => self.taskbar_layout()?.mode,
+            Hover::Clock => self.taskbar_layout()?.clock,
             Hover::Pill(id) => self
                 .taskbar_layout()?
                 .pills
@@ -1750,70 +2330,90 @@ impl WindowManager {
             self.damage_switcher();
             self.switcher = None;
         }
+        // One fading out gives way, and the new one rises from where it
+        // had faded to.
+        self.damage_menu_card();
+        self.closing_menu = None;
         self.launcher_menu = Some(LauncherMenu::default());
         self.find_matches();
         self.damage_menu_card();
         self.damage_launcher();
     }
 
+    /// Closes the Start menu: at once for everything but drawing, which
+    /// fades it out from the next tick, if it had risen at all.
     fn close_launcher_menu(&mut self) {
         if self.launcher_menu.is_some() {
             self.damage_menu_card();
-            self.launcher_menu = None;
+            let layout = self.launcher_menu_layout();
+            let menu = self.launcher_menu.take();
+            self.closing_menu = menu
+                .zip(layout)
+                .filter(|_| self.menu_rise.value(self.now) > 0.0);
             self.damage_launcher();
         }
     }
 
-    /// Finds the apps matching the open Start menu's search again.
+    /// Finds the apps matching the open Start menu's search again, the
+    /// best matches first and ties in the menu's order.
     fn find_matches(&mut self) {
         let Some(menu) = &mut self.launcher_menu else {
             return;
         };
         let query = menu.query.to_lowercase();
+        let mut ranked: Vec<(u8, usize)> = self
+            .app_keys
+            .iter()
+            .enumerate()
+            .filter_map(|(app, key)| Some((key.rank(&query)?, app)))
+            .collect();
+        ranked.sort_by_key(|&(rank, _)| rank);
         menu.matches.clear();
-        menu.matches.extend(
-            self.app_keys
-                .iter()
-                .enumerate()
-                .filter(|(_, key)| key.matches(&query))
-                .map(|(app, _)| app),
-        );
+        menu.matches.extend(ranked.into_iter().map(|(_, app)| app));
     }
 
-    /// Keeps the highlighted app among the matches and listed.
+    /// Keeps the highlighted app among the matches and shown, and the body
+    /// scrolled no further than its last row.
     fn keep_selection_listed(&mut self) {
-        let Some(matches) = self.launcher_menu.as_ref().map(|menu| menu.matches.len()) else {
+        let Some(layout) = self.launcher_menu_layout() else {
             return;
         };
-        let shown = self.menu_rows(matches).max(1);
-        if let Some(menu) = &mut self.launcher_menu {
-            menu.selected = menu.selected.min(matches.saturating_sub(1));
-            menu.hovered = menu.hovered.filter(|&index| index < matches);
-            menu.first = menu
-                .first
-                .min(menu.selected)
-                .max((menu.selected + 1).saturating_sub(shown));
+        let (columns, rows) = (layout.columns(), layout.rows());
+        let Some(menu) = &mut self.launcher_menu else {
+            return;
+        };
+        let matches = menu.matches.len();
+        menu.selected = menu.selected.filter(|&index| index < matches);
+        menu.hovered = menu.hovered.filter(|&index| index < matches);
+        if let Some(selected) = menu.selected {
+            let row = selected / columns;
+            let first = (menu.first / columns)
+                .min(row)
+                .max((row + 1).saturating_sub(rows));
+            menu.first = first * columns;
         }
+        menu.first = menu.first.min(layout.last_first(matches));
     }
 
-    /// Redraws the open Start menu's card and shadow.
+    /// Redraws the Start menu's card and shadow, open or fading out.
     fn damage_menu_card(&mut self) {
-        if let Some(layout) = self.launcher_menu_layout() {
+        if let Some((_, layout)) = self.drawn_launcher_menu() {
             self.damage_card(layout.card);
         }
     }
 
-    /// Redraws a Start menu `card` and its shadow, which reaches onto the
-    /// taskbar: with the whole launcher when it touches it, as a damage
-    /// edge across the launcher's rounded corners would draw them a shade
-    /// off.
+    /// Redraws a Start menu `card` and its shadow, wherever it is on its
+    /// way up, which reaches onto the taskbar: with the whole bar when it
+    /// touches it, as a damage edge across the launcher's and buttons'
+    /// rounded corners would draw them a shade off.
     fn damage_card(&mut self, card: Rect) {
         let area = card.outset(SHADOW_EXTENT);
+        let area = Rect::new_clamped(area.x(), area.y(), area.width(), area.height() + MENU_RISE);
         self.damage.add(area);
-        if let Some(launcher) = self.launcher_rect()
-            && area.intersect(launcher).is_some()
+        if let Some(bar) = self.taskbar_bar()
+            && area.intersect(bar).is_some()
         {
-            self.damage.add(launcher);
+            self.damage.add(bar);
         }
     }
 
@@ -1828,7 +2428,7 @@ impl WindowManager {
         let Some(layout) = self.launcher_menu_layout() else {
             return;
         };
-        let hovered = layout.row_at(x, y);
+        let hovered = layout.item_at(x, y);
         let Some(menu) = &mut self.launcher_menu else {
             return;
         };
@@ -1837,8 +2437,8 @@ impl WindowManager {
         }
         let old = std::mem::replace(&mut menu.hovered, hovered);
         for index in [old, hovered].into_iter().flatten() {
-            if let Some(row) = layout.row(index) {
-                self.damage.add(row);
+            if let Some(item) = layout.item(index) {
+                self.damage.add(item);
             }
         }
     }
@@ -1850,7 +2450,7 @@ impl WindowManager {
         if button != MouseButton::Left {
             return None;
         }
-        let index = self.launcher_menu_layout()?.row_at(x, y)?;
+        let index = self.launcher_menu_layout()?.item_at(x, y)?;
         self.launch_match(index)
     }
 
@@ -1861,8 +2461,8 @@ impl WindowManager {
         Some(ShellAction::LaunchApp(app))
     }
 
-    /// Highlights the `next` match: redraws the two rows that changed, or
-    /// the list when it scrolls.
+    /// Highlights the `next` match: redraws the two items that changed, or
+    /// the body when it scrolls.
     fn select_match(&mut self, next: usize) {
         let Some(layout) = self.launcher_menu_layout() else {
             return;
@@ -1870,41 +2470,91 @@ impl WindowManager {
         let Some(menu) = &mut self.launcher_menu else {
             return;
         };
-        if menu.selected == next {
+        if menu.selected == Some(next) {
             return;
         }
-        let old = std::mem::replace(&mut menu.selected, next);
+        let old = menu.selected.replace(next);
         let first = menu.first;
         self.keep_selection_listed();
         if self.launcher_menu.as_ref().map(|menu| menu.first) == Some(first) {
-            for index in [old, next] {
-                if let Some(row) = layout.row(index) {
-                    self.damage.add(row);
+            for index in [old, Some(next)].into_iter().flatten() {
+                if let Some(item) = layout.item(index) {
+                    self.damage.add(item);
                 }
             }
         } else {
-            self.damage.add(layout.list);
+            self.damage.add(layout.body);
         }
+    }
+
+    /// Moves the highlight for an arrow key or `Tab`: in the grid, by a
+    /// tile left and right and by a row up and down; in the results, by
+    /// one up and down. It stops at the ends; with nothing highlighted, it
+    /// starts at the first match.
+    fn move_selection(&mut self, code: &str) {
+        let Some(menu) = &self.launcher_menu else {
+            return;
+        };
+        let grid = menu.query.is_empty();
+        let row = if grid { MENU_COLUMNS } else { 1 };
+        let row = isize::try_from(row).unwrap_or(1);
+        let step = match code {
+            "ArrowLeft" | "ArrowRight" if !grid => return,
+            "ArrowLeft" => -1,
+            "ArrowRight" => 1,
+            "ArrowUp" => -row,
+            "ArrowDown" => row,
+            _ if self.modifiers.shift.held() => -1,
+            _ => 1,
+        };
+        let matches = menu.matches.len();
+        if matches == 0 {
+            return;
+        }
+        let next = menu.selected.map_or(0, |selected| {
+            selected
+                .checked_add_signed(step)
+                .filter(|&next| next < matches)
+                .unwrap_or(selected)
+        });
+        self.select_match(next);
+    }
+
+    /// Scrolls the Start menu's body a row down or up, as far as it goes.
+    fn scroll_menu(&mut self, down: bool) {
+        let Some(layout) = self.launcher_menu_layout() else {
+            return;
+        };
+        let Some(menu) = &mut self.launcher_menu else {
+            return;
+        };
+        let columns = layout.columns();
+        let first = if down {
+            (menu.first + columns).min(layout.last_first(menu.matches.len()))
+        } else {
+            menu.first.saturating_sub(columns)
+        };
+        if first == menu.first {
+            return;
+        }
+        menu.first = first;
+        menu.hovered = None;
+        self.damage.add(layout.body);
+        let (x, y) = self.pointer;
+        self.hover_menu_row(x, y);
     }
 
     /// A key pressed while the Start menu is open: it moves the highlight,
     /// starts the highlighted app, closes the menu or edits the search.
     fn menu_key(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
-        let (matches, selected) = self
-            .launcher_menu
-            .as_ref()
-            .map_or((0, 0), |menu| (menu.matches.len(), menu.selected));
-        let backwards = code == "ArrowUp" || (code == "Tab" && self.modifiers.shift.held());
         match code {
             "Escape" => self.close_launcher_menu(),
-            "Enter" | "NumpadEnter" => return self.launch_match(selected),
-            "ArrowUp" | "ArrowDown" | "Tab" if matches > 0 => {
-                let next = if backwards {
-                    selected.checked_sub(1).unwrap_or(matches - 1)
-                } else {
-                    (selected + 1) % matches
-                };
-                self.select_match(next);
+            "Enter" | "NumpadEnter" => {
+                let selected = self.launcher_menu.as_ref()?.selected?;
+                return self.launch_match(selected);
+            }
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Tab" => {
+                self.move_selection(code);
             }
             "Backspace" => self.edit_query(|query| query.pop().is_some()),
             _ => {
@@ -1924,32 +2574,25 @@ impl WindowManager {
         None
     }
 
-    /// Changes the Start menu's search, which highlights its first match,
-    /// when `edit` says it changed. The search box and the list are
-    /// redrawn; the whole card and its shadow only when its size changed.
+    /// Changes the Start menu's search when `edit` says it changed: the
+    /// best match is highlighted, or nothing once the search is empty
+    /// again. The card stays as large, and is redrawn without its shadow.
     fn edit_query(&mut self, edit: impl FnOnce(&mut String) -> bool) {
-        let Some(before) = self.launcher_menu_layout() else {
-            return;
-        };
         let Some(menu) = &mut self.launcher_menu else {
             return;
         };
         if !edit(&mut menu.query) {
             return;
         }
-        menu.selected = 0;
         menu.first = 0;
         menu.hovered = None;
         self.find_matches();
-        let Some(after) = self.launcher_menu_layout() else {
+        let Some(menu) = &mut self.launcher_menu else {
             return;
         };
-        if before.card == after.card {
-            self.damage.add(after.search);
-            self.damage.add(after.list);
-        } else {
-            self.damage_card(before.card);
-            self.damage_card(after.card);
+        menu.selected = (!menu.query.is_empty() && !menu.matches.is_empty()).then_some(0);
+        if let Some(layout) = self.launcher_menu_layout() {
+            self.damage.add(layout.card);
         }
     }
 
@@ -1959,6 +2602,115 @@ impl WindowManager {
             self.minimize(id);
         } else {
             self.raise(id);
+        }
+    }
+
+    /// Where `id`'s button sits on the taskbar: its index among the
+    /// buttons, and its place.
+    fn pill_slot(&self, id: WindowId) -> Option<(usize, Rect)> {
+        self.taskbar_layout()?
+            .pills
+            .into_iter()
+            .enumerate()
+            .find(|&(_, (pill, _))| pill == id)
+            .map(|(index, (_, rect))| (index, rect))
+    }
+
+    /// The pointer pressing a taskbar button moved to `x`: once it has
+    /// travelled far enough sideways, the button follows it, trading
+    /// places with each neighbor whose middle its own middle passes.
+    fn drag_pill(&mut self, x: i32) {
+        let Some(Drag::Pill {
+            id,
+            start_x,
+            grab_x,
+            dragging,
+            ..
+        }) = self.drag
+        else {
+            return;
+        };
+        let dragging = dragging || (x - start_x).abs() >= DRAG_THRESHOLD;
+        self.drag = Some(Drag::Pill {
+            id,
+            start_x,
+            grab_x,
+            current_x: x,
+            dragging,
+        });
+        if !dragging {
+            return;
+        }
+        // It follows the pointer from where it is now. Where it trades
+        // places goes by the pointer, unlike where it is drawn, which
+        // stops at the track's ends.
+        self.pill_glides.retain(|glide| glide.id != id);
+        while let Some(layout) = self.taskbar_layout()
+            && let Some(index) = layout.pills.iter().position(|&(pill, _)| pill == id)
+        {
+            let middle = |rect: Rect| rect.x() + rect.width() / 2;
+            let center = x - grab_x + layout.pills[index].1.width() / 2;
+            let neighbor = if index > 0 && center < middle(layout.pills[index - 1].1) {
+                index - 1
+            } else if layout
+                .pills
+                .get(index + 1)
+                .is_some_and(|&(_, next)| center > middle(next))
+            {
+                index + 1
+            } else {
+                break;
+            };
+            let (other, was) = layout.pills[neighbor];
+            let order = &mut self.taskbar_order;
+            let (Some(a), Some(b)) = (
+                order.iter().position(|&window| window == id),
+                order.iter().position(|&window| window == other),
+            ) else {
+                break;
+            };
+            order.swap(a, b);
+            // The neighbor glides from where it was drawn to its new place.
+            if let Some((_, now)) = self.pill_slot(other) {
+                let drawn = to_f32(was.x()) + self.pill_offset(other);
+                self.glide_pill(other, drawn - to_f32(now.x()), PILL_GLIDE);
+            }
+        }
+        self.damage_taskbar();
+    }
+
+    /// A dragged taskbar button let go glides from where it was dragged
+    /// into its place.
+    fn settle_pill(&mut self, id: WindowId, grab_x: i32, current_x: i32) {
+        let Some(layout) = self.taskbar_layout() else {
+            return;
+        };
+        if let Some((index, slot)) = self.pill_slot(id)
+            && let Some(dragged) = dragged_pill(&layout, index, grab_x, current_x)
+        {
+            self.glide_pill(id, to_f32(dragged.x() - slot.x()), PILL_SETTLE);
+        }
+        self.damage_taskbar();
+    }
+
+    /// How far from its place a window button is drawn now.
+    fn pill_offset(&self, id: WindowId) -> f32 {
+        self.pill_glides
+            .iter()
+            .find(|glide| glide.id == id)
+            .map_or(0.0, |glide| glide.offset.value(self.now))
+    }
+
+    /// Glides a window button `offset` pixels from its place into it, over
+    /// `duration` from the next tick.
+    fn glide_pill(&mut self, id: WindowId, offset: f32, duration: Duration) {
+        self.pill_glides.retain(|glide| glide.id != id);
+        if offset.abs() >= 0.5 {
+            self.pill_glides.push(PillGlide {
+                id,
+                offset: Tween::settled(offset),
+                duration,
+            });
         }
     }
 
@@ -2171,6 +2923,7 @@ impl WindowManager {
         }
         let mut window = self.windows.remove(index);
         window.minimized = true;
+        window.opening = false;
         let rect = window.rect;
         // Minimized windows go to the back, so `Alt+Tab` lists them last.
         self.windows.insert(0, window);
@@ -2322,6 +3075,29 @@ fn typed_char(keysym: u32, code: &str, shift: bool) -> Option<char> {
     typed.filter(|typed| !typed.is_control())
 }
 
+/// Where a taskbar item `height` pixels tall sits on `bar`: centered on the
+/// glass, which along a docked bar's edge facing the desktop gives up a
+/// pixel each to its border and the shine under it, so items shift a pixel
+/// away from that edge.
+fn item_y(bar: Rect, height: i32) -> i32 {
+    let nudge = match bar.y() {
+        _ if BAR.margin > 0 => 0,
+        0 => -1,
+        _ => 1,
+    };
+    bar.y() + (BAR.height - height) / 2 + nudge
+}
+
+/// The `index`th taskbar button of `layout` dragged with the pointer at
+/// `current_x`, `grab_x` from its left edge: along the buttons' track,
+/// from the first one's left edge to the last one's right.
+fn dragged_pill(layout: &TaskbarLayout, index: usize, grab_x: i32, current_x: i32) -> Option<Rect> {
+    let (_, slot) = *layout.pills.get(index)?;
+    let (first, last) = (layout.pills.first()?.1, layout.pills.last()?.1);
+    let x = between(current_x - grab_x, first.x(), last.right() - slot.width());
+    Some(Rect::new_clamped(x, slot.y(), slot.width(), slot.height()))
+}
+
 /// `value` limited to `low..=high`, where `low` wins when the range is
 /// empty (a window larger than a tiny screen keeps its titlebar's top on
 /// it), unlike `i32::clamp`, which panics then.
@@ -2335,6 +3111,26 @@ fn label(text: impl Into<String>) -> String {
     let mut text = text.into();
     text.truncate(clip_label(&text).len());
     text
+}
+
+/// A labeled taskbar pill's width beside its title: its padding, app icon
+/// and the gap after it.
+const PILL_CHROME: i32 = 2 * PILL_PADDING + PILL_ICON + PILL_ICON_GAP;
+
+/// How wide a labeled taskbar pill is for `title`: its chrome and title,
+/// within [`PILL_MIN_WIDTH`] and [`PILL_MAX_WIDTH`].
+fn pill_width(title: &str) -> i32 {
+    let chars = i32::try_from(title.chars().count()).unwrap_or(i32::MAX);
+    PILL_CHROME
+        .saturating_add(chars.saturating_mul(PILL_CHAR_WIDTH))
+        .clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH)
+}
+
+/// The room a labeled taskbar pill gives `title`, however wide the pill is
+/// while it turns compact.
+#[must_use]
+pub fn pill_label_room(title: &str) -> i32 {
+    pill_width(title) - PILL_CHROME
 }
 
 /// Which edges of `rect` the point grabs, if any: the outer few pixels of
@@ -2600,7 +3396,11 @@ mod tests {
         let [(first, close), (_, minimize), (_, maximize)] =
             desk.wm.title_buttons(rect).expect("buttons");
         assert_eq!(first, TitleButton::Close);
-        assert_eq!(close.x(), rect.x());
+        assert_eq!(close.x(), rect.x() + TITLEBAR_BUTTON_INSET);
+        assert_eq!(
+            (close.width(), close.height()),
+            (TITLEBAR_BUTTON, TITLEBAR_BUTTON)
+        );
 
         desk.move_to(close.x() + 5, close.y() + 5);
         assert_eq!(desk.wm.hover(), Some(Hover::Button(id, TitleButton::Close)));
@@ -2668,6 +3468,7 @@ mod tests {
             program: id.into(),
             args: vec!["--from-menu".into()],
             is_browser,
+            icon: None,
         }
     }
 
@@ -2675,7 +3476,10 @@ mod tests {
     fn desk_with_apps(theme: Theme) -> Desk {
         let mut desk = Desk::new(theme);
         desk.wm.set_apps(vec![
-            entry("chromium", "Chromium", Some("Browse the web"), true),
+            AppEntry {
+                icon: Pixmap::new(4, 4).map(std::sync::Arc::new),
+                ..entry("chromium", "Chromium", Some("Browse the web"), true)
+            },
             entry("calc", "Calculator", Some("Do sums"), false),
             entry("editor", "Text Editor", Some("Edit plain text"), false),
             entry("files", "Files", None, false),
@@ -2699,10 +3503,14 @@ mod tests {
             self.wm.launcher_menu_layout().expect("open")
         }
 
-        /// The middle of the menu's `index`th listed app.
-        fn row(&self, index: usize) -> (i32, i32) {
-            let (_, row) = self.menu().rows().nth(index).expect("listed");
-            (row.x() + row.width() / 2, row.y() + row.height() / 2)
+        /// The middle of the menu's `index`th shown app.
+        fn item(&self, index: usize) -> (i32, i32) {
+            let (_, item) = self.menu().items().nth(index).expect("shown");
+            (item.x() + item.width() / 2, item.y() + item.height() / 2)
+        }
+
+        fn selected(&self) -> Option<usize> {
+            self.wm.launcher_menu().expect("open").selected
         }
 
         fn matches(&self) -> Vec<String> {
@@ -2736,17 +3544,235 @@ mod tests {
     }
 
     #[test]
-    fn the_launcher_toggles_the_menu_just_above_the_taskbar() {
+    fn the_taskbar_shows_whole_titles_or_compact_squares_never_cut_ones() {
+        let mut desk = Desk::new(Theme::default());
+        let short = desk.wm.add_window("Doc");
+        let long = desk
+            .wm
+            .add_window("A window with a very long title indeed, cut short");
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let bar = layout.bar;
+        assert_eq!(
+            layout.launcher,
+            Rect::new_clamped(8, bar.y() + 7, 36, 36),
+            "a rounded square, as much glass above it as below under the bar's top edge"
+        );
+        let pills: Vec<(WindowId, Rect)> = layout.pills.clone();
+        assert_eq!(pills[0].0, short);
+        assert_eq!(pills[0].1.x(), 52, "right after the launcher");
+        assert_eq!(pills[0].1.width(), PILL_MIN_WIDTH, "a short title");
+        assert_eq!(pills[1].0, long);
+        assert_eq!(pills[1].1.x(), pills[0].1.right() + BAR.gap);
+        assert_eq!(pills[1].1.width(), PILL_MAX_WIDTH, "a long title");
+        for (_, pill) in &pills {
+            assert_eq!((pill.y(), pill.height()), (bar.y() + 7, BAR.item));
+        }
+        let status = layout.mode.expect("the mode pill, first in the tray");
+
+        // When they don't all fit with their titles, every button is a
+        // square like the launcher.
+        for index in 0..8 {
+            desk.wm.add_window(format!("Window number {index}"));
+        }
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        assert_eq!(layout.pills.len(), 10);
+        for (index, (_, pill)) in (0..).zip(&layout.pills) {
+            assert_eq!(pill.width(), BAR.item, "{pill:?}");
+            assert_eq!(pill.x(), 52 + index * (BAR.item + BAR.gap));
+        }
+        // Past what fits, as many squares as fit, clear of the tray.
+        for index in 0..40 {
+            desk.wm.add_window(format!("More {index}"));
+        }
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let fit =
+            usize::try_from((status.x() - 8 - 52 + BAR.gap) / (BAR.item + BAR.gap)).expect("some");
+        assert_eq!(layout.pills.len(), fit);
+        let last = layout.pills.last().expect("a button").1;
+        assert!(
+            last.right() <= status.x() - 8,
+            "{last:?} reaches {status:?}"
+        );
+    }
+
+    /// The mode pill and the clock stand apart in the tray, each hovered on
+    /// its own; whichever is shown last keeps to the bar's end, and the
+    /// window buttons get the room either leaves.
+    #[test]
+    fn the_tray_lays_out_the_mode_pill_and_the_clock_apart() {
+        let width = i32::from(WIDTH);
+        for (mode_indicator, clock) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut desk = Desk::new(Theme::Config(Box::new(ThemeConfig {
+                mode_indicator: Some(mode_indicator),
+                clock: Some(clock),
+                ..ThemeConfig::default()
+            })));
+            let layout = desk.wm.taskbar_layout().expect("taskbar");
+            let bar = layout.bar;
+            let shown = (layout.mode.is_some(), layout.clock.is_some());
+            assert_eq!(shown, (mode_indicator, clock));
+            if let Some(clock) = layout.clock {
+                assert_eq!(clock.right(), width - CLOCK_INSET);
+                assert_eq!((clock.y(), clock.height()), (bar.y() + 7, BAR.item));
+            }
+            if let Some(mode) = layout.mode {
+                let right = layout
+                    .clock
+                    .map_or(width - BAR.edge, |clock| clock.x() - TRAY_GAP);
+                assert_eq!(mode.right(), right, "{shown:?}");
+                assert_eq!((mode.y(), mode.height()), (bar.y() + 12, MODE_HEIGHT));
+            }
+            for _ in 0..60 {
+                desk.wm.add_window("Window");
+            }
+            let layout = desk.wm.taskbar_layout().expect("taskbar");
+            let tray = layout.mode.or(layout.clock).map_or(width, Rect::x);
+            let last = layout.pills.last().expect("a button").1;
+            assert!(last.right() <= tray - BAR.edge, "{last:?} reaches {tray}");
+            assert!(
+                tray - BAR.edge - last.right() < BAR.item + BAR.gap,
+                "no gap left"
+            );
+
+            for (part, hover) in [(layout.mode, Hover::Mode), (layout.clock, Hover::Clock)] {
+                let Some(part) = part else { continue };
+                desk.move_to(tray - 2, bar.y() + 20);
+                assert_eq!(desk.wm.hover(), None, "the bar between the parts");
+                desk.wm.take_damage();
+                desk.move_to(part.x() + 2, part.y() + 2);
+                assert_eq!(desk.wm.hover(), Some(hover));
+                assert_eq!(desk.wm.take_damage(), vec![part]);
+            }
+        }
+    }
+
+    /// Animations set off on the tick after a change, and are drawn
+    /// settled by anything that never ticks.
+    #[test]
+    fn the_taskbar_glides_to_compact_on_a_tick_and_settles() {
+        let mut desk = Desk::new(Theme::default());
+        let start = Instant::now();
+        let first = desk.wm.add_window("Files");
+        let second = desk.wm.add_window("Mail");
+        desk.wm.tick(start);
+        let start = start + Duration::from_secs(1);
+        assert!(!desk.wm.tick(start), "new windows appear marked");
+        desk.wm.focus_window(first);
+        assert!(desk.wm.tick(start), "focus moved: the marks glide");
+        assert!(desk.wm.tick(start + MARK_GLIDE / 2));
+        let mark = |desk: &Desk, id| desk.wm.taskbar_mark(desk.wm.window(id).expect("window")).0;
+        assert!(mark(&desk, first) > RESTING_MARK && mark(&desk, first) < ACTIVE_MARK);
+        assert!(mark(&desk, second) > RESTING_MARK && mark(&desk, second) < ACTIVE_MARK);
+        let start = start + Duration::from_secs(1);
+        assert!(!desk.wm.tick(start));
+        assert!(!desk.wm.tick(start), "nothing to animate");
+        assert!((mark(&desk, first) - ACTIVE_MARK).abs() < f32::EPSILON);
+        assert!((mark(&desk, second) - RESTING_MARK).abs() < f32::EPSILON);
+        desk.wm.take_damage();
+        for index in 0..10 {
+            desk.wm.add_window(format!("Window number {index}"));
+        }
+        assert!(
+            (desk.wm.taskbar_compact() - 1.0).abs() < f32::EPSILON,
+            "settled untimed"
+        );
+        assert!(desk.wm.tick(start), "the glide sets off");
+        assert!(desk.wm.has_active_animations());
+        let midway = start + COMPACT_GLIDE / 2;
+        desk.wm.take_damage();
+        assert!(desk.wm.tick(midway));
+        let compact = desk.wm.taskbar_compact();
+        assert!(compact > 0.0 && compact < 1.0, "{compact}");
+        let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.contains(bar.x() + 1, bar.y() + 1))
+        );
+        let done = start + Duration::from_secs(1);
+        assert!(!desk.wm.tick(done), "done");
+        assert!(!desk.wm.take_damage().is_empty(), "the last frame is drawn");
+        assert!(!desk.wm.tick(done));
+        assert_eq!(desk.wm.take_damage(), [], "then nothing");
+        assert!((desk.wm.taskbar_compact() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_windows_app_id_picks_its_icon_and_redraws_its_button() {
+        let mut desk = desk_with_apps(Theme::default());
+        let id = desk.wm.add_window("Untitled");
+        assert_eq!(
+            desk.wm.window_icon(desk.wm.window(id).expect("window")),
+            AppIcon::for_window("", "Untitled")
+        );
+        desk.wm.take_damage();
+        desk.wm.set_app_id(id, "Chromium");
+        assert_eq!(desk.wm.window(id).expect("window").app_id(), "Chromium");
+        let browser = AppIcon::for_app(&desk.wm.apps()[0]);
+        assert!(matches!(browser, AppIcon::Image(_)), "{browser:?}");
+        assert_eq!(
+            desk.wm.window_icon(desk.wm.window(id).expect("window")),
+            browser
+        );
+        let (_, pill) = desk.wm.taskbar_layout().expect("taskbar").pills[0];
+        let rect = desk.wm.window(id).expect("window").rect();
+        let titlebar = Rect::new_clamped(rect.x(), rect.y(), rect.width(), TITLEBAR_HEIGHT);
+        let damage = desk.wm.take_damage();
+        assert!(
+            damage
+                .iter()
+                .any(|&damaged| damaged.intersect(pill).is_some())
+                && damage
+                    .iter()
+                    .any(|&damaged| damaged.intersect(titlebar).is_some()),
+            "{damage:?}"
+        );
+        desk.wm.set_app_id(id, "Chromium");
+        assert_eq!(desk.wm.take_damage(), [], "the same app id again");
+        // Another of the browser's family names the browser too.
+        desk.wm.set_app_id(id, "Chromium-Browser");
+        assert_eq!(
+            desk.wm.window_icon(desk.wm.window(id).expect("window")),
+            browser
+        );
+        // A Start menu app with that id lends its icon.
+        desk.wm.set_app_id(id, "CALC");
+        let calculator = AppIcon::for_app(&desk.wm.apps()[1]);
+        assert_eq!(
+            desk.wm.window_icon(desk.wm.window(id).expect("window")),
+            calculator
+        );
+    }
+
+    #[test]
+    fn the_launcher_toggles_the_menu_at_the_left_just_above_the_taskbar() {
         let mut desk = desk_with_apps(Theme::default());
         assert!(desk.wm.launcher_menu_layout().is_none());
         desk.wm.take_damage();
         desk.open_menu();
         let menu = desk.menu();
         let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
-        assert_eq!(menu.card.x(), MENU_MARGIN);
+        assert_eq!(menu.card.x(), 8, "lined up with the launcher");
+        assert_eq!(menu.card.width(), MENU_WIDTH);
         assert_eq!(menu.card.bottom(), bar.y() - MENU_MARGIN);
-        assert_eq!(menu.rows().count(), 4);
+        // Two rows of four tiles, the four apps in the first.
+        assert!(menu.grid);
+        assert_eq!(menu.body.height(), 2 * TILE_HEIGHT + TILE_ROW_GAP);
+        assert_eq!(menu.card.height(), 110 + menu.body.height());
+        let tiles: Vec<Rect> = menu.items().map(|(_, tile)| tile).collect();
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[0].width(), 97);
+        assert_eq!(tiles[1].x(), tiles[0].right() + TILE_COLUMN_GAP);
+        assert!(tiles.iter().all(|tile| tile.y() == menu.body.y()));
         assert!(menu.card.contains(menu.search.x(), menu.search.y()));
+        assert_eq!(
+            menu.body.bottom(),
+            menu.card.bottom() - MENU_INSET,
+            "the apps, then just the card's padding"
+        );
+        assert_eq!(desk.selected(), None, "nothing picked yet");
         let damage = desk.wm.take_damage();
         assert!(
             damage
@@ -2754,6 +3780,13 @@ mod tests {
                 .any(|rect| rect.contains(menu.card.x(), menu.card.y())),
             "the menu is drawn"
         );
+
+        // Typing lists results in a card of the same size.
+        desk.type_keysyms("c");
+        let typed = desk.menu();
+        assert!(!typed.grid);
+        assert_eq!(typed.card, menu.card);
+        assert_eq!(typed.items().count(), 2, "{:?}", desk.matches());
 
         let (x, y) = desk.launcher();
         assert_eq!(desk.click(x, y), None);
@@ -2777,6 +3810,37 @@ mod tests {
         desk.open_menu();
         let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
         assert_eq!(desk.menu().card.y(), bar.bottom() + MENU_MARGIN);
+        assert_eq!(desk.menu().card.x(), 8);
+    }
+
+    #[test]
+    fn the_menu_fits_narrow_and_short_screens_with_four_columns() {
+        let mut desk = desk_with_many_apps();
+        desk.open_menu();
+        assert_eq!(desk.menu().items().count(), 3 * MENU_COLUMNS, "three rows");
+
+        desk.wm.resize_viewport(360, 300);
+        desk.open_menu();
+        let menu = desk.menu();
+        assert_eq!(menu.card.x(), 8);
+        assert_eq!(menu.card.width(), 360 - 16);
+        assert_eq!(menu.items().count(), MENU_COLUMNS, "one row of four");
+        let tiles: Vec<Rect> = menu.items().map(|(_, tile)| tile).collect();
+        assert!(
+            tiles
+                .iter()
+                .all(|tile| menu.body.contains(tile.x(), tile.y()))
+        );
+        assert!(
+            tiles
+                .last()
+                .is_some_and(|tile| tile.right() <= menu.body.right())
+        );
+        assert!(menu.card.y() >= 0);
+        desk.type_keysyms("app");
+        let results = desk.menu();
+        assert_eq!(results.card, menu.card, "the same size while searching");
+        assert_eq!(results.items().count(), 2, "two results fit");
     }
 
     #[test]
@@ -2790,6 +3854,9 @@ mod tests {
         // behind it hears it.
         let search = desk.menu().search;
         assert_eq!(desk.click(search.x() + 4, search.y() + 4), None);
+        assert!(desk.wm.launcher_menu().is_some());
+        let card = desk.menu().card;
+        assert_eq!(desk.click(card.x() + 40, card.bottom() - 4), None);
         assert!(desk.wm.launcher_menu().is_some());
 
         // A press elsewhere closes it and then does what it does.
@@ -2810,11 +3877,11 @@ mod tests {
     fn clicking_an_app_starts_it_and_closes_the_menu() {
         let mut desk = desk_with_apps(Theme::default());
         desk.open_menu();
-        let (x, y) = desk.row(2);
-        // Hovering highlights it without moving the keyboard's choice.
+        let (x, y) = desk.item(2);
+        // Hovering highlights it without picking it for the keyboard.
         desk.move_to(x, y);
         let menu = desk.wm.launcher_menu().expect("open");
-        assert_eq!((menu.hovered, menu.selected), (Some(2), 0));
+        assert_eq!((menu.hovered, menu.selected), (Some(2), None));
         let pressed = desk.down(x, y);
         assert!(launched("Text Editor")(&pressed), "{pressed:?}");
         assert_eq!(desk.up(x, y), None);
@@ -2829,10 +3896,12 @@ mod tests {
         // By name or description, ignoring case, keysyms or not.
         desk.type_keysyms("TE");
         assert_eq!(desk.matches(), ["Text Editor"]);
+        assert_eq!(desk.selected(), Some(0), "the best match is picked");
         assert_eq!(desk.tap("Backspace"), None);
         assert_eq!(desk.wm.launcher_menu().expect("open").query, "T");
         assert_eq!(desk.tap("Backspace"), None);
         assert_eq!(desk.matches().len(), 4);
+        assert_eq!(desk.selected(), None, "an empty search picks nothing");
 
         for code in ["ShiftLeft", "KeyS"] {
             desk.key(code, true);
@@ -2846,7 +3915,7 @@ mod tests {
         desk.tap("KeyX");
         assert_eq!(desk.matches(), Vec::<String>::new());
         assert!(
-            desk.menu().rows().next().is_none(),
+            desk.menu().items().next().is_none(),
             "nothing listed, not nothing shown"
         );
         assert_eq!(desk.tap("Enter"), None, "nothing to start");
@@ -2862,63 +3931,106 @@ mod tests {
     }
 
     #[test]
+    fn the_search_ranks_names_before_descriptions() {
+        let mut desk = Desk::new(Theme::default());
+        desk.wm.set_apps(vec![
+            entry("chromium", "Chromium", Some("Browse the web"), true),
+            entry("closet", "Closet", None, false),
+            entry("server", "My Server", None, false),
+            entry("shell", "Sea Shell", None, false),
+            entry(
+                "hotseat-settings",
+                "Settings",
+                Some("Taskbar and windows"),
+                false,
+            ),
+        ]);
+        desk.open_menu();
+        desk.type_keysyms("se");
+        // Names that start with it, in the menu's order; then a word that
+        // does, a name that holds it, and a description that does.
+        assert_eq!(
+            desk.matches(),
+            ["Sea Shell", "Settings", "My Server", "Closet", "Chromium"]
+        );
+        desk.type_keysyms("tt");
+        assert_eq!(desk.matches(), ["Settings"]);
+    }
+
+    #[test]
     fn arrows_pick_an_app_and_enter_starts_it() {
         let mut desk = desk_with_apps(Theme::default());
         desk.open_menu();
-        assert_eq!(desk.tap("ArrowDown"), None);
-        assert_eq!(desk.tap("ArrowDown"), None);
-        assert_eq!(desk.tap("ArrowUp"), None);
-        assert_eq!(desk.wm.launcher_menu().expect("open").selected, 1);
-        // Around the ends.
+        assert_eq!(desk.tap("Enter"), None, "nothing picked yet");
+        assert!(desk.wm.launcher_menu().is_some());
+        // In the grid: across a row, stopping at its ends.
+        desk.tap("ArrowRight");
+        assert_eq!(desk.selected(), Some(0), "the first arrow picks the first");
+        desk.tap("ArrowRight");
+        desk.tap("ArrowRight");
+        desk.tap("ArrowLeft");
+        assert_eq!(desk.selected(), Some(1));
+        desk.tap("ArrowDown");
         desk.tap("ArrowUp");
-        desk.tap("ArrowUp");
-        assert_eq!(desk.wm.launcher_menu().expect("open").selected, 3);
-        desk.tap("Tab");
-        assert_eq!(desk.wm.launcher_menu().expect("open").selected, 0);
+        assert_eq!(desk.selected(), Some(1), "no row above or below");
+        for _ in 0..3 {
+            desk.tap("ArrowLeft");
+        }
+        assert_eq!(desk.selected(), Some(0));
         desk.tap("Tab");
         let started = desk.tap("Enter");
         assert!(launched("Calculator")(&started), "{started:?}");
         assert!(desk.wm.launcher_menu().is_none());
+
+        // In the results: up and down, one at a time.
+        desk.open_menu();
+        desk.type_keysyms("e");
+        assert_eq!(desk.matches(), ["Text Editor", "Files", "Chromium"]);
+        desk.tap("ArrowDown");
+        desk.tap("ArrowRight");
+        assert_eq!(desk.selected(), Some(1));
+        desk.tap("ArrowDown");
+        desk.tap("ArrowDown");
+        let started = desk.tap("Enter");
+        assert!(launched("Chromium")(&started), "{started:?}");
     }
 
     #[test]
-    fn a_long_list_scrolls_to_keep_the_choice_in_view() {
-        let mut desk = Desk::new(Theme::default());
-        desk.wm.set_apps(
-            (0..20)
-                .map(|index| {
-                    entry(
-                        &format!("app{index:02}"),
-                        &format!("App {index:02}"),
-                        None,
-                        false,
-                    )
-                })
-                .collect(),
-        );
+    fn rows_scroll_to_keep_the_choice_in_view_and_with_the_wheel() {
+        let mut desk = desk_with_many_apps();
         desk.open_menu();
-        assert_eq!(desk.menu().rows().count(), MENU_MAX_ROWS);
-        for _ in 0..10 {
+        assert_eq!(desk.menu().items().count(), 12);
+        // Down four rows from the first tile: the grid scrolls a row.
+        for _ in 0..4 {
             desk.tap("ArrowDown");
         }
-        let rows: Vec<(usize, Rect)> = desk.menu().rows().collect();
-        assert_eq!(rows.last().map(|&(index, _)| index), Some(10));
-        assert_eq!(rows.first().map(|&(index, _)| index), Some(3));
-        let (x, y) = desk.row(MENU_MAX_ROWS - 1);
-        assert!(launched("App 10")(&desk.down(x, y)));
+        assert_eq!(desk.selected(), Some(12));
+        let shown: Vec<usize> = desk.menu().items().map(|(index, _)| index).collect();
+        assert_eq!(shown, (4..16).collect::<Vec<_>>());
+        let (x, y) = desk.item(11);
+        assert!(launched("App 15")(&desk.down(x, y)));
 
-        // On a short screen it lists only what fits.
-        let mut short = Desk::new(Theme::default());
-        short.wm.resize_viewport(400, 260);
-        short.wm.set_apps(vec![entry("a", "A", None, false); 6]);
-        short.open_menu();
-        let menu = short.menu();
-        assert!(menu.rows().count() < 6, "{}", menu.rows().count());
-        assert!(menu.card.y() >= 0);
+        // The wheel scrolls by rows, as far as the last.
+        desk.open_menu();
+        let body = desk.menu().body;
+        let (x, y) = Desk::point(body.x() + 10, body.y() + 10);
+        let wheel = |desk: &mut Desk, dy| desk.input(&InputEvent::Wheel { x, y, dx: 0, dy });
+        assert_eq!(wheel(&mut desk, 120), None);
+        assert_eq!(desk.menu().items().next().map(|(index, _)| index), Some(4));
+        for _ in 0..5 {
+            wheel(&mut desk, 120);
+        }
+        let shown: Vec<usize> = desk.menu().items().map(|(index, _)| index).collect();
+        assert_eq!(shown, (8..20).collect::<Vec<_>>(), "the last rows");
+        wheel(&mut desk, -120);
+        assert_eq!(desk.menu().items().next().map(|(index, _)| index), Some(4));
+        // While searching, by one result.
+        desk.type_keysyms("app");
+        wheel(&mut desk, 120);
+        assert_eq!(desk.menu().items().next().map(|(index, _)| index), Some(1));
     }
 
-    /// A desk offering twenty apps, all matching `a`, so the menu stays as
-    /// tall while a search for it is typed.
+    /// A desk offering twenty apps, all matching `a`.
     fn desk_with_many_apps() -> Desk {
         let mut desk = Desk::new(Theme::default());
         desk.wm.set_apps(
@@ -2944,23 +4056,23 @@ mod tests {
     }
 
     #[test]
-    fn hovering_from_row_to_row_redraws_only_those_rows() {
+    fn hovering_from_tile_to_tile_redraws_only_those_tiles() {
         let mut desk = desk_with_apps(Theme::default());
         desk.open_menu();
-        let (x, y) = desk.row(1);
+        let (x, y) = desk.item(1);
         desk.move_to(x, y);
         desk.wm.take_damage();
 
-        let (x, y) = desk.row(2);
+        let (x, y) = desk.item(2);
         desk.move_to(x, y);
         let menu = desk.menu();
-        let rows = menu
-            .row(1)
-            .expect("listed")
-            .union(menu.row(2).expect("listed"));
+        let tiles = menu
+            .item(1)
+            .expect("shown")
+            .union(menu.item(2).expect("shown"));
         let damage = desk.wm.take_damage();
-        assert_ne!(damage, [], "the rows are redrawn");
-        assert!(all_within(&damage, rows), "{damage:?} beyond {rows:?}");
+        assert_ne!(damage, [], "the tiles are redrawn");
+        assert!(all_within(&damage, tiles), "{damage:?} beyond {tiles:?}");
         let launcher = desk.wm.taskbar_layout().expect("taskbar").launcher;
         assert!(
             damage
@@ -2970,42 +4082,43 @@ mod tests {
             "{damage:?}"
         );
 
-        // The same row again, or off the rows on the card: nothing, then
-        // only the row left.
+        // The same tile again, or off the tiles on the card: nothing, then
+        // only the tile left.
         desk.move_to(x + 1, y);
         assert_eq!(desk.wm.take_damage(), []);
         desk.move_to(menu.search.x() + 2, menu.search.y() + 2);
         assert!(all_within(
             &desk.wm.take_damage(),
-            menu.row(2).expect("listed")
+            menu.item(2).expect("shown")
         ));
     }
 
     #[test]
-    fn arrows_redraw_the_two_rows_and_scroll_redraws_the_list() {
+    fn arrows_redraw_the_two_tiles_and_scroll_redraws_the_body() {
         let mut desk = desk_with_many_apps();
         desk.open_menu();
+        desk.tap("ArrowRight");
         desk.wm.take_damage();
-        desk.tap("ArrowDown");
+        desk.tap("ArrowRight");
         let menu = desk.menu();
-        let rows = menu
-            .row(0)
-            .expect("listed")
-            .union(menu.row(1).expect("listed"));
+        let tiles = menu
+            .item(0)
+            .expect("shown")
+            .union(menu.item(1).expect("shown"));
         let damage = desk.wm.take_damage();
         assert_ne!(damage, [], "something is redrawn");
-        assert!(all_within(&damage, rows), "{damage:?}");
+        assert!(all_within(&damage, tiles), "{damage:?}");
 
-        // Past the last row listed, the list scrolls and only it redraws.
-        for _ in 1..MENU_MAX_ROWS {
+        // Past the last row shown, the body scrolls and only it redraws.
+        for _ in 0..3 {
             desk.tap("ArrowDown");
         }
         let damage = desk.wm.take_damage();
-        assert!(all_within(&damage, menu.list), "{damage:?}");
+        assert!(all_within(&damage, menu.body), "{damage:?}");
     }
 
     #[test]
-    fn typing_redraws_the_search_and_list_unless_the_card_resizes() {
+    fn typing_redraws_the_card_alone_at_one_size() {
         let mut desk = desk_with_many_apps();
         desk.open_menu();
         desk.wm.take_damage();
@@ -3013,27 +4126,12 @@ mod tests {
         desk.type_keysyms("a");
         let damage = desk.wm.take_damage();
         assert_ne!(damage, [], "something is redrawn");
-        assert!(
-            all_within(&damage, menu.search.union(menu.list)),
-            "{damage:?}"
-        );
+        assert!(all_within(&damage, menu.card), "{damage:?}");
 
-        // A search that lists fewer apps shrinks the card: it and its
-        // shadow redraw, where it was and is.
         desk.type_keysyms("pp 05");
-        let damage = desk.wm.take_damage();
-        let (width, height) = desk.wm.size();
-        let outset = menu
-            .card
-            .outset(SHADOW_EXTENT)
-            .intersect(Rect::new_clamped(0, 0, width, height))
-            .expect("on the screen");
-        assert!(
-            damage
-                .iter()
-                .any(|rect| rect.intersect(outset) == Some(outset)),
-            "{damage:?}"
-        );
+        assert_eq!(desk.matches(), ["App 05"]);
+        assert_eq!(desk.menu().card, menu.card);
+        assert!(all_within(&desk.wm.take_damage(), menu.card));
     }
 
     #[test]
@@ -3047,7 +4145,7 @@ mod tests {
         desk.type_keysyms("sum");
         assert_eq!(desk.matches(), ["Calculator"]);
         desk.wm.take_damage();
-        for code in ["ArrowDown", "ArrowUp", "Tab"] {
+        for code in ["ArrowDown", "ArrowUp", "ArrowLeft", "Tab"] {
             desk.tap(code);
             assert_eq!(desk.wm.take_damage(), [], "{code} with one match");
         }
@@ -3259,13 +4357,13 @@ mod tests {
             taskbar: Some(TaskbarPosition::Top),
             ..ThemeConfig::default()
         })));
-        assert_eq!(desk.rect(id).y(), TASKBAR_HEIGHT);
+        assert_eq!(desk.rect(id).y(), BAR.height);
         assert_eq!(desk.wm.taskbar_layout().expect("taskbar").bar.y(), 0);
 
         desk.wm.resize_viewport(800, 600);
         assert_eq!(
             desk.rect(id),
-            Rect::new_clamped(0, TASKBAR_HEIGHT, 800, 600 - TASKBAR_HEIGHT)
+            Rect::new_clamped(0, BAR.height, 800, 600 - BAR.height)
         );
     }
 
@@ -3274,7 +4372,9 @@ mod tests {
         let mut desk = Desk::new(Theme::Config(Box::new(ThemeConfig {
             mode: Some(ColorScheme::Light),
             dark: Some(ThemePalette {
-                wallpaper: Some("#010203".parse().expect("color")),
+                wallpaper: Some(hotseat_proto::Wallpaper::Preset(
+                    hotseat_proto::WallpaperPreset::Dunes,
+                )),
                 ..ThemePalette::default()
             }),
             ..ThemeConfig::default()
@@ -3283,8 +4383,8 @@ mod tests {
         desk.wm.set_theme(Theme::Mode(ColorScheme::Dark));
         assert_eq!(desk.wm.style().scheme, ColorScheme::Dark);
         assert_eq!(
-            desk.wm.style().palette.wallpaper,
-            tiny_skia::ColorU8::from_rgba(1, 2, 3, 255)
+            desk.wm.style().wallpaper,
+            hotseat_proto::Wallpaper::Preset(hotseat_proto::WallpaperPreset::Dunes)
         );
         assert_ne!(desk.wm.take_damage(), []);
     }
@@ -3321,8 +4421,8 @@ mod tests {
         assert_eq!(desk.wm.take_damage(), []);
 
         desk.wm.set_mode(SeatMode::Human);
-        let dot = desk.wm.taskbar_layout().and_then(|layout| layout.mode_dot);
-        assert_eq!(desk.wm.take_damage(), dot.into_iter().collect::<Vec<_>>());
+        let pill = desk.wm.taskbar_layout().and_then(|layout| layout.mode);
+        assert_eq!(desk.wm.take_damage(), pill.into_iter().collect::<Vec<_>>());
     }
 
     #[test]
@@ -3640,6 +4740,7 @@ mod tests {
             program: "cpp-studio".into(),
             args: Vec::new(),
             is_browser: false,
+            icon: None,
         }]);
         let launcher = desk.wm.taskbar_layout().expect("taskbar").launcher;
         desk.down(launcher.x() + 2, launcher.y() + 2);
@@ -3660,5 +4761,290 @@ mod tests {
             desk.wm.handle_input(&event, desk.now);
         }
         assert_eq!(desk.wm.launcher_menu().expect("open").query, all_punct);
+    }
+
+    impl Desk {
+        /// The taskbar's buttons, in its order.
+        fn pills(&self) -> Vec<(WindowId, Rect)> {
+            self.wm.taskbar_layout().expect("taskbar").pills
+        }
+
+        /// Where `id`'s button is drawn now.
+        fn drawn_pill(&self, id: WindowId) -> Rect {
+            let layout = self.wm.taskbar_layout().expect("taskbar");
+            self.wm
+                .drawn_pills(&layout)
+                .into_iter()
+                .find(|&(pill, _)| pill == id)
+                .expect("drawn")
+                .1
+        }
+    }
+
+    #[test]
+    fn a_short_press_clicks_a_taskbar_button_and_a_drag_reorders_it() {
+        let mut desk = Desk::new(Theme::default());
+        let [one, two, three] = ["One", "Two", "Six"].map(|title| desk.wm.add_window(title));
+        let start = desk.now;
+        desk.wm.tick(start);
+        let start = start + Duration::from_secs(1);
+        desk.wm.tick(start);
+        let pills = desk.pills();
+        let (slot_one, slot_two) = (pills[0].1, pills[1].1);
+        let y = slot_one.y() + 4;
+
+        // Less than the threshold sideways is still a click, on release.
+        let x = slot_one.x() + 8;
+        desk.down(x, y);
+        desk.move_to(x + DRAG_THRESHOLD - 1, y + 3);
+        assert_eq!(desk.wm.focused(), Some(three), "nothing yet");
+        desk.up(x + DRAG_THRESHOLD - 1, y + 3);
+        assert_eq!(desk.wm.focused(), Some(one));
+
+        // Past it, the button follows the pointer, over the others, and
+        // trades places with the one whose middle it passes.
+        desk.down(x, y);
+        let to = x + slot_two.x() + slot_two.width() / 2 - slot_one.width() / 2 - slot_one.x() + 1;
+        desk.move_to(to, y);
+        let order: Vec<WindowId> = desk.pills().iter().map(|&(id, _)| id).collect();
+        assert_eq!(order, [two, one, three]);
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let drawn = desk.wm.drawn_pills(&layout);
+        assert_eq!(drawn.last().map(|&(id, _)| id), Some(one), "on top");
+        assert_eq!(desk.drawn_pill(one).x(), to - 8, "under the pointer");
+        assert_eq!(desk.drawn_pill(two), slot_one, "untimed, in place");
+
+        // From the next tick, the one passed glides into its new place.
+        desk.wm.tick(start);
+        assert_eq!(desk.drawn_pill(two).x(), slot_two.x(), "from where it was");
+        desk.wm.tick(start + PILL_GLIDE / 2);
+        let midway = desk.drawn_pill(two).x();
+        assert!(slot_one.x() < midway && midway < slot_two.x(), "{midway}");
+        desk.wm.tick(start + PILL_GLIDE);
+        assert_eq!(desk.drawn_pill(two), slot_one, "settled");
+
+        // Let go, it settles into its place, and nothing was clicked.
+        let start = start + Duration::from_secs(1);
+        desk.up(to, y);
+        assert_eq!(desk.wm.focused(), Some(one));
+        assert!(!desk.wm.window(one).expect("window").is_minimized());
+        let place = desk.pills()[1].1;
+        desk.wm.tick(start);
+        assert_eq!(desk.drawn_pill(one).x(), to - 8, "from where it was let go");
+        assert!(desk.wm.has_active_animations());
+        desk.wm.tick(start + PILL_SETTLE);
+        assert_eq!(desk.drawn_pill(one), place);
+        assert!(!desk.wm.tick(start + PILL_SETTLE), "at rest");
+        desk.wm.take_damage();
+        assert!(!desk.wm.tick(start + Duration::from_secs(1)));
+        assert_eq!(desk.wm.take_damage(), []);
+    }
+
+    #[test]
+    fn compact_taskbar_buttons_reorder_alike_and_stay_on_their_track() {
+        let mut desk = Desk::new(Theme::default());
+        let ids: Vec<WindowId> = (0..12)
+            .map(|index| desk.wm.add_window(format!("Window number {index}")))
+            .collect();
+        let pills = desk.pills();
+        assert!(pills.iter().all(|(_, pill)| pill.width() == BAR.item));
+        let (first, second) = (pills[0].1, pills[1].1);
+        let y = first.y() + 4;
+        desk.down(first.x() + 8, y);
+        desk.move_to(first.x() + 8 + BAR.item + BAR.gap + 1, y);
+        assert_eq!(desk.pills()[0].0, ids[1]);
+        assert_eq!(desk.pills()[1].0, ids[0]);
+        // Dragged past either end, it stops at the track's.
+        desk.move_to(1, y);
+        assert_eq!(desk.drawn_pill(ids[0]).x(), first.x());
+        assert_eq!(desk.pills()[0].0, ids[0], "back in front");
+        let last = pills.last().expect("buttons").1;
+        let far = i32::from(WIDTH) - 1;
+        desk.move_to(far, y);
+        assert_eq!(desk.drawn_pill(ids[0]).right(), last.right());
+        assert_eq!(desk.pills().last().map(|&(id, _)| id), Some(ids[0]));
+        desk.up(far, y);
+        assert_eq!(desk.wm.focused(), ids.last().copied(), "not a click");
+        assert_eq!(second.width(), BAR.item);
+    }
+
+    #[test]
+    fn closing_the_dragged_buttons_window_ends_the_drag() {
+        let mut desk = Desk::new(Theme::default());
+        let [one, two] = ["One", "Two"].map(|title| desk.wm.add_window(title));
+        let slot = desk.pills()[0].1;
+        let y = slot.y() + 4;
+        desk.down(slot.x() + 8, y);
+        desk.move_to(slot.x() + 20, y);
+        assert!(desk.wm.remove_window(one));
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        assert_eq!(desk.wm.drawn_pills(&layout), [(two, slot)]);
+        desk.move_to(slot.x() + 60, y);
+        assert_eq!(desk.up(slot.x() + 60, y), None);
+        assert_eq!(desk.pills(), [(two, slot)]);
+        assert_eq!(desk.wm.focused(), Some(two));
+        desk.wm.tick(desk.now);
+        assert!(!desk.wm.tick(desk.now + Duration::from_secs(1)), "at rest");
+    }
+
+    #[test]
+    fn the_start_menu_fades_out_letting_clicks_through_at_once() {
+        let mut desk = desk_with_apps(Theme::default());
+        let window = desk.wm.add_window("Doc");
+        // Untimed, it closes at once.
+        desk.open_menu();
+        desk.tap("Escape");
+        assert!(desk.wm.drawn_launcher_menu().is_none());
+
+        let start = desk.now;
+        desk.open_menu();
+        desk.wm.tick(start);
+        desk.wm.tick(start + MENU_GLIDE);
+        assert!((desk.wm.menu_rise() - 1.0).abs() < f32::EPSILON);
+        let card = desk.menu().card;
+        // A press on it elsewhere closes it, and reaches the window under
+        // it with no wait.
+        let (x, y) = (card.x() + 100, card.y() + 100);
+        let behind = desk.down(card.right() + 20, card.y() + 100);
+        assert!(matches!(behind, Some(ShellAction::Pointer { .. })));
+        desk.up(card.right() + 20, card.y() + 100);
+        assert!(desk.wm.launcher_menu().is_none());
+        assert_eq!(desk.down(x, y), Some(desk.to_app(window, x, y)));
+        desk.up(x, y);
+        let (_, closing) = desk.wm.drawn_launcher_menu().expect("still drawn");
+        assert_eq!(closing.card, card);
+
+        let start = start + Duration::from_secs(1);
+        desk.wm.take_damage();
+        assert!(desk.wm.tick(start), "it fades");
+        desk.wm.tick(start + MENU_FADE / 2);
+        let midway = desk.wm.menu_rise();
+        assert!(midway > 0.0 && midway < 1.0, "{midway}");
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.contains(card.x(), card.y()))
+        );
+        // Reopened midway, it rises from where it had faded to.
+        desk.open_menu();
+        desk.wm.tick(start + MENU_FADE / 2);
+        assert!((desk.wm.menu_rise() - midway).abs() < f32::EPSILON);
+        desk.wm.tick(start + MENU_FADE / 2 + MENU_GLIDE);
+        assert!((desk.wm.menu_rise() - 1.0).abs() < f32::EPSILON);
+
+        // Faded out, it is let go, its last frame drawn.
+        let start = start + Duration::from_secs(1);
+        desk.tap("Escape");
+        desk.wm.tick(start);
+        desk.wm.take_damage();
+        assert!(!desk.wm.tick(start + MENU_FADE));
+        assert!(desk.wm.drawn_launcher_menu().is_none());
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.contains(card.x(), card.y())),
+            "where it was"
+        );
+        assert!(!desk.wm.tick(start + MENU_FADE));
+        assert_eq!(desk.wm.take_damage(), []);
+    }
+
+    #[test]
+    fn windows_ease_in_minimize_out_of_reach_at_once_and_ease_back() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Doc");
+        let motion = |desk: &Desk| desk.wm.window_motion(desk.wm.window(id).expect("window"));
+        assert!(motion(&desk).is_rest(), "untimed, it shows at once");
+
+        // Opening: from a little smaller, lower and clear.
+        let start = desk.now;
+        assert!(desk.wm.tick(start));
+        let opened = motion(&desk);
+        assert!((opened.scale - OPEN_SCALE).abs() < 1e-6, "{opened:?}");
+        assert!((opened.dy - OPEN_DROP).abs() < 1e-6 && opened.opacity.abs() < f32::EPSILON);
+        desk.wm.tick(start + WINDOW_OPEN / 2);
+        let midway = motion(&desk);
+        assert!(
+            midway.scale > OPEN_SCALE && midway.scale < 1.0,
+            "{midway:?}"
+        );
+        assert!(midway.dy > 0.0 && midway.opacity > 0.0 && !midway.is_rest());
+        desk.wm.tick(start + WINDOW_OPEN);
+        assert!(motion(&desk).is_rest());
+        assert!(!desk.wm.tick(start + WINDOW_OPEN));
+
+        // Minimizing: nothing reaches it from the press on, but it is
+        // drawn, over the rest, until it has eased out.
+        let start = start + Duration::from_secs(1);
+        let rect = desk.rect(id);
+        let (x, y) = (rect.x() + 100, rect.y() + 100);
+        let pill = desk.pills()[0].1;
+        desk.click(pill.x() + 8, pill.y() + 4);
+        assert!(desk.wm.window(id).expect("window").is_minimized());
+        assert_eq!(desk.down(x, y), None, "the desktop");
+        desk.up(x, y);
+        assert_eq!(desk.wm.drawn_windows().count(), 0, "untimed, gone");
+        desk.wm.tick(start);
+        desk.wm.take_damage();
+        desk.wm.tick(start + WINDOW_MINIMIZE / 2);
+        assert_eq!(
+            desk.wm.drawn_windows().map(Window::id).collect::<Vec<_>>(),
+            [id]
+        );
+        let midway = motion(&desk);
+        assert!(
+            midway.scale > MINIMIZE_SCALE && midway.scale < 1.0,
+            "{midway:?}"
+        );
+        assert!(midway.dy > 0.0 && midway.dy < to_f32(MINIMIZE_DROP));
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|area| area.contains(rect.x(), rect.bottom() + MINIMIZE_DROP)),
+            "down to where it sinks"
+        );
+        desk.wm.tick(start + WINDOW_MINIMIZE);
+        assert_eq!(desk.wm.drawn_windows().count(), 0);
+
+        // Restored, it eases back the way it went.
+        let start = start + Duration::from_secs(1);
+        desk.click(pill.x() + 8, pill.y() + 4);
+        assert_eq!(desk.wm.focused(), Some(id));
+        desk.wm.tick(start);
+        let restored = motion(&desk);
+        assert!(
+            (restored.scale - MINIMIZE_SCALE).abs() < 1e-6,
+            "{restored:?}"
+        );
+        assert!(restored.opacity.abs() < f32::EPSILON);
+        desk.wm.tick(start + WINDOW_MINIMIZE);
+        assert!(motion(&desk).is_rest());
+        desk.wm.take_damage();
+        assert!(!desk.wm.tick(start + Duration::from_secs(1)));
+        assert_eq!(desk.wm.take_damage(), [], "at rest, nothing to draw");
+        assert!(!desk.wm.has_active_animations());
+    }
+
+    #[test]
+    fn resetting_input_during_a_pill_drag_redraws_the_taskbar() {
+        let mut desk = Desk::new(Theme::default());
+        let first = desk.wm.add_window("First");
+        let _second = desk.wm.add_window("Second");
+        let pill = desk.pills()[0].1;
+        let (x, y) = (pill.x() + 10, pill.y() + 10);
+        desk.down(x, y);
+        desk.move_to(x + 40, y);
+        assert_ne!(desk.drawn_pill(first), pill, "dragged away from its slot");
+        desk.wm.take_damage();
+        desk.wm.reset_input();
+        assert_eq!(desk.drawn_pill(first), pill, "snapped back on reset");
+        let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
+        assert!(
+            desk.wm.take_damage().contains(&bar),
+            "the whole taskbar is redrawn so no ghost pill stays behind"
+        );
     }
 }

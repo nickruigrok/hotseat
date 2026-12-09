@@ -5,12 +5,16 @@
 //! - [`arbiter`]: who drives the Seat, enforced atomically.
 //! - [`damage`]: screen geometry and changed regions.
 //! - [`shell`]: the desktop and its software renderer.
+//! - [`ui`]: drawing, wallpapers, widgets and windows the shell and the
+//!   built-in apps share.
 //! - [`encoder`]: WebP tiles, H.264 and Opus for the live stream.
 //! - [`wayland`]: the compositor apps draw into.
 //! - [`a11y`]: windows' accessibility trees, and the refs agents click.
 //! - [`audio`]: the speaker, into the encoder.
 //! - [`control`]: the link to the host, and the session behind it.
 //! - [`files`]: files the host puts on the Seat and gets from it.
+//! - [`shell_ipc`]: the desktop's local socket for the built-in apps.
+//! - [`settings`]: the built-in Settings app.
 //! - [`cdp`]: the browser's `DevTools` protocol, on the Seat's loopback.
 //! - [`egress`]: the apps' way out, through the host's egress proxy.
 //! - [`init`]: PID 1's duties and starting apps.
@@ -36,7 +40,12 @@ pub mod files;
 pub mod init;
 #[cfg(target_os = "linux")]
 mod netdev;
+#[cfg(unix)]
+pub mod settings;
 pub mod shell;
+#[cfg(unix)]
+pub mod shell_ipc;
+pub mod ui;
 #[cfg(target_os = "linux")]
 mod vsock;
 #[cfg(unix)]

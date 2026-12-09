@@ -271,7 +271,7 @@ mod real {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use hotseat_guest::shell::wm::TITLEBAR_HEIGHT;
+    use hotseat_guest::ui::tokens::TITLEBAR_HEIGHT;
     use hotseat_guest::xwayland::{X11Socket, XWayland};
     use hotseat_proto::{ActionData, WindowInfo};
     use x11rb::connection::Connection as _;

@@ -279,9 +279,14 @@ impl State {
     }
 
     pub(crate) fn x11_set_app_id(&mut self, window: u32, app_id: String) {
-        if let Some(entry) = self.x11.windows.get_mut(&window) {
-            entry.app_id = app_id;
+        let Some(entry) = self.x11.windows.get_mut(&window) else {
+            return;
+        };
+        if let Some(id) = entry.shown.filter(|_| !entry.kind.unframed()) {
+            self.wm.set_app_id(id, &app_id);
+            self.wm_has_damage = true;
         }
+        entry.app_id = app_id;
     }
 
     pub(crate) fn x11_set_delete(&mut self, window: u32, delete: bool) {
@@ -489,6 +494,7 @@ impl State {
             self.wm.add_overlay(entry.rect)
         } else {
             let id = self.wm.add_window(entry.title.clone());
+            self.wm.set_app_id(id, &entry.app_id);
             self.wm
                 .request_client_size(id, entry.rect.width(), entry.rect.height());
             id

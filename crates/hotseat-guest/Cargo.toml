@@ -19,6 +19,7 @@ mousiki.workspace = true
 openh264.workspace = true
 # `process` for apps' users and the reaper, on every Unix.
 rustix = { workspace = true, features = ["process"] }
+serde.workspace = true
 serde_json.workspace = true
 swash.workspace = true
 thiserror.workspace = true
@@ -27,7 +28,12 @@ tokio = { workspace = true, features = ["io-util", "time"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
-wayland-protocols = { workspace = true, features = ["server", "unstable"] }
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = [
+  "client",
+  "server",
+  "unstable",
+] }
 wayland-server.workspace = true
 x11rb.workspace = true
 
@@ -37,8 +43,8 @@ rustix = { workspace = true, features = ["mount", "net", "process", "system"] }
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
-wayland-client.workspace = true
-wayland-protocols = { workspace = true, features = ["client"] }
+# `test-util` to pause time in tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

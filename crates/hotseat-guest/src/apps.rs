@@ -7,6 +7,11 @@
 //! Seat's own flags; when no entry names it, one is made up for it, so the
 //! menu always offers it.
 //!
+//! An entry's `Icon` is looked up as a PNG in the `hicolor` theme and
+//! `pixmaps`, as the [Icon Theme Specification] orders them, and kept
+//! small; an app without one gets a drawn tile instead.
+//!
+//! [Icon Theme Specification]: https://specifications.freedesktop.org/icon-theme-spec/latest/
 //! [Desktop Entry Specification]: https://specifications.freedesktop.org/desktop-entry-spec/latest/
 
 use std::collections::HashSet;
@@ -14,9 +19,11 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use rustix::fs::{Mode, OFlags};
+use tiny_skia::Pixmap;
 
 /// The programs apps find, and nothing from the guest's own environment.
 pub(crate) const APP_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -47,9 +54,20 @@ const MAX_DEPTH: usize = 8;
 const MAX_APPS: usize = 512;
 /// Any of the execute bits.
 const EXECUTABLE: u32 = 0o111;
+/// The largest icon file read, and the widest and tallest icon decoded:
+/// the PNG's header is checked before it is decoded, so a small file
+/// never inflates into a huge image.
+const MAX_ICON_BYTES: u64 = 512 * 1024;
+const MAX_ICON_SIDE: u32 = 512;
+/// The `hicolor` sizes looked in, the one nearest the icons' drawn sizes
+/// first.
+const ICON_SIZES: &[&str] = &["64x64", "48x48", "128x128", "256x256", "32x32"];
+/// What every PNG file starts with, and its first chunk's type.
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const PNG_HEADER: &[u8] = b"IHDR";
 
 /// One app the Start menu offers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppEntry {
     /// The desktop file's name without `.desktop`, unique among the apps.
     pub id: String,
@@ -64,6 +82,9 @@ pub struct AppEntry {
     /// Whether it is the Seat's browser, started with the Seat's flags
     /// instead of `args`.
     pub is_browser: bool,
+    /// Its own icon, from its entry's `Icon`, at most
+    /// [`crate::ui::icons::STORED_ICON`] pixels on a side.
+    pub icon: Option<Arc<Pixmap>>,
 }
 
 /// Where desktop entries are, most important first: the user's own, then
@@ -77,12 +98,35 @@ pub fn default_dirs(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// Where apps' PNG icons are, most important first: the `hicolor` theme's
+/// app icons by size, then `pixmaps`, in the user's own data directory,
+/// then the system's.
+#[must_use]
+pub fn default_icon_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for share in [
+        home.join(".local/share"),
+        PathBuf::from("/usr/local/share"),
+        PathBuf::from("/usr/share"),
+    ] {
+        for size in ICON_SIZES {
+            dirs.push(share.join("icons/hicolor").join(size).join("apps"));
+        }
+        // `/usr/local/share/pixmaps` is no standard place.
+        if share != Path::new("/usr/local/share") {
+            dirs.push(share.join("pixmaps"));
+        }
+    }
+    dirs
+}
+
 /// The apps in `dirs`, most important first: an entry in an earlier
 /// directory hides one by the same name in a later one. The browser comes
-/// first, the rest by name. `browser` is the program the Seat starts as its
-/// browser; when no entry names it, it gets one of its own.
+/// first, the rest by name. Their icons are looked up in `icon_dirs`
+/// ([`default_icon_dirs`]). `browser` is the program the Seat starts as
+/// its browser; when no entry names it, it gets one of its own.
 #[must_use]
-pub fn discover_apps(dirs: &[PathBuf], browser: &OsStr) -> Vec<AppEntry> {
+pub fn discover_apps(dirs: &[PathBuf], icon_dirs: &[PathBuf], browser: &OsStr) -> Vec<AppEntry> {
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
     let mut scanned = 0;
@@ -101,7 +145,7 @@ pub fn discover_apps(dirs: &[PathBuf], browser: &OsStr) -> Vec<AppEntry> {
             let Some(text) = read_entry(&path) else {
                 continue;
             };
-            if let Some(app) = parse_entry(&id, &text, browser) {
+            if let Some(app) = parse_entry(&id, &text, icon_dirs, browser) {
                 apps.push(app);
             }
         }
@@ -111,7 +155,7 @@ pub fn discover_apps(dirs: &[PathBuf], browser: &OsStr) -> Vec<AppEntry> {
         }
     }
     if !apps.iter().any(|app| app.is_browser) && !browser.is_empty() {
-        apps.push(browser_entry(browser));
+        apps.push(browser_entry(browser, icon_dirs));
     }
     apps.sort_by_cached_key(|app| (!app.is_browser, app.name.to_lowercase()));
     apps
@@ -169,7 +213,7 @@ fn desktop_id(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
     for component in rel.components() {
-        let std::path::Component::Normal(part) = component else {
+        let Component::Normal(part) = component else {
             return None;
         };
         parts.push(part.to_str()?);
@@ -183,9 +227,15 @@ fn desktop_id(root: &Path, path: &Path) -> Option<String> {
 }
 
 /// The text of the desktop entry at `path`, when it is a small UTF-8
-/// regular file. It is opened without blocking and checked before it is
-/// read, so a FIFO or device in its place never holds up the Seat's boot.
+/// regular file.
 fn read_entry(path: &Path) -> Option<String> {
+    String::from_utf8(read_small(path, MAX_ENTRY_LEN)?).ok()
+}
+
+/// The bytes of the regular file at `path`, when it holds at most `max`.
+/// It is opened without blocking and checked before it is read, so a FIFO
+/// or device in its place never holds up the Seat's boot.
+fn read_small(path: &Path, max: u64) -> Option<Vec<u8>> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
@@ -196,18 +246,63 @@ fn read_entry(path: &Path) -> Option<String> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let mut text = String::new();
-    file.take(MAX_ENTRY_LEN + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    u64::try_from(text.len())
-        .is_ok_and(|len| len <= MAX_ENTRY_LEN)
-        .then_some(text)
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    u64::try_from(bytes.len())
+        .is_ok_and(|len| len <= max)
+        .then_some(bytes)
+}
+
+/// The icon an entry's `Icon` value names: an absolute path to a PNG file,
+/// or an icon's name, with or without `.png`, looked up in `icon_dirs`. A
+/// name with a `/` in it is no name.
+fn find_icon(icon: &str, icon_dirs: &[PathBuf]) -> Option<Arc<Pixmap>> {
+    let path = Path::new(icon);
+    if path.is_absolute() {
+        let plain = path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+        return (plain && path.extension() == Some(OsStr::new("png")))
+            .then(|| load_icon(path))
+            .flatten();
+    }
+    let name = icon.strip_suffix(".png").unwrap_or(icon);
+    if name.is_empty() || name.starts_with('.') || name.contains('/') {
+        return None;
+    }
+    let file = format!("{name}.png");
+    icon_dirs.iter().find_map(|dir| load_icon(&dir.join(&file)))
+}
+
+/// The PNG icon at `path`, made small: a small regular file whose header
+/// names an image at most [`MAX_ICON_SIDE`] on a side, decoded.
+fn load_icon(path: &Path) -> Option<Arc<Pixmap>> {
+    let bytes = read_small(path, MAX_ICON_BYTES)?;
+    let (width, height) = png_size(&bytes)?;
+    if width > MAX_ICON_SIDE || height > MAX_ICON_SIDE {
+        return None;
+    }
+    let image = Pixmap::decode_png(&bytes).ok()?;
+    crate::ui::icons::shrink(image).map(Arc::new)
+}
+
+/// A PNG's width and height, from its `IHDR` chunk, which comes first,
+/// right after the signature.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let rest = bytes.strip_prefix(PNG_SIGNATURE)?;
+    let header = rest.get(4..16)?;
+    if header.get(..4)? != PNG_HEADER {
+        return None;
+    }
+    let side = |at: usize| Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?));
+    Some((side(4)?, side(8)?))
 }
 
 /// The entry made up for `browser` when no desktop entry names it.
-fn browser_entry(browser: &OsStr) -> AppEntry {
-    let chromium = file_name(browser).is_some_and(|name| CHROMIUM_NAMES.contains(&name));
+/// Its icon is the one named after the program.
+fn browser_entry(browser: &OsStr, icon_dirs: &[PathBuf]) -> AppEntry {
+    let name = file_name(browser);
+    let chromium = name.is_some_and(|name| CHROMIUM_NAMES.contains(&name));
     AppEntry {
         id: BROWSER_ID.to_owned(),
         name: if chromium { "Chromium" } else { "Web Browser" }.to_owned(),
@@ -215,6 +310,7 @@ fn browser_entry(browser: &OsStr) -> AppEntry {
         program: browser.to_owned(),
         args: Vec::new(),
         is_browser: true,
+        icon: name.and_then(|name| find_icon(name, icon_dirs)),
     }
 }
 
@@ -225,7 +321,7 @@ fn file_name(program: &OsStr) -> Option<&str> {
 
 /// Whether `program` is the Seat's `browser`: the same program by file
 /// name, or another of Chromium's family when the browser is one.
-fn is_browser(program: &OsStr, browser: &OsStr) -> bool {
+pub(crate) fn is_browser(program: &OsStr, browser: &OsStr) -> bool {
     let (Some(program), Some(browser)) = (file_name(program), file_name(browser)) else {
         return false;
     };
@@ -235,7 +331,7 @@ fn is_browser(program: &OsStr, browser: &OsStr) -> bool {
 
 /// The app the desktop entry `text`, named `id`, describes, if the menu
 /// shows it.
-fn parse_entry(id: &str, text: &str, browser: &OsStr) -> Option<AppEntry> {
+fn parse_entry(id: &str, text: &str, icon_dirs: &[PathBuf], browser: &OsStr) -> Option<AppEntry> {
     let mut in_entry = false;
     let mut keys: Vec<(&str, &str)> = Vec::new();
     for line in text.lines() {
@@ -287,6 +383,7 @@ fn parse_entry(id: &str, text: &str, browser: &OsStr) -> Option<AppEntry> {
         comment,
         program,
         args: command.map(OsString::from).collect(),
+        icon: get("Icon").and_then(|icon| find_icon(&unescape(icon), icon_dirs)),
     })
 }
 
@@ -456,7 +553,7 @@ mod tests {
         .entry("notes", "not a desktop entry at all");
         fs::write(dir.0.join("readme.txt"), app("Readme", "cat")).expect("writes");
 
-        let apps = discover_apps(std::slice::from_ref(&dir.0), OsStr::new(CHROMIUM));
+        let apps = discover_apps(std::slice::from_ref(&dir.0), &[], OsStr::new(CHROMIUM));
         let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
         assert_eq!(names, ["Chromium", "calculator", "Text Editor"]);
         let browser = &apps[0];
@@ -473,6 +570,7 @@ mod tests {
                 program: "gnome-text-editor".into(),
                 args: Vec::new(),
                 is_browser: false,
+                icon: None,
             }
         );
     }
@@ -574,7 +672,7 @@ mod tests {
         )
         .expect("writes");
 
-        let apps = discover_apps(std::slice::from_ref(&dir.0), OsStr::new(""));
+        let apps = discover_apps(std::slice::from_ref(&dir.0), &[], OsStr::new(""));
         let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
         assert_eq!(names, ["Visible"]);
     }
@@ -590,7 +688,11 @@ mod tests {
             .entry("game", &app("Game", "game"))
             .entry("files", &app("Files", "nautilus --new-window"));
 
-        let apps = discover_apps(&[user.0.clone(), system.0.clone()], OsStr::new(CHROMIUM));
+        let apps = discover_apps(
+            &[user.0.clone(), system.0.clone()],
+            &[],
+            OsStr::new(CHROMIUM),
+        );
         let found: Vec<(&str, Vec<&str>)> = apps
             .iter()
             .map(|app| (app.name.as_str(), args(app)))
@@ -609,7 +711,7 @@ mod tests {
     fn the_browser_is_always_offered() {
         let missing = PathBuf::from("/no/such/applications");
         for dirs in [&[][..], &[missing][..]] {
-            let apps = discover_apps(dirs, OsStr::new("/usr/bin/chromium"));
+            let apps = discover_apps(dirs, &[], OsStr::new("/usr/bin/chromium"));
             assert_eq!(
                 apps,
                 [AppEntry {
@@ -619,14 +721,15 @@ mod tests {
                     program: "/usr/bin/chromium".into(),
                     args: Vec::new(),
                     is_browser: true,
+                    icon: None,
                 }]
             );
         }
         assert_eq!(
-            discover_apps(&[], OsStr::new("firefox"))[0].name,
+            discover_apps(&[], &[], OsStr::new("firefox"))[0].name,
             "Web Browser"
         );
-        assert_eq!(discover_apps(&[], OsStr::new("")), []);
+        assert_eq!(discover_apps(&[], &[], OsStr::new("")), []);
     }
 
     #[test]
@@ -670,7 +773,7 @@ mod tests {
         let dirs = vec![dir.0.clone()];
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(discover_apps(&dirs, OsStr::new("")));
+            let _ = sender.send(discover_apps(&dirs, &[], OsStr::new("")));
         });
         let apps = receiver
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -705,7 +808,7 @@ mod tests {
                 &app(&format!("App {index:04}"), "a"),
             );
         }
-        let apps = discover_apps(std::slice::from_ref(&dir.0), OsStr::new(""));
+        let apps = discover_apps(std::slice::from_ref(&dir.0), &[], OsStr::new(""));
         assert_eq!(apps.len(), MAX_APPS);
     }
 
@@ -745,7 +848,7 @@ mod tests {
         // A directory symlink cycle is ignored safely.
         std::os::unix::fs::symlink(&system.0, system.0.join("vendor/loop")).expect("symlink");
 
-        let apps = discover_apps(&[user.0.clone(), system.0.clone()], OsStr::new(""));
+        let apps = discover_apps(&[user.0.clone(), system.0.clone()], &[], OsStr::new(""));
         let found: Vec<(&str, &str)> = apps
             .iter()
             .map(|entry| (entry.id.as_str(), entry.name.as_str()))
@@ -757,5 +860,147 @@ mod tests {
                 ("vendor-notes", "Vendor Notes"),
             ]
         );
+    }
+
+    /// A PNG of `width` by `height`, one color.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut image = Pixmap::new(width, height).expect("pixmap");
+        image.fill(tiny_skia::Color::from_rgba8(0x1A, 0x73, 0xE8, 0xFF));
+        image.encode_png().expect("encodes")
+    }
+
+    fn with_icon(name: &str, icon: &str) -> String {
+        format!("{}Icon={icon}\n", app(name, "a"))
+    }
+
+    #[test]
+    fn an_entrys_icon_is_found_by_name_in_order_or_by_absolute_path() {
+        let dir = Dir::new("icons");
+        let (big, small, pixmaps) = (
+            dir.0.join("hicolor/64x64/apps"),
+            dir.0.join("hicolor/48x48/apps"),
+            dir.0.join("pixmaps"),
+        );
+        for icons in [&big, &small, &pixmaps] {
+            fs::create_dir_all(icons).expect("mkdir");
+        }
+        fs::write(small.join("chromium.png"), png(48, 48)).expect("writes");
+        fs::write(pixmaps.join("chromium.png"), png(32, 32)).expect("writes");
+        fs::write(pixmaps.join("gimp.png"), png(256, 128)).expect("writes");
+        fs::write(dir.0.join("own.png"), png(16, 16)).expect("writes");
+        let own = dir.0.join("own.png").display().to_string();
+        let apps_dir = dir.0.join("applications");
+        fs::create_dir_all(&apps_dir).expect("mkdir");
+        for (id, icon) in [
+            ("chromium", "chromium"),
+            ("gimp", "gimp.png"),
+            ("own", own.as_str()),
+            ("missing", "no-such-icon"),
+        ] {
+            fs::write(apps_dir.join(format!("{id}.desktop")), with_icon(id, icon)).expect("writes");
+        }
+
+        let icon_dirs = [big, small, pixmaps];
+        let apps = discover_apps(&[apps_dir], &icon_dirs, OsStr::new(""));
+        let sizes: Vec<(&str, Option<(u32, u32)>)> = apps
+            .iter()
+            .map(|app| {
+                let size = app.icon.as_ref().map(|icon| (icon.width(), icon.height()));
+                (app.id.as_str(), size)
+            })
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                // The first directory holding it wins: `48x48` before
+                // `pixmaps`.
+                ("chromium", Some((48, 48))),
+                // A large icon is kept small, its shape kept.
+                ("gimp", Some((64, 32))),
+                ("missing", None),
+                ("own", Some((16, 16))),
+            ]
+        );
+        // The browser's made-up entry takes the icon named after it.
+        let browser = discover_apps(&[], &icon_dirs, OsStr::new("/usr/bin/chromium"));
+        assert!(browser[0].icon.is_some());
+    }
+
+    #[test]
+    fn icon_names_never_leave_the_icon_directories() {
+        let dir = Dir::new("icon-escape");
+        let icons = dir.0.join("icons");
+        fs::create_dir_all(&icons).expect("mkdir");
+        fs::write(dir.0.join("secret.png"), png(8, 8)).expect("writes");
+        let secret = dir.0.join("secret.png");
+        let dotted = icons.join("../secret.png").display().to_string();
+        let icon_dirs = [icons];
+        for icon in [
+            "../secret",
+            "../secret.png",
+            "../../etc/passwd",
+            "sub/secret",
+            "..",
+            ".png",
+            "",
+            dotted.as_str(),
+            // An absolute path names a PNG file, by its extension.
+            secret.with_extension("").display().to_string().as_str(),
+        ] {
+            assert!(find_icon(icon, &icon_dirs).is_none(), "{icon}");
+        }
+        assert!(find_icon(&secret.display().to_string(), &icon_dirs).is_some());
+    }
+
+    #[test]
+    fn broken_huge_and_special_icon_files_are_refused_without_waiting() {
+        let dir = Dir::new("icon-refused");
+        let write = |name: &str, bytes: &[u8]| fs::write(dir.0.join(name), bytes).expect("writes");
+        write("corrupt.png", b"\x89PNG\r\n\x1a\nnot a png at all");
+        write("text.png", b"hello");
+        let mut truncated = png(32, 32);
+        truncated.truncate(truncated.len() / 2);
+        write("truncated.png", &truncated);
+        // Small files, but too large an image once decoded.
+        write("wide.png", &png(MAX_ICON_SIDE + 1, 1));
+        write("tall.png", &png(1, 4096));
+        let mut padded = png(8, 8);
+        padded.resize(usize::try_from(MAX_ICON_BYTES).expect("fits") + 1, 0);
+        write("padded.png", &padded);
+        fs::create_dir_all(dir.0.join("folder.png")).expect("mkdir");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.0.join("fifo.png"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        write("fine.png", &png(MAX_ICON_SIDE, MAX_ICON_SIDE));
+
+        let icon_dirs = vec![dir.0.clone()];
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found: Vec<(&str, bool)> = [
+                "corrupt",
+                "text",
+                "truncated",
+                "wide",
+                "tall",
+                "padded",
+                "folder",
+                "fifo",
+                "fine",
+            ]
+            .into_iter()
+            .map(|name| (name, find_icon(name, &icon_dirs).is_some()))
+            .collect();
+            let _ = sender.send(found);
+        });
+        let found = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO never holds up finding icons");
+        let accepted: Vec<&str> = found
+            .into_iter()
+            .filter_map(|(name, ok)| ok.then_some(name))
+            .collect();
+        assert_eq!(accepted, ["fine"]);
     }
 }

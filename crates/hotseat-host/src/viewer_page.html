@@ -10,48 +10,247 @@
         color-scheme: dark;
         font:
           13px system-ui,
+          -apple-system,
+          "Segoe UI",
           sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      [hidden] {
+        display: none !important;
       }
       body {
         margin: 0;
-        background: #111;
-        color: #ddd;
+        background: #0d1117;
+        color: #cbd5e1;
         display: flex;
         flex-direction: column;
         height: 100vh;
+        height: 100dvh;
+        overflow: hidden;
       }
       header {
+        flex: none;
+        box-sizing: border-box;
+        height: 44px;
         display: flex;
-        gap: 12px;
         align-items: center;
-        padding: 8px 12px;
+        gap: 12px;
+        padding: 0 10px 0 16px;
+        background: #131822;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       }
-      #status {
+      .seat {
         flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .wordmark {
+        font-size: 13.5px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        color: #f1f5f9;
+      }
+      .separator {
+        flex: none;
+        width: 1px;
+        height: 16px;
+        background: rgba(255, 255, 255, 0.12);
+      }
+      #status-id {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font:
+          12px ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
+        font-variant-numeric: tabular-nums;
+        color: #94a3b8;
+      }
+      #mode-pill {
+        --tone: #94a3b8;
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 22px;
+        padding: 0 9px 0 8px;
+        box-sizing: border-box;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.04);
+        font-size: 12px;
+        font-weight: 500;
+        color: #e2e8f0;
+        white-space: nowrap;
+      }
+      #mode-pill[data-state="agent"] {
+        --tone: #3b82f6;
+      }
+      #mode-pill[data-state="human"] {
+        --tone: #f59e0b;
+      }
+      #mode-pill[data-state="off"] {
+        --tone: #ef4444;
+      }
+      .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--tone);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 22%, transparent);
+      }
+      .actions {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 6px;
       }
       button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        height: 28px;
+        margin: 0;
+        border: 1px solid transparent;
+        border-radius: 6px;
         font: inherit;
-        padding: 4px 12px;
+        cursor: pointer;
+        transition:
+          background-color 120ms ease,
+          border-color 120ms ease,
+          color 120ms ease;
+      }
+      button:focus-visible {
+        outline: 2px solid #3b82f6;
+        outline-offset: 2px;
+      }
+      #drive {
+        padding: 0 12px;
+        background: #2563eb;
+        color: #fff;
+        font-size: 12.5px;
+        font-weight: 500;
+      }
+      #drive:hover {
+        background: #1d4ed8;
+      }
+      #drive.secondary {
+        background: rgba(255, 255, 255, 0.06);
+        border-color: rgba(255, 255, 255, 0.1);
+        color: #e2e8f0;
+      }
+      #drive.secondary:hover {
+        background: rgba(255, 255, 255, 0.1);
+      }
+      #fullscreen {
+        width: 28px;
+        padding: 0;
+        background: transparent;
+        color: #94a3b8;
+      }
+      #fullscreen:hover {
+        background: rgba(255, 255, 255, 0.06);
+        color: #f1f5f9;
+      }
+      :root:fullscreen .expand,
+      :root:not(:fullscreen) .compress {
+        display: none;
       }
       main {
         flex: 1;
+        min-height: 0;
+        box-sizing: border-box;
         display: flex;
         align-items: center;
         justify-content: center;
-        min-height: 0;
+        padding: 12px;
       }
+      /* The edge is a shadow ring, not a border, so the canvas's box is
+         its picture and pointer positions map onto it exactly. */
       canvas {
+        display: block;
         max-width: 100%;
         max-height: 100%;
         outline: none;
         background: #000;
+        border-radius: 8px;
+        box-shadow:
+          0 0 0 1px rgba(255, 255, 255, 0.08),
+          0 12px 40px rgba(0, 0, 0, 0.45);
+      }
+      :root:fullscreen main {
+        padding: 0;
+      }
+      :root:fullscreen canvas {
+        border-radius: 0;
+        box-shadow: none;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        button {
+          transition: none;
+        }
       }
     </style>
   </head>
   <body>
     <header>
-      <span id="status">Connecting…</span>
-      <button id="drive" type="button" hidden>Take over</button>
+      <div class="seat">
+        <span class="wordmark">Hotseat</span>
+        <span class="separator" aria-hidden="true"></span>
+        <span id="status-id"></span>
+        <span id="mode-pill" data-state="observe" role="status">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="status">Connecting…</span>
+        </span>
+      </div>
+      <div class="actions">
+        <button id="drive" type="button" hidden>Take over</button>
+        <button
+          id="fullscreen"
+          type="button"
+          aria-label="Full screen"
+          title="Full screen"
+        >
+          <svg
+            class="expand"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path
+              d="M2.75 6V2.75H6M10 2.75h3.25V6M13.25 10v3.25H10M6 13.25H2.75V10"
+            />
+          </svg>
+          <svg
+            class="compress"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path
+              d="M6 2.75V6H2.75M13.25 6H10V2.75M10 13.25V10h3.25M2.75 10H6v3.25"
+            />
+          </svg>
+        </button>
+      </div>
     </header>
     <main><canvas id="screen" tabindex="0"></canvas></main>
     <script>
@@ -124,7 +323,9 @@
         ]);
 
         const status = document.getElementById("status");
+        const pill = document.getElementById("mode-pill");
         const drive = document.getElementById("drive");
+        const fullscreen = document.getElementById("fullscreen");
         const canvas = document.getElementById("screen");
         const context = canvas.getContext("2d");
         const seatId = decodeURIComponent(
@@ -134,9 +335,31 @@
           new URLSearchParams(location.hash.slice(1)).get("token") || "";
         // The token stays out of history, and the Referer the page never sends.
         history.replaceState(null, "", location.pathname);
+        document.getElementById("status-id").textContent = seatId;
+
+        // Full screen takes the keyboard too where the browser allows it,
+        // so shortcuts like Ctrl+W and Alt+Tab reach the Seat.
+        fullscreen.addEventListener("click", () => {
+          const change = document.fullscreenElement
+            ? document.exitFullscreen()
+            : document.documentElement
+                .requestFullscreen()
+                .then(() => navigator.keyboard?.lock?.());
+          change.catch(() => {});
+        });
+        document.addEventListener("fullscreenchange", () => {
+          const on = document.fullscreenElement !== null;
+          if (!on) navigator.keyboard?.unlock?.();
+          const label = on ? "Exit full screen" : "Full screen";
+          fullscreen.setAttribute("aria-label", label);
+          fullscreen.title = label;
+          canvas.focus();
+        });
+
         // A token is base64url and a dot; anything else can't be one, and
         // must not reach the subprotocol list.
         if (!/^[\w.-]{1,512}$/.test(token)) {
+          pill.dataset.state = "off";
           status.textContent = "This link has no valid viewer token.";
           return;
         }
@@ -162,15 +385,15 @@
 
         const show = () => {
           const who = {
-            agent: "The agent drives",
+            agent: "Agent",
             human: "You drive",
             observe: "Read-only",
           }[mode];
-          status.textContent = connected
-            ? `${seatId} · ${who}`
-            : `${seatId} · Disconnected`;
+          pill.dataset.state = connected ? mode : "off";
+          status.textContent = connected ? who : "Disconnected";
           drive.hidden = !(connected && canDrive);
           drive.textContent = mode === "human" ? "Hand back" : "Take over";
+          drive.classList.toggle("secondary", mode === "human");
         };
 
         // ---- Reading frames ----
@@ -589,7 +812,6 @@
           }
           mode = next;
         };
-        show();
       })();
     </script>
   </body>

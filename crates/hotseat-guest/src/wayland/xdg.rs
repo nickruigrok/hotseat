@@ -99,12 +99,14 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
                 return;
             }
             let title = toplevel.title.clone();
+            let app_id = toplevel.app_id.clone();
             let surface = surface.clone();
             if state.window_count() >= super::MAX_WINDOWS {
                 super::protocol::post_no_memory(&state.dh, &surface, "too many windows");
                 return;
             }
             let window = state.wm.add_window(title);
+            state.wm.set_app_id(window, &app_id);
             state.wm_has_damage = true;
             state.windows.insert(window, id.clone());
             if let Some(Surface {
@@ -574,7 +576,13 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
                     state.wm_has_damage = true;
                 }
             }
-            xdg_toplevel::Request::SetAppId { app_id } => toplevel.app_id = app_id,
+            xdg_toplevel::Request::SetAppId { app_id } => {
+                toplevel.app_id.clone_from(&app_id);
+                if let Some(window) = window {
+                    state.wm.set_app_id(window, &app_id);
+                    state.wm_has_damage = true;
+                }
+            }
             xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::SetFullscreen { .. } => {
                 if let Some(window) = window {
                     state.wm.set_maximized(window, true);
