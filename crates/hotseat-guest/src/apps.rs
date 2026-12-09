@@ -40,6 +40,8 @@ const CHROMIUM_NAMES: &[&str] = &["chromium", "chromium-browser"];
 /// The most directory entries looked at, in all directories together: the
 /// user's own directory is theirs to fill, and the Seat boots past it.
 const MAX_SCANNED: usize = 2048;
+/// The deepest subdirectory walked inside an applications directory.
+const MAX_DEPTH: usize = 8;
 /// The most apps read from desktop entries; the browser's made-up entry
 /// may come on top.
 const MAX_APPS: usize = 512;
@@ -85,36 +87,21 @@ pub fn discover_apps(dirs: &[PathBuf], browser: &OsStr) -> Vec<AppEntry> {
     let mut apps = Vec::new();
     let mut scanned = 0;
     for dir in dirs {
-        let Ok(files) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut paths = Vec::new();
-        for file in files.take(MAX_SCANNED - scanned) {
-            scanned += 1;
-            let Ok(file) = file else {
-                continue;
-            };
-            let path = file.path();
-            if path.extension() == Some(OsStr::new("desktop")) {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        for path in paths {
+        let mut found = Vec::new();
+        collect_entries(dir, dir, 0, &mut scanned, &mut found);
+        found.sort();
+        for (id, path) in found {
             if apps.len() == MAX_APPS {
                 break;
             }
-            let Some(id) = path.file_stem().and_then(OsStr::to_str) else {
-                continue;
-            };
-            // Hidden or not, the first entry by a name decides it.
-            if !seen.insert(id.to_owned()) {
+            // Hidden or not, the first entry by a desktop file id decides it.
+            if !seen.insert(id.clone()) {
                 continue;
             }
             let Some(text) = read_entry(&path) else {
                 continue;
             };
-            if let Some(app) = parse_entry(id, &text, browser) {
+            if let Some(app) = parse_entry(&id, &text, browser) {
                 apps.push(app);
             }
         }
@@ -128,6 +115,71 @@ pub fn discover_apps(dirs: &[PathBuf], browser: &OsStr) -> Vec<AppEntry> {
     }
     apps.sort_by_cached_key(|app| (!app.is_browser, app.name.to_lowercase()));
     apps
+}
+
+/// Walks `dir` under `root` up to [`MAX_DEPTH`] and [`MAX_SCANNED`],
+/// collecting `(desktop_id, path)` pairs. Directory symlinks are never
+/// traversed so cycles cannot loop.
+fn collect_entries(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    scanned: &mut usize,
+    found: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries {
+        if *scanned >= MAX_SCANNED {
+            return;
+        }
+        *scanned += 1;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        // `file_type()` uses `lstat`, so directory symlinks are not entered.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if depth < MAX_DEPTH {
+                subdirs.push(path);
+            }
+            continue;
+        }
+        if path.extension() == Some(OsStr::new("desktop"))
+            && let Some(id) = desktop_id(root, &path)
+        {
+            found.push((id, path));
+        }
+    }
+    subdirs.sort();
+    for subdir in subdirs {
+        if *scanned >= MAX_SCANNED {
+            return;
+        }
+        collect_entries(root, &subdir, depth + 1, scanned, found);
+    }
+}
+
+/// The `FreeDesktop` file id for `path` under `root`: the relative path with
+/// `.desktop` stripped and `/` replaced by `-` (e.g., `vendor/editor.desktop`
+/// becomes `vendor-editor`).
+fn desktop_id(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        parts.push(part.to_str()?);
+    }
+    let last = parts.last_mut()?;
+    *last = last.strip_suffix(".desktop")?;
+    if last.is_empty() {
+        return None;
+    }
+    Some(parts.join("-"))
 }
 
 /// The text of the desktop entry at `path`, when it is a small UTF-8
@@ -655,5 +707,55 @@ mod tests {
         }
         let apps = discover_apps(std::slice::from_ref(&dir.0), OsStr::new(""));
         assert_eq!(apps.len(), MAX_APPS);
+    }
+
+    #[test]
+    fn nested_desktop_entries_are_discovered_and_overridden_by_desktop_id() {
+        let user = Dir::new("nested-user");
+        let system = Dir::new("nested-sys");
+        fs::create_dir_all(system.0.join("vendor")).expect("mkdir");
+        fs::write(
+            system.0.join("vendor/editor.desktop"),
+            app("System Editor", "editor"),
+        )
+        .expect("writes");
+        fs::write(
+            system.0.join("vendor/hidden.desktop"),
+            app("Hidden Tool", "tool"),
+        )
+        .expect("writes");
+        fs::write(
+            system.0.join("vendor/notes.desktop"),
+            app("Vendor Notes", "notes"),
+        )
+        .expect("writes");
+        // Earlier directory overrides `vendor/editor.desktop` via its FreeDesktop
+        // dashed id, and masks `vendor/hidden.desktop` via subdirectory override.
+        fs::write(
+            user.0.join("vendor-editor.desktop"),
+            app("Custom Editor", "custom-editor"),
+        )
+        .expect("writes");
+        fs::create_dir_all(user.0.join("vendor")).expect("mkdir");
+        fs::write(
+            user.0.join("vendor/hidden.desktop"),
+            "[Desktop Entry]\nType=Application\nNoDisplay=true\n",
+        )
+        .expect("writes");
+        // A directory symlink cycle is ignored safely.
+        std::os::unix::fs::symlink(&system.0, system.0.join("vendor/loop")).expect("symlink");
+
+        let apps = discover_apps(&[user.0.clone(), system.0.clone()], OsStr::new(""));
+        let found: Vec<(&str, &str)> = apps
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.name.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("vendor-editor", "Custom Editor"),
+                ("vendor-notes", "Vendor Notes"),
+            ]
+        );
     }
 }

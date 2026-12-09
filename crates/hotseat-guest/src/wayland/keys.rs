@@ -259,6 +259,40 @@ pub(super) fn modifier_bit(code: &str) -> Option<u32> {
     }
 }
 
+/// The printable US-keyboard character typed by DOM `code` with `shift`,
+/// matching [`type_text`].
+#[must_use]
+pub(crate) fn key_char(code: &str, shift: bool) -> Option<char> {
+    if shift {
+        if let Some(&(ch, _)) = SHIFTED.iter().find(|&&(_, key)| key == code) {
+            return Some(ch);
+        }
+        if let Some(index) = LETTERS.iter().position(|&key| key == code) {
+            return u8::try_from(index)
+                .ok()
+                .map(|offset| (b'A' + offset) as char);
+        }
+        if code == "Space" {
+            return Some(' ');
+        }
+        return None;
+    }
+    if let Some(&(ch, _)) = PLAIN.iter().find(|&&(_, key)| key == code) {
+        return (!ch.is_control()).then_some(ch);
+    }
+    if let Some(index) = LETTERS.iter().position(|&key| key == code) {
+        return u8::try_from(index)
+            .ok()
+            .map(|offset| (b'a' + offset) as char);
+    }
+    if let Some(index) = DIGITS.iter().position(|&key| key == code) {
+        return u8::try_from(index)
+            .ok()
+            .map(|offset| (b'0' + offset) as char);
+    }
+    None
+}
+
 /// The key that types `c` on a US keyboard, and whether it needs Shift.
 fn char_key(c: char) -> Option<(&'static str, bool)> {
     if c.is_ascii_lowercase() {
@@ -301,7 +335,7 @@ fn key_event(code: &str, down: bool) -> InputEvent {
 /// # Errors
 ///
 /// The first character no key types; nothing is typed then.
-pub(super) fn type_text(text: &str) -> Result<Vec<InputEvent>, char> {
+pub(crate) fn type_text(text: &str) -> Result<Vec<InputEvent>, char> {
     let mut events = Vec::with_capacity(text.len() * 2);
     for c in text.chars() {
         let (key, shift) = char_key(c).ok_or(c)?;

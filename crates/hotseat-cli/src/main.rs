@@ -876,8 +876,23 @@ impl Client {
         let seat: SeatInfo = serde_json::from_slice(&body).map_err(|error| {
             CliError::Usage(format!("the host answered with a bad seat: {error}"))
         })?;
-        let url = self.viewer_url(&seat.id).await?;
-        Ok((seat.id, url))
+        match self.viewer_url(&seat.id).await {
+            Ok(url) => Ok((seat.id, url)),
+            Err(error) => {
+                if self
+                    .call(Method::DELETE, &format!("/v1/seats/{}", seat.id), None)
+                    .await
+                    .is_err()
+                {
+                    return Err(CliError::Usage(format!(
+                        "{error}; created seat {} may still be running (stop it with `hotseat rm \
+                         {}`)",
+                        seat.id, seat.id
+                    )));
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn exchange(
@@ -1714,6 +1729,78 @@ mod tests {
             )
         );
         assert!(client.running_driver().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn start_seat_deletes_the_new_seat_when_the_viewer_token_fails() {
+        use axum::extract::Path as AxumPath;
+        use axum::routing::{delete, post};
+        use std::sync::{Arc, Mutex};
+
+        async fn run_case(seat_id: &SeatId, delete_status: StatusCode) -> (CliError, Vec<String>) {
+            let deleted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let deleted_route = Arc::clone(&deleted);
+            let created = SeatInfo {
+                id: seat_id.clone(),
+                status: SeatStatus::Running,
+                mode: SeatMode::Human,
+                spec: SeatSpec::default(),
+            };
+            let app = axum::Router::new()
+                .route(
+                    "/v1/seats",
+                    post(move || {
+                        let body = serde_json::to_string(&created).expect("json");
+                        async move { (StatusCode::CREATED, body) }
+                    }),
+                )
+                .route(
+                    "/v1/seats/{id}/viewer-tokens",
+                    post(|| async {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            r#"{"error":{"code":"token_error","message":"signing failed"}}"#,
+                        )
+                    }),
+                )
+                .route(
+                    "/v1/seats/{id}",
+                    delete(move |AxumPath(id): AxumPath<String>| {
+                        let deleted = Arc::clone(&deleted_route);
+                        async move {
+                            deleted.lock().expect("lock").push(id);
+                            delete_status
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("binds");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let client = Client::new(&HostArgs {
+                host: format!("http://{addr}"),
+                api_key: None,
+            })
+            .expect("valid");
+            let error = client.start_seat().await.expect_err("token fails");
+            server.abort();
+            let removed = deleted.lock().expect("lock").clone();
+            (error, removed)
+        }
+
+        let seat_id: SeatId = "seat_tokenfail".parse().expect("id");
+        let (error, removed) = run_case(&seat_id, StatusCode::NO_CONTENT).await;
+        assert!(error.to_string().contains("signing failed"), "{error}");
+        assert_eq!(removed, vec![seat_id.as_str().to_owned()]);
+
+        let (error, _) = run_case(&seat_id, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(
+            error.to_string().contains(&format!("hotseat rm {seat_id}")),
+            "{error}"
+        );
     }
 
     #[test]

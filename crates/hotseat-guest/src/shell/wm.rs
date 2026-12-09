@@ -2315,46 +2315,11 @@ impl WindowManager {
 fn typed_char(keysym: u32, code: &str, shift: bool) -> Option<char> {
     const UNICODE_KEYSYM: u32 = 0x0100_0000;
     let typed = match keysym {
-        0 => {
-            if let Some(typed) = typed_punctuation(code, shift) {
-                Some(typed)
-            } else if let Some(letter) = code.strip_prefix("Key") {
-                let letter = single_char(letter).filter(char::is_ascii_uppercase)?;
-                Some(if shift {
-                    letter
-                } else {
-                    letter.to_ascii_lowercase()
-                })
-            } else if let Some(digit) = code.strip_prefix("Digit") {
-                single_char(digit).filter(|digit| digit.is_ascii_digit() && !shift)
-            } else {
-                None
-            }
-        }
+        0 => crate::wayland::keys::key_char(code, shift),
         0x20..=0x7e | 0xa0..=0xff => char::from_u32(keysym),
         _ => keysym.checked_sub(UNICODE_KEYSYM).and_then(char::from_u32),
     };
     typed.filter(|typed| !typed.is_control())
-}
-
-/// The character a punctuation key `code` types on a US layout, for the
-/// marks app names hold: a space, `-`, `_`, `.` and `/`.
-fn typed_punctuation(code: &str, shift: bool) -> Option<char> {
-    match (code, shift) {
-        ("Space", _) => Some(' '),
-        ("Minus", false) => Some('-'),
-        ("Minus", true) => Some('_'),
-        ("Period", false) => Some('.'),
-        ("Slash", false) => Some('/'),
-        _ => None,
-    }
-}
-
-/// The one character `text` is made of.
-fn single_char(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let first = chars.next()?;
-    chars.next().is_none().then_some(first)
 }
 
 /// `value` limited to `low..=high`, where `low` wins when the range is
@@ -3663,5 +3628,37 @@ mod tests {
                 .iter()
                 .any(|damaged| damaged.intersect(exposed) == Some(exposed))
         );
+    }
+
+    #[test]
+    fn start_menu_search_accepts_every_agent_typed_punctuation_mark() {
+        let mut desk = Desk::new(Theme::default());
+        desk.wm.set_apps(vec![AppEntry {
+            id: "cpp".to_owned(),
+            name: "C++ Studio".to_owned(),
+            comment: Some("a+b@2.0".to_owned()),
+            program: "cpp-studio".into(),
+            args: Vec::new(),
+            is_browser: false,
+        }]);
+        let launcher = desk.wm.taskbar_layout().expect("taskbar").launcher;
+        desk.down(launcher.x() + 2, launcher.y() + 2);
+        desk.up(launcher.x() + 2, launcher.y() + 2);
+        for event in crate::wayland::keys::type_text("C++").expect("typeable") {
+            desk.wm.handle_input(&event, desk.now);
+        }
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, "C++");
+        assert_eq!(desk.wm.launcher_menu().expect("open").matches.len(), 1);
+
+        // Close and reopen to verify every printable ASCII punctuation mark
+        // emitted by `type_text` reaches the Start menu query unchanged.
+        desk.key("Escape", true);
+        desk.down(launcher.x() + 2, launcher.y() + 2);
+        desk.up(launcher.x() + 2, launcher.y() + 2);
+        let all_punct = " !@#$%^&*()_+-=[]{}|;':\",.<>/?~`\\";
+        for event in crate::wayland::keys::type_text(all_punct).expect("typeable") {
+            desk.wm.handle_input(&event, desk.now);
+        }
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, all_punct);
     }
 }

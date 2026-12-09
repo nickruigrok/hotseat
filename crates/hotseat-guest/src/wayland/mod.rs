@@ -16,7 +16,7 @@
 //! frames.
 
 mod data;
-mod keys;
+pub(crate) mod keys;
 mod mapping;
 mod protocol;
 mod shm;
