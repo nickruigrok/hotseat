@@ -160,6 +160,7 @@ impl ThreadDriver {
                 xwayland: None,
                 files_dir: Some(dir.join("files")),
                 cdp_port: self.cdp_port,
+                apps_dirs: Vec::new(),
             };
             std::thread::spawn(move || control::run(&config))
         };

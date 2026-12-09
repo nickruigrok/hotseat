@@ -6,14 +6,17 @@
 //! [`OwnedChild`] and [`reap_zombies`] work on any Unix, so a guest run by
 //! hand for development starts apps as itself.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::fchown;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use rustix::fs::{CWD, FileType, Mode, OFlags, RawMode, fchmod, fstat, mkdirat, openat};
 use rustix::io::Errno;
 use rustix::process::{Pid, WaitOptions, wait};
 
@@ -21,8 +24,11 @@ use rustix::process::{Pid, WaitOptions, wait};
 pub const SEAT_USER: &str = "seat";
 /// The account's home, where its browser profile lives.
 pub const SEAT_HOME: &str = "/home/seat";
-/// The programs apps find, and nothing from the guest's own environment.
-pub(crate) const APP_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+pub(crate) use crate::apps::APP_PATH;
+/// Where files put on the Seat go in its home, as [`crate::files`] has it.
+const HOME_FILES: &str = "files";
+/// The mode a home directory is made with.
+const DIR_MODE: RawMode = 0o755;
 
 /// A user and group id to run apps as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +87,179 @@ pub fn seat_home(user: Option<SeatUser>) -> PathBuf {
     }
 }
 
-/// Starts apps on the Seat's desktop: the browser, at a page or blank.
+/// Makes [`SEAT_HOME`] and its `files` the `seat` user's to write, when
+/// the guest runs as root and apps run as `user`.
+///
+/// A root file system shared from the host by an unprivileged user, as
+/// libkrun's is, can show the home owned by root and refuse to change
+/// that; the browser, which keeps its profile there, then can't start. A
+/// home that stays someone else's is replaced by an empty one in memory,
+/// for the life of the Seat, unless the home is a mount point of its own,
+/// such as Firecracker's home disk: an empty home in memory would hide what
+/// the person kept there. Run it after the home disk is mounted. A failure
+/// is logged: the Seat still draws.
+pub fn ensure_seat_home(user: Option<SeatUser>) {
+    let Some(user) = user else {
+        return;
+    };
+    if !rustix::process::getuid().is_root() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    let mounted = pid1::is_mounted(SEAT_HOME);
+    #[cfg(not(target_os = "linux"))]
+    let mounted = false;
+    match prepare_home(Path::new(SEAT_HOME), user, !mounted, mount_memory_home) {
+        Ok(()) => {}
+        Err(error) if mounted => {
+            tracing::error!(%error, home = SEAT_HOME, "the Seat's mounted home isn't writable by its user");
+        }
+        Err(error) => {
+            tracing::warn!(%error, home = SEAT_HOME, "the Seat's home isn't writable by its user");
+        }
+    }
+}
+
+/// Makes `home` and its `files` `user`'s: by changing their owner and
+/// mode, or, when `home`'s owner can't be changed and `allow_replace`
+/// holds, through `replace`, which puts an empty directory over it.
+///
+/// `user` may write to `home`, so anything in it may be a trap: `files`
+/// is opened from `home`'s descriptor without following a symbolic link,
+/// and owner and mode change only on the descriptors, never by path, so
+/// root never hands `user` a directory a link points to.
+fn prepare_home(
+    home: &Path,
+    user: SeatUser,
+    allow_replace: bool,
+    replace: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut home_fd = open_home(home)?;
+    if !make_owned(&home_fd, user)? {
+        if !allow_replace {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the home's owner can't change",
+            ));
+        }
+        replace(home)?;
+        home_fd = open_home(home)?;
+        if !make_owned(&home_fd, user)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the replaced home's owner can't change",
+            ));
+        }
+    }
+    match mkdirat(&home_fd, HOME_FILES, Mode::from_raw_mode(DIR_MODE)) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    let files_fd = match open_dir_nofollow(&home_fd, HOME_FILES) {
+        Ok(fd) => fd,
+        Err(errno @ (Errno::LOOP | Errno::NOTDIR | Errno::MLINK)) => {
+            tracing::warn!(home = %home.display(), "the home's `files` is not a directory; it stays as it is");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the home's `files` is a symbolic link or no directory: {}",
+                    io::Error::from(errno)
+                ),
+            ));
+        }
+        Err(errno) => return Err(errno.into()),
+    };
+    if make_owned(&files_fd, user)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the home's `files` owner can't change",
+        ))
+    }
+}
+
+/// Opens the directory `home`, making it if it's missing and refusing a
+/// symbolic link in its place. Opening before `mkdirat` avoids `EROFS`
+/// when `home` is mounted under a read-only parent such as Firecracker's
+/// squashfs root.
+fn open_home(home: &Path) -> io::Result<OwnedFd> {
+    match open_dir_nofollow(CWD, home) {
+        Ok(fd) => return Ok(fd),
+        Err(Errno::NOENT) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    if let Some(parent) = home.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match mkdirat(CWD, home, Mode::from_raw_mode(DIR_MODE)) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    open_dir_nofollow(CWD, home).map_err(io::Error::from)
+}
+
+/// Opens the directory `path` names in `dir`, refusing a symbolic link.
+fn open_dir_nofollow(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<OwnedFd, Errno> {
+    openat(
+        dir,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Makes the open directory `dir` `user`'s, with its owner's read, write
+/// and search bits; whether it is so now.
+fn make_owned(dir: &OwnedFd, user: SeatUser) -> io::Result<bool> {
+    let mut stat = fstat(dir)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a directory",
+        ));
+    }
+    if stat.st_uid != user.uid {
+        if let Err(error) = fchown(dir, Some(user.uid), Some(user.gid)) {
+            tracing::debug!(%error, "a home directory's owner can't change");
+            return Ok(false);
+        }
+        stat = fstat(dir)?;
+        if stat.st_uid != user.uid {
+            return Ok(false);
+        }
+    }
+    let mode = Mode::from_raw_mode(stat.st_mode);
+    if !mode.contains(Mode::RWXU) {
+        fchmod(dir, mode | Mode::RWXU)?;
+    }
+    Ok(true)
+}
+
+/// Mounts an empty file system in memory over `home`.
+#[cfg(target_os = "linux")]
+fn mount_memory_home(home: &Path) -> io::Result<()> {
+    use rustix::mount::{MountFlags, mount};
+    mount(
+        "tmpfs",
+        home,
+        "tmpfs",
+        MountFlags::NOSUID.union(MountFlags::NODEV),
+        c"mode=0755",
+    )
+    .map_err(io::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_memory_home(_home: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a home in memory needs Linux",
+    ))
+}
+
+/// Starts apps on the Seat's desktop: the browser, at a page or blank, or
+/// any other app.
 #[derive(Debug, Clone)]
 pub struct AppLauncher {
     program: OsString,
@@ -175,10 +353,48 @@ impl AppLauncher {
                 "a page must not be empty, start with `-` or hold control characters",
             ));
         }
-        let mut command = Command::new(&self.program);
+        let page = url.map(|url| [OsStr::new("--"), OsStr::new(url)]);
+        self.spawn(
+            &self.program,
+            self.args
+                .iter()
+                .map(OsString::as_os_str)
+                .chain(page.into_iter().flatten()),
+        )
+    }
+
+    /// Starts `program` with `args`, directly, never through a shell, as
+    /// [`AppLauncher::launch`] starts the browser. The browser itself,
+    /// named by its file name, starts as `launch` starts it, with its own
+    /// arguments instead of `args`.
+    ///
+    /// # Errors
+    ///
+    /// When the program can't be started or is empty.
+    pub fn launch_command(&self, program: &OsStr, args: &[OsString]) -> io::Result<()> {
+        if program.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an app needs a program",
+            ));
+        }
+        if self.is_browser(program) {
+            return self.launch(None);
+        }
+        self.spawn(program, args.iter().map(OsString::as_os_str))
+    }
+
+    /// Whether `program` is the browser, by its file name.
+    fn is_browser(&self, program: &OsStr) -> bool {
+        Path::new(program).file_name() == Path::new(&self.program).file_name()
+    }
+
+    /// Spawns `program` on its own, with only the Seat's environment, as
+    /// the apps' user.
+    fn spawn<'a>(&self, program: &OsStr, args: impl Iterator<Item = &'a OsStr>) -> io::Result<()> {
+        let mut command = Command::new(program);
         command
-            .args(&self.args)
-            .args(url.map(|url| ["--", url]).into_iter().flatten())
+            .args(args)
             .env_clear()
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
@@ -418,7 +634,7 @@ mod pid1 {
 
     /// Whether `target` is a mount point, by the kernel's mount table; a
     /// mounted `/proc` is known by its own entries.
-    fn is_mounted(target: &str) -> bool {
+    pub(super) fn is_mounted(target: &str) -> bool {
         if target == "/proc" {
             return Path::new("/proc/self/mounts").exists();
         }
@@ -587,6 +803,253 @@ mod tests {
         };
         let _ = fs::remove_file(&out);
         assert_eq!(args, "--\nhttps://example.test/?q=--flag\n");
+    }
+
+    /// Waits for `path` to be written, and returns what it holds.
+    fn written(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                let _ = fs::remove_file(path);
+                break text;
+            }
+            assert!(Instant::now() < deadline, "the app never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn any_app_starts_directly_and_the_browser_with_its_own_arguments() {
+        let dir = std::env::temp_dir().join(format!("hotseat-apps-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let browser = dir.join("browser");
+        let browser_out = dir.join("browser.out");
+        fs::write(
+            &browser,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {0}.tmp && mv {0}.tmp {0}\n",
+                browser_out.display()
+            ),
+        )
+        .expect("writes");
+        fs::set_permissions(
+            &browser,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("chmod");
+        let launcher = AppLauncher::new(
+            browser.clone(),
+            vec!["--ozone-platform=wayland".into()],
+            Path::new("/run/hotseat/wayland-0"),
+            Path::new("/run/hotseat"),
+            None,
+            None,
+        );
+
+        // An app's arguments reach it as they are: `$HOME` stays text,
+        // as no shell reads it.
+        let out = dir.join("app.out");
+        let script = format!(
+            "printf '%s\\n' \"$@\" > {0}.tmp && mv {0}.tmp {0}",
+            out.display()
+        );
+        launcher
+            .launch_command(
+                OsStr::new("/bin/sh"),
+                &[
+                    "-c".into(),
+                    script.into(),
+                    "sh".into(),
+                    "a b".into(),
+                    "$HOME".into(),
+                ],
+            )
+            .expect("starts");
+        assert_eq!(written(&out), "a b\n$HOME\n");
+
+        // The browser, named from a desktop entry, gets its own arguments.
+        launcher
+            .launch_command(OsStr::new("/usr/bin/browser"), &["--from-entry".into()])
+            .expect("starts");
+        assert_eq!(written(&browser_out), "--ozone-platform=wayland\n");
+
+        let empty = launcher
+            .launch_command(OsStr::new(""), &[])
+            .expect_err("refused");
+        assert_eq!(empty.kind(), io::ErrorKind::InvalidInput);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn me() -> SeatUser {
+        SeatUser {
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
+        }
+    }
+
+    /// The owner and permission bits of `path`, not following a link.
+    fn owner_and_mode(path: &Path) -> (u32, u32) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(path).expect("stat");
+        (metadata.uid(), metadata.mode() & 0o7777)
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .expect("chmod");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hotseat-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn a_home_its_user_owns_is_kept_and_gets_its_files() {
+        let dir = scratch("home");
+        let home = dir.join("seat");
+        prepare_home(&home, me(), true, |_| panic!("an owned home stays")).expect("prepares");
+        assert_eq!(owner_and_mode(&home).0, me().uid);
+        assert_eq!(owner_and_mode(&home.join("files")).0, me().uid);
+        // Again, with everything there already.
+        prepare_home(&home, me(), true, |_| panic!("an owned home stays")).expect("prepares");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_owned_home_its_user_cant_write_gets_its_owners_bits_back() {
+        let dir = scratch("readonly-home");
+        let home = dir.join("seat");
+        fs::create_dir_all(home.join("files")).expect("mkdir");
+        set_mode(&home.join("files"), 0o500);
+        set_mode(&home, 0o555);
+        prepare_home(&home, me(), false, |_| {
+            panic!("an owned home is never replaced")
+        })
+        .expect("prepares");
+        assert_eq!(owner_and_mode(&home), (me().uid, 0o755));
+        assert_eq!(owner_and_mode(&home.join("files")), (me().uid, 0o700));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_files_link_out_of_the_home_is_refused_and_its_target_left_alone() {
+        let dir = scratch("files-link");
+        let home = dir.join("seat");
+        let target = dir.join("target");
+        fs::create_dir_all(&home).expect("mkdir");
+        fs::create_dir_all(&target).expect("mkdir");
+        set_mode(&target, 0o500);
+        std::os::unix::fs::symlink(&target, home.join("files")).expect("symlink");
+        let before = owner_and_mode(&target);
+
+        prepare_home(&home, me(), true, |_| panic!("an owned home stays"))
+            .expect_err("a link in place of `files` is refused");
+
+        assert_eq!(
+            owner_and_mode(&target),
+            before,
+            "the link's target is untouched"
+        );
+        assert!(
+            fs::symlink_metadata(home.join("files"))
+                .expect("stat")
+                .file_type()
+                .is_symlink(),
+            "the link stays a link"
+        );
+        set_mode(&target, 0o700);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_home_under_a_read_only_parent_is_opened_without_mkdir() {
+        let dir = scratch("ro-parent");
+        let parent = dir.join("home");
+        let home = parent.join("seat");
+        fs::create_dir_all(&home).expect("mkdir");
+        set_mode(&home, 0o555);
+        set_mode(&parent, 0o555);
+
+        prepare_home(&home, me(), false, |_| {
+            panic!("an owned home is never replaced")
+        })
+        .expect("prepares under a read-only parent");
+        assert_eq!(owner_and_mode(&home), (me().uid, 0o755));
+        assert_eq!(owner_and_mode(&home.join("files")).0, me().uid);
+
+        set_mode(&parent, 0o755);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_home_that_is_a_link_is_refused_and_its_target_left_alone() {
+        let dir = scratch("home-link");
+        let home = dir.join("seat");
+        let target = dir.join("target");
+        fs::create_dir_all(&target).expect("mkdir");
+        set_mode(&target, 0o500);
+        std::os::unix::fs::symlink(&target, &home).expect("symlink");
+        let before = owner_and_mode(&target);
+
+        prepare_home(&home, me(), true, |_| panic!("a link is never replaced"))
+            .expect_err("a link in place of `home` is refused");
+        assert_eq!(owner_and_mode(&target), before);
+
+        set_mode(&target, 0o700);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_home_whose_owner_cant_change_is_replaced() {
+        if rustix::process::getuid().is_root() {
+            // Root changes any owner: there is nothing to fall back from.
+            return;
+        }
+        let dir = scratch("other");
+        let home = dir.join("seat");
+        let other = SeatUser {
+            uid: me().uid + 1,
+            gid: me().gid,
+        };
+        let mut replaced = false;
+        let result = prepare_home(&home, other, true, |path| {
+            assert_eq!(path, home.as_path());
+            replaced = true;
+            Err(io::Error::other("no memory file system here"))
+        });
+        assert!(replaced, "the home that stayed someone else's is replaced");
+        assert_eq!(
+            result.expect_err("the replacement failed").to_string(),
+            "no memory file system here"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mounted_home_whose_owner_cant_change_is_never_replaced() {
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        let dir = scratch("mounted");
+        let home = dir.join("seat");
+        fs::create_dir_all(&home).expect("mkdir");
+        fs::write(home.join("kept"), "the person's data").expect("writes");
+        let other = SeatUser {
+            uid: me().uid + 1,
+            gid: me().gid,
+        };
+        prepare_home(&home, other, false, |_| {
+            panic!("a mounted home is never replaced")
+        })
+        .expect_err("the home stays someone else's");
+        assert_eq!(
+            fs::read_to_string(home.join("kept")).expect("reads"),
+            "the person's data"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

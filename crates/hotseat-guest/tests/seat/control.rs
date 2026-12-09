@@ -8,14 +8,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use hotseat_guest::apps::discover_apps;
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
 use hotseat_guest::egress::Upstream;
-use hotseat_guest::shell::wm::TITLEBAR_HEIGHT;
+use hotseat_guest::shell::wm::{TITLEBAR_HEIGHT, WindowManager};
 use hotseat_guest::xwayland::XWaylandConfig;
 use hotseat_proto::{
     ActionData, ActionOutcome, ClickAction, ClickTarget, ControlAction, GuestMessage, HostMessage,
     InputEvent, Launch, MouseButton, Point, RpcError, SeatEvent, SeatMode, SeatSpec, StreamFrame,
-    Viewport, WindowInfo, decode_guest_message, encode_host_message,
+    Theme, Viewport, WindowInfo, decode_guest_message, encode_host_message,
 };
 
 use crate::app::{Client, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel};
@@ -72,6 +73,7 @@ impl Guest {
             xwayland: None,
             files_dir: Some(dir.join("files")),
             cdp_port: hotseat_guest::cdp::DEFAULT_CDP_PORT,
+            apps_dirs: Vec::new(),
         };
         configure(&mut config);
         let thread = thread::spawn(move || control::run(&config));
@@ -883,4 +885,120 @@ fn apps_find_the_x11_display_when_x11_apps_may_run() {
         !socket_dir.join("X0").exists(),
         "the display goes with the guest"
     );
+}
+
+/// Waits for the file at `path`, and returns what it holds.
+fn written(path: &std::path::Path) -> String {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "{} never came", path.display());
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The middle of `rect`, as a point to click.
+fn middle(rect: hotseat_guest::damage::Rect) -> Point {
+    Point {
+        x: u16::try_from(rect.x() + rect.width() / 2).expect("x"),
+        y: u16::try_from(rect.y() + rect.height() / 2).expect("y"),
+    }
+}
+
+#[test]
+fn the_start_menu_starts_an_app_or_the_browser_with_its_flags() {
+    let dir = test_dir();
+    let apps = dir.join("applications");
+    let notes_out = dir.join("notes.txt");
+    let browser_out = dir.join("browser.txt");
+    let record = |out: &std::path::Path| {
+        format!(
+            "printf '%s\\n' \"$@\" > {0}.tmp && mv {0}.tmp {0}",
+            out.display()
+        )
+    };
+    let notes_script = format!("#!/bin/sh\n{}\n", record(&notes_out));
+    let browser_script = record(&browser_out);
+    let configured = apps.clone();
+    let mut guest = Guest::start_in(dir, Viewport::default(), move |config| {
+        std::fs::create_dir_all(&configured).expect("mkdir");
+        let notes = configured.join("notes-app");
+        std::fs::write(&notes, notes_script).expect("writes");
+        std::fs::set_permissions(&notes, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        std::fs::write(
+            configured.join("notes.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Notes\nComment=Jot things down\n\
+                 Exec=\"{}\" --new-note %U\n",
+                notes.display()
+            ),
+        )
+        .expect("writes");
+        config.browser = "/bin/sh".into();
+        config.browser_args = vec!["-c".into(), browser_script.into(), "sh".into()];
+        config.apps_dirs = vec![configured];
+    });
+
+    // Where the guest draws the launcher and the menu's apps.
+    let viewport = Viewport::default();
+    let mut desk = WindowManager::new(
+        viewport.width,
+        viewport.height,
+        Theme::default(),
+        SeatMode::Agent,
+    );
+    desk.set_apps(discover_apps(&[apps], std::ffi::OsStr::new("/bin/sh")));
+    let launcher = middle(desk.taskbar_layout().expect("taskbar").launcher);
+    for event in [
+        InputEvent::PointerDown {
+            x: launcher.x,
+            y: launcher.y,
+            button: MouseButton::Left,
+        },
+        InputEvent::PointerUp {
+            x: launcher.x,
+            y: launcher.y,
+            button: MouseButton::Left,
+        },
+    ] {
+        desk.handle_input(&event, Instant::now());
+    }
+    let names: Vec<&str> = desk
+        .launcher_matches()
+        .map(|app| app.name.as_str())
+        .collect();
+    assert_eq!(names, ["Web Browser", "Notes"]);
+    let notes_row = middle(
+        desk.launcher_menu_layout()
+            .expect("open")
+            .row(1)
+            .expect("listed"),
+    );
+
+    // Clicking the launcher opens the menu; clicking an app starts it,
+    // with its own arguments.
+    guest.ok(click_at(launcher));
+    guest.ok(click_at(notes_row));
+    assert_eq!(written(&notes_out), "--new-note\n");
+
+    // Searching and pressing Enter starts the browser with the Seat's
+    // flags.
+    guest.ok(click_at(launcher));
+    guest.ok(ControlAction::Type {
+        text: "web".to_owned(),
+    });
+    guest.ok(ControlAction::Key {
+        chord: "Enter".to_owned(),
+    });
+    let started = written(&browser_out);
+    assert!(
+        started
+            .lines()
+            .any(|line| line == "--remote-debugging-port=9222"),
+        "{started}"
+    );
+    assert!(guest.shut_down().is_ok());
 }

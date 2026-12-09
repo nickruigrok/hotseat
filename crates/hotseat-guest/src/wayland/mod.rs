@@ -24,6 +24,7 @@ mod x11;
 mod xdg;
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -61,6 +62,7 @@ use self::mapping::Mapping;
 #[cfg(test)]
 pub(crate) use self::x11::MAX_X11_WINDOWS;
 pub(crate) use self::x11::{X11Properties, X11Request};
+use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
 use crate::shell::{ShellAction, ShellRenderer, WindowId, WindowManager};
@@ -154,8 +156,22 @@ pub fn viewport_is_valid(viewport: Viewport) -> bool {
 
 /// Messages the compositor sends to the host.
 pub type Sink = Box<dyn FnMut(GuestMessage)>;
-/// Starts an app: the default browser at a URL, or the launcher's app.
-pub type Launcher = Box<dyn FnMut(Option<&str>) -> io::Result<()>>;
+/// What to start on the Seat's desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchRequest<'a> {
+    /// The Seat's browser, with its flags, at a page or blank.
+    Browser(Option<&'a str>),
+    /// Any other app, started directly with these arguments.
+    Program {
+        /// The program.
+        program: &'a OsStr,
+        /// Its arguments.
+        args: &'a [OsString],
+    },
+}
+
+/// Starts an app: `Launch` actions' browser, or the Start menu's choice.
+pub type Launcher = Box<dyn FnMut(LaunchRequest<'_>) -> io::Result<()>>;
 
 /// The Seat's compositor, desktop shell and renderer.
 pub struct Compositor {
@@ -190,8 +206,8 @@ impl fmt::Debug for Compositor {
 
 impl Compositor {
     /// Listens for apps at `socket_path` and draws `desktop` into
-    /// `encoder`. Messages for the host go to `sink`; the taskbar's
-    /// launcher and `Launch` actions go to `launcher`.
+    /// `encoder`. Messages for the host go to `sink`; apps chosen in the
+    /// Start menu and `Launch` actions go to `launcher`.
     ///
     /// # Errors
     ///
@@ -235,6 +251,12 @@ impl Compositor {
             xwayland: None,
             x11_server: None,
         })
+    }
+
+    /// Sets the apps the Start menu offers, in its order.
+    pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
+        self.state.wm.set_apps(apps);
+        self.state.wm_has_damage = true;
     }
 
     /// Serves X11 apps on `xwayland`'s display: Xwayland starts when the
@@ -445,9 +467,17 @@ impl Compositor {
             // went now.
             self.state.sync_windows();
         }
-        for _ in 0..std::mem::take(&mut self.state.launches) {
-            if let Err(error) = (self.launcher)(None) {
-                tracing::warn!(%error, "couldn't start the launcher's app");
+        for app in std::mem::take(&mut self.state.launches) {
+            let request = if app.is_browser {
+                LaunchRequest::Browser(None)
+            } else {
+                LaunchRequest::Program {
+                    program: &app.program,
+                    args: &app.args,
+                }
+            };
+            if let Err(error) = (self.launcher)(request) {
+                tracing::warn!(%error, app = app.id, "couldn't start an app from the Start menu");
             }
         }
         self.damage.extend(self.state.wm.take_damage());
@@ -571,7 +601,13 @@ impl Compositor {
             }
             Some(ShellAction::Key { window }) => self.state.key_to_window(window, event),
             Some(ShellAction::Close(window)) => self.state.close_window(window),
-            Some(ShellAction::Launch) => self.state.launches += 1,
+            Some(ShellAction::LaunchApp(app)) => {
+                // The menu took the input: open popups close and the
+                // pointer leaves the window under it, as for any shell click.
+                self.state.dismiss_popups_outside(None);
+                self.state.pointer_leave();
+                self.state.launches.push(app);
+            }
             None => {
                 if let InputEvent::PointerDown { .. } = event {
                     self.state.dismiss_popups_outside(None);
@@ -733,13 +769,13 @@ impl Compositor {
         self.state.set_clipboard(Arc::from(text), false);
     }
 
-    /// Starts an app: the browser at `url`, or the launcher's app.
+    /// Starts the browser, at `url` or blank.
     ///
     /// # Errors
     ///
     /// When it can't be started.
     pub fn launch(&mut self, url: Option<&str>) -> io::Result<()> {
-        (self.launcher)(url)
+        (self.launcher)(LaunchRequest::Browser(url))
     }
 }
 
@@ -911,7 +947,8 @@ pub(crate) struct State {
     input_serials: VecDeque<(ClientId, u32)>,
     frame_callbacks: Vec<WlCallback>,
     outbox: Vec<GuestMessage>,
-    launches: usize,
+    /// Apps chosen in the Start menu, started once events settle.
+    launches: Vec<AppEntry>,
     scratch: Vec<u8>,
     /// The app's cursor changed since it was last sent.
     cursor_dirty: bool,
@@ -953,7 +990,7 @@ impl State {
             input_serials: VecDeque::new(),
             frame_callbacks: Vec::new(),
             outbox: Vec::new(),
-            launches: 0,
+            launches: Vec::new(),
             scratch: Vec::new(),
             cursor_dirty: false,
             x11: x11::X11::default(),

@@ -50,13 +50,14 @@ use tokio::sync::mpsc::{
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
+use crate::apps::discover_apps;
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
 use crate::cdp::{self, Browser, DefaultTarget};
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::files::FilesRoot;
 use crate::init::{AppLauncher, SeatUser, seat_home};
-use crate::wayland::{Compositor, CompositorError, Desktop};
+use crate::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
 use crate::xwayland::{X11Socket, XWayland, XWaylandConfig};
 
 /// Who the guest says ran an agent action.
@@ -1319,7 +1320,7 @@ pub struct GuestConfig {
     pub runtime_dir: PathBuf,
     /// The virtual screen until the host configures the Seat.
     pub viewport: Viewport,
-    /// The browser the launcher and `Launch` start.
+    /// The browser `Launch` and the Start menu start.
     pub browser: OsString,
     /// Its arguments, before the page.
     pub browser_args: Vec<OsString>,
@@ -1338,6 +1339,9 @@ pub struct GuestConfig {
     pub files_dir: Option<PathBuf>,
     /// The port the browser's `DevTools` listen on, on the Seat's loopback.
     pub cdp_port: u16,
+    /// Where the Start menu's desktop entries are, most important first
+    /// ([`crate::apps::default_dirs`]).
+    pub apps_dirs: Vec<PathBuf>,
 }
 
 impl GuestConfig {
@@ -1436,8 +1440,9 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
                 }
             }
         }),
-        Box::new(move |url| launcher.launch(url)),
+        Box::new(move |request| start_app(&launcher, request)),
     )?;
+    compositor.set_apps(discover_apps(&config.apps_dirs, &config.browser));
     if let Some(user) = config.user {
         std::os::unix::fs::chown(&socket, Some(user.uid), Some(user.gid))?;
     }
@@ -1524,6 +1529,14 @@ fn app_launcher(
     match display {
         Some(display) => launcher.with_x11_display(&display),
         None => launcher,
+    }
+}
+
+/// Starts what `request` asks for with `launcher`.
+fn start_app(launcher: &AppLauncher, request: LaunchRequest<'_>) -> io::Result<()> {
+    match request {
+        LaunchRequest::Browser(url) => launcher.launch(url),
+        LaunchRequest::Program { program, args } => launcher.launch_command(program, args),
     }
 }
 
@@ -1763,6 +1776,7 @@ mod tests {
             xwayland: None,
             files_dir: None,
             cdp_port: cdp::DEFAULT_CDP_PORT,
+            apps_dirs: Vec::new(),
         };
         let profiles = |config: &GuestConfig| -> Vec<OsString> {
             browser_args(config, None)
