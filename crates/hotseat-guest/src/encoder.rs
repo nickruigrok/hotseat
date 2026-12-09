@@ -384,6 +384,20 @@ fn split(rect: Rect) -> Option<[Rect; 2]> {
     }
 }
 
+/// All of `pixmap` as one lossless WebP image, in straight alpha.
+///
+/// # Errors
+///
+/// When the image is larger than WebP allows or the encoder fails.
+pub fn encode_webp(pixmap: &Pixmap) -> Result<Vec<u8>, EncodeError> {
+    let screen = Rect::new(0, 0, side(pixmap.width())?, side(pixmap.height())?)
+        .ok_or(EncodeError::ScreenTooLarge)?;
+    if screen.width() > WEBP_MAX_SIDE || screen.height() > WEBP_MAX_SIDE {
+        return Err(EncodeError::ScreenTooLarge);
+    }
+    webp(pixmap, screen)
+}
+
 /// A lossless WebP of `rect`, in straight (not premultiplied) RGBA.
 fn webp(pixmap: &Pixmap, rect: Rect) -> Result<Vec<u8>, EncodeError> {
     let index = |value: i32| usize::try_from(value).map_err(|_| EncodeError::ScreenTooLarge);
@@ -538,6 +552,20 @@ impl EncoderPipeline {
     ///
     /// When an encoder or the thread can't start.
     pub fn spawn(epoch: Instant) -> Result<(Self, Receiver<StreamFrame>), EncodeError> {
+        Self::spawn_with_waker(epoch, || {})
+    }
+
+    /// As [`EncoderPipeline::spawn`], calling `wake` from the encoder
+    /// thread after each stream frame it hands over, so an event loop
+    /// elsewhere drains the receiver without polling it.
+    ///
+    /// # Errors
+    ///
+    /// When an encoder or the thread can't start.
+    pub fn spawn_with_waker(
+        epoch: Instant,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<(Self, Receiver<StreamFrame>), EncodeError> {
         let video = VideoEncoder::new(epoch)?;
         let audio = AudioEncoder::new(epoch)?;
         let (frames, frames_in) = bounded(FRAME_QUEUE);
@@ -551,7 +579,15 @@ impl EncoderPipeline {
             .name("hotseat-encoder".to_owned())
             .spawn(move || {
                 let _exited = exited;
-                run(video, audio, &frames_in, audio_in, &stop_in, &output_out);
+                run(
+                    video,
+                    audio,
+                    &frames_in,
+                    audio_in,
+                    &stop_in,
+                    &output_out,
+                    &wake,
+                );
             })?;
         let pipeline = Self {
             frames: Some(frames),
@@ -659,6 +695,7 @@ fn run(
     mut pcm: Receiver<(Vec<i16>, Instant)>,
     stop: &Receiver<()>,
     output: &Sender<StreamFrame>,
+    wake: &dyn Fn(),
 ) {
     loop {
         let idle = video.idle_deadline().map_or_else(never, at);
@@ -688,6 +725,8 @@ fn run(
             select! {
                 send(output, frame) -> sent => if sent.is_err() {
                     return;
+                } else {
+                    wake();
                 },
                 recv(stop) -> _ => return,
             }

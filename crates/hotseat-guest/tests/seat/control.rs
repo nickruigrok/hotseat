@@ -1,0 +1,507 @@
+//! A host driving the whole guest over its control socket: the session,
+//! the arbiter, the compositor and a real Wayland app behind it.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
+use hotseat_guest::shell::wm::TITLEBAR_HEIGHT;
+use hotseat_proto::{
+    ActionData, ActionOutcome, ClickAction, ClickTarget, ControlAction, GuestMessage, HostMessage,
+    InputEvent, MouseButton, Point, RpcError, SeatEvent, SeatMode, SeatSpec, StreamFrame, Viewport,
+    WindowInfo, decode_guest_message, encode_host_message,
+};
+
+use crate::app::{Client, PointerEvent, decode_webp, open_red_window, pixel};
+
+/// How long the guest may take to answer.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The guest on its own thread, and the host's end of its socket.
+struct Guest {
+    dir: PathBuf,
+    host: UnixStream,
+    received: Vec<u8>,
+    wayland: PathBuf,
+    thread: Option<JoinHandle<Result<(), GuestError>>>,
+    next_id: u64,
+}
+
+impl Guest {
+    fn start(viewport: Viewport) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hotseat-control-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let socket = dir.join("host.sock");
+        let runtime_dir = dir.join("run");
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let wayland = control::wayland_socket(&runtime_dir);
+        let config = GuestConfig {
+            endpoint: Endpoint::Unix(socket.clone()),
+            runtime_dir,
+            viewport,
+            browser: "true".into(),
+            browser_args: Vec::new(),
+            user: None,
+            reap_children: false,
+        };
+        let thread = thread::spawn(move || control::run(&config));
+        let deadline = Instant::now() + TIMEOUT;
+        let host = loop {
+            match UnixStream::connect(&socket) {
+                Ok(host) => break host,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the guest never listened: {error}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        host.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+        Self {
+            dir,
+            host,
+            received: Vec::new(),
+            wayland,
+            thread: Some(thread),
+            next_id: 0,
+        }
+    }
+
+    fn send(&mut self, message: &HostMessage) {
+        let bytes = encode_host_message(message).expect("encodes");
+        self.host.write_all(&bytes).expect("sends");
+    }
+
+    /// The next message, in order.
+    fn recv(&mut self) -> GuestMessage {
+        loop {
+            match decode_guest_message(&self.received) {
+                Ok((message, used)) => {
+                    self.received.drain(..used);
+                    return message;
+                }
+                Err(RpcError::Incomplete { .. }) => {}
+                Err(error) => panic!("the guest sent a bad message: {error}"),
+            }
+            let mut chunk = [0; 16 * 1024];
+            let read = self
+                .host
+                .read(&mut chunk)
+                .expect("the guest answers in time");
+            assert_ne!(read, 0, "the guest hung up");
+            self.received.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Skips messages until `pick` takes one.
+    fn until<T>(&mut self, mut pick: impl FnMut(GuestMessage) -> Option<T>) -> T {
+        loop {
+            if let Some(found) = pick(self.recv()) {
+                return found;
+            }
+        }
+    }
+
+    /// Runs an agent action and returns its outcome.
+    fn act(&mut self, action: ControlAction) -> ActionOutcome {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&HostMessage::Action { id, action });
+        self.until(|message| match message {
+            GuestMessage::ActionResult { id: done, result } if done == id => Some(result),
+            _ => None,
+        })
+    }
+
+    fn ok(&mut self, action: ControlAction) -> ActionData {
+        match self.act(action) {
+            ActionOutcome::Ok { data } => data,
+            ActionOutcome::Err { code, message } => panic!("{code}: {message}"),
+        }
+    }
+
+    fn windows(&mut self) -> Vec<WindowInfo> {
+        match self.ok(ControlAction::Windows) {
+            ActionData::Windows { windows } => windows,
+            other => panic!("not windows: {other:?}"),
+        }
+    }
+
+    /// Switches who drives and waits for the guest to say so.
+    fn set_mode(&mut self, mode: SeatMode, actor_id: &str) -> SeatEvent {
+        self.send(&HostMessage::SetMode {
+            mode,
+            actor_id: actor_id.to_owned(),
+            note: None,
+        });
+        self.until(|message| match message {
+            GuestMessage::Event {
+                event: event @ SeatEvent::ModeChanged { .. },
+            } => Some(event),
+            _ => None,
+        })
+    }
+
+    /// Stops the guest and returns how it ended.
+    fn shut_down(mut self) -> Result<(), GuestError> {
+        self.send(&HostMessage::Shutdown);
+        self.thread
+            .take()
+            .expect("running")
+            .join()
+            .expect("no panic")
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            if let Ok(bytes) = encode_host_message(&HostMessage::Shutdown) {
+                let _ = self.host.write_all(&bytes);
+            }
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn point(window: &WindowInfo, x: i32, y: i32) -> Point {
+    Point {
+        x: u16::try_from(window.x + x).expect("x"),
+        y: u16::try_from(window.y + TITLEBAR_HEIGHT + y).expect("y"),
+    }
+}
+
+fn click_at(at: Point) -> ControlAction {
+    ControlAction::Click(ClickAction {
+        target: ClickTarget::Point(at),
+        button: MouseButton::Left,
+    })
+}
+
+#[test]
+fn the_host_configures_the_seat_and_the_agent_drives_an_app() {
+    let mut guest = Guest::start(Viewport {
+        width: 1280,
+        height: 800,
+        dpr: 1.0,
+    });
+    // `Ready` comes first, then the stream's configuration.
+    let GuestMessage::Ready { viewport, mode } = guest.recv() else {
+        panic!("the guest didn't start with ready");
+    };
+    assert_eq!((viewport.width, viewport.height), (1280, 800));
+    assert_eq!(mode, SeatMode::Agent);
+    let streamed = guest.until(|message| match message {
+        GuestMessage::Stream(StreamFrame::Config { viewport, .. }) => Some(viewport.width),
+        _ => None,
+    });
+    assert_eq!(streamed, 1280);
+
+    guest.send(&HostMessage::ConfigureSeat {
+        spec: SeatSpec {
+            viewport: Viewport {
+                width: 1024,
+                height: 768,
+                dpr: 1.0,
+            },
+            ..SeatSpec::default()
+        },
+    });
+    let configured = guest.until(|message| match message {
+        GuestMessage::Stream(StreamFrame::Config { viewport, mode, .. }) => {
+            Some((viewport.width, viewport.height, mode))
+        }
+        _ => None,
+    });
+    assert_eq!(configured, (1024, 768, SeatMode::Agent));
+
+    let mut app = Client::connect(&guest.wayland);
+    open_red_window(&mut app);
+    let windows = guest.windows();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    let window = windows[0].clone();
+    assert_eq!(window.title, "Inbox");
+    assert_eq!(window.app_id, "test.mail");
+    assert!(window.focused);
+
+    let ActionData::Screenshot {
+        width,
+        height,
+        mime,
+        data,
+    } = guest.ok(ControlAction::Screenshot)
+    else {
+        panic!("not a screenshot");
+    };
+    assert_eq!((width, height, mime.as_str()), (1024, 768, "image/webp"));
+    let (decoded_width, _, rgba) = decode_webp(&data);
+    let inside = point(&window, 20, 20);
+    let red = pixel(&rgba, decoded_width, inside.x.into(), inside.y.into());
+    assert_eq!(red, [255, 0, 0, 255]);
+
+    assert_eq!(
+        guest.ok(click_at(point(&window, 30, 40))),
+        ActionData::Empty
+    );
+    let performed = guest.until(|message| match message {
+        GuestMessage::Event {
+            event: SeatEvent::ActionPerformed { actor_id, action },
+        } => Some((actor_id, action)),
+        _ => None,
+    });
+    assert_eq!(
+        performed,
+        ("agent".to_owned(), click_at(point(&window, 30, 40)))
+    );
+    app.roundtrip();
+    assert!(
+        app.app.pointer.ends_with(&[
+            PointerEvent::Button(0x110, true),
+            PointerEvent::Motion(30.0, 40.0),
+            PointerEvent::Button(0x110, false),
+        ]),
+        "{:?}",
+        app.app.pointer
+    );
+
+    let text = ControlAction::Type {
+        text: "hi".to_owned(),
+    };
+    assert_eq!(guest.ok(text), ActionData::Empty);
+    app.roundtrip();
+    assert_eq!(
+        app.app.keys,
+        [(35, true), (35, false), (23, true), (23, false)]
+    );
+
+    assert!(guest.shut_down().is_ok());
+}
+
+#[test]
+fn a_person_takes_over_and_hands_back() {
+    let mut guest = Guest::start(Viewport::default());
+    let mut app = Client::connect(&guest.wayland);
+    open_red_window(&mut app);
+    let window = guest.windows().remove(0);
+    let key = |code: &str, down: bool| {
+        let code = code.to_owned();
+        let event = if down {
+            InputEvent::KeyDown { keysym: 0, code }
+        } else {
+            InputEvent::KeyUp { keysym: 0, code }
+        };
+        HostMessage::Stream(StreamFrame::Input(event))
+    };
+
+    // While the agent drives, a viewer's keys go nowhere.
+    guest.send(&key("KeyA", true));
+    guest.send(&key("KeyA", false));
+    guest.windows();
+    app.roundtrip();
+    assert_eq!(app.app.keys, []);
+
+    let event = guest.set_mode(SeatMode::Human, "person-1");
+    assert_eq!(
+        event,
+        SeatEvent::ModeChanged {
+            from: SeatMode::Agent,
+            to: SeatMode::Human,
+            actor_id: "person-1".to_owned(),
+            note: None,
+        }
+    );
+    let frame = guest.until(|message| match message {
+        GuestMessage::Stream(StreamFrame::Mode { mode, actor_id, .. }) => Some((mode, actor_id)),
+        _ => None,
+    });
+    assert_eq!(frame, (SeatMode::Human, "person-1".to_owned()));
+
+    // The agent is refused, with nothing reaching the app.
+    let refused = guest.act(click_at(point(&window, 10, 10)));
+    let ActionOutcome::Err { code, .. } = refused else {
+        panic!("the agent clicked while a person drives");
+    };
+    assert_eq!(code, "seat_in_human_mode");
+    // The person's keys reach the app.
+    guest.send(&key("KeyA", true));
+    guest.send(&key("KeyA", false));
+    guest.windows();
+    app.roundtrip();
+    assert_eq!(app.app.keys, [(30, true), (30, false)]);
+    assert!(
+        !app.app.pointer.contains(&PointerEvent::Button(0x110, true)),
+        "{:?}",
+        app.app.pointer
+    );
+
+    // Holding a key across the hand back: the app sees it released.
+    guest.send(&key("ShiftLeft", true));
+    let event = guest.set_mode(SeatMode::Agent, "person-1");
+    assert_eq!(
+        event,
+        SeatEvent::ModeChanged {
+            from: SeatMode::Human,
+            to: SeatMode::Agent,
+            actor_id: "person-1".to_owned(),
+            note: None,
+        }
+    );
+    guest.windows();
+    app.roundtrip();
+    assert_eq!(app.app.keys[2..], [(42, true), (42, false)]);
+
+    assert_eq!(
+        guest.ok(click_at(point(&window, 10, 10))),
+        ActionData::Empty
+    );
+    let ActionOutcome::Err { code, .. } = guest.act(ControlAction::A11yTree) else {
+        panic!("the accessibility tree isn't served yet");
+    };
+    assert_eq!(code, "unsupported");
+}
+
+#[test]
+fn the_agent_asks_for_a_person_and_stops_driving() {
+    let mut guest = Guest::start(Viewport::default());
+    let request = ControlAction::RequestHuman {
+        reason: "MFA code needed".to_owned(),
+    };
+    guest.send(&HostMessage::Action {
+        id: 1,
+        action: request,
+    });
+    // Viewers hear of the handover before the agent hears back.
+    let mut frame = None;
+    let result = guest.until(|message| match message {
+        GuestMessage::Stream(StreamFrame::Mode {
+            mode,
+            actor_id,
+            reason,
+        }) => {
+            frame = Some((mode, actor_id, reason));
+            None
+        }
+        GuestMessage::ActionResult { result, .. } => Some(result),
+        _ => None,
+    });
+    assert_eq!(
+        result,
+        ActionOutcome::Ok {
+            data: ActionData::Empty
+        }
+    );
+    assert_eq!(
+        frame,
+        Some((
+            SeatMode::Human,
+            "agent".to_owned(),
+            Some("MFA code needed".to_owned())
+        ))
+    );
+    let ActionOutcome::Err { code, .. } = guest.act(ControlAction::Type {
+        text: "123456".to_owned(),
+    }) else {
+        panic!("the agent typed after handing over");
+    };
+    assert_eq!(code, "seat_in_human_mode");
+    // Looking stays allowed.
+    assert_eq!(guest.windows(), []);
+}
+
+#[test]
+fn a_screen_the_seat_cant_show_keeps_the_one_it_has() {
+    let mut guest = Guest::start(Viewport::default());
+    let size = |width, height, dpr| Viewport { width, height, dpr };
+    let config = |guest: &mut Guest| {
+        guest.until(|message| match message {
+            GuestMessage::Stream(StreamFrame::Config { viewport, .. }) => Some(viewport),
+            _ => None,
+        })
+    };
+    assert_eq!(config(&mut guest), Viewport::default());
+    for viewport in [
+        size(0, 0, 1.0),
+        size(20_000, 20_000, 1.0),
+        size(800, 600, 0.0),
+        size(800, 600, -1.0),
+        size(800, 600, 100.0),
+    ] {
+        guest.send(&HostMessage::ConfigureSeat {
+            spec: SeatSpec {
+                viewport,
+                ..SeatSpec::default()
+            },
+        });
+        assert_eq!(config(&mut guest), Viewport::default(), "{viewport:?}");
+    }
+    // A viewer's resize is held to the same bounds.
+    for viewport in [size(0, 0, 1.0), size(20_000, 20_000, 1.0)] {
+        guest.send(&HostMessage::Stream(StreamFrame::Resize(viewport)));
+        assert_eq!(config(&mut guest), Viewport::default(), "{viewport:?}");
+    }
+    let ActionData::Screenshot { width, height, .. } = guest.ok(ControlAction::Screenshot) else {
+        panic!("not a screenshot");
+    };
+    assert_eq!((width, height), (1440, 900));
+
+    guest.send(&HostMessage::Stream(StreamFrame::Resize(size(
+        800, 600, 2.0,
+    ))));
+    assert_eq!(config(&mut guest), size(800, 600, 2.0));
+}
+
+#[test]
+fn an_agent_on_a_read_only_seat_cant_hand_it_to_a_person() {
+    let mut guest = Guest::start(Viewport::default());
+    let event = guest.set_mode(SeatMode::Observe, "host");
+    assert!(matches!(
+        event,
+        SeatEvent::ModeChanged {
+            to: SeatMode::Observe,
+            ..
+        }
+    ));
+    let ActionOutcome::Err { code, .. } = guest.act(ControlAction::RequestHuman {
+        reason: "let me in".to_owned(),
+    }) else {
+        panic!("an observed Seat was handed to a person");
+    };
+    assert_eq!(code, "seat_in_observe_mode");
+    // Still read-only: a viewer's input goes nowhere, and the agent is
+    // refused as before.
+    let ActionOutcome::Err { code, .. } = guest.act(ControlAction::Type {
+        text: "x".to_owned(),
+    }) else {
+        panic!("the agent typed on a read-only Seat");
+    };
+    assert_eq!(code, "seat_in_observe_mode");
+}
+
+#[test]
+fn a_result_too_large_to_send_is_answered_not_dropped() {
+    let mut guest = Guest::start(Viewport::default());
+    guest.set_mode(SeatMode::Human, "person-1");
+    // Control characters grow sixfold as JSON escapes: this clipboard fits
+    // a stream frame, but not a control message.
+    guest.send(&HostMessage::Stream(StreamFrame::Clipboard {
+        mime: "text/plain;charset=utf-8".to_owned(),
+        data: vec![1; 4 << 20],
+    }));
+    let ActionOutcome::Err { code, .. } = guest.act(ControlAction::ClipboardGet) else {
+        panic!("the oversized clipboard was sent");
+    };
+    assert_eq!(code, "payload_too_large");
+    // The connection carries on.
+    assert_eq!(guest.windows(), []);
+}

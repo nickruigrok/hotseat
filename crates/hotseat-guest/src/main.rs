@@ -3,31 +3,200 @@
 //! It runs on three threads:
 //!
 //! 1. Compositor, desktop shell and takeover arbiter, on a synchronous
-//!    `epoll` loop (`wayland-server` is `!Send` and needs steady frame
+//!    `poll` loop (`wayland-server` is `!Send` and needs steady frame
 //!    pacing).
 //! 2. Video and audio encoder, fed by a bounded channel of two frames, so a
 //!    slow link drops stale frames instead of building lag.
-//! 3. Control I/O on a `current_thread` Tokio runtime: the host transport,
-//!    the CDP proxy and AT-SPI2.
+//! 3. Control I/O on a `current_thread` Tokio runtime: the host transport.
 //!
 //! Only `epoll`, never `io_uring`: gVisor blocks `io_uring`.
 
-use std::fmt;
-
-/// Why the guest stopped.
-#[derive(thiserror::Error)]
-enum GuestError {
-    #[error("hotseat-guest runs as PID 1 inside a Seat image and is not implemented yet")]
-    NotYetImplemented,
+#[cfg(unix)]
+fn main() -> std::process::ExitCode {
+    guest::main()
 }
 
-/// `main` prints its error through `Debug`; show the message.
-impl fmt::Debug for GuestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    // A Seat is a Linux guest; other targets only build the library.
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(unix)]
+mod guest {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::process::ExitCode;
+
+    use clap::Parser;
+    use hotseat_guest::control::{self, Endpoint, GuestConfig};
+    use hotseat_guest::init::SeatUser;
+    use hotseat_guest::wayland::MAX_SCREEN_SIDE;
+    use hotseat_proto::Viewport;
+
+    /// The browser's arguments before the page: draw on Wayland.
+    const BROWSER_ARGS: &[&str] = &["--ozone-platform=wayland"];
+
+    /// PID 1 inside a Seat: the desktop, its stream and the link to the
+    /// host.
+    #[derive(Debug, Parser)]
+    #[command(version)]
+    struct Args {
+        /// Listen for the host on this Unix socket.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        // The conflict sits on the Linux-only argument: on other targets
+        // there is no `vsock_port` to conflict with, and clap panics.
+        /// Listen for the host on this vsock port.
+        #[cfg(target_os = "linux")]
+        #[arg(long, conflicts_with = "socket")]
+        vsock_port: Option<u32>,
+        /// Screen width until the host configures the Seat.
+        #[arg(
+            long,
+            default_value_t = Viewport::default().width,
+            value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SCREEN_SIDE)),
+        )]
+        width: u16,
+        /// Screen height until the host configures the Seat.
+        #[arg(
+            long,
+            default_value_t = Viewport::default().height,
+            value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SCREEN_SIDE)),
+        )]
+        height: u16,
+        /// Where the Wayland and audio sockets go.
+        #[arg(long, default_value = "/run/hotseat")]
+        runtime_dir: PathBuf,
+        /// The browser `launch` starts.
+        #[arg(long, default_value = "chromium")]
+        browser: OsString,
     }
-}
 
-fn main() -> Result<(), GuestError> {
-    Err(GuestError::NotYetImplemented)
+    pub(super) fn main() -> ExitCode {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_target(false)
+            .init();
+        let args = Args::parse();
+        let pid1 = is_pid1();
+        if pid1 {
+            boot();
+        }
+        let code = match run(args, pid1) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!(%error, "the Seat stopped");
+                ExitCode::FAILURE
+            }
+        };
+        if pid1 {
+            // PID 1 must never exit: the kernel would panic.
+            shut_down();
+        }
+        code
+    }
+
+    fn run(args: Args, pid1: bool) -> Result<(), String> {
+        let endpoint = endpoint(&args)?;
+        let viewport = Viewport {
+            width: args.width,
+            height: args.height,
+            ..Viewport::default()
+        };
+        control::run(&GuestConfig {
+            endpoint,
+            runtime_dir: args.runtime_dir,
+            viewport,
+            browser: args.browser,
+            browser_args: BROWSER_ARGS.iter().map(OsString::from).collect(),
+            user: SeatUser::from_system(),
+            reap_children: pid1,
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn endpoint(args: &Args) -> Result<Endpoint, String> {
+        match (&args.socket, args.vsock_port) {
+            (Some(path), _) => Ok(Endpoint::Unix(path.clone())),
+            (None, Some(port)) => Ok(Endpoint::Vsock(port)),
+            (None, None) => Err("give --socket or --vsock-port".to_owned()),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn endpoint(args: &Args) -> Result<Endpoint, String> {
+        args.socket
+            .clone()
+            .map(Endpoint::Unix)
+            .ok_or_else(|| "give --socket".to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_pid1() -> bool {
+        hotseat_guest::init::is_pid1()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_pid1() -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn boot() {
+        hotseat_guest::init::mount_pseudo_filesystems();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn boot() {}
+
+    /// How long apps get to exit on shutdown before they are killed.
+    #[cfg(target_os = "linux")]
+    const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+    #[cfg(target_os = "linux")]
+    fn shut_down() {
+        hotseat_guest::init::stop_all_processes(SHUTDOWN_GRACE);
+        if let Err(error) = hotseat_guest::init::power_off() {
+            tracing::error!(%error, "powering off failed");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn shut_down() {}
+
+    #[cfg(test)]
+    mod tests {
+        use clap::CommandFactory;
+
+        use super::*;
+
+        #[test]
+        fn the_command_line_is_well_formed() {
+            Args::command().debug_assert();
+        }
+
+        #[test]
+        fn the_screen_size_is_checked_at_the_command_line() {
+            for size in ["0", "4097", "20000"] {
+                assert!(
+                    Args::try_parse_from(["hotseat-guest", "--socket", "/s", "--width", size])
+                        .is_err(),
+                    "{size}"
+                );
+            }
+            let args = Args::try_parse_from([
+                "hotseat-guest",
+                "--socket",
+                "/s",
+                "--width",
+                "4096",
+                "--height",
+                "1",
+            ])
+            .expect("parses");
+            assert_eq!((args.width, args.height), (4096, 1));
+        }
+    }
 }

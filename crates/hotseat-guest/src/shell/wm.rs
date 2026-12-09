@@ -805,6 +805,57 @@ impl WindowManager {
         }
     }
 
+    /// Restores, focuses and raises a window; `false` when there is none.
+    pub fn focus_window(&mut self, id: WindowId) -> bool {
+        if self.index(id).is_none() {
+            return false;
+        }
+        self.raise(id);
+        true
+    }
+
+    /// Minimizes a window to the taskbar, as its app asked.
+    pub fn minimize_window(&mut self, id: WindowId) {
+        if self.window(id).is_some_and(|window| !window.minimized) {
+            self.minimize(id);
+        }
+    }
+
+    /// Maximizes or restores a window, as its app asked.
+    pub fn set_maximized(&mut self, id: WindowId, maximized: bool) {
+        let Some(placement) = self.window(id).map(|window| window.placement) else {
+            return;
+        };
+        if maximized && placement != Placement::Maximized {
+            self.place(id, Placement::Maximized);
+        } else if !maximized && placement == Placement::Maximized {
+            self.place(id, Placement::Normal);
+        }
+    }
+
+    /// Whether a window's frame is being dragged to a new size.
+    #[must_use]
+    pub fn is_resizing(&self, id: WindowId) -> bool {
+        matches!(self.drag, Some(Drag::Resize { id: resized, .. }) if resized == id)
+    }
+
+    /// Forgets held buttons, keys, drags and the switcher, when someone
+    /// else takes over the Seat mid-gesture.
+    pub fn reset_input(&mut self) {
+        if self.switcher.take().is_some() {
+            self.damage.add_all();
+        }
+        if let Some(Drag::Button(id, button)) = self.drag {
+            self.damage_button(id, button);
+        }
+        self.drag = None;
+        self.set_snap_preview(None);
+        self.clear_hover();
+        self.modifiers = Modifiers::default();
+        self.forwarded_keys.clear();
+        self.last_click = None;
+    }
+
     /// Updates the taskbar clock, such as `14:05`.
     pub fn set_clock(&mut self, text: impl Into<String>) {
         let text = label(text);

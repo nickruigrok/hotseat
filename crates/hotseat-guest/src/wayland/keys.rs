@@ -1,0 +1,459 @@
+//! Keys: DOM `KeyboardEvent.code`s as Linux evdev key codes, the keyboard
+//! map apps receive, and the key presses that type text or a chord.
+
+use hotseat_proto::InputEvent;
+
+/// The XKB keymap every app receives: a US layout on evdev key codes,
+/// resolved by the app's own xkbcommon from the Seat image's
+/// xkeyboard-config. Ends in the NUL the protocol counts in its size.
+pub(super) const KEYMAP: &str = "xkb_keymap {\n\
+    \txkb_keycodes { include \"evdev+aliases(qwerty)\" };\n\
+    \txkb_types { include \"complete\" };\n\
+    \txkb_compat { include \"complete\" };\n\
+    \txkb_symbols { include \"pc+us+inet(evdev)\" };\n\
+    };\n\0";
+
+/// Modifier bits of the keymap's real modifiers.
+pub(super) const SHIFT: u32 = 1 << 0;
+pub(super) const CAPS_LOCK: u32 = 1 << 1;
+pub(super) const CONTROL: u32 = 1 << 2;
+pub(super) const ALT: u32 = 1 << 3;
+pub(super) const LOGO: u32 = 1 << 6;
+
+/// DOM codes and their evdev key codes (`linux/input-event-codes.h`).
+const CODES: &[(&str, u32)] = &[
+    ("Escape", 1),
+    ("Digit1", 2),
+    ("Digit2", 3),
+    ("Digit3", 4),
+    ("Digit4", 5),
+    ("Digit5", 6),
+    ("Digit6", 7),
+    ("Digit7", 8),
+    ("Digit8", 9),
+    ("Digit9", 10),
+    ("Digit0", 11),
+    ("Minus", 12),
+    ("Equal", 13),
+    ("Backspace", 14),
+    ("Tab", 15),
+    ("KeyQ", 16),
+    ("KeyW", 17),
+    ("KeyE", 18),
+    ("KeyR", 19),
+    ("KeyT", 20),
+    ("KeyY", 21),
+    ("KeyU", 22),
+    ("KeyI", 23),
+    ("KeyO", 24),
+    ("KeyP", 25),
+    ("BracketLeft", 26),
+    ("BracketRight", 27),
+    ("Enter", 28),
+    ("ControlLeft", 29),
+    ("KeyA", 30),
+    ("KeyS", 31),
+    ("KeyD", 32),
+    ("KeyF", 33),
+    ("KeyG", 34),
+    ("KeyH", 35),
+    ("KeyJ", 36),
+    ("KeyK", 37),
+    ("KeyL", 38),
+    ("Semicolon", 39),
+    ("Quote", 40),
+    ("Backquote", 41),
+    ("ShiftLeft", 42),
+    ("Backslash", 43),
+    ("KeyZ", 44),
+    ("KeyX", 45),
+    ("KeyC", 46),
+    ("KeyV", 47),
+    ("KeyB", 48),
+    ("KeyN", 49),
+    ("KeyM", 50),
+    ("Comma", 51),
+    ("Period", 52),
+    ("Slash", 53),
+    ("ShiftRight", 54),
+    ("NumpadMultiply", 55),
+    ("AltLeft", 56),
+    ("Space", 57),
+    ("CapsLock", 58),
+    ("F1", 59),
+    ("F2", 60),
+    ("F3", 61),
+    ("F4", 62),
+    ("F5", 63),
+    ("F6", 64),
+    ("F7", 65),
+    ("F8", 66),
+    ("F9", 67),
+    ("F10", 68),
+    ("NumLock", 69),
+    ("ScrollLock", 70),
+    ("Numpad7", 71),
+    ("Numpad8", 72),
+    ("Numpad9", 73),
+    ("NumpadSubtract", 74),
+    ("Numpad4", 75),
+    ("Numpad5", 76),
+    ("Numpad6", 77),
+    ("NumpadAdd", 78),
+    ("Numpad1", 79),
+    ("Numpad2", 80),
+    ("Numpad3", 81),
+    ("Numpad0", 82),
+    ("NumpadDecimal", 83),
+    ("IntlBackslash", 86),
+    ("F11", 87),
+    ("F12", 88),
+    ("NumpadEnter", 96),
+    ("ControlRight", 97),
+    ("NumpadDivide", 98),
+    ("PrintScreen", 99),
+    ("AltRight", 100),
+    ("Home", 102),
+    ("ArrowUp", 103),
+    ("PageUp", 104),
+    ("ArrowLeft", 105),
+    ("ArrowRight", 106),
+    ("End", 107),
+    ("ArrowDown", 108),
+    ("PageDown", 109),
+    ("Insert", 110),
+    ("Delete", 111),
+    ("Pause", 119),
+    ("MetaLeft", 125),
+    ("MetaRight", 126),
+    ("ContextMenu", 127),
+];
+
+/// Key names a chord may use, besides DOM codes and single characters.
+const NAMES: &[(&str, &str)] = &[
+    ("enter", "Enter"),
+    ("return", "Enter"),
+    ("escape", "Escape"),
+    ("esc", "Escape"),
+    ("tab", "Tab"),
+    ("backspace", "Backspace"),
+    ("delete", "Delete"),
+    ("del", "Delete"),
+    ("space", "Space"),
+    ("up", "ArrowUp"),
+    ("down", "ArrowDown"),
+    ("left", "ArrowLeft"),
+    ("right", "ArrowRight"),
+    ("arrowup", "ArrowUp"),
+    ("arrowdown", "ArrowDown"),
+    ("arrowleft", "ArrowLeft"),
+    ("arrowright", "ArrowRight"),
+    ("home", "Home"),
+    ("end", "End"),
+    ("pageup", "PageUp"),
+    ("pagedown", "PageDown"),
+    ("insert", "Insert"),
+    ("capslock", "CapsLock"),
+    ("printscreen", "PrintScreen"),
+    ("menu", "ContextMenu"),
+    ("contextmenu", "ContextMenu"),
+    ("f1", "F1"),
+    ("f2", "F2"),
+    ("f3", "F3"),
+    ("f4", "F4"),
+    ("f5", "F5"),
+    ("f6", "F6"),
+    ("f7", "F7"),
+    ("f8", "F8"),
+    ("f9", "F9"),
+    ("f10", "F10"),
+    ("f11", "F11"),
+    ("f12", "F12"),
+];
+
+const MODIFIER_NAMES: &[(&str, &str)] = &[
+    ("ctrl", "ControlLeft"),
+    ("control", "ControlLeft"),
+    ("shift", "ShiftLeft"),
+    ("alt", "AltLeft"),
+    ("option", "AltLeft"),
+    ("meta", "MetaLeft"),
+    ("super", "MetaLeft"),
+    ("cmd", "MetaLeft"),
+    ("command", "MetaLeft"),
+    ("win", "MetaLeft"),
+];
+
+/// Characters typed without Shift on a US keyboard, and their keys.
+const PLAIN: &[(char, &str)] = &[
+    (' ', "Space"),
+    ('\n', "Enter"),
+    ('\t', "Tab"),
+    ('-', "Minus"),
+    ('=', "Equal"),
+    ('[', "BracketLeft"),
+    (']', "BracketRight"),
+    ('\\', "Backslash"),
+    (';', "Semicolon"),
+    ('\'', "Quote"),
+    ('`', "Backquote"),
+    (',', "Comma"),
+    ('.', "Period"),
+    ('/', "Slash"),
+];
+
+/// Characters typed with Shift on a US keyboard, and their keys.
+const SHIFTED: &[(char, &str)] = &[
+    ('_', "Minus"),
+    ('+', "Equal"),
+    ('{', "BracketLeft"),
+    ('}', "BracketRight"),
+    ('|', "Backslash"),
+    (':', "Semicolon"),
+    ('"', "Quote"),
+    ('~', "Backquote"),
+    ('<', "Comma"),
+    ('>', "Period"),
+    ('?', "Slash"),
+    ('!', "Digit1"),
+    ('@', "Digit2"),
+    ('#', "Digit3"),
+    ('$', "Digit4"),
+    ('%', "Digit5"),
+    ('^', "Digit6"),
+    ('&', "Digit7"),
+    ('*', "Digit8"),
+    ('(', "Digit9"),
+    (')', "Digit0"),
+];
+
+const LETTERS: [&str; 26] = [
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL",
+    "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
+    "KeyY", "KeyZ",
+];
+
+const DIGITS: [&str; 10] = [
+    "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
+    "Digit9",
+];
+
+/// The evdev key code of a DOM `KeyboardEvent.code`.
+#[must_use]
+pub(super) fn evdev_code(code: &str) -> Option<u32> {
+    CODES
+        .iter()
+        .find(|(name, _)| *name == code)
+        .map(|&(_, key)| key)
+}
+
+/// The modifier bit a key holds down, if it is a modifier.
+#[must_use]
+pub(super) fn modifier_bit(code: &str) -> Option<u32> {
+    match code {
+        "ShiftLeft" | "ShiftRight" => Some(SHIFT),
+        "ControlLeft" | "ControlRight" => Some(CONTROL),
+        "AltLeft" | "AltRight" => Some(ALT),
+        "MetaLeft" | "MetaRight" => Some(LOGO),
+        _ => None,
+    }
+}
+
+/// The key that types `c` on a US keyboard, and whether it needs Shift.
+fn char_key(c: char) -> Option<(&'static str, bool)> {
+    if c.is_ascii_lowercase() {
+        return LETTERS
+            .get(usize::from(c as u8 - b'a'))
+            .map(|&key| (key, false));
+    }
+    if c.is_ascii_uppercase() {
+        return LETTERS
+            .get(usize::from(c as u8 - b'A'))
+            .map(|&key| (key, true));
+    }
+    if c.is_ascii_digit() {
+        return DIGITS
+            .get(usize::from(c as u8 - b'0'))
+            .map(|&key| (key, false));
+    }
+    let find = |table: &[(char, &'static str)]| {
+        table
+            .iter()
+            .find(|(typed, _)| *typed == c)
+            .map(|&(_, key)| key)
+    };
+    find(PLAIN)
+        .map(|key| (key, false))
+        .or_else(|| find(SHIFTED).map(|key| (key, true)))
+}
+
+fn key_event(code: &str, down: bool) -> InputEvent {
+    let code = code.to_owned();
+    if down {
+        InputEvent::KeyDown { keysym: 0, code }
+    } else {
+        InputEvent::KeyUp { keysym: 0, code }
+    }
+}
+
+/// The key presses that type `text` on a US keyboard.
+///
+/// # Errors
+///
+/// The first character no key types; nothing is typed then.
+pub(super) fn type_text(text: &str) -> Result<Vec<InputEvent>, char> {
+    let mut events = Vec::with_capacity(text.len() * 2);
+    for c in text.chars() {
+        let (key, shift) = char_key(c).ok_or(c)?;
+        if shift {
+            events.push(key_event("ShiftLeft", true));
+        }
+        events.push(key_event(key, true));
+        events.push(key_event(key, false));
+        if shift {
+            events.push(key_event("ShiftLeft", false));
+        }
+    }
+    Ok(events)
+}
+
+/// The key presses of a chord such as `Ctrl+Shift+T`, `Alt+F4` or
+/// `Enter`: modifiers down, the key down and up, modifiers up.
+///
+/// # Errors
+///
+/// `None` for a chord with an unknown key or no key.
+pub(super) fn chord(chord: &str) -> Option<Vec<InputEvent>> {
+    let mut parts: Vec<&str> = chord.split('+').map(str::trim).collect();
+    // `Ctrl++` presses the `+` key: its empty pieces are the key.
+    if chord == "+" || chord.ends_with("++") {
+        while parts.last() == Some(&"") {
+            parts.pop();
+        }
+        parts.push("+");
+    }
+    let (key, modifiers) = parts.split_last()?;
+    let mut held: Vec<&'static str> = Vec::new();
+    for name in modifiers {
+        let lower = name.to_ascii_lowercase();
+        let code = MODIFIER_NAMES
+            .iter()
+            .find(|(alias, _)| *alias == lower)
+            .map(|&(_, code)| code)?;
+        if !held.contains(&code) {
+            held.push(code);
+        }
+    }
+    let lower = key.to_ascii_lowercase();
+    let key = if let Some(&(_, code)) = NAMES.iter().find(|(alias, _)| *alias == lower) {
+        code
+    } else if let Some(&(code, _)) = CODES.iter().find(|(code, _)| code == key) {
+        code
+    } else {
+        let mut chars = key.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return None;
+        };
+        let (code, shift) = char_key(c)?;
+        // A capital letter alone in a chord is the letter's key.
+        if shift && !c.is_ascii_uppercase() && !held.contains(&"ShiftLeft") {
+            held.push("ShiftLeft");
+        }
+        code
+    };
+    let mut events: Vec<InputEvent> = held.iter().map(|code| key_event(code, true)).collect();
+    events.push(key_event(key, true));
+    events.push(key_event(key, false));
+    events.extend(held.iter().rev().map(|code| key_event(code, false)));
+    Some(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codes(events: &[InputEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|event| match event {
+                InputEvent::KeyDown { code, .. } => format!("+{code}"),
+                InputEvent::KeyUp { code, .. } => format!("-{code}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_code_has_one_evdev_key() {
+        assert_eq!(evdev_code("KeyA"), Some(30));
+        assert_eq!(evdev_code("Enter"), Some(28));
+        assert_eq!(evdev_code("ArrowLeft"), Some(105));
+        assert_eq!(evdev_code("NoSuchKey"), None);
+        for (index, (code, key)) in CODES.iter().enumerate() {
+            for (other, other_key) in &CODES[index + 1..] {
+                assert_ne!(code, other);
+                assert_ne!(key, other_key, "{code} and {other}");
+            }
+        }
+        let named = NAMES.iter().chain(MODIFIER_NAMES).map(|(_, code)| code);
+        let typed = PLAIN.iter().chain(SHIFTED).map(|(_, code)| code);
+        for code in named.chain(typed) {
+            assert!(evdev_code(code).is_some(), "{code}");
+        }
+    }
+
+    #[test]
+    fn typing_presses_shift_only_where_the_character_needs_it() {
+        let events = type_text("aB!").expect("types");
+        assert_eq!(
+            codes(&events),
+            [
+                "+KeyA",
+                "-KeyA",
+                "+ShiftLeft",
+                "+KeyB",
+                "-KeyB",
+                "-ShiftLeft",
+                "+ShiftLeft",
+                "+Digit1",
+                "-Digit1",
+                "-ShiftLeft",
+            ]
+        );
+        assert_eq!(type_text("caf\u{e9}"), Err('\u{e9}'));
+    }
+
+    #[test]
+    fn chords_hold_modifiers_around_the_key() {
+        assert_eq!(
+            codes(&chord("Ctrl+Shift+t").expect("chord")),
+            [
+                "+ControlLeft",
+                "+ShiftLeft",
+                "+KeyT",
+                "-KeyT",
+                "-ShiftLeft",
+                "-ControlLeft"
+            ]
+        );
+        assert_eq!(
+            codes(&chord("alt+F4").expect("chord")),
+            ["+AltLeft", "+F4", "-F4", "-AltLeft"]
+        );
+        assert_eq!(codes(&chord("Enter").expect("chord")), ["+Enter", "-Enter"]);
+        assert_eq!(
+            codes(&chord("Ctrl++").expect("chord")),
+            [
+                "+ControlLeft",
+                "+ShiftLeft",
+                "+Equal",
+                "-Equal",
+                "-ShiftLeft",
+                "-ControlLeft"
+            ]
+        );
+        for bad in ["", "Ctrl+", "Hyper+A", "Ctrl+Nope", "\u{e9}"] {
+            assert_eq!(chord(bad), None, "{bad:?}");
+        }
+    }
+}
