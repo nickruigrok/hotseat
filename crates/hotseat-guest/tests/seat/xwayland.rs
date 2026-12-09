@@ -1,5 +1,5 @@
 //! The X11 display: bound at start, Xwayland started only when an X11 app
-//! connects, here a script standing in for it.
+//! connects: a script standing in for it, and on Linux the real one.
 
 use std::ffi::OsString;
 use std::fs;
@@ -252,4 +252,254 @@ fn a_world_writable_x11_socket_dir_that_isnt_sticky_is_refused() {
     fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).expect("chmod");
     drop(X11Socket::bind(&open, None).expect("sticky"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The real Xwayland, end to end: started by an X11 app, it serves the
+/// window manager, pairs a window with its surface, draws it, exits with
+/// its last app, and starts again for the next.
+#[cfg(target_os = "linux")]
+mod real {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use hotseat_guest::shell::wm::TITLEBAR_HEIGHT;
+    use hotseat_guest::xwayland::{X11Socket, XWayland};
+    use hotseat_proto::{ActionData, WindowInfo};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        ConnectionExt as _, CreateGCAux, CreateWindowAux, PropMode, Rectangle, Screen, WindowClass,
+    };
+    use x11rb::rust_connection::{DefaultStream, RustConnection};
+    use x11rb::wrapper::ConnectionExt as _;
+    use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT};
+
+    use super::{scratch, start_seat};
+    use crate::app::{decode_webp, pixel};
+    use crate::compositor::Seat;
+
+    /// How long Xwayland may take to start and show a window, or to exit.
+    const WAIT: Duration = Duration::from_secs(15);
+
+    /// `Xwayland` on `PATH`.
+    fn find_xwayland() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("Xwayland"))
+            .find(|binary| binary.is_file())
+    }
+
+    /// The Xwayland processes this test process started and hasn't seen
+    /// exit: a child whose program is `Xwayland`, not a zombie.
+    fn running_xwaylands() -> Vec<u32> {
+        let me = std::process::id();
+        let mut found = Vec::new();
+        for entry in fs::read_dir("/proc").expect("/proc").flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // `pid (comm) state ppid …`, the command name in parentheses.
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let (Some(state), Some(parent)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if state == "Z" || parent.parse::<u32>().ok() != Some(me) {
+                continue;
+            }
+            let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let program = cmdline.split(|byte| *byte == 0).next().unwrap_or_default();
+            if Path::new(OsStr::from_bytes(program)).file_name() == Some(OsStr::new("Xwayland")) {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    /// Waits until `done` holds, doing `each` before every look.
+    fn within(what: &str, mut each: impl FnMut(), mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            each();
+            if done() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never: {what}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// An X11 app on the display's socket, as an app finds it in `DISPLAY`.
+    fn x11_app(socket: &Path) -> RustConnection {
+        let stream = UnixStream::connect(socket).expect("connect to the X11 display");
+        let (stream, _) = DefaultStream::from_unix_stream(stream).expect("stream");
+        RustConnection::connect_to_stream(stream, 0).expect("the X server's setup")
+    }
+
+    /// Pure red in the root visual: its red mask.
+    fn red(screen: &Screen) -> u32 {
+        screen
+            .allowed_depths
+            .iter()
+            .flat_map(|depth| &depth.visuals)
+            .find(|visual| visual.visual_id == screen.root_visual)
+            .expect("the root visual")
+            .red_mask
+    }
+
+    /// Opens a window titled `title`, painted red by the returned GC.
+    fn open_window(app: &RustConnection, title: &str) -> (u32, u32) {
+        let screen = &app.setup().roots[0];
+        let window = app.generate_id().unwrap();
+        app.create_window(
+            COPY_DEPTH_FROM_PARENT,
+            window,
+            screen.root,
+            0,
+            0,
+            240,
+            160,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            COPY_FROM_PARENT,
+            &CreateWindowAux::new().background_pixel(screen.white_pixel),
+        )
+        .unwrap();
+        let atom = |name: &str| {
+            app.intern_atom(false, name.as_bytes())
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom
+        };
+        app.change_property8(
+            PropMode::REPLACE,
+            window,
+            atom("_NET_WM_NAME"),
+            atom("UTF8_STRING"),
+            title.as_bytes(),
+        )
+        .unwrap();
+        let gc = app.generate_id().unwrap();
+        app.create_gc(gc, window, &CreateGCAux::new().foreground(red(screen)))
+            .unwrap();
+        app.map_window(window).unwrap();
+        app.flush().unwrap();
+        (window, gc)
+    }
+
+    /// Paints the whole window; drawing before the window manager mapped
+    /// it is lost, so this is done again until it shows.
+    fn paint(app: &RustConnection, (window, gc): (u32, u32)) {
+        let all = Rectangle {
+            x: 0,
+            y: 0,
+            width: 2000,
+            height: 2000,
+        };
+        app.poly_fill_rectangle(window, gc, &[all]).unwrap();
+        app.flush().unwrap();
+    }
+
+    fn window_titled(seat: &Seat, title: &str) -> Option<WindowInfo> {
+        seat.with(|compositor| compositor.windows())
+            .into_iter()
+            .find(|window| window.title == title)
+    }
+
+    /// Whether the screen shows red inside `window`'s client area.
+    fn shows_red(seat: &Seat, window: &WindowInfo) -> bool {
+        let ActionData::Screenshot { data, .. } =
+            seat.with(|compositor| compositor.screenshot().expect("screenshot"))
+        else {
+            return false;
+        };
+        let (width, _, rgba) = decode_webp(&data);
+        let [r, g, b, _] = pixel(&rgba, width, window.x + 20, window.y + TITLEBAR_HEIGHT + 20);
+        r > 200 && g < 60 && b < 60
+    }
+
+    #[test]
+    fn real_xwayland_maps_draws_and_restarts_after_last_client_leaves() {
+        let Some(binary) = find_xwayland() else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI installs Xwayland for this test"
+            );
+            return;
+        };
+        let dir = scratch();
+        let runtime = dir.join("runtime");
+        fs::create_dir(&runtime).expect("runtime dir");
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let socket = X11Socket::bind(&dir.join(".X11-unix"), None).expect("bind");
+        let socket_path = socket.path().to_path_buf();
+        let seat = start_seat(XWayland::new(
+            socket,
+            binary.into_os_string(),
+            None,
+            &runtime,
+        ));
+        assert_eq!(
+            running_xwaylands(),
+            Vec::<u32>::new(),
+            "an idle Seat runs none"
+        );
+
+        // The first app starts Xwayland, and its window shows, drawn.
+        let first = x11_app(&socket_path);
+        let window = open_window(&first, "Real X11");
+        within(
+            "the real X11 window, drawn",
+            || paint(&first, window),
+            || window_titled(&seat, "Real X11").is_some_and(|shown| shows_red(&seat, &shown)),
+        );
+        let started = running_xwaylands();
+        assert_eq!(started.len(), 1, "{started:?}");
+
+        // With its last app gone, Xwayland exits and its windows go.
+        drop(first);
+        within(
+            "Xwayland exits with its last app",
+            || {},
+            || {
+                seat.with(|compositor| compositor.windows()).is_empty()
+                    && running_xwaylands().is_empty()
+            },
+        );
+
+        // The next app starts a new one.
+        let second = x11_app(&socket_path);
+        let window = open_window(&second, "Second X11");
+        within(
+            "the second X11 window",
+            || paint(&second, window),
+            || window_titled(&seat, "Second X11").is_some(),
+        );
+        let restarted = running_xwaylands();
+        assert_eq!(restarted.len(), 1, "{restarted:?}");
+        assert_ne!(restarted, started);
+
+        // The Seat takes its Xwayland with it.
+        drop(seat);
+        assert_eq!(running_xwaylands(), Vec::<u32>::new());
+        drop(second);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

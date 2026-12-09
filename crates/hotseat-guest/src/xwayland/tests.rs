@@ -25,7 +25,7 @@ use self::app::{Client, PointerEvent, decode_webp, pixel};
 use super::fake_server::{FakeServer, ROOT, Seen};
 use super::{MAX_READ_BYTES_PER_TURN, WmStream};
 use crate::encoder::EncoderPipeline;
-use crate::shell::wm::TITLEBAR_HEIGHT;
+use crate::shell::wm::{BUTTON_WIDTH, TITLEBAR_HEIGHT};
 use crate::wayland::{Compositor, Desktop, MAX_X11_WINDOWS};
 
 #[allow(dead_code, reason = "shared with the seat tests, which use the rest")]
@@ -665,45 +665,196 @@ fn override_redirect_and_menu_windows_are_unframed_overlays() {
     eventually("the menu is a window", || x11.seat.windows().len() == 2);
 }
 
+/// Drags `window` by its titlebar by `by`.
+fn drag_titlebar(seat: &Seat, window: &WindowInfo, by: (u16, u16)) {
+    let (x, y) = (
+        u16::try_from(window.x + 60).unwrap(),
+        u16::try_from(window.y + 10).unwrap(),
+    );
+    let (to_x, to_y) = (x + by.0, y + by.1);
+    let button = MouseButton::Left;
+    seat.input(InputEvent::PointerDown { x, y, button });
+    seat.input(InputEvent::PointerMove { x: to_x, y: to_y });
+    seat.input(InputEvent::PointerUp {
+        x: to_x,
+        y: to_y,
+        button,
+    });
+}
+
+/// Waits until the desktop's only window is `wanted`, and says so.
+fn only_window(x11: &X11, what: &str, wanted: impl Fn(&WindowInfo) -> bool) -> WindowInfo {
+    let mut found = None;
+    eventually(what, || {
+        found = match x11.seat.windows().as_slice() {
+            [window] if wanted(window) => Some(window.clone()),
+            _ => None,
+        };
+        found.is_some()
+    });
+    found.unwrap()
+}
+
 #[test]
-fn a_detached_buffer_hides_an_x11_window_or_overlay_until_it_draws_again() {
+fn a_framed_x11_window_keeps_its_frame_and_state_between_buffers_and_surfaces() {
     let mut x11 = X11::start();
     let window = 0x0040_0001;
-    let (surface, _) = x11.open(window, "Terminal", false);
+    let (surface, info) = x11.open(window, "Terminal", false);
+
+    // Sized by its app, then moved by its titlebar.
+    x11.server.configure_request(window, 500, 350);
+    let sized = only_window(&x11, "the new size", |shown| {
+        shown.height == 350 + TITLEBAR_HEIGHT.unsigned_abs()
+    });
+    drag_titlebar(&x11.seat, &sized, (40, 30));
+    let placed = only_window(&x11, "the move", |shown| {
+        (shown.x, shown.y) == (sized.x + 40, sized.y + 30)
+    });
+    assert_eq!(placed.id, info.id);
+    let inside = |shown: &WindowInfo| (shown.x + 20, shown.y + TITLEBAR_HEIGHT + 20);
+    let (cx, cy) = inside(&placed);
+
+    // Its buffer taken away, it keeps its frame, without the old pixels,
+    // and draws again into it.
     surface.attach(None, 0, 0);
     surface.commit();
     x11.xwayland.roundtrip();
-    eventually("the window hides", || x11.seat.windows().is_empty());
-    draw(&mut x11.xwayland, &surface, 400, 300, RED);
-    x11.shown("Terminal");
+    eventually("the old pixels go", || x11.seat.pixel(cx, cy) != SHOWN_RED);
+    assert_eq!(x11.seat.windows(), std::slice::from_ref(&placed));
+    draw(&mut x11.xwayland, &surface, 500, 350, GREEN);
+    eventually("it draws again", || x11.seat.pixel(cx, cy) == GREEN);
+    assert_eq!(x11.seat.windows(), std::slice::from_ref(&placed));
 
+    // Maximized, then Xwayland replaces its surface.
+    let maximize = [
+        1,
+        x11.server.atom("_NET_WM_STATE_MAXIMIZED_VERT"),
+        x11.server.atom("_NET_WM_STATE_MAXIMIZED_HORZ"),
+        0,
+        0,
+    ];
+    x11.server
+        .client_message(window, "_NET_WM_STATE", maximize, false);
+    let maximized = only_window(&x11, "the maximized frame", |shown| {
+        shown.width == 1280 && shown.id == info.id
+    });
+    let (cx, cy) = inside(&maximized);
+    eventually("it draws maximized", || x11.seat.pixel(cx, cy) == GREEN);
+    surface.destroy();
+    x11.xwayland.roundtrip();
+    eventually("the dead surface's pixels go", || {
+        x11.seat.pixel(cx, cy) != GREEN
+    });
+    assert_eq!(x11.seat.windows(), std::slice::from_ref(&maximized));
+    let replacement = x11.surface(400, 300, RED);
+    x11.name(window, &replacement);
+    eventually("the new surface draws in the same frame", || {
+        x11.seat.pixel(cx, cy) == SHOWN_RED
+    });
+    assert_eq!(x11.seat.windows(), std::slice::from_ref(&maximized));
+    // The new surface has the keyboard.
+    x11.xwayland.app.keys.clear();
+    assert_eq!(
+        x11.seat.with(|compositor| compositor.type_text("a")),
+        Ok(())
+    );
+    x11.xwayland.roundtrip();
+    assert_eq!(x11.xwayland.app.keys, [(30, true), (30, false)]);
+    // And the X server still hears it is maximized, from the same frame.
+    let maximized_state = [maximize[1], maximize[2]];
+    assert!(
+        x11.server
+            .property(window, "_NET_WM_STATE")
+            .is_some_and(|state| longs(&state.data) == maximized_state)
+    );
+
+    // Minimized, it stays minimized between buffers.
+    x11.seat.click(
+        maximized.x + side(maximized.width) - 2 * BUTTON_WIDTH - BUTTON_WIDTH / 2,
+        maximized.y + 10,
+    );
+    let minimized = only_window(&x11, "the minimized window", |shown| shown.minimized);
+    replacement.attach(None, 0, 0);
+    replacement.commit();
+    x11.xwayland.roundtrip();
+    draw(&mut x11.xwayland, &replacement, 400, 300, RED);
+    x11.server.sync();
+    assert_eq!(x11.seat.windows(), std::slice::from_ref(&minimized));
+    assert_eq!(minimized.id, info.id);
+
+    // Brought back, it shows its last pixels where it was.
+    let id = info.id.clone();
+    assert!(
+        x11.seat
+            .with(move |compositor| compositor.focus_window(&id))
+    );
+    eventually("it shows again", || x11.seat.pixel(cx, cy) == SHOWN_RED);
+    let restored = only_window(&x11, "the restored window", |shown| !shown.minimized);
+    assert_eq!(
+        (
+            restored.id,
+            restored.x,
+            restored.y,
+            restored.width,
+            restored.height
+        ),
+        (
+            maximized.id,
+            maximized.x,
+            maximized.y,
+            maximized.width,
+            maximized.height
+        )
+    );
+}
+
+#[test]
+fn an_overlay_without_pixels_or_a_surface_hides_until_it_draws_again() {
+    let mut x11 = X11::start();
     let popup = 0x0040_0010;
     x11.server.create(popup, (600, 500, 120, 80), true);
     x11.server.map(popup);
     let overlay = x11.surface(120, 80, GREEN);
     x11.name(popup, &overlay);
     eventually("the popup shows", || x11.seat.pixel(610, 510) == GREEN);
+    let takes_the_pointer = |x11: &mut X11| {
+        x11.xwayland.app.pointer.clear();
+        x11.seat.input(InputEvent::PointerMove { x: 1000, y: 100 });
+        x11.seat.input(InputEvent::PointerMove { x: 650, y: 540 });
+        x11.xwayland.roundtrip();
+        x11.xwayland
+            .app
+            .pointer
+            .iter()
+            .any(|event| matches!(event, PointerEvent::Enter(x, y) if (*x, *y) == (50.0, 40.0)))
+    };
+    assert!(takes_the_pointer(&mut x11));
+
+    // Its buffer taken away, it hides, and nothing unseen takes the
+    // pointer.
     overlay.attach(None, 0, 0);
     overlay.commit();
     x11.xwayland.roundtrip();
     eventually("the popup hides", || x11.seat.pixel(610, 510) != GREEN);
-    // Nor does it take the pointer, unseen.
-    x11.xwayland.app.pointer.clear();
-    x11.seat.input(InputEvent::PointerMove { x: 650, y: 540 });
-    x11.xwayland.roundtrip();
-    assert!(
-        !x11.xwayland
-            .app
-            .pointer
-            .iter()
-            .any(|event| matches!(event, PointerEvent::Enter(x, y) if (*x, *y) == (50.0, 40.0))),
-        "{:?}",
-        x11.xwayland.app.pointer
-    );
+    assert!(!takes_the_pointer(&mut x11));
     draw(&mut x11.xwayland, &overlay, 120, 80, GREEN);
     eventually("the popup shows again", || {
         x11.seat.pixel(610, 510) == GREEN
     });
+    assert!(takes_the_pointer(&mut x11));
+
+    // Its surface destroyed, it hides until a new one draws, where it was.
+    overlay.destroy();
+    x11.xwayland.roundtrip();
+    eventually("the popup hides", || x11.seat.pixel(610, 510) != GREEN);
+    assert!(!takes_the_pointer(&mut x11));
+    let replacement = x11.surface(120, 80, GREEN);
+    x11.name(popup, &replacement);
+    eventually("the popup shows on its new surface", || {
+        x11.seat.pixel(610, 510) == GREEN
+    });
+    assert!(takes_the_pointer(&mut x11));
+    assert_eq!(x11.seat.windows(), Vec::<WindowInfo>::new());
 }
 
 #[test]

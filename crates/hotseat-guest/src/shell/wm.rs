@@ -906,6 +906,26 @@ impl WindowManager {
         true
     }
 
+    /// Drops a window's pixels after its app took them away, keeping its
+    /// frame, place and state; `false` when it had none.
+    pub fn clear_client_buffer(&mut self, id: WindowId) -> bool {
+        let Some(index) = self.index(id) else {
+            return false;
+        };
+        let visible = self.visible_windows().any(|window| window.id == id);
+        let client = self.client_rect(&self.windows[index]);
+        if self.windows[index].buffer.take().is_none() {
+            return false;
+        }
+        if self.switcher.is_some() {
+            self.damage_switcher();
+        }
+        if visible {
+            self.damage.add(client);
+        }
+        true
+    }
+
     fn commit_overlay_buffer(&mut self, id: WindowId, buffer: Pixmap, damage: &[Rect]) -> bool {
         let Some(overlay) = self.overlays.iter_mut().find(|overlay| overlay.id == id) else {
             return false;

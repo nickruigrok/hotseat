@@ -1001,13 +1001,17 @@ impl State {
     }
 
     fn app_id(&self, window: WindowId) -> Option<String> {
+        // An X11 window keeps its frame between surfaces: it is known by
+        // its window, not its surface.
+        if let Some(x11) = self.x11_window_of(window) {
+            return self.x11_app_id(x11);
+        }
         let surface = self.surfaces.get(self.windows.get(&window)?)?;
         match &surface.role {
             Role::Xdg(Xdg {
                 kind: XdgKind::Toplevel(toplevel),
                 ..
             }) => Some(toplevel.app_id.clone()),
-            Role::X11(window) => self.x11_app_id(*window),
             _ => None,
         }
     }
@@ -1147,6 +1151,18 @@ impl State {
         let Some(root) = self.windows.get(&window).cloned() else {
             return;
         };
+        // A window whose own surface has nothing to show, an X11 window
+        // between buffers, keeps none of its old pixels.
+        if self
+            .surfaces
+            .get(&root)
+            .is_none_or(|surface| surface.pixels.is_none())
+        {
+            if self.wm.clear_client_buffer(window) {
+                self.wm_has_damage = true;
+            }
+            return;
+        }
         let Some(client) = self.wm.client_area(window) else {
             return;
         };
@@ -1238,19 +1254,19 @@ impl State {
     }
 
     fn close_window(&mut self, window: WindowId) {
+        if let Some(x11) = self.x11_window_of(window) {
+            self.x11_close(x11);
+            return;
+        }
         let Some(surface) = self.windows.get(&window) else {
             return;
         };
-        match self.surfaces.get(surface).map(|surface| &surface.role) {
-            Some(Role::Xdg(Xdg {
-                kind: XdgKind::Toplevel(toplevel),
-                ..
-            })) => toplevel.resource.close(),
-            Some(Role::X11(window)) => {
-                let window = *window;
-                self.x11_close(window);
-            }
-            _ => {}
+        if let Some(Role::Xdg(Xdg {
+            kind: XdgKind::Toplevel(toplevel),
+            ..
+        })) = self.surfaces.get(surface).map(|surface| &surface.role)
+        {
+            toplevel.resource.close();
         }
     }
 

@@ -4,6 +4,12 @@
 //! framed like any app's; one that places itself (a menu, a tooltip) is an
 //! unframed [overlay](crate::shell::Overlay) above them.
 //!
+//! A framed window keeps its frame, place and state from map to unmap,
+//! whatever happens to its surface: Xwayland may take its buffer away or
+//! name a new surface, and the window shows its next pixels in the same
+//! frame. An overlay hides as soon as it has nothing to show, so nothing
+//! invisible stays in the pointer's way.
+//!
 //! This side keeps the shell and the X server agreeing: what the X server
 //! says arrives through the `x11_*` methods, and what the shell decided
 //! (sizes, focus, closing) goes back as [`X11Request`]s.
@@ -90,7 +96,9 @@ struct X11Window {
     /// The Xwayland client's surface id, from `WL_SURFACE_ID`.
     surface_id: Option<u32>,
     surface: Option<ObjectId>,
-    /// Its shell window or overlay, once it has pixels to show.
+    /// Its shell window or overlay, once it has pixels to show: a window
+    /// stays until the X server unmaps it, an overlay until it has nothing
+    /// to show.
     shown: Option<WindowId>,
     /// The frame's client area last sent to the X server.
     configured: Option<Rect>,
@@ -382,7 +390,7 @@ impl State {
         let old = entry.surface.take();
         entry.surface_id = Some(id);
         if let Some(old) = old {
-            self.x11_hide(window);
+            self.x11_release_surface(window, &old);
             if let Some(surface) = self.surfaces.get_mut(&old)
                 && matches!(surface.role, Role::X11(owner) if owner == window)
             {
@@ -449,7 +457,8 @@ impl State {
         self.x11_try_show(window);
     }
 
-    /// Shows a window once it is mapped, paired and has pixels.
+    /// Shows a window once it is mapped, paired and has pixels: in its
+    /// frame when it has one already, from an earlier surface.
     fn x11_try_show(&mut self, window: u32) {
         let Some(entry) = self.x11.windows.get(&window) else {
             return;
@@ -461,7 +470,15 @@ impl State {
             .surfaces
             .get(&surface)
             .is_some_and(|surface| surface.pixels.is_some());
-        if entry.shown.is_some() || !entry.mapped || !drawn {
+        if !entry.mapped || !drawn {
+            return;
+        }
+        if let Some(id) = entry.shown {
+            if self.windows.get(&id) != Some(&surface) {
+                self.windows.insert(id, surface);
+                self.sync_keyboard_focus();
+                self.present(id, &[]);
+            }
             return;
         }
         if self.windows.len() >= MAX_WINDOWS {
@@ -484,7 +501,9 @@ impl State {
         self.present(id, &[]);
     }
 
-    /// Takes a window off the desktop, keeping what is known of it.
+    /// Takes a window off the desktop, keeping what is known of it: when
+    /// the X server unmaps or destroys it, or an overlay has nothing to
+    /// show.
     fn x11_hide(&mut self, window: u32) {
         let Some(id) = self.x11.windows.get(&window).and_then(|entry| entry.shown) else {
             return;
@@ -497,25 +516,65 @@ impl State {
         }
     }
 
-    /// A paired surface committed: the window shows once it has pixels,
-    /// and hides when its buffer was taken away, so nothing invisible
-    /// stays in the pointer's way.
+    /// A paired surface committed: the window shows once it has pixels.
+    /// When its buffer was taken away, an overlay hides; a framed window
+    /// stays, its frame empty until it draws again (the commit's
+    /// [`present`](State::present) drops the old pixels).
     pub(super) fn x11_committed(&mut self, window: u32, detached: bool) {
-        if detached {
-            self.x11_hide(window);
-        } else {
+        if !detached {
             self.x11_try_show(window);
+            return;
+        }
+        if self
+            .x11
+            .windows
+            .get(&window)
+            .is_some_and(|entry| entry.kind.unframed())
+        {
+            self.x11_hide(window);
         }
     }
 
-    /// A paired surface was destroyed: the window hides until Xwayland
-    /// names a new one.
+    /// A paired surface was destroyed: the window shows again once
+    /// Xwayland names a new one and draws into it.
     pub(super) fn x11_surface_destroyed(&mut self, window: u32) {
-        self.x11_hide(window);
-        if let Some(entry) = self.x11.windows.get_mut(&window) {
-            entry.surface = None;
-            entry.surface_id = None;
+        let Some(entry) = self.x11.windows.get_mut(&window) else {
+            return;
+        };
+        entry.surface_id = None;
+        if let Some(old) = entry.surface.take() {
+            self.x11_release_surface(window, &old);
         }
+    }
+
+    /// `window` no longer draws into `old`: an overlay hides, and a framed
+    /// window keeps its frame, empty, without the surface, which no longer
+    /// gets the pointer or the keyboard.
+    fn x11_release_surface(&mut self, window: u32, old: &ObjectId) {
+        let Some(entry) = self.x11.windows.get(&window) else {
+            return;
+        };
+        let Some(id) = entry.shown.filter(|_| !entry.kind.unframed()) else {
+            self.x11_hide(window);
+            return;
+        };
+        self.release_pointer_surface(old);
+        if self.windows.get(&id) == Some(old) {
+            self.windows.remove(&id);
+        }
+        self.sync_keyboard_focus();
+        if self.wm.clear_client_buffer(id) {
+            self.wm_has_damage = true;
+        }
+    }
+
+    /// The X11 window shown as shell window or overlay `id`.
+    pub(super) fn x11_window_of(&self, id: WindowId) -> Option<u32> {
+        self.x11
+            .windows
+            .iter()
+            .find(|(_, entry)| entry.shown == Some(id))
+            .map(|(window, _)| *window)
     }
 
     /// The shell's close button or `Alt+F4` on an X11 window.
@@ -541,14 +600,7 @@ impl State {
         if self.x11.client.is_none() {
             return;
         }
-        let focused = self
-            .wm
-            .focused()
-            .and_then(|id| self.windows.get(&id))
-            .and_then(|surface| match self.surfaces.get(surface)?.role {
-                Role::X11(window) => Some(window),
-                _ => None,
-            });
+        let focused = self.wm.focused().and_then(|id| self.x11_window_of(id));
         if focused != self.x11.focus {
             self.x11.focus = focused;
             self.x11.requests.push(X11Request::Focus(focused));
