@@ -42,6 +42,8 @@ export type {
   ViewerToken,
   ViewerTokenOptions,
   Viewport,
+  Wallpaper,
+  WallpaperPreset,
   WindowChrome,
   WindowControlsPosition,
   WindowGuard,

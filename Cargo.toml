@@ -93,6 +93,14 @@ print_stdout = "deny"
 print_stderr = "deny"
 undocumented_unsafe_blocks = "deny"
 
+# The shell draws whole screens in software: unoptimized, `tiny-skia` takes
+# about a second per wallpaper, too slow for tests and local runs.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

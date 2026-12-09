@@ -12,12 +12,14 @@ use hotseat_guest::apps::discover_apps;
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
 use hotseat_guest::egress::Upstream;
 use hotseat_guest::shell::wm::{TITLEBAR_HEIGHT, WindowManager};
+use hotseat_guest::shell_ipc::{self, ShellClient, ShellRequest};
 use hotseat_guest::xwayland::XWaylandConfig;
 use hotseat_proto::{
-    A11yBounds, ActionData, ActionOutcome, ClickAction, ClickCount, ClickTarget, ControlAction,
-    GuestMessage, HostMessage, InputEvent, Launch, MouseButton, Point, RpcError, SeatEvent,
-    SeatMode, SeatSpec, SecretString, StreamFrame, Theme, Viewport, WaitMs, WindowInfo,
-    decode_guest_message, encode_host_message,
+    A11yBounds, ActionData, ActionOutcome, ClickAction, ClickCount, ClickTarget, ColorScheme,
+    ControlAction, GuestMessage, HostMessage, InputEvent, Launch, MouseButton, Point, RpcError,
+    SeatEvent, SeatMode, SeatSpec, SecretString, StreamFrame, TaskbarPosition, Theme, ThemeConfig,
+    ThemePalette, UpdateSeatSpec, Viewport, WaitMs, Wallpaper, WallpaperPreset, WindowChrome,
+    WindowInfo, decode_guest_message, encode_host_message,
 };
 
 use crate::app::{Client, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel};
@@ -73,6 +75,7 @@ impl Guest {
             reap_children: false,
             xwayland: None,
             files_dir: Some(dir.join("files")),
+            home: dir.join("home"),
             cdp_port: hotseat_guest::cdp::DEFAULT_CDP_PORT,
             apps_dirs: Vec::new(),
             dbus_daemon: None,
@@ -1354,4 +1357,273 @@ fn a_program_launches_directly_with_its_arguments() {
         args: Vec::new(),
     });
     assert_eq!(refused(guest.act(missing)), "launch_failed");
+}
+
+/// What a person chooses in Settings switches the desktop at once, wins
+/// over the theme the host configures, and is there again after a reboot;
+/// a request that isn't a theme is refused.
+#[test]
+fn a_persons_theme_outlasts_the_hosts_and_a_reboot() {
+    let home = test_dir();
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let start = || {
+        let dir = test_dir();
+        let socket = shell_ipc::socket_path(&dir.join("run"));
+        let files = dir.join("files");
+        let home = home.clone();
+        let guest = Guest::start_in(dir, Viewport::default(), move |config| {
+            config.home = home;
+        });
+        (guest, socket, files)
+    };
+    let (mut guest, socket, files) = start();
+    let mut settings = ShellClient::connect(&socket).expect("connects");
+    let info = settings.request(&ShellRequest::GetInfo).expect("info");
+    assert_eq!(info.scheme, ColorScheme::Light);
+    assert_eq!(info.files_dir, files);
+    assert_eq!((info.viewport.width, info.viewport.height), (1440, 900));
+
+    let dunes = Some(Wallpaper::Preset(WallpaperPreset::Dunes));
+    let chosen = Theme::Config(Box::new(ThemeConfig {
+        mode: Some(ColorScheme::Dark),
+        dark: Some(ThemePalette {
+            wallpaper: dunes.clone(),
+            ..ThemePalette::default()
+        }),
+        ..ThemeConfig::default()
+    }));
+    let info = settings
+        .request(&ShellRequest::SetTheme {
+            theme: chosen.clone(),
+        })
+        .expect("sets");
+    assert_eq!(info.scheme, ColorScheme::Dark);
+
+    guest.send(&HostMessage::ConfigureSeat {
+        spec: SeatSpec::default(),
+    });
+    guest.until(|message| match message {
+        GuestMessage::Stream(StreamFrame::Config { .. }) => Some(()),
+        _ => None,
+    });
+    let info = settings.request(&ShellRequest::GetInfo).expect("info");
+    assert_eq!(info.scheme, ColorScheme::Dark, "the person's choice wins");
+    let Theme::Config(config) = info.theme else {
+        panic!("a full theme");
+    };
+    assert_eq!(config.dark.and_then(|palette| palette.wallpaper), dunes);
+
+    let mut raw = UnixStream::connect(&socket).expect("connects");
+    raw.write_all(b"{\"type\":\"set_egress\"}\n")
+        .expect("sends");
+    let mut answer = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(&raw), &mut answer).expect("answers");
+    assert!(answer.starts_with("{\"error\":"), "{answer}");
+
+    let deadline = Instant::now() + TIMEOUT;
+    while shell_ipc::load_theme(&home, None).is_none() {
+        assert!(Instant::now() < deadline, "the theme was never saved");
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(settings);
+    assert!(guest.shut_down().is_ok());
+
+    let (_guest, socket, _) = start();
+    let mut settings = ShellClient::connect(&socket).expect("connects");
+    let info = settings.request(&ShellRequest::GetInfo).expect("info");
+    assert_eq!(info.scheme, ColorScheme::Dark, "after a reboot");
+    std::fs::remove_dir_all(&home).expect("cleans up");
+}
+
+/// The configuration the guest shows, after the host's last message.
+fn configured(guest: &mut Guest, spec: SeatSpec) {
+    guest.send(&HostMessage::ConfigureSeat { spec });
+    guest.until(|message| match message {
+        GuestMessage::Stream(StreamFrame::Config { .. }) => Some(()),
+        _ => None,
+    });
+}
+
+fn color(hex: &str) -> hotseat_proto::HexColor {
+    hex.parse().expect("a color")
+}
+
+/// A guest the host configured with `theme`, which saves a person's
+/// choices in a new home, and an app connected to its shell socket.
+fn personalized(theme: Theme) -> (Guest, ShellClient, PathBuf) {
+    let home = test_dir();
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let dir = test_dir();
+    let socket = shell_ipc::socket_path(&dir.join("run"));
+    let saved_home = home.clone();
+    let mut guest = Guest::start_in(dir, Viewport::default(), move |config| {
+        config.home = saved_home;
+    });
+    configured(
+        &mut guest,
+        SeatSpec {
+            theme,
+            ..SeatSpec::default()
+        },
+    );
+    let app = ShellClient::connect(&socket).expect("connects");
+    (guest, app, home)
+}
+
+/// The person's choices saved in `home`, once `done` holds for them.
+fn saved_choices(home: &std::path::Path, done: impl Fn(&str) -> bool) -> String {
+    let file = home.join(".config/hotseat/settings.json");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let saved = std::fs::read_to_string(&file).unwrap_or_default();
+        if done(&saved) {
+            return saved;
+        }
+        assert!(Instant::now() < deadline, "never saved: {saved}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// An app may choose only the desktop's look: the host's chrome, font,
+/// launcher icon and colors stay, live and in the saved file.
+#[test]
+fn an_app_chooses_only_the_desktops_look() {
+    let host = Theme::Config(Box::new(ThemeConfig {
+        chrome: Some(WindowChrome::Windowed),
+        font: Some("Inter".to_owned()),
+        light: Some(ThemePalette {
+            surface: Some(color("#FAFAFA")),
+            wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Mesh)),
+            ..ThemePalette::default()
+        }),
+        ..ThemeConfig::default()
+    }));
+    let (guest, mut app, home) = personalized(host);
+    let tampered = Theme::Config(Box::new(ThemeConfig {
+        chrome: Some(WindowChrome::Borderless),
+        font: Some("/root/evil.ttf".to_owned()),
+        launcher_icon: Some("/etc/shadow".to_owned()),
+        taskbar: Some(TaskbarPosition::Top),
+        clock: Some(false),
+        light: Some(ThemePalette {
+            accent: Some(color("#E11D48")),
+            surface: Some(color("#000000")),
+            border: Some(color("#000000")),
+            text: Some(color("#000000")),
+            ..ThemePalette::default()
+        }),
+        ..ThemeConfig::default()
+    }));
+    let info = app
+        .request(&ShellRequest::SetTheme { theme: tampered })
+        .expect("sets");
+    let config = shell_ipc::theme_config(&info.theme);
+    assert_eq!(config.chrome, Some(WindowChrome::Windowed));
+    assert_eq!(config.font.as_deref(), Some("Inter"));
+    assert_eq!(config.launcher_icon, None);
+    let light = config.light.expect("a light palette");
+    assert_eq!(
+        (light.surface, light.border, light.text),
+        (Some(color("#FAFAFA")), None, None)
+    );
+    assert_eq!(config.taskbar, Some(TaskbarPosition::Top));
+    assert_eq!(config.clock, Some(false));
+    assert_eq!(light.accent, Some(color("#E11D48")));
+    assert_eq!(
+        light.wallpaper,
+        Some(Wallpaper::Preset(WallpaperPreset::Mesh)),
+        "never chosen, so the host's"
+    );
+
+    let saved = saved_choices(&home, |saved| saved.contains("clock"));
+    for host_only in [
+        "chrome",
+        "font",
+        "launcherIcon",
+        "surface",
+        "border",
+        "text",
+    ] {
+        assert!(!saved.contains(host_only), "{host_only} in {saved}");
+    }
+    drop(app);
+    assert!(guest.shut_down().is_ok());
+    std::fs::remove_dir_all(&home).expect("cleans up");
+}
+
+/// A live update from the host wins over the person's choices it
+/// overlaps, also when the host configures the Seat again; what the
+/// person never chose stays the host's, and what else they chose stays
+/// theirs.
+#[test]
+fn the_hosts_live_update_holds_over_the_choices_it_overlaps() {
+    let host = Theme::Config(Box::new(ThemeConfig {
+        accent: Some(color("#112233")),
+        ..ThemeConfig::default()
+    }));
+    let (mut guest, mut app, home) = personalized(host);
+    // As Settings sends each change: only what was touched.
+    for choice in [
+        ThemeConfig {
+            taskbar: Some(TaskbarPosition::Top),
+            ..ThemeConfig::default()
+        },
+        ThemeConfig {
+            clock: Some(false),
+            ..ThemeConfig::default()
+        },
+    ] {
+        app.request(&ShellRequest::SetTheme {
+            theme: Theme::Config(Box::new(choice)),
+        })
+        .expect("sets");
+    }
+
+    let update = Theme::Config(Box::new(ThemeConfig {
+        accent: Some(color("#445566")),
+        taskbar: Some(TaskbarPosition::Bottom),
+        light: Some(ThemePalette {
+            wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Dunes)),
+            ..ThemePalette::default()
+        }),
+        ..ThemeConfig::default()
+    }));
+    guest.send(&HostMessage::UpdateSeat {
+        update: UpdateSeatSpec {
+            theme: Some(update.clone()),
+            ..UpdateSeatSpec::default()
+        },
+    });
+    let shows_update = |info: &shell_ipc::ShellInfo| {
+        let config = shell_ipc::theme_config(&info.theme);
+        let light = config.light.unwrap_or_default();
+        config.taskbar == Some(TaskbarPosition::Bottom)
+            && config.clock == Some(false)
+            && config.accent == Some(color("#445566"))
+            && light.wallpaper == Some(Wallpaper::Preset(WallpaperPreset::Dunes))
+    };
+    let deadline = Instant::now() + TIMEOUT;
+    while !shows_update(&app.request(&ShellRequest::GetInfo).expect("info")) {
+        assert!(Instant::now() < deadline, "the host's update never showed");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // The host keeps its spec updated, and sends it when it connects again.
+    configured(
+        &mut guest,
+        SeatSpec {
+            theme: update,
+            ..SeatSpec::default()
+        },
+    );
+    let info = app.request(&ShellRequest::GetInfo).expect("info");
+    assert!(shows_update(&info), "the update holds: {:?}", info.theme);
+    // The clock stays chosen; the taskbar is the host's again.
+    saved_choices(&home, |saved| {
+        saved.contains("clock") && !saved.contains("taskbar")
+    });
+    drop(app);
+    assert!(guest.shut_down().is_ok());
+    std::fs::remove_dir_all(&home).expect("cleans up");
 }

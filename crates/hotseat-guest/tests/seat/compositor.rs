@@ -14,12 +14,15 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use hotseat_guest::encoder::EncoderPipeline;
+use hotseat_guest::settings::SettingsView;
 use hotseat_guest::shell::wm::TITLEBAR_HEIGHT;
+use hotseat_guest::shell_ipc::ShellInfo;
+use hotseat_guest::ui::window;
 use hotseat_guest::wayland::{Compositor, CompositorError, Desktop};
 use hotseat_proto::CursorImage;
 use hotseat_proto::{
-    ActionData, GuestMessage, InputEvent, MouseButton, SeatMode, StreamFrame, Theme, Viewport,
-    WindowInfo,
+    ActionData, ColorScheme, GuestMessage, InputEvent, MouseButton, SeatMode, StreamFrame, Theme,
+    Viewport, WindowInfo,
 };
 use wayland_client::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_source, wl_output, wl_shm, wl_subcompositor,
@@ -1182,4 +1185,70 @@ fn an_apps_cursor_reaches_viewers_and_follows_its_buffer() {
     cursor.commit();
     client.roundtrip();
     assert_eq!(cursor_pixels(&seat), Some([0, 0, 255, 255].repeat(4)));
+}
+
+/// A built-in app opens a decorated window, draws it, redraws it when
+/// clicked, and exits when the window is closed.
+#[test]
+fn a_built_in_app_draws_redraws_on_a_click_and_exits_on_close() {
+    let seat = Seat::start(Viewport::default());
+    let socket = seat.socket.clone();
+    let app = thread::spawn(move || {
+        let stream = UnixStream::connect(&socket).expect("connects");
+        let conn = wayland_client::Connection::from_socket(stream).expect("connection");
+        let info = ShellInfo {
+            theme: Theme::Mode(ColorScheme::Light),
+            scheme: ColorScheme::Light,
+            viewport: Viewport::default(),
+            xwayland_active: false,
+            files_dir: PathBuf::from("/home/seat/files"),
+            apps_count: 0,
+            version: "0.0.0".to_owned(),
+        };
+        let view = SettingsView::new(info, "seat".to_owned());
+        window::run_on(&conn, view, (780, 540)).map_err(|error| error.to_string())
+    });
+
+    // The sidebar is the light surface; its first entry is highlighted.
+    // Probes sit at the right end of a row, clear of its label.
+    let surface = [0xEE, 0xF0, 0xF3, 0xFF];
+    let wait_for = |what: &str, check: &dyn Fn(&WindowInfo, u32, &[u8]) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let windows = seat.with(|compositor| compositor.windows());
+            if let Some(window) = windows.iter().find(|window| window.title == "Settings") {
+                let (width, rgba) = screen(&seat);
+                if check(window, width, &rgba) {
+                    return window.clone();
+                }
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let pixel_at = |window: &WindowInfo, width: u32, rgba: &[u8], x: i32, y: i32| {
+        let (x, y) = at(window, x, y);
+        pixel(rgba, width, x.into(), y.into())
+    };
+    let window = wait_for("Settings never drew", &|window, width, rgba| {
+        pixel_at(window, width, rgba, 170, 300) == surface
+            && pixel_at(window, width, rgba, 170, 25) != surface
+    });
+    assert_eq!(window.app_id, "hotseat-settings");
+
+    let (x, y) = at(&window, 100, 61);
+    seat.input(InputEvent::PointerMove { x, y });
+    let button = MouseButton::Left;
+    seat.input(InputEvent::PointerDown { x, y, button });
+    seat.input(InputEvent::PointerUp { x, y, button });
+    wait_for(
+        "the click never redrew the sidebar",
+        &|window, width, rgba| {
+            pixel_at(window, width, rgba, 170, 25) == surface
+                && pixel_at(window, width, rgba, 170, 61) != surface
+        },
+    );
+
+    seat.with(|compositor| assert!(compositor.press_chord("Alt+F4")));
+    assert_eq!(app.join().expect("no panic"), Ok(()));
 }

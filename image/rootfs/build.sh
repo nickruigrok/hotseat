@@ -130,6 +130,14 @@ Comment=Command line terminal
 Exec=foot /bin/bash
 EOF
 chmod 0644 "$root/usr/local/share/applications/foot.desktop"
+cat <<'EOF' >"$root/usr/local/share/applications/hotseat-settings.desktop"
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=Appearance, display and system settings
+Exec=/sbin/hotseat-guest settings
+EOF
+chmod 0644 "$root/usr/local/share/applications/hotseat-settings.desktop"
 for hidden in foot-server footclient; do
   cat <<'EOF' >"$root/usr/local/share/applications/${hidden}.desktop"
 [Desktop Entry]

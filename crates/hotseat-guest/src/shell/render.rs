@@ -1,108 +1,98 @@
 //! The software compositor: draws the desktop, windows and chrome with
 //! `tiny-skia` into one persistent RGBA frame, redrawing only damage.
-
-use std::collections::HashMap;
-use std::sync::Arc;
+//!
+//! The taskbar, Start menu and switcher are frosted glass: the wallpaper
+//! blurred and tinted once whenever it is drawn, so a redraw only copies
+//! from it. Window and popup shadows are blurred once per corner radius
+//! and scheme, and drawn as nine slices.
 
 use tiny_skia::{
-    ColorU8, FillRule, FilterQuality, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint,
-    SpreadMode, Stroke, Transform,
+    ColorU8, FilterQuality, Paint, Pattern, Pixmap, PixmapPaint, PremultipliedColorU8, SpreadMode,
+    Transform,
 };
 
+use hotseat_proto::{ColorScheme, Wallpaper, WindowControlsPosition};
+
 use super::text::TextRenderer;
+use super::theme::{Palette, ShellStyle};
 use super::wm::{
-    LauncherMenuLayout, Placement, SHADOW_EXTENT, TITLEBAR_HEIGHT, TitleButton, Window,
-    WindowManager,
+    Hover, LauncherMenuLayout, PILL_ICON, PILL_ICON_GAP, PILL_PADDING, Placement, SHADOW_EXTENT,
+    TITLEBAR_HEIGHT, TitleButton, Window, WindowManager,
 };
 use super::{to_f32, to_i32};
 use crate::damage::Rect;
+use crate::ui::draw::{
+    self, BADGE, BODY, CAPTION, CAPTION_STRONG, HEADING, LabelCache, WHITE, pixmap_height,
+    pixmap_width, with_alpha,
+};
+use crate::ui::wallpaper;
 
-/// Label sizes in pixels.
-const TITLE_SIZE: f32 = 13.0;
-const LABEL_SIZE: f32 = 12.0;
 /// The Start menu's search placeholder and empty states.
 const SEARCH_PLACEHOLDER: &str = "Search apps...";
 const NO_MATCHES: &str = "No matching apps";
 const NO_APPS: &str = "No apps installed";
-/// The Start menu's corner radius, and its apps' icon tiles' side.
-const MENU_RADIUS: f32 = 12.0;
+/// The corner radius of the Start menu and the switcher, and of the
+/// shadow baked for them.
+const POPUP_RADIUS: u8 = 12;
+/// The Start menu's apps' icon tiles' side.
 const APP_ICON: i32 = 28;
-/// Labels cached before the cache starts over.
-const MAX_CACHED_LABELS: usize = 256;
-/// Cubic control-point distance that approximates a quarter circle.
-const ARC: f32 = 0.552_284_8;
-/// Drop shadow layers, each spreading this much further.
-const SHADOW_LAYERS: u8 = 4;
-const SHADOW_SPREAD: i32 = 3;
-const SHADOW_OFFSET: i32 = 2;
+/// The Hotseat mark inside the launcher button.
+const LAUNCHER_BADGE: i32 = 22;
+/// The box blur radius of the wide shadow and the tight one; each runs
+/// three times, which is close to a Gaussian.
+const WIDE_BLUR: usize = 12;
+const TIGHT_BLUR: usize = 1;
+/// The furthest a shadow falls below its frame.
+const MAX_SHADOW_OFFSET: i32 = 10;
+/// How far down a frame's specular rim fades.
+const RIM_FADE: f32 = 48.0;
+/// The glass tint over the blurred wallpaper, light and dark.
+const GLASS_LIGHT: ColorU8 = ColorU8::from_rgba(246, 247, 249, 189);
+const GLASS_DARK: ColorU8 = ColorU8::from_rgba(30, 30, 34, 184);
 
 /// Draws the shell into a persistent premultiplied RGBA frame.
 #[derive(Debug)]
 pub struct ShellRenderer {
     frame: Pixmap,
-    labels: Labels,
-}
-
-#[derive(Debug)]
-struct Labels {
-    text: TextRenderer,
-    /// The theme font `text` was loaded for.
+    labels: LabelCache,
+    /// The theme font `labels` was loaded for.
     font: Option<String>,
-    /// Whether `text` follows the theme's font; not when the caller chose
+    /// Whether `labels` follows the theme's font; not when the caller chose
     /// it.
     themed: bool,
-    /// Rasterized labels by their text, then by how they are drawn: looked
-    /// up by the borrowed text, so a hit copies neither the text nor the
-    /// pixels.
-    cache: HashMap<String, HashMap<LabelStyle, Arc<Pixmap>>>,
-    /// How many labels `cache` holds.
-    cached: usize,
+    /// The wallpaper drawn once for the screen, which damage copies from.
+    wallpaper: Option<CachedWallpaper>,
+    /// The shadows blurred once for the theme.
+    shadows: Option<Shadows>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct LabelStyle {
-    size: u32,
-    color: [u8; 4],
-    max_width: i32,
+/// A wallpaper drawn for one screen size and style, and the frosted glass
+/// made from it.
+#[derive(Debug)]
+struct CachedWallpaper {
+    key: (u32, u32, ColorScheme, Wallpaper),
+    /// `None` only when the screen is too large to allocate twice.
+    pixmap: Option<Pixmap>,
+    /// The wallpaper blurred and tinted, which glass shows.
+    frosted: Option<Pixmap>,
 }
 
-impl Labels {
-    fn get(
-        &mut self,
-        text: &str,
-        size: f32,
-        color: ColorU8,
-        max_width: i32,
-    ) -> Option<&Arc<Pixmap>> {
-        let style = LabelStyle {
-            size: size.to_bits(),
-            color: [color.red(), color.green(), color.blue(), color.alpha()],
-            max_width,
-        };
-        let hit = self
-            .cache
-            .get(text)
-            .is_some_and(|styles| styles.contains_key(&style));
-        if !hit {
-            if self.cached >= MAX_CACHED_LABELS {
-                self.clear();
-            }
-            let label = Arc::new(self.text.rasterize(text, size, color, max_width)?);
-            if let Some(styles) = self.cache.get_mut(text) {
-                styles.insert(style, label);
-            } else {
-                self.cache
-                    .insert(text.to_owned(), HashMap::from([(style, label)]));
-            }
-            self.cached += 1;
-        }
-        self.cache.get(text)?.get(&style)
-    }
+/// A blurred shadow of a square frame, drawn stretched as nine slices.
+#[derive(Debug)]
+struct Shadow {
+    pixmap: Pixmap,
+    /// Half the frame's side in the pixmap: the corners' slices reach
+    /// this far into the frame.
+    core: i32,
+}
 
-    fn clear(&mut self) {
-        self.cache.clear();
-        self.cached = 0;
-    }
+/// The shadows for one corner radius and scheme.
+#[derive(Debug)]
+struct Shadows {
+    key: (u8, ColorScheme),
+    focused: Option<Shadow>,
+    unfocused: Option<Shadow>,
+    popup: Option<Shadow>,
 }
 
 impl ShellRenderer {
@@ -125,13 +115,11 @@ impl ShellRenderer {
         let (width, height) = wm.size();
         Some(Self {
             frame: Pixmap::new(u32::try_from(width).ok()?, u32::try_from(height).ok()?)?,
-            labels: Labels {
-                text,
-                font: wm.style().font.clone(),
-                themed,
-                cache: HashMap::new(),
-                cached: 0,
-            },
+            labels: LabelCache::new(text),
+            font: wm.style().font.clone(),
+            themed,
+            wallpaper: None,
+            shadows: None,
         })
     }
 
@@ -158,37 +146,220 @@ impl ShellRenderer {
             };
             self.frame = frame;
         }
-        if self.labels.themed && self.labels.font != wm.style().font {
-            self.labels.font.clone_from(&wm.style().font);
-            self.labels.text = TextRenderer::new(self.labels.font.as_deref());
-            self.labels.clear();
+        if self.themed && self.font != wm.style().font {
+            self.font.clone_from(&wm.style().font);
+            self.labels
+                .set_renderer(TextRenderer::new(self.font.as_deref()));
         }
+        let wallpaper = self.wallpaper(wm.style());
+        let shadows = self.shadows(wm.style());
         let full = [screen];
         let rects = if resized { &full[..] } else { damage };
         for rect in rects.iter().filter_map(|rect| rect.intersect(screen)) {
-            self.redraw(wm, rect);
+            let Some(mut canvas) = Canvas::new(rect, wallpaper.frosted.as_ref()) else {
+                continue;
+            };
+            draw_scene(&mut canvas, wm, &wallpaper, &shadows, &mut self.labels);
+            canvas.copy_into(&mut self.frame);
+        }
+        self.wallpaper = Some(wallpaper);
+        self.shadows = Some(shadows);
+    }
+
+    /// The wallpaper for the frame's size and `style`, drawn and frosted
+    /// again only when either changed.
+    fn wallpaper(&mut self, style: &ShellStyle) -> CachedWallpaper {
+        let key = (
+            self.frame.width(),
+            self.frame.height(),
+            style.scheme,
+            style.wallpaper.clone(),
+        );
+        match self.wallpaper.take() {
+            Some(cached) if cached.key == key => cached,
+            _ => {
+                let pixmap = wallpaper::render(&key.3, key.0, key.1, key.2);
+                let frosted = pixmap
+                    .as_ref()
+                    .and_then(|pixmap| frost(pixmap, key.2 == ColorScheme::Dark));
+                CachedWallpaper {
+                    key,
+                    pixmap,
+                    frosted,
+                }
+            }
         }
     }
 
-    fn redraw(&mut self, wm: &WindowManager, rect: Rect) {
-        let Some(mut canvas) = Canvas::new(rect) else {
-            return;
+    /// The shadows for `style`'s corner radius and scheme, blurred again
+    /// only when either changed.
+    fn shadows(&mut self, style: &ShellStyle) -> Shadows {
+        let key = (style.radius, style.scheme);
+        match self.shadows.take() {
+            Some(cached) if cached.key == key => cached,
+            _ => {
+                let dark = style.scheme == ColorScheme::Dark;
+                let (wide, tight, rest) = if dark {
+                    (0.5, 0.35, 0.3)
+                } else {
+                    (0.2, 0.1, 0.11)
+                };
+                let focused = [(10, WIDE_BLUR, wide), (1, TIGHT_BLUR, tight)];
+                Shadows {
+                    key,
+                    focused: bake_shadow(style.radius, &focused),
+                    unfocused: bake_shadow(style.radius, &[(5, WIDE_BLUR, rest)]),
+                    popup: bake_shadow(POPUP_RADIUS, &focused),
+                }
+            }
+        }
+    }
+}
+
+/// `wallpaper` blurred into frosted glass: halved four times, smoothly
+/// stretched back, tinted, and dithered by one level so the stretched
+/// gradients never band.
+fn frost(wallpaper: &Pixmap, dark: bool) -> Option<Pixmap> {
+    let resample = |image: &Pixmap, width: u32, height: u32, quality: FilterQuality| {
+        let mut scaled = Pixmap::new(width.max(1), height.max(1))?;
+        let paint = PixmapPaint {
+            quality,
+            ..PixmapPaint::default()
         };
-        draw_scene(&mut canvas, wm, &mut self.labels);
-        canvas.copy_into(&mut self.frame);
+        let transform = Transform::from_scale(
+            image_side(scaled.width()) / image_side(image.width()),
+            image_side(scaled.height()) / image_side(image.height()),
+        );
+        scaled.draw_pixmap(0, 0, image.as_ref(), &paint, transform, None);
+        Some(scaled)
+    };
+    let half = |image: &Pixmap| {
+        resample(
+            image,
+            image.width() / 2,
+            image.height() / 2,
+            FilterQuality::Bilinear,
+        )
+    };
+    let small = half(&half(&half(&half(wallpaper)?)?)?)?;
+    let mut frosted = resample(
+        &small,
+        wallpaper.width(),
+        wallpaper.height(),
+        FilterQuality::Bicubic,
+    )?;
+    let tint = if dark { GLASS_DARK } else { GLASS_LIGHT };
+    let screen = Rect::new_clamped(0, 0, pixmap_width(&frosted), pixmap_height(&frosted));
+    draw::fill_rect(&mut frosted, screen, tint, Transform::identity());
+    let width = usize::try_from(frosted.width()).ok()?;
+    for (index, pixel) in frosted.pixels_mut().iter_mut().enumerate() {
+        let (x, y) = (index % width, index / width);
+        let hash = (u32::try_from(x).unwrap_or(0).wrapping_mul(0x9E37_79B9)
+            ^ u32::try_from(y).unwrap_or(0).wrapping_mul(0x85EB_CA6B))
+        .wrapping_mul(0xC2B2_AE35);
+        let alpha = pixel.alpha();
+        let nudge = |channel: u8| match hash >> 30 {
+            0 => channel.saturating_sub(1),
+            1 => channel.saturating_add(1).min(alpha),
+            _ => channel,
+        };
+        if let Some(dithered) = PremultipliedColorU8::from_rgba(
+            nudge(pixel.red()),
+            nudge(pixel.green()),
+            nudge(pixel.blue()),
+            alpha,
+        ) {
+            *pixel = dithered;
+        }
+    }
+    Some(frosted)
+}
+
+/// The shadow of a square frame with corner `radius`, from `layers` of
+/// `(offset down, blur radius, opacity)`, cut off at [`SHADOW_EXTENT`].
+/// The frame is large enough that its middle row and column are never
+/// reached by a corner's blur, so they stretch to any frame size.
+fn bake_shadow(radius: u8, layers: &[(i32, usize, f32)]) -> Option<Shadow> {
+    let core = i32::from(radius) + SHADOW_EXTENT + MAX_SHADOW_OFFSET;
+    let frame = 2 * core + 1;
+    let side = frame + 2 * SHADOW_EXTENT;
+    let pixels = usize::try_from(side).ok()?;
+    let mut total = vec![0.0_f32; pixels * pixels];
+    for &(offset, blur, opacity) in layers {
+        let mut mask = Pixmap::new(u32::try_from(side).ok()?, u32::try_from(side).ok()?)?;
+        let shape = Rect::new_clamped(SHADOW_EXTENT, SHADOW_EXTENT + offset, frame, frame);
+        let corner = f32::from(radius);
+        draw::fill_rounded(
+            &mut mask,
+            shape,
+            [corner; 4],
+            draw::rgb(0, 0, 0),
+            Transform::identity(),
+        );
+        let mut layer: Vec<f32> = mask
+            .pixels()
+            .iter()
+            .map(|pixel| f32::from(pixel.alpha()) / 255.0)
+            .collect();
+        for _ in 0..3 {
+            box_blur(&mut layer, pixels, blur);
+        }
+        for (total, value) in total.iter_mut().zip(layer) {
+            *total += value * opacity * (1.0 - *total);
+        }
+    }
+    let mut pixmap = Pixmap::new(u32::try_from(side).ok()?, u32::try_from(side).ok()?)?;
+    for (pixel, alpha) in pixmap.pixels_mut().iter_mut().zip(total) {
+        *pixel = PremultipliedColorU8::from_rgba(0, 0, 0, super::to_u8(alpha * 255.0))?;
+    }
+    Some(Shadow { pixmap, core })
+}
+
+/// One box blur pass over a `side` by `side` square of values, `radius`
+/// pixels each way, rows then columns; outside the square is empty.
+fn box_blur(values: &mut [f32], side: usize, radius: usize) {
+    let window = f32::from(u16::try_from(2 * radius + 1).unwrap_or(u16::MAX));
+    let mut line = vec![0.0_f32; side];
+    for columns in [false, true] {
+        for outer in 0..side {
+            let at = |inner: usize| {
+                if columns {
+                    inner * side + outer
+                } else {
+                    outer * side + inner
+                }
+            };
+            for (inner, slot) in line.iter_mut().enumerate() {
+                *slot = values.get(at(inner)).copied().unwrap_or(0.0);
+            }
+            let mut sum: f32 = line.iter().take(radius + 1).sum();
+            for inner in 0..side {
+                if let Some(value) = values.get_mut(at(inner)) {
+                    *value = sum / window;
+                }
+                sum += line.get(inner + radius + 1).copied().unwrap_or(0.0);
+                sum -= inner
+                    .checked_sub(radius)
+                    .and_then(|gone| line.get(gone))
+                    .copied()
+                    .unwrap_or(0.0);
+            }
+        }
     }
 }
 
 /// A damaged rectangle being drawn: a pixmap of its size, with drawing in
 /// screen coordinates shifted onto it.
-struct Canvas {
+struct Canvas<'a> {
     pixmap: Pixmap,
     area: Rect,
     transform: Transform,
+    /// The frosted wallpaper glass shows, in screen coordinates.
+    frosted: Option<&'a Pixmap>,
 }
 
-impl Canvas {
-    fn new(area: Rect) -> Option<Self> {
+impl<'a> Canvas<'a> {
+    fn new(area: Rect, frosted: Option<&'a Pixmap>) -> Option<Self> {
         Some(Self {
             pixmap: Pixmap::new(
                 u32::try_from(area.width()).ok()?,
@@ -196,6 +367,7 @@ impl Canvas {
             )?,
             area,
             transform: Transform::from_translate(-to_f32(area.x()), -to_f32(area.y())),
+            frosted,
         })
     }
 
@@ -203,79 +375,197 @@ impl Canvas {
         rect.intersect(self.area).is_some()
     }
 
-    fn fill(&mut self, path: &Path, color: ColorU8) {
-        let paint = solid(color);
-        self.pixmap
-            .fill_path(path, &paint, FillRule::Winding, self.transform, None);
-    }
-
     fn fill_rect(&mut self, rect: Rect, color: ColorU8) {
         self.fill_round(rect, [0.0; 4], color);
     }
 
     fn fill_round(&mut self, rect: Rect, radii: [f32; 4], color: ColorU8) {
-        if self.visible(rect)
-            && let Some(path) = rounded(rect, radii, 0.0)
-        {
-            self.fill(&path, color);
+        if self.visible(rect) {
+            draw::fill_rounded(&mut self.pixmap, rect, radii, color, self.transform);
         }
     }
 
-    /// A one pixel hairline just inside `rect`.
+    /// A `width` pixel line just inside `rect`.
     fn outline(&mut self, rect: Rect, radii: [f32; 4], width: f32, color: ColorU8) {
-        if self.visible(rect.outset(1))
-            && let Some(path) = rounded(rect, radii, width / 2.0)
-        {
-            self.stroke(&path, width, color);
+        if self.visible(rect.outset(1)) {
+            draw::stroke_rounded(&mut self.pixmap, rect, radii, width, color, self.transform);
         }
     }
 
-    fn stroke(&mut self, path: &Path, width: f32, color: ColorU8) {
-        let paint = solid(color);
-        let stroke = Stroke {
-            width,
-            ..Stroke::default()
-        };
-        self.pixmap
-            .stroke_path(path, &paint, &stroke, self.transform, None);
+    fn circle(&mut self, center: (f32, f32), radius: f32, color: ColorU8) {
+        draw::fill_circle(&mut self.pixmap, center, radius, color, self.transform);
     }
 
-    fn line(&mut self, from: (f32, f32), to: (f32, f32), color: ColorU8) {
-        let mut path = PathBuilder::new();
-        path.move_to(from.0, from.1);
-        path.line_to(to.0, to.1);
-        if let Some(path) = path.finish() {
-            self.stroke(&path, 1.0, color);
-        }
+    fn line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: ColorU8) {
+        draw::line(&mut self.pixmap, [from, to], width, color, self.transform);
     }
 
     /// Draws `image` with its top-left corner at `x`, `y` on the screen.
     fn image(&mut self, image: &Pixmap, x: i32, y: i32) {
-        self.pixmap.draw_pixmap(
+        draw::blit(
+            &mut self.pixmap,
+            image,
             x - self.area.x(),
             y - self.area.y(),
-            image.as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
-            None,
         );
     }
 
+    /// Draws a label with its capital letters centered on `center_y`.
+    fn label_centered(&mut self, label: &Pixmap, x: i32, center_y: i32) {
+        self.image(label, x, center_y - pixmap_height(label) / 2);
+    }
+
+    /// Frosted glass filling `rect` with corner `radii`; `fallback` when
+    /// there is no wallpaper to frost.
+    fn glass(&mut self, rect: Rect, radii: [f32; 4], fallback: ColorU8) {
+        if !self.visible(rect) {
+            return;
+        }
+        let Some(frosted) = self.frosted else {
+            return self.fill_round(rect, radii, fallback);
+        };
+        let paint = Paint {
+            shader: Pattern::new(
+                frosted.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Nearest,
+                1.0,
+                Transform::identity(),
+            ),
+            ..Paint::default()
+        };
+        if let Some(path) = draw::rounded_rect_path(rect, radii, 0.0) {
+            self.pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                self.transform,
+                None,
+            );
+        }
+    }
+
+    /// `shadow` around `frame`, its middle slices stretched to fit.
+    fn shadow(&mut self, shadow: Option<&Shadow>, frame: Rect) {
+        let Some(shadow) = shadow.filter(|_| self.visible(frame.outset(SHADOW_EXTENT))) else {
+            return;
+        };
+        let (pad, core) = (SHADOW_EXTENT, shadow.core);
+        let side = pixmap_width(&shadow.pixmap);
+        // Per axis, each slice as (source start, source length, target
+        // start, target length); a frame smaller than the baked one shows
+        // its corners cut at its middle.
+        let slices = |start: i32, length: i32| {
+            let near = (pad + core).min(pad + length / 2);
+            let far = (pad + core).min(pad + length - length / 2);
+            let total = length + 2 * pad;
+            [
+                (0, near, start - pad, near),
+                (pad + core, 1, start - pad + near, total - near - far),
+                (side - far, far, start - pad + total - far, far),
+            ]
+        };
+        for (source_x, source_width, x, width) in slices(frame.x(), frame.width()) {
+            for (source_y, source_height, y, height) in slices(frame.y(), frame.height()) {
+                let Some(target) = Rect::new(x, y, width, height).filter(|&t| self.visible(t))
+                else {
+                    continue;
+                };
+                let scale_x = to_f32(width) / to_f32(source_width.max(1));
+                let scale_y = to_f32(height) / to_f32(source_height.max(1));
+                let paint = Paint {
+                    shader: Pattern::new(
+                        shadow.pixmap.as_ref(),
+                        SpreadMode::Pad,
+                        FilterQuality::Nearest,
+                        1.0,
+                        Transform::from_row(
+                            scale_x,
+                            0.0,
+                            0.0,
+                            scale_y,
+                            to_f32(x) - to_f32(source_x) * scale_x,
+                            to_f32(y) - to_f32(source_y) * scale_y,
+                        ),
+                    ),
+                    ..Paint::default()
+                };
+                if let Some(path) = draw::rounded_rect_path(target, [0.0; 4], 0.0) {
+                    self.pixmap.fill_path(
+                        &path,
+                        &paint,
+                        tiny_skia::FillRule::Winding,
+                        self.transform,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    /// A frame's restrained glass edge: a dark hairline outside, and just
+    /// inside it a light rim, brightest along the top.
+    fn edges(&mut self, rect: Rect, radii: [f32; 4], dark: bool) {
+        if !self.visible(rect.outset(1)) {
+            return;
+        }
+        let (border, top, bottom) = if dark {
+            (
+                ColorU8::from_rgba(0, 0, 0, 166),
+                with_alpha(WHITE, 31),
+                with_alpha(WHITE, 10),
+            )
+        } else {
+            (
+                ColorU8::from_rgba(0, 0, 0, 31),
+                with_alpha(WHITE, 179),
+                with_alpha(WHITE, 0),
+            )
+        };
+        self.outline(rect, radii, 1.0, border);
+        let from = to_f32(rect.y()) + 1.0;
+        if let Some(path) = draw::rounded_rect_path(rect, radii, 1.5)
+            && let Some(shader) = draw::vertical_gradient(from, from + RIM_FADE, top, bottom)
+        {
+            draw::paint_path(&mut self.pixmap, &path, shader, Some(1.0), self.transform);
+        }
+    }
+
     /// Draws `image` scaled by `scale` from `origin`, clipped to `clip`
-    /// and to the whole pixels the scaled image covers, so its edges never
-    /// smear past it.
-    fn image_in(&mut self, image: &Pixmap, origin: (i32, i32), scale: f32, clip: Rect) {
+    /// with corner `radii` and to the whole pixels the scaled image covers,
+    /// so its edges never smear past it. A corner the image doesn't reach
+    /// stays square.
+    fn image_in(
+        &mut self,
+        image: &Pixmap,
+        origin: (i32, i32),
+        scale: f32,
+        clip: Rect,
+        radii: [f32; 4],
+    ) {
         let scaled = |pixels: u32| to_i32(image_side(pixels) * scale);
-        let Some(clip) = Rect::new(
+        let Some(drawn) = Rect::new(
             origin.0,
             origin.1,
             scaled(image.width()),
             scaled(image.height()),
         )
         .and_then(|drawn| drawn.intersect(clip))
-        .filter(|&clip| self.visible(clip)) else {
+        .filter(|&drawn| self.visible(drawn)) else {
             return;
         };
+        let (left, top) = (drawn.x() == clip.x(), drawn.y() == clip.y());
+        let (right, bottom) = (
+            drawn.right() == clip.right(),
+            drawn.bottom() == clip.bottom(),
+        );
+        let keep = |reaches: bool, radius: f32| if reaches { radius } else { 0.0 };
+        let radii = [
+            keep(left && top, radii[0]),
+            keep(right && top, radii[1]),
+            keep(right && bottom, radii[2]),
+            keep(left && bottom, radii[3]),
+        ];
         let quality = if (scale - 1.0).abs() < f32::EPSILON {
             FilterQuality::Nearest
         } else {
@@ -289,11 +579,17 @@ impl Canvas {
                 1.0,
                 Transform::from_row(scale, 0.0, 0.0, scale, to_f32(origin.0), to_f32(origin.1)),
             ),
+            anti_alias: radii.iter().any(|&radius| radius > 0.0),
             ..Paint::default()
         };
-        if let Some(path) = rounded(clip, [0.0; 4], 0.0) {
-            self.pixmap
-                .fill_path(&path, &paint, FillRule::Winding, self.transform, None);
+        if let Some(path) = draw::rounded_rect_path(drawn, radii, 0.0) {
+            self.pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                self.transform,
+                None,
+            );
         }
     }
 
@@ -318,72 +614,26 @@ impl Canvas {
     }
 }
 
-fn solid(color: ColorU8) -> Paint<'static> {
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(color.red(), color.green(), color.blue(), color.alpha());
-    paint
-}
-
-fn with_alpha(color: ColorU8, alpha: u8) -> ColorU8 {
-    ColorU8::from_rgba(color.red(), color.green(), color.blue(), alpha)
-}
-
-/// `rect` with corner radii `[top-left, top-right, bottom-right,
-/// bottom-left]`, shrunk by `inset` on every side.
-fn rounded(rect: Rect, radii: [f32; 4], inset: f32) -> Option<Path> {
-    let (left, top) = (to_f32(rect.x()) + inset, to_f32(rect.y()) + inset);
-    let (right, bottom) = (to_f32(rect.right()) - inset, to_f32(rect.bottom()) - inset);
-    let limit = ((right - left).min(bottom - top) / 2.0).max(0.0);
-    let [tl, tr, br, bl] = radii.map(|radius| (radius - inset).clamp(0.0, limit));
-    let mut path = PathBuilder::new();
-    path.move_to(left + tl, top);
-    path.line_to(right - tr, top);
-    path.cubic_to(
-        right - tr + tr * ARC,
-        top,
-        right,
-        top + tr - tr * ARC,
-        right,
-        top + tr,
-    );
-    path.line_to(right, bottom - br);
-    path.cubic_to(
-        right,
-        bottom - br + br * ARC,
-        right - br + br * ARC,
-        bottom,
-        right - br,
-        bottom,
-    );
-    path.line_to(left + bl, bottom);
-    path.cubic_to(
-        left + bl - bl * ARC,
-        bottom,
-        left,
-        bottom - bl + bl * ARC,
-        left,
-        bottom - bl,
-    );
-    path.line_to(left, top + tl);
-    path.cubic_to(
-        left,
-        top + tl - tl * ARC,
-        left + tl - tl * ARC,
-        top,
-        left + tl,
-        top,
-    );
-    path.close();
-    path.finish()
-}
-
-fn draw_scene(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
+fn draw_scene(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    wallpaper: &CachedWallpaper,
+    shadows: &Shadows,
+    labels: &mut LabelCache,
+) {
     let palette = wm.style().palette;
-    canvas.fill_rect(canvas.area, palette.wallpaper);
+    if let Some(wallpaper) = &wallpaper.pixmap {
+        draw::copy(
+            &mut canvas.pixmap,
+            wallpaper,
+            -canvas.area.x(),
+            -canvas.area.y(),
+        );
+    }
 
     if wm.is_borderless() {
         if let Some(window) = wm.visible_windows().last() {
-            draw_client(canvas, wm, window);
+            draw_client(canvas, wm, window, 0.0);
         }
         draw_overlays(canvas, wm);
         return;
@@ -403,33 +653,40 @@ fn draw_scene(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
                 preview.height() - 16,
             )
         {
-            canvas.fill_round(inner, [8.0; 4], with_alpha(palette.accent, 56));
-            canvas.outline(inner, [8.0; 4], 1.0, with_alpha(palette.accent, 160));
+            canvas.fill_round(inner, [12.0; 4], with_alpha(palette.accent, 56));
+            canvas.outline(inner, [12.0; 4], 1.0, with_alpha(palette.accent, 160));
         }
-        draw_window(canvas, wm, window, Some(window.id()) == focused, labels);
+        let focused = Some(window.id()) == focused;
+        let shadow = if focused {
+            shadows.focused.as_ref()
+        } else {
+            shadows.unfocused.as_ref()
+        };
+        draw_window(canvas, wm, window, focused, shadow, labels);
     }
     draw_taskbar(canvas, wm, labels);
     draw_overlays(canvas, wm);
-    draw_launcher_menu(canvas, wm, labels);
-    draw_switcher(canvas, wm, labels);
+    draw_launcher_menu(canvas, wm, shadows.popup.as_ref(), labels);
+    draw_switcher(canvas, wm, shadows.popup.as_ref(), labels);
 }
 
 /// Apps' menus and tooltips, unframed where they placed them.
-fn draw_overlays(canvas: &mut Canvas, wm: &WindowManager) {
+fn draw_overlays(canvas: &mut Canvas<'_>, wm: &WindowManager) {
     for overlay in wm.overlays() {
         let rect = overlay.rect();
         if let Some(buffer) = overlay.buffer() {
-            canvas.image_in(buffer, (rect.x(), rect.y()), 1.0, rect);
+            canvas.image_in(buffer, (rect.x(), rect.y()), 1.0, rect, [0.0; 4]);
         }
     }
 }
 
 fn draw_window(
-    canvas: &mut Canvas,
+    canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     window: &Window,
     focused: bool,
-    labels: &mut Labels,
+    shadow: Option<&Shadow>,
+    labels: &mut LabelCache,
 ) {
     let rect = window.rect();
     if !canvas.visible(rect.outset(SHADOW_EXTENT)) {
@@ -443,58 +700,36 @@ fn draw_window(
     } else {
         0.0
     };
-    let top = [radius, radius, 0.0, 0.0];
-
     if floating {
-        let strength = if focused { 1 } else { 2 };
-        for layer in 1..=SHADOW_LAYERS {
-            let spread = SHADOW_SPREAD * i32::from(layer);
-            let alpha = palette.shadow.alpha() / (layer + 1) / strength;
-            let shadow = rect.outset(spread).translate(0, SHADOW_OFFSET);
-            let corner = radius + to_f32(spread);
-            canvas.fill_round(shadow, [corner; 4], with_alpha(palette.shadow, alpha));
-        }
+        canvas.shadow(shadow, rect);
     }
-
-    canvas.fill_round(rect, top, palette.window);
-    draw_client(canvas, wm, window);
+    canvas.fill_round(rect, [radius; 4], palette.window);
+    draw_client(canvas, wm, window, radius);
+    // The titlebar is the base surface, like a sidebar: no line under it.
     let bar = Rect::new_clamped(rect.x(), rect.y(), rect.width(), TITLEBAR_HEIGHT);
-    canvas.fill_round(bar, top, palette.surface);
-    canvas.fill_rect(
-        Rect::new_clamped(rect.x(), bar.bottom() - 1, rect.width(), 1),
-        palette.border,
-    );
-    canvas.outline(rect, top, 1.0, palette.border);
+    canvas.fill_round(bar, [radius, radius, 0.0, 0.0], palette.surface);
+    canvas.edges(rect, [radius; 4], palette.dark);
 
-    let text_color = if focused {
-        palette.text
-    } else {
-        palette.text_muted
-    };
+    let ink =
+        |strong: u8, faint: u8| with_alpha(palette.text, if focused { strong } else { faint });
     let area = wm.title_area(rect);
     if canvas.visible(area)
-        && let Some(title) = labels.get(window.title(), TITLE_SIZE, text_color, area.width())
+        && let Some(title) = labels.get(window.title(), HEADING, ink(230, 115), area.width())
     {
-        let y = area.y() + (TITLEBAR_HEIGHT - pixmap_height(title)) / 2;
-        canvas.image(title, area.x(), y);
+        let x = if style.window_controls == WindowControlsPosition::Left {
+            area.x() + (area.width() - pixmap_width(title)) / 2
+        } else {
+            area.x()
+        };
+        canvas.label_centered(title, x, area.y() + TITLEBAR_HEIGHT / 2);
     }
 
     for (button, area) in wm.title_buttons(rect).into_iter().flatten() {
         if !canvas.visible(area) {
             continue;
         }
-        let hovered = wm.hover() == Some(super::wm::Hover::Button(window.id(), button));
+        let hovered = wm.hover() == Some(Hover::Button(window.id(), button));
         let pressed = wm.pressed() == Some((window.id(), button));
-        let corner = [
-            if area.x() == rect.x() { radius } else { 0.0 },
-            if area.right() == rect.right() {
-                radius
-            } else {
-                0.0
-            },
-            0.0,
-            0.0,
-        ];
         let close = button == TitleButton::Close;
         let background = match (close, hovered || pressed) {
             (true, true) => Some(palette.close),
@@ -503,74 +738,82 @@ fn draw_window(
             (_, false) => None,
         };
         if let Some(background) = background {
-            canvas.fill_round(area, corner, background);
+            canvas.fill_round(area, [6.0; 4], background);
         }
         let glyph = if close && (hovered || pressed) {
-            ColorU8::from_rgba(255, 255, 255, 255)
+            WHITE
         } else {
-            text_color
+            ink(204, 115)
         };
         draw_glyph(canvas, button, area, floating, glyph);
     }
 }
 
-/// Crisp 10 px minimize, maximize or restore, and close glyphs.
+/// Crisp 10 px minimize, maximize or restore, and close glyphs, their
+/// strokes on half pixels.
 fn draw_glyph(
-    canvas: &mut Canvas,
+    canvas: &mut Canvas<'_>,
     button: TitleButton,
     area: Rect,
     floating: bool,
     color: ColorU8,
 ) {
-    let x = to_f32(area.x() + area.width() / 2 - 5);
-    let y = to_f32(area.y() + area.height() / 2 - 5);
+    let (left, top) = (
+        area.x() + area.width() / 2 - 5,
+        area.y() + area.height() / 2 - 5,
+    );
+    let (x, y) = (to_f32(left), to_f32(top));
     match button {
-        TitleButton::Minimize => canvas.line((x, y + 5.5), (x + 10.0, y + 5.5), color),
+        TitleButton::Minimize => canvas.line((x, y + 5.5), (x + 10.0, y + 5.5), 1.0, color),
         TitleButton::Maximize if floating => {
-            canvas.outline(
-                Rect::new_clamped(
-                    area.x() + area.width() / 2 - 5,
-                    area.y() + area.height() / 2 - 5,
-                    10,
-                    10,
-                ),
-                [1.0; 4],
-                1.0,
-                color,
-            );
+            canvas.outline(Rect::new_clamped(left, top, 10, 10), [2.0; 4], 1.0, color);
         }
         TitleButton::Maximize => {
-            let front = Rect::new_clamped(
-                area.x() + area.width() / 2 - 5,
-                area.y() + area.height() / 2 - 3,
-                8,
-                8,
-            );
-            canvas.outline(front, [1.0; 4], 1.0, color);
-            canvas.line((x + 2.5, y + 2.0), (x + 2.5, y + 0.5), color);
-            canvas.line((x + 2.5, y + 0.5), (x + 9.5, y + 0.5), color);
-            canvas.line((x + 9.5, y + 0.5), (x + 9.5, y + 7.5), color);
-            canvas.line((x + 9.5, y + 7.5), (x + 8.0, y + 7.5), color);
+            // Restore: a 7 by 7 square in front of another.
+            canvas.outline(Rect::new_clamped(left, top + 2, 8, 8), [2.0; 4], 1.0, color);
+            let mut back = tiny_skia::PathBuilder::new();
+            back.move_to(x + 2.5, y + 2.0);
+            back.line_to(x + 2.5, y + 0.5);
+            back.line_to(x + 9.5, y + 0.5);
+            back.line_to(x + 9.5, y + 7.5);
+            back.line_to(x + 8.0, y + 7.5);
+            if let Some(back) = back.finish() {
+                draw::stroke_path(&mut canvas.pixmap, &back, 1.0, color, canvas.transform);
+            }
         }
         TitleButton::Close => {
-            canvas.line((x, y), (x + 10.0, y + 10.0), color);
-            canvas.line((x + 10.0, y), (x, y + 10.0), color);
+            canvas.line((x + 0.5, y + 0.5), (x + 9.5, y + 9.5), 1.2, color);
+            canvas.line((x + 9.5, y + 0.5), (x + 0.5, y + 9.5), 1.2, color);
         }
     }
 }
 
-/// The app's pixels, clipped to its client area.
-fn draw_client(canvas: &mut Canvas, wm: &WindowManager, window: &Window) {
+/// The app's pixels, clipped to its client area: all of it but the bottom
+/// `radius` rows plainly, and those clipped to the frame's round corners.
+fn draw_client(canvas: &mut Canvas<'_>, wm: &WindowManager, window: &Window, radius: f32) {
     let client = wm.client_rect(window);
     if wm.is_borderless() {
         canvas.fill_rect(client, wm.style().palette.window);
     }
-    if let Some(buffer) = window.buffer() {
-        canvas.image_in(buffer, (client.x(), client.y()), 1.0, client);
+    let Some(buffer) = window.buffer() else {
+        return;
+    };
+    let origin = (client.x(), client.y());
+    let corner = to_i32(radius.ceil()).min(client.height());
+    if let Some(body) = Rect::new(
+        client.x(),
+        client.y(),
+        client.width(),
+        client.height() - corner,
+    ) {
+        canvas.image_in(buffer, origin, 1.0, body, [0.0; 4]);
+    }
+    if let Some(foot) = Rect::new(client.x(), client.bottom() - corner, client.width(), corner) {
+        canvas.image_in(buffer, origin, 1.0, foot, [0.0, 0.0, radius, radius]);
     }
 }
 
-fn draw_taskbar(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
+fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
     let Some(layout) = wm.taskbar_layout() else {
         return;
     };
@@ -579,99 +822,173 @@ fn draw_taskbar(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
     }
     let palette = wm.style().palette;
     let bar = layout.bar;
-    canvas.fill_rect(bar, palette.surface);
-    let edge_y = if bar.y() == 0 {
-        bar.bottom() - 1
+    canvas.glass(bar, [0.0; 4], palette.surface);
+    // A crisp edge toward the desktop: a shade, then a highlight.
+    let (shade, shine) = if palette.dark {
+        (ColorU8::from_rgba(0, 0, 0, 102), with_alpha(WHITE, 18))
     } else {
-        bar.y()
+        (ColorU8::from_rgba(0, 0, 0, 18), with_alpha(WHITE, 153))
     };
-    canvas.fill_rect(
-        Rect::new_clamped(bar.x(), edge_y, bar.width(), 1),
-        palette.border,
-    );
+    let (shade_y, shine_y) = if bar.y() == 0 {
+        (bar.bottom() - 1, bar.bottom() - 2)
+    } else {
+        (bar.y(), bar.y() + 1)
+    };
+    canvas.fill_rect(Rect::new_clamped(bar.x(), shade_y, bar.width(), 1), shade);
+    canvas.fill_rect(Rect::new_clamped(bar.x(), shine_y, bar.width(), 1), shine);
 
     let launcher = layout.launcher;
     if wm.launcher_menu().is_some() {
-        canvas.fill_round(launcher, [6.0; 4], palette.pressed);
-    } else if wm.hover() == Some(super::wm::Hover::Launcher) {
-        canvas.fill_round(launcher, [6.0; 4], palette.hover);
+        canvas.fill_round(launcher, [8.0; 4], palette.pressed);
+    } else if wm.hover() == Some(Hover::Launcher) {
+        canvas.fill_round(launcher, [8.0; 4], palette.hover);
     }
-    // Four tiles, like a start button.
-    let tile = 7;
-    let gap = 2;
-    let origin_x = launcher.x() + (launcher.width() - 2 * tile - gap) / 2;
-    let origin_y = launcher.y() + (launcher.height() - 2 * tile - gap) / 2;
-    for (column, row) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-        let square = Rect::new_clamped(
-            origin_x + column * (tile + gap),
-            origin_y + row * (tile + gap),
-            tile,
-            tile,
+    let inset = (launcher.width() - LAUNCHER_BADGE) / 2;
+    let badge = Rect::new_clamped(
+        launcher.x() + inset,
+        launcher.y() + inset,
+        LAUNCHER_BADGE,
+        LAUNCHER_BADGE,
+    );
+    if canvas.visible(badge) {
+        draw::hotseat_mark(
+            &mut canvas.pixmap,
+            badge,
+            6.0,
+            palette.accent,
+            canvas.transform,
         );
-        canvas.fill_round(square, [1.5; 4], palette.accent);
     }
 
     let focused = wm.focused();
-    for (id, pill) in &layout.pills {
-        let Some(window) = wm.window(*id) else {
+    for &(id, pill) in &layout.pills {
+        let Some(window) = wm.window(id) else {
             continue;
         };
-        let active = focused == Some(*id);
-        if active || wm.hover() == Some(super::wm::Hover::Pill(*id)) {
-            canvas.fill_round(*pill, [6.0; 4], palette.hover);
-        }
-        let color = if window.is_minimized() {
-            palette.text_muted
-        } else {
-            palette.text
-        };
-        let padding = 10;
-        if let Some(label) = labels.get(
-            window.title(),
-            LABEL_SIZE,
-            color,
-            pill.width() - 2 * padding,
-        ) {
-            let y = pill.y() + (pill.height() - pixmap_height(label)) / 2;
-            canvas.image(label, pill.x() + padding, y);
-        }
-        if !window.is_minimized() {
-            let (width, color) = if active {
-                (16, palette.accent)
-            } else {
-                (6, palette.text_muted)
-            };
-            let indicator = Rect::new_clamped(
-                pill.x() + (pill.width() - width) / 2,
-                pill.bottom() - 3,
-                width,
-                3,
-            );
-            canvas.fill_round(indicator, [1.5; 4], color);
+        if canvas.visible(pill) {
+            draw_pill(canvas, wm, window, pill, focused == Some(id), labels);
         }
     }
 
-    if let Some(dot) = layout.mode_dot
-        && let Some(circle) = PathBuilder::from_circle(
+    if let Some(status) = layout.status
+        && wm.hover() == Some(Hover::Status)
+    {
+        canvas.fill_round(status, [8.0; 4], palette.hover);
+    }
+    if let Some(dot) = layout.mode_dot {
+        let center = (
             to_f32(dot.x()) + to_f32(dot.width()) / 2.0,
             to_f32(dot.y()) + to_f32(dot.height()) / 2.0,
-            to_f32(dot.width()) / 2.0,
-        )
-    {
-        canvas.fill(&circle, palette.mode_color(wm.mode()));
+        );
+        let color = palette.mode_color(wm.mode());
+        canvas.circle(center, 6.0, with_alpha(color, 64));
+        canvas.circle(center, 4.0, color);
     }
     if let Some(clock) = layout.clock
-        && let Some(label) = labels.get(wm.clock(), LABEL_SIZE, palette.text, clock.width())
+        && let Some(label) = labels.get(
+            wm.clock(),
+            CAPTION_STRONG.tabular(),
+            with_alpha(palette.text, 230),
+            clock.width(),
+        )
     {
         let x = clock.x() + (clock.width() - pixmap_width(label)) / 2;
-        let y = clock.y() + (clock.height() - pixmap_height(label)) / 2;
-        canvas.image(label, x, y);
+        canvas.label_centered(label, x, clock.y() + clock.height() / 2);
     }
+}
+
+/// A window's taskbar pill: its app tile and title, raised when `active`,
+/// lit when hovered, and marked underneath while it runs.
+fn draw_pill(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    window: &Window,
+    pill: Rect,
+    active: bool,
+    labels: &mut LabelCache,
+) {
+    let palette = wm.style().palette;
+    if active {
+        let (fill, edge) = if palette.dark {
+            (with_alpha(WHITE, 23), with_alpha(WHITE, 18))
+        } else {
+            (with_alpha(WHITE, 166), ColorU8::from_rgba(0, 0, 0, 15))
+        };
+        canvas.fill_round(pill, [8.0; 4], fill);
+        canvas.outline(pill, [8.0; 4], 1.0, edge);
+    } else if wm.hover() == Some(Hover::Pill(window.id())) {
+        canvas.fill_round(pill, [8.0; 4], palette.hover);
+    }
+    let center_y = pill.y() + pill.height() / 2;
+    let tile = Rect::new_clamped(
+        pill.x() + PILL_PADDING,
+        center_y - PILL_ICON / 2,
+        PILL_ICON,
+        PILL_ICON,
+    );
+    draw::accent_tile(
+        &mut canvas.pixmap,
+        tile,
+        5.0,
+        palette.accent,
+        canvas.transform,
+    );
+    let initial: String = window
+        .title()
+        .chars()
+        .take(1)
+        .flat_map(char::to_uppercase)
+        .collect();
+    if let Some(label) = labels.get(&initial, BADGE, palette.on_accent, PILL_ICON) {
+        let x = tile.x() + (PILL_ICON - pixmap_width(label)) / 2;
+        canvas.label_centered(label, x, center_y);
+    }
+    let (style, color) = match (active, window.is_minimized()) {
+        (true, _) => (CAPTION_STRONG, palette.text),
+        (false, true) => (CAPTION, palette.text_muted),
+        (false, false) => (CAPTION, palette.text),
+    };
+    let text_x = tile.right() + PILL_ICON_GAP;
+    if let Some(label) = labels.get(
+        window.title(),
+        style,
+        color,
+        pill.right() - PILL_PADDING - text_x,
+    ) {
+        canvas.label_centered(label, text_x, center_y);
+    }
+    let indicator = match (active, window.is_minimized()) {
+        (true, _) => Some((14, palette.accent)),
+        (false, false) => Some((5, with_alpha(palette.text, 89))),
+        (false, true) => None,
+    };
+    if let Some((width, color)) = indicator {
+        let mark = Rect::new_clamped(
+            pill.x() + (pill.width() - width) / 2,
+            pill.bottom() - 2 - 3,
+            width,
+            3,
+        );
+        canvas.fill_round(mark, [1.5; 4], color);
+    }
+}
+
+/// A popup card of frosted glass: the Start menu and the switcher.
+fn draw_popup(canvas: &mut Canvas<'_>, palette: &Palette, card: Rect, shadow: Option<&Shadow>) {
+    let radii = [f32::from(POPUP_RADIUS); 4];
+    canvas.shadow(shadow, card);
+    canvas.glass(card, radii, palette.surface);
+    canvas.edges(card, radii, palette.dark);
 }
 
 /// The open Start menu: a card over everything but the switcher, with the
 /// search box on top and the matching apps under it.
-fn draw_launcher_menu(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
+fn draw_launcher_menu(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    shadow: Option<&Shadow>,
+    labels: &mut LabelCache,
+) {
     let (Some(menu), Some(layout)) = (wm.launcher_menu(), wm.launcher_menu_layout()) else {
         return;
     };
@@ -679,18 +996,7 @@ fn draw_launcher_menu(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labe
     if !canvas.visible(card.outset(SHADOW_EXTENT)) {
         return;
     }
-    let palette = wm.style().palette;
-    for layer in 1..=SHADOW_LAYERS {
-        let spread = SHADOW_SPREAD * i32::from(layer);
-        let alpha = palette.shadow.alpha() / (layer + 1);
-        canvas.fill_round(
-            card.outset(spread).translate(0, SHADOW_OFFSET),
-            [MENU_RADIUS + to_f32(spread); 4],
-            with_alpha(palette.shadow, alpha),
-        );
-    }
-    canvas.fill_round(card, [MENU_RADIUS; 4], palette.surface);
-    canvas.outline(card, [MENU_RADIUS; 4], 1.0, palette.border);
+    draw_popup(canvas, &wm.style().palette, card, shadow);
     draw_menu_search(canvas, wm, &menu.query, layout.search, labels);
     draw_menu_apps(canvas, wm, &layout, labels);
 }
@@ -698,26 +1004,32 @@ fn draw_launcher_menu(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labe
 /// The search box: a magnifier, then what was typed and the caret, or the
 /// placeholder.
 fn draw_menu_search(
-    canvas: &mut Canvas,
+    canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     query: &str,
     search: Rect,
-    labels: &mut Labels,
+    labels: &mut LabelCache,
 ) {
     if !canvas.visible(search) {
         return;
     }
     let palette = wm.style().palette;
-    canvas.fill_round(search, [8.0; 4], palette.window);
+    canvas.fill_round(search, [8.0; 4], palette.card);
     canvas.outline(search, [8.0; 4], 1.0, with_alpha(palette.accent, 160));
     let middle = to_f32(search.y()) + to_f32(search.height()) / 2.0;
     let lens = to_f32(search.x() + 18);
-    if let Some(circle) = PathBuilder::from_circle(lens - 1.5, middle - 1.5, 5.0) {
-        canvas.stroke(&circle, 1.5, palette.text_muted);
-    }
+    draw::stroke_circle(
+        &mut canvas.pixmap,
+        (lens - 1.5, middle - 1.5),
+        5.0,
+        1.5,
+        palette.text_muted,
+        canvas.transform,
+    );
     canvas.line(
         (lens + 2.0, middle + 2.0),
         (lens + 6.0, middle + 6.0),
+        1.5,
         palette.text_muted,
     );
     let text_x = search.x() + 34;
@@ -727,9 +1039,9 @@ fn draw_menu_search(
     } else {
         (query, palette.text)
     };
-    let typed = labels.get(text, TITLE_SIZE, color, room).map(|label| {
-        let y = search.y() + (search.height() - pixmap_height(label)) / 2;
-        canvas.image(label, text_x, y);
+    let center_y = search.y() + search.height() / 2;
+    let typed = labels.get(text, BODY, color, room).map(|label| {
+        canvas.label_centered(label, text_x, center_y);
         pixmap_width(label)
     });
     let caret_x = if query.is_empty() {
@@ -741,7 +1053,7 @@ fn draw_menu_search(
     canvas.fill_rect(
         Rect::new_clamped(
             caret_x.min(search.right() - 10),
-            search.y() + (search.height() - caret_height) / 2,
+            center_y - caret_height / 2,
             1,
             caret_height,
         ),
@@ -749,13 +1061,13 @@ fn draw_menu_search(
     );
 }
 
-/// The matching apps, the highlighted one tinted and the hovered one lit,
-/// or why there are none.
+/// The matching apps, the highlighted one pressed and the hovered one
+/// lit, or why there are none.
 fn draw_menu_apps(
-    canvas: &mut Canvas,
+    canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     layout: &LauncherMenuLayout,
-    labels: &mut Labels,
+    labels: &mut LabelCache,
 ) {
     let palette = wm.style().palette;
     let Some(menu) = wm.launcher_menu() else {
@@ -770,11 +1082,10 @@ fn draw_menu_apps(
         };
         let list = layout.list;
         if canvas.visible(list)
-            && let Some(label) = labels.get(empty, LABEL_SIZE, palette.text_muted, list.width())
+            && let Some(label) = labels.get(empty, CAPTION, palette.text_muted, list.width())
         {
             let x = list.x() + (list.width() - pixmap_width(label)) / 2;
-            let y = list.y() + (list.height() - pixmap_height(label)) / 2;
-            canvas.image(label, x, y);
+            canvas.label_centered(label, x, list.y() + list.height() / 2);
         }
         return;
     }
@@ -789,51 +1100,53 @@ fn draw_menu_apps(
             continue;
         }
         if menu.selected == index {
-            canvas.fill_round(row, [8.0; 4], with_alpha(palette.accent, 40));
+            canvas.fill_round(row, [8.0; 4], palette.pressed);
         } else if menu.hovered == Some(index) {
             canvas.fill_round(row, [8.0; 4], palette.hover);
         }
-        let icon = Rect::new_clamped(
-            row.x() + 8,
-            row.y() + (row.height() - APP_ICON) / 2,
-            APP_ICON,
-            APP_ICON,
+        let center_y = row.y() + row.height() / 2;
+        let icon = Rect::new_clamped(row.x() + 8, center_y - APP_ICON / 2, APP_ICON, APP_ICON);
+        draw::accent_tile(
+            &mut canvas.pixmap,
+            icon,
+            8.0,
+            palette.accent,
+            canvas.transform,
         );
-        canvas.fill_round(icon, [8.0; 4], palette.accent);
         let initial = wm.app_initial(app_index);
-        if let Some(label) = labels.get(initial, TITLE_SIZE, palette.on_accent, APP_ICON) {
+        if let Some(label) = labels.get(initial, HEADING, palette.on_accent, APP_ICON) {
             let x = icon.x() + (APP_ICON - pixmap_width(label)) / 2;
-            let y = icon.y() + (APP_ICON - pixmap_height(label)) / 2;
-            canvas.image(label, x, y);
+            canvas.label_centered(label, x, center_y);
         }
         let text_x = icon.right() + 10;
         let room = row.right() - 8 - text_x;
-        let name = labels
-            .get(&app.name, TITLE_SIZE, palette.text, room)
-            .map(|label| (label.clone(), pixmap_height(label)));
         let comment = app.comment.as_deref().and_then(|comment| {
             labels
-                .get(comment, LABEL_SIZE, palette.text_muted, room)
+                .get(comment, CAPTION, palette.text_muted, room)
                 .cloned()
         });
-        let Some((name, name_height)) = name else {
-            continue;
+        // With a description, the name sits above it, both centered as a
+        // pair; alone, it is centered in the row.
+        let name_y = if comment.is_some() {
+            center_y - 7
+        } else {
+            center_y
         };
-        match comment {
-            Some(comment) => {
-                let total = name_height + 2 + pixmap_height(&comment);
-                let y = row.y() + (row.height() - total) / 2;
-                canvas.image(&name, text_x, y);
-                canvas.image(&comment, text_x, y + name_height + 2);
-            }
-            None => {
-                canvas.image(&name, text_x, row.y() + (row.height() - name_height) / 2);
-            }
+        if let Some(name) = labels.get(&app.name, BODY, palette.text, room) {
+            canvas.label_centered(name, text_x, name_y);
+        }
+        if let Some(comment) = comment {
+            canvas.label_centered(&comment, text_x, center_y + 8);
         }
     }
 }
 
-fn draw_switcher(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
+fn draw_switcher(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    shadow: Option<&Shadow>,
+    labels: &mut LabelCache,
+) {
     let (Some(switcher), Some((card, tiles))) = (wm.switcher(), wm.switcher_layout()) else {
         return;
     };
@@ -841,17 +1154,7 @@ fn draw_switcher(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
         return;
     }
     let palette = wm.style().palette;
-    for layer in 1..=SHADOW_LAYERS {
-        let spread = SHADOW_SPREAD * i32::from(layer);
-        let alpha = palette.shadow.alpha() / (layer + 1);
-        canvas.fill_round(
-            card.outset(spread).translate(0, SHADOW_OFFSET),
-            [12.0 + to_f32(spread); 4],
-            with_alpha(palette.shadow, alpha),
-        );
-    }
-    canvas.fill_round(card, [12.0; 4], palette.surface);
-    canvas.outline(card, [12.0; 4], 1.0, palette.border);
+    draw_popup(canvas, &palette, card, shadow);
 
     for (index, (id, tile)) in tiles.iter().enumerate() {
         let Some(window) = wm.window(*id) else {
@@ -864,11 +1167,11 @@ fn draw_switcher(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
         let padding = 8;
         if let Some(label) = labels.get(
             window.title(),
-            LABEL_SIZE,
+            CAPTION,
             palette.text,
             tile.width() - 2 * padding,
         ) {
-            canvas.image(label, tile.x() + padding, tile.y() + padding);
+            canvas.label_centered(label, tile.x() + padding, tile.y() + 16);
         }
         let preview = Rect::new_clamped(
             tile.x() + padding,
@@ -876,25 +1179,17 @@ fn draw_switcher(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
             tile.width() - 2 * padding,
             tile.height() - 32 - padding,
         );
-        canvas.fill_round(preview, [4.0; 4], palette.window);
+        canvas.fill_round(preview, [6.0; 4], palette.window);
         if let Some(buffer) = window.buffer() {
             let scale = (to_f32(preview.width()) / image_side(buffer.width()))
                 .min(to_f32(preview.height()) / image_side(buffer.height()));
-            canvas.image_in(buffer, (preview.x(), preview.y()), scale, preview);
+            canvas.image_in(buffer, (preview.x(), preview.y()), scale, preview, [6.0; 4]);
         }
     }
 }
 
 fn image_side(pixels: u32) -> f32 {
     to_f32(i32::try_from(pixels).unwrap_or(i32::MAX).max(1))
-}
-
-fn pixmap_width(pixmap: &Pixmap) -> i32 {
-    i32::try_from(pixmap.width()).unwrap_or(0)
-}
-
-fn pixmap_height(pixmap: &Pixmap) -> i32 {
-    i32::try_from(pixmap.height()).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -943,29 +1238,57 @@ mod tests {
 
         let frame = renderer.frame();
         let palette = wm.style().palette;
-        assert_eq!(pixel(frame, 1000, 5).demultiply(), palette.wallpaper);
+        let wallpaper = wallpaper::render(&wm.style().wallpaper, 1024, 768, ColorScheme::Light)
+            .expect("wallpaper");
+        assert_eq!(pixel(frame, 1000, 5), pixel(&wallpaper, 1000, 5));
+        // The launcher is the Hotseat mark: white dots on the accent.
+        let launcher = wm.taskbar_layout().expect("taskbar").launcher;
+        let (middle_x, middle_y) = (
+            launcher.x() + launcher.width() / 2,
+            launcher.y() + launcher.height() / 2,
+        );
+        let dot = pixel(frame, middle_x, middle_y).demultiply();
+        let between = pixel(frame, middle_x + 2, middle_y + 2).demultiply();
+        assert!(dot.red() > 230 && dot.green() > 230, "{dot:?}");
+        assert!(near(between, palette.accent, 40), "{between:?}");
         assert_eq!(
             pixel(frame, client.x() + 10, client.y() + 10).demultiply(),
             red
         );
         assert_eq!(
-            pixel(frame, client.right() - 2, client.bottom() - 2).demultiply(),
+            pixel(frame, client.right() - 20, client.bottom() - 2).demultiply(),
+            red
+        );
+        // The bottom corners are round: the corner pixel isn't the app's.
+        assert_ne!(
+            pixel(frame, client.right() - 1, client.bottom() - 1).demultiply(),
             red
         );
         assert_ne!(
             pixel(frame, client.right() + 20, client.y() + 10).demultiply(),
             red
         );
+        // The taskbar is frosted glass: the wallpaper, blurred and tinted.
         let bar = wm.taskbar_layout().expect("taskbar").bar;
-        assert_eq!(
-            pixel(frame, bar.x() + 600, bar.y() + 5).demultiply(),
-            palette.surface
-        );
+        let (x, y) = (bar.x() + 900, bar.y() + 20);
+        assert_ne!(pixel(frame, x, y), pixel(&wallpaper, x, y));
+        assert!(near(
+            pixel(frame, x, y).demultiply(),
+            ColorU8::from_rgba(246, 247, 249, 255),
+            24
+        ));
         let rect = window_rect(&wm, id);
         assert_eq!(
             pixel(frame, rect.x() + 300, rect.y() + 3).demultiply(),
             palette.surface
         );
+    }
+
+    /// Whether `a` and `b` differ by at most `tolerance` in every channel.
+    fn near(a: ColorU8, b: ColorU8, tolerance: u8) -> bool {
+        a.red().abs_diff(b.red()) <= tolerance
+            && a.green().abs_diff(b.green()) <= tolerance
+            && a.blue().abs_diff(b.blue()) <= tolerance
     }
 
     fn window_rect(wm: &WindowManager, id: super::super::wm::WindowId) -> Rect {
@@ -1120,37 +1443,34 @@ mod tests {
             let layout = wm.launcher_menu_layout().expect("open");
             let frame = incremental.frame();
             let launcher = wm.taskbar_layout().expect("taskbar").launcher;
-            assert_eq!(
-                pixel(frame, launcher.x() + 1, launcher.y() + 16).demultiply(),
-                palette.pressed,
+            let (x, y) = (launcher.x() + 2, launcher.y() + 18);
+            assert_ne!(
+                pixel(frame, x, y),
+                pixel(&before, x, y),
                 "the launcher looks pressed"
             );
             let card = layout.card;
-            assert_eq!(
-                pixel(frame, card.right() - 4, card.y() + card.height() / 2).demultiply(),
-                palette.surface,
+            let (x, y) = (card.right() - 4, card.y() + card.height() / 2);
+            assert_ne!(
+                pixel(frame, x, y).demultiply(),
+                red,
                 "{scheme:?}: the card covers what is behind it"
             );
             let search = layout.search;
             assert_eq!(
                 pixel(frame, search.right() - 4, search.y() + search.height() / 2).demultiply(),
-                palette.window
+                palette.card
             );
             // The first app is highlighted; its icon tile is the accent.
             let (_, first) = layout.rows().next().expect("a row");
-            assert_eq!(
-                pixel(frame, first.x() + 9, first.y() + first.height() / 2).demultiply(),
-                palette.accent
-            );
-            assert_ne!(
-                pixel(frame, first.right() - 4, first.y() + first.height() / 2).demultiply(),
-                palette.surface,
-                "the highlight"
-            );
+            let (_, second) = layout.rows().nth(1).expect("a row");
+            let tile = pixel(frame, first.x() + 22, first.y() + first.height() / 2 + 10);
+            assert!(near(tile.demultiply(), palette.accent, 24), "{tile:?}");
+            let highlight = |row: Rect| pixel(frame, row.right() - 4, row.y() + row.height() / 2);
+            assert_ne!(highlight(first), highlight(second), "the highlight");
 
             // Hovering a row and moving the highlight redraw only rows,
             // and still match a full redraw.
-            let (_, second) = layout.rows().nth(1).expect("a row");
             press(
                 &mut wm,
                 &InputEvent::PointerMove {

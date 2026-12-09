@@ -30,7 +30,7 @@ mod guest {
     use std::path::PathBuf;
     use std::process::ExitCode;
 
-    use clap::Parser;
+    use clap::{Parser, Subcommand};
     use hotseat_guest::apps;
     use hotseat_guest::cdp::DEFAULT_CDP_PORT;
     use hotseat_guest::control::{self, Endpoint, GuestConfig};
@@ -87,8 +87,11 @@ mod guest {
     /// PID 1 inside a Seat: the desktop, its stream and the link to the
     /// host.
     #[derive(Debug, Parser)]
-    #[command(version)]
+    #[command(version, args_conflicts_with_subcommands = true)]
     struct Args {
+        /// A built-in app to run on the Seat's desktop instead.
+        #[command(subcommand)]
+        app: Option<App>,
         /// Listen for the host on this Unix socket.
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -146,12 +149,28 @@ mod guest {
         cdp_port: u16,
     }
 
+    /// The built-in apps, each run as the apps' user on the desktop.
+    #[derive(Debug, Subcommand)]
+    enum App {
+        /// Appearance, display and system settings.
+        Settings,
+    }
+
     pub(super) fn main() -> ExitCode {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .with_target(false)
             .init();
         let args = Args::parse();
+        if let Some(App::Settings) = args.app {
+            return match hotseat_guest::settings::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!(%error, "Settings stopped");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let pid1 = is_pid1();
         let sandbox = std::env::var_os(SANDBOX_ENV);
         // Each step skips what is set up already.
@@ -197,6 +216,7 @@ mod guest {
                 socket_dir: args.x11_dir,
             }),
             files_dir: args.files_dir,
+            home: seat_home(user),
             cdp_port: args.cdp_port,
             apps_dirs: apps::default_dirs(&seat_home(user)),
             dbus_daemon: Some(args.dbus_daemon),
@@ -288,6 +308,15 @@ mod guest {
         #[test]
         fn the_command_line_is_well_formed() {
             Args::command().debug_assert();
+        }
+
+        #[test]
+        fn settings_is_a_subcommand_beside_the_guests_own_flags() {
+            let args = Args::try_parse_from(["hotseat-guest", "settings"]).expect("parses");
+            assert!(matches!(args.app, Some(App::Settings)));
+            let args = Args::try_parse_from(["hotseat-guest", "--socket", "/s"]).expect("parses");
+            assert!(args.app.is_none());
+            assert!(Args::try_parse_from(["hotseat-guest", "--socket", "/s", "settings"]).is_err());
         }
 
         #[test]

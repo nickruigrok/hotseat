@@ -19,13 +19,16 @@ use crate::apps::AppEntry;
 use crate::damage::{DamageTracker, Rect};
 
 /// Height of a window's titlebar.
-pub const TITLEBAR_HEIGHT: i32 = 36;
+pub const TITLEBAR_HEIGHT: i32 = 40;
 /// Height of the taskbar.
-pub const TASKBAR_HEIGHT: i32 = 44;
+pub const TASKBAR_HEIGHT: i32 = 48;
 /// How far a window's drop shadow reaches past its frame.
-pub const SHADOW_EXTENT: i32 = 16;
-/// Width of a titlebar button.
-pub const BUTTON_WIDTH: i32 = 46;
+pub const SHADOW_EXTENT: i32 = 36;
+/// Width and height of a titlebar button, centered in the titlebar.
+pub const BUTTON_WIDTH: i32 = 36;
+pub const BUTTON_HEIGHT: i32 = 28;
+/// The gap between the titlebar buttons and the frame's edge.
+const BUTTON_MARGIN: i32 = 6;
 
 /// Resize handles reach this far outside a window's frame...
 const RESIZE_OUTSIDE: i32 = 6;
@@ -47,12 +50,28 @@ const CASCADE_STEP: i32 = 32;
 const CASCADE_SLOTS: i32 = 8;
 const DEFAULT_WIDTH: i32 = 960;
 const DEFAULT_HEIGHT: i32 = 640;
-/// Taskbar parts.
-const LAUNCHER_SIZE: i32 = 32;
-const PILL_MAX_WIDTH: i32 = 200;
+/// Taskbar parts: the launcher, as tall as every item, and the gap
+/// between items.
+const LAUNCHER_SIZE: i32 = 36;
 const PILL_GAP: i32 = 4;
-const CLOCK_WIDTH: i32 = 64;
-const MODE_DOT: i32 = 10;
+/// A window pill: its padding, its app tile and the gap after it.
+pub const PILL_PADDING: i32 = 8;
+pub const PILL_ICON: i32 = 20;
+pub const PILL_ICON_GAP: i32 = 8;
+/// A pill is as wide as its title needs, within these.
+const PILL_MIN_WIDTH: i32 = 64;
+const PILL_MAX_WIDTH: i32 = 168;
+/// The narrowest a pill shrinks to when the taskbar is full.
+const PILL_SMALLEST: i32 = 24;
+/// What a pill allows per character of its title: a little over a
+/// 12 pixel label's average advance, so short titles are never cut.
+const PILL_CHAR_WIDTH: i32 = 7;
+/// The status pill at the right: its padding, the mode dot (with its
+/// halo), the gap between the dot and the clock, and the clock.
+const STATUS_PADDING: i32 = 10;
+const MODE_DOT: i32 = 12;
+const STATUS_GAP: i32 = 10;
+const CLOCK_WIDTH: i32 = 40;
 /// `Alt+Tab` switcher tiles.
 const SWITCHER_TILE_WIDTH: i32 = 176;
 const SWITCHER_TILE_HEIGHT: i32 = 132;
@@ -118,6 +137,8 @@ pub enum Hover {
     Pill(WindowId),
     /// The taskbar launcher.
     Launcher,
+    /// The taskbar's status pill: the mode dot and the clock.
+    Status,
 }
 
 /// What the shell asks of the compositor after an input event. Events the
@@ -236,6 +257,8 @@ pub struct TaskbarLayout {
     pub launcher: Rect,
     /// One pill per window, in the order windows opened.
     pub pills: Vec<(WindowId, Rect)>,
+    /// The pill holding the mode dot and the clock, when either is shown.
+    pub status: Option<Rect>,
     /// The mode dot, when shown.
     pub mode_dot: Option<Rect>,
     /// The clock, when shown.
@@ -415,6 +438,7 @@ enum Hit {
     Overlay(WindowId),
     Launcher,
     Pill(WindowId),
+    Status,
     Taskbar,
     Window(WindowId, Part),
     Desktop,
@@ -771,11 +795,12 @@ impl WindowManager {
         }
         let button = |index: i32, from_right: bool| {
             let x = if from_right {
-                frame.right() - (index + 1) * BUTTON_WIDTH
+                frame.right() - BUTTON_MARGIN - (index + 1) * BUTTON_WIDTH
             } else {
-                frame.x() + index * BUTTON_WIDTH
+                frame.x() + BUTTON_MARGIN + index * BUTTON_WIDTH
             };
-            Rect::new_clamped(x, frame.y(), BUTTON_WIDTH, TITLEBAR_HEIGHT)
+            let y = frame.y() + (TITLEBAR_HEIGHT - BUTTON_HEIGHT) / 2;
+            Rect::new_clamped(x, y, BUTTON_WIDTH, BUTTON_HEIGHT)
         };
         match self.style.window_controls {
             WindowControlsPosition::Hidden => None,
@@ -792,14 +817,16 @@ impl WindowManager {
         }
     }
 
-    /// Where a window's title goes, between the buttons.
+    /// Where a window's title goes, clear of the buttons: from 16 pixels
+    /// in, or, with the buttons on the left, as wide on both sides so the
+    /// title centers in the frame.
     #[must_use]
     pub fn title_area(&self, frame: Rect) -> Rect {
-        const PADDING: i32 = 12;
-        let buttons = 3 * BUTTON_WIDTH;
+        const PADDING: i32 = 16;
+        let buttons = BUTTON_MARGIN + 3 * BUTTON_WIDTH + 12;
         let (left, right) = match self.style.window_controls {
-            WindowControlsPosition::Right => (PADDING, buttons + PADDING),
-            WindowControlsPosition::Left => (buttons + PADDING, PADDING),
+            WindowControlsPosition::Right => (PADDING, buttons),
+            WindowControlsPosition::Left => (buttons, buttons),
             WindowControlsPosition::Hidden => (PADDING, PADDING),
         };
         Rect::new_clamped(
@@ -823,68 +850,90 @@ impl WindowManager {
 
     /// The taskbar's launcher button, or `None` when the taskbar is hidden.
     fn launcher_rect(&self) -> Option<Rect> {
-        let bar = self.taskbar_bar()?;
-        let inset = (TASKBAR_HEIGHT - LAUNCHER_SIZE) / 2;
-        Some(Rect::new_clamped(
-            inset,
-            bar.y() + inset,
-            LAUNCHER_SIZE,
-            LAUNCHER_SIZE,
-        ))
+        self.taskbar_layout().map(|layout| layout.launcher)
     }
 
-    /// The taskbar's parts, or `None` when it is hidden.
+    /// The taskbar's parts, or `None` when it is hidden: the launcher and
+    /// one pill per window centered as a group, and the status pill at the
+    /// right. Hit testing and drawing both use it.
     #[must_use]
     pub fn taskbar_layout(&self) -> Option<TaskbarLayout> {
         let bar = self.taskbar_bar()?;
-        let y = bar.y();
-        let inset = (TASKBAR_HEIGHT - LAUNCHER_SIZE) / 2;
-        let launcher = Rect::new_clamped(inset, y + inset, LAUNCHER_SIZE, LAUNCHER_SIZE);
+        let y = bar.y() + (TASKBAR_HEIGHT - LAUNCHER_SIZE) / 2;
 
-        let mut right = self.width - 8;
-        let clock = self.style.clock.then(|| {
-            right -= CLOCK_WIDTH;
-            Rect::new_clamped(right, y, CLOCK_WIDTH, TASKBAR_HEIGHT)
+        let (dot, clock) = (self.style.mode_indicator, self.style.clock);
+        let content = match (dot, clock) {
+            (true, true) => MODE_DOT + STATUS_GAP + CLOCK_WIDTH,
+            (true, false) => MODE_DOT,
+            (false, true) => CLOCK_WIDTH,
+            (false, false) => 0,
+        };
+        let status = (content > 0).then(|| {
+            let width = content + 2 * STATUS_PADDING;
+            Rect::new_clamped(self.width - 8 - width, y, width, LAUNCHER_SIZE)
         });
-        let mode_dot = self.style.mode_indicator.then(|| {
-            right -= MODE_DOT + 12;
+        let mode_dot = status.filter(|_| dot).map(|status| {
             Rect::new_clamped(
-                right + 6,
-                y + (TASKBAR_HEIGHT - MODE_DOT) / 2,
+                status.x() + STATUS_PADDING,
+                y + (LAUNCHER_SIZE - MODE_DOT) / 2,
                 MODE_DOT,
                 MODE_DOT,
             )
         });
+        let clock = status.filter(|_| clock).map(|status| {
+            Rect::new_clamped(
+                status.right() - STATUS_PADDING - CLOCK_WIDTH,
+                y,
+                CLOCK_WIDTH,
+                LAUNCHER_SIZE,
+            )
+        });
 
-        let mut ids: Vec<WindowId> = self.windows.iter().map(|window| window.id).collect();
-        ids.sort_unstable();
-        let start = launcher.right() + 8;
-        let available = right - 8 - start;
-        let count = i32::try_from(ids.len()).unwrap_or(i32::MAX).max(1);
-        let width = ((available - PILL_GAP * (count - 1)) / count).min(PILL_MAX_WIDTH);
-        let pills = if width < 8 {
+        let mut windows: Vec<&Window> = self.windows.iter().collect();
+        windows.sort_unstable_by_key(|window| window.id);
+        let right = status.map_or(self.width, Rect::x) - 8;
+        let count = i32::try_from(windows.len()).unwrap_or(i32::MAX);
+        let room = right - 8 - LAUNCHER_SIZE - PILL_GAP.saturating_mul(count);
+        let wanted: Vec<i32> = windows
+            .iter()
+            .map(|window| pill_width(&window.title))
+            .collect();
+        // When they don't all fit, every pill shrinks to the same share.
+        let share = if wanted.iter().sum::<i32>() > room {
+            room / count.max(1)
+        } else {
+            PILL_MAX_WIDTH
+        };
+        let widths: Vec<i32> = if share < PILL_SMALLEST {
             Vec::new()
         } else {
-            (0..)
-                .zip(ids)
-                .map(|(index, id)| {
-                    let x = start + index * (width + PILL_GAP);
-                    (id, Rect::new_clamped(x, launcher.y(), width, LAUNCHER_SIZE))
-                })
-                .collect()
+            wanted.iter().map(|&width| width.min(share)).collect()
         };
+        let total = LAUNCHER_SIZE + widths.iter().map(|width| PILL_GAP + width).sum::<i32>();
+        let mut x = ((self.width - total) / 2).min(right - total).max(8);
+        let launcher = Rect::new_clamped(x, y, LAUNCHER_SIZE, LAUNCHER_SIZE);
+        x = launcher.right() + PILL_GAP;
+        let pills = windows
+            .iter()
+            .zip(widths)
+            .map(|(window, width)| {
+                let pill = Rect::new_clamped(x, y, width, LAUNCHER_SIZE);
+                x += width + PILL_GAP;
+                (window.id, pill)
+            })
+            .collect();
         Some(TaskbarLayout {
             bar,
             launcher,
             pills,
+            status,
             mode_dot,
             clock,
         })
     }
 
-    /// The open Start menu's parts, just off the taskbar at the launcher's
-    /// end, or `None` when it is closed. Hit testing and drawing both use
-    /// it.
+    /// The open Start menu's parts, centered just off the taskbar, or
+    /// `None` when it is closed. Hit testing and drawing both use it.
     #[must_use]
     pub fn launcher_menu_layout(&self) -> Option<LauncherMenuLayout> {
         let menu = self.launcher_menu.as_ref()?;
@@ -900,7 +949,7 @@ impl WindowManager {
         } else {
             (bar.y() - MENU_MARGIN - height).max(0)
         };
-        let card = Rect::new_clamped(MENU_MARGIN, y, width, height);
+        let card = Rect::new_clamped(((self.width - width) / 2).max(0), y, width, height);
         let inner = card.width() - 2 * MENU_PADDING;
         let search = Rect::new_clamped(
             card.x() + MENU_PADDING,
@@ -1430,6 +1479,7 @@ impl WindowManager {
                 None
             }
             Hit::Menu
+            | Hit::Status
             | Hit::Taskbar
             | Hit::Desktop
             | Hit::Window(_, Part::Client)
@@ -1631,6 +1681,9 @@ impl WindowManager {
             if layout.launcher.contains(x, y) {
                 return Hit::Launcher;
             }
+            if layout.status.is_some_and(|status| status.contains(x, y)) {
+                return Hit::Status;
+            }
             return layout
                 .pills
                 .iter()
@@ -1675,6 +1728,7 @@ impl WindowManager {
         let hover = match hit {
             Hit::Launcher => Some(Hover::Launcher),
             Hit::Pill(id) => Some(Hover::Pill(id)),
+            Hit::Status => Some(Hover::Status),
             Hit::Window(id, Part::Button(button)) => Some(Hover::Button(id, button)),
             _ => None,
         };
@@ -1695,6 +1749,7 @@ impl WindowManager {
     fn hover_rect(&self, hover: Hover) -> Option<Rect> {
         match hover {
             Hover::Launcher => self.taskbar_layout().map(|layout| layout.launcher),
+            Hover::Status => self.taskbar_layout()?.status,
             Hover::Pill(id) => self
                 .taskbar_layout()?
                 .pills
@@ -1804,16 +1859,16 @@ impl WindowManager {
     }
 
     /// Redraws a Start menu `card` and its shadow, which reaches onto the
-    /// taskbar: with the whole launcher when it touches it, as a damage
-    /// edge across the launcher's rounded corners would draw them a shade
-    /// off.
+    /// taskbar: with the whole bar when it touches it, as a damage edge
+    /// across the launcher's and pills' rounded corners would draw them a
+    /// shade off.
     fn damage_card(&mut self, card: Rect) {
         let area = card.outset(SHADOW_EXTENT);
         self.damage.add(area);
-        if let Some(launcher) = self.launcher_rect()
-            && area.intersect(launcher).is_some()
+        if let Some(bar) = self.taskbar_bar()
+            && area.intersect(bar).is_some()
         {
-            self.damage.add(launcher);
+            self.damage.add(bar);
         }
     }
 
@@ -2337,6 +2392,15 @@ fn label(text: impl Into<String>) -> String {
     text
 }
 
+/// How wide a taskbar pill wants to be for `title`: its padding, app tile
+/// and title, within [`PILL_MIN_WIDTH`] and [`PILL_MAX_WIDTH`].
+fn pill_width(title: &str) -> i32 {
+    let chars = i32::try_from(title.chars().count()).unwrap_or(i32::MAX);
+    (2 * PILL_PADDING + PILL_ICON + PILL_ICON_GAP)
+        .saturating_add(chars.saturating_mul(PILL_CHAR_WIDTH))
+        .clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH)
+}
+
 /// Which edges of `rect` the point grabs, if any: the outer few pixels of
 /// each side, and a longer stretch near each corner.
 fn resize_edges(rect: Rect, x: i32, y: i32) -> Option<Edges> {
@@ -2600,7 +2664,7 @@ mod tests {
         let [(first, close), (_, minimize), (_, maximize)] =
             desk.wm.title_buttons(rect).expect("buttons");
         assert_eq!(first, TitleButton::Close);
-        assert_eq!(close.x(), rect.x());
+        assert_eq!(close.x(), rect.x() + BUTTON_MARGIN);
 
         desk.move_to(close.x() + 5, close.y() + 5);
         assert_eq!(desk.wm.hover(), Some(Hover::Button(id, TitleButton::Close)));
@@ -2743,7 +2807,7 @@ mod tests {
         desk.open_menu();
         let menu = desk.menu();
         let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
-        assert_eq!(menu.card.x(), MENU_MARGIN);
+        assert_eq!(menu.card.x(), (i32::from(WIDTH) - menu.card.width()) / 2);
         assert_eq!(menu.card.bottom(), bar.y() - MENU_MARGIN);
         assert_eq!(menu.rows().count(), 4);
         assert!(menu.card.contains(menu.search.x(), menu.search.y()));
@@ -3274,7 +3338,9 @@ mod tests {
         let mut desk = Desk::new(Theme::Config(Box::new(ThemeConfig {
             mode: Some(ColorScheme::Light),
             dark: Some(ThemePalette {
-                wallpaper: Some("#010203".parse().expect("color")),
+                wallpaper: Some(hotseat_proto::Wallpaper::Preset(
+                    hotseat_proto::WallpaperPreset::Dunes,
+                )),
                 ..ThemePalette::default()
             }),
             ..ThemeConfig::default()
@@ -3283,8 +3349,8 @@ mod tests {
         desk.wm.set_theme(Theme::Mode(ColorScheme::Dark));
         assert_eq!(desk.wm.style().scheme, ColorScheme::Dark);
         assert_eq!(
-            desk.wm.style().palette.wallpaper,
-            tiny_skia::ColorU8::from_rgba(1, 2, 3, 255)
+            desk.wm.style().wallpaper,
+            hotseat_proto::Wallpaper::Preset(hotseat_proto::WallpaperPreset::Dunes)
         );
         assert_ne!(desk.wm.take_damage(), []);
     }

@@ -461,6 +461,7 @@ dependencies = [
  "mousiki",
  "openh264",
  "rustix",
+ "serde",
  "serde_json",
  "swash",
  "thiserror",

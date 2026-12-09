@@ -590,6 +590,24 @@ impl Compositor {
         self.state.wm.mode()
     }
 
+    /// The desktop's theme.
+    #[must_use]
+    pub const fn theme(&self) -> &Theme {
+        self.state.wm.theme()
+    }
+
+    /// Whether an X server runs for X11 apps right now.
+    #[must_use]
+    pub const fn xwayland_active(&self) -> bool {
+        self.x11_server.is_some()
+    }
+
+    /// How many apps the Start menu offers.
+    #[must_use]
+    pub fn apps_count(&self) -> usize {
+        self.state.wm.apps().len()
+    }
+
     /// The stream's `Config` frame for the current screen and `mode`.
     #[must_use]
     pub fn config_frame(&self) -> StreamFrame {

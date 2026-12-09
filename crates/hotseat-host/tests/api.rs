@@ -159,6 +159,7 @@ impl ThreadDriver {
                 reap_children: false,
                 xwayland: None,
                 files_dir: Some(dir.join("files")),
+                home: dir.join("home"),
                 cdp_port: self.cdp_port,
                 apps_dirs: Vec::new(),
                 dbus_daemon: None,
