@@ -10,11 +10,12 @@
 //! - [`run`] wires the compositor, encoder and I/O threads together, and
 //!   points the apps at the egress [`Bridge`] the I/O thread serves.
 //!
-//! Files and CDP sessions never reach the compositor: the I/O thread serves
-//! them itself, file I/O on Tokio's blocking pool, in any mode. A `cdp`
-//! action is the arbiter's like any other: the [`Session`] admits it, then
-//! hands it back to the I/O thread as a [`CdpJob`] to run against the
-//! browser.
+//! Files, CDP sessions and waits never reach the compositor: the I/O
+//! thread serves them itself, file I/O on Tokio's blocking pool, in any
+//! mode. `cdp` and `a11y_tree` actions are the arbiter's like any other:
+//! the [`Session`] admits them, then hands them back to the I/O thread as
+//! an [`IoJob`], to run against the browser or the accessibility bus
+//! without holding up the desktop.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -27,16 +28,17 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use hotseat_proto::{
-    ActionData, ActionOutcome, BudgetedSender, ByteBudget, ClickTarget, ControlAction, FileOutcome,
-    GuestMessage, HostMessage, InputEvent, Launch, MAX_CDP_QUEUED_BYTES, MAX_CDP_SESSIONS,
-    MouseButton, Point, RpcError, SeatEvent, SeatMode, StreamFrame, Theme, Viewport,
-    budgeted_queue, charge_evicting, decode_host_message, encode_guest_message, largest_queue,
+    ActionData, ActionOutcome, BudgetedSender, ByteBudget, ClickAction, ClickTarget, ControlAction,
+    FileOutcome, GuestMessage, HostMessage, InputEvent, Launch, MAX_CDP_QUEUED_BYTES,
+    MAX_CDP_SESSIONS, MouseButton, Point, RpcError, SeatEvent, SeatMode, StreamFrame, Theme,
+    Viewport, WaitMs, budgeted_queue, charge_evicting, decode_host_message, encode_guest_message,
+    largest_queue,
 };
 use thiserror::Error;
 #[cfg(target_os = "linux")]
@@ -50,13 +52,15 @@ use tokio::sync::mpsc::{
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
+use crate::a11y::atspi::AtSpi;
+use crate::a11y::{self, A11yBackend, A11yRequest, RefMap, WindowsOnly};
 use crate::apps::discover_apps;
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
 use crate::cdp::{self, Browser, DefaultTarget};
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::files::FilesRoot;
-use crate::init::{AppLauncher, SeatUser, seat_home};
+use crate::init::{self, AppLauncher, SeatUser, seat_home};
 use crate::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
 use crate::xwayland::{X11Socket, XWayland, XWaylandConfig};
 
@@ -97,15 +101,35 @@ pub enum Command {
     Host(HostMessage),
 }
 
-/// A `cdp` action the [`Session`] admitted, for the I/O thread to run.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CdpJob {
+/// An action the [`Session`] admitted, for the I/O thread to run.
+#[derive(Debug, Clone)]
+pub struct IoJob {
     /// The host connection it came on: a later one never hears of it.
     epoch: u64,
     /// The action's id.
     id: u64,
     /// The action.
     action: ControlAction,
+    /// What running it takes.
+    work: Work,
+}
+
+/// What an [`IoJob`] runs against.
+#[derive(Debug, Clone)]
+enum Work {
+    /// A `cdp` action: the browser.
+    Cdp,
+    /// An `a11y_tree` action: `request` read through `backend`, its refs
+    /// left in `refs` for clicks.
+    A11y {
+        request: A11yRequest,
+        backend: Arc<dyn A11yBackend>,
+        refs: Arc<Mutex<RefMap>>,
+    },
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Where the host connects.
@@ -178,8 +202,8 @@ pub struct Link {
     pub files: FilesRoot,
     /// The browser's `DevTools`.
     pub browser: Browser,
-    /// The `cdp` actions the session admitted.
-    pub cdp_jobs: UnboundedReceiver<CdpJob>,
+    /// The `cdp` and `a11y_tree` actions the session admitted.
+    pub jobs: UnboundedReceiver<IoJob>,
 }
 
 /// Whether the host waits for `message`, so it may never be dropped.
@@ -284,7 +308,7 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         egress,
         files,
         browser,
-        mut cdp_jobs,
+        mut jobs,
     } = link;
     if let Some(bridge) = egress {
         let shutdown = shutdown.clone();
@@ -314,7 +338,7 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
                     return Ok(());
                 },
                 () = frames_ready.notified() => frames.try_iter().for_each(drop),
-                Some(_) = cdp_jobs.recv() => {}
+                Some(_) = jobs.recv() => {}
                 _ = shutdown.changed() => return Ok(()),
             }
         };
@@ -343,7 +367,7 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
             tasks: &tasks,
         };
         let reading = read_host(&connection, &commands, &wake, &in_flight, serving);
-        let jobs = run_cdp_jobs(&mut cdp_jobs, epoch, serving);
+        let jobs = run_jobs(&mut jobs, epoch, serving);
         let writing = write_guest(
             &connection,
             &mut messages,
@@ -373,10 +397,10 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
     }
 }
 
-/// Runs the `cdp` actions the session admitted for this connection, each
-/// on its own task; those for an earlier connection are dropped. Never
-/// returns: the jobs end with the connection.
-async fn run_cdp_jobs(jobs: &mut UnboundedReceiver<CdpJob>, epoch: u64, serving: Serving<'_>) {
+/// Runs the actions the session admitted for this connection, each on its
+/// own task; those for an earlier connection are dropped. Never returns:
+/// the jobs end with the connection.
+async fn run_jobs(jobs: &mut UnboundedReceiver<IoJob>, epoch: u64, serving: Serving<'_>) {
     while let Some(job) = jobs.recv().await {
         if job.epoch != epoch {
             continue;
@@ -384,18 +408,16 @@ async fn run_cdp_jobs(jobs: &mut UnboundedReceiver<CdpJob>, epoch: u64, serving:
         let browser = serving.browser;
         let replies = serving.replies.clone();
         let _ = serving.tasks.spawn(async move {
-            let CdpJob { id, action, .. } = job;
-            let ControlAction::Cdp {
-                method,
-                params,
-                target,
-            } = &action
-            else {
-                return;
-            };
-            let result = match browser.command(method, params, target.as_ref()).await {
-                Ok(value) => ok(ActionData::Json { value }),
-                Err(failure) => error(failure.code, failure.message),
+            let IoJob {
+                id, action, work, ..
+            } = job;
+            let result = match work {
+                Work::Cdp => run_cdp(browser, &action).await,
+                Work::A11y {
+                    request,
+                    backend,
+                    refs,
+                } => read_a11y(request, backend, &refs).await,
             };
             let ran = matches!(result, ActionOutcome::Ok { .. });
             let answered = replies
@@ -412,6 +434,61 @@ async fn run_cdp_jobs(jobs: &mut UnboundedReceiver<CdpJob>, epoch: u64, serving:
         });
     }
     std::future::pending::<()>().await;
+}
+
+/// Runs a `cdp` action against the browser.
+async fn run_cdp(browser: Browser, action: &ControlAction) -> ActionOutcome {
+    let ControlAction::Cdp {
+        method,
+        params,
+        target,
+    } = action
+    else {
+        return cdp_unavailable();
+    };
+    match browser.command(method, params, target.as_ref()).await {
+        Ok(value) => ok(ActionData::Json { value }),
+        Err(failure) => error(failure.code, failure.message),
+    }
+}
+
+/// Reads an accessibility tree on the blocking pool, as the bus may be
+/// slow, and leaves its refs in `refs` before the agent hears of them.
+async fn read_a11y(
+    request: A11yRequest,
+    backend: Arc<dyn A11yBackend>,
+    refs: &Mutex<RefMap>,
+) -> ActionOutcome {
+    let read = tokio::task::spawn_blocking(move || a11y::snapshot(backend.as_ref(), &request));
+    match read.await {
+        Ok((tree, map)) => {
+            *lock(refs) = map;
+            ok(ActionData::A11yTree { tree })
+        }
+        Err(failure) => error("a11y_unavailable", failure.to_string()),
+    }
+}
+
+/// Answers a `wait` once it is over: on the I/O thread, so the desktop
+/// carries on meanwhile. A connection that ends cancels it.
+fn wait(serving: Serving<'_>, id: u64, ms: WaitMs) {
+    let replies = serving.replies.clone();
+    let _ = serving.tasks.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(u64::from(ms.millis()))).await;
+        let result = ok(ActionData::Empty);
+        let answered = replies
+            .send(GuestMessage::ActionResult { id, result })
+            .await
+            .is_ok();
+        // Reported like every other action that ran.
+        if answered {
+            let event = SeatEvent::ActionPerformed {
+                actor_id: AGENT_ACTOR.to_owned(),
+                action: ControlAction::Wait { ms },
+            };
+            let _ = replies.send(GuestMessage::Event { event }).await;
+        }
+    });
 }
 
 /// Serves a file transfer on the blocking pool and replies with its
@@ -624,6 +701,13 @@ async fn read_host(
                             sessions.send(serving, session, text).await;
                         }
                         HostMessage::CdpClose { session } => sessions.close(session),
+                        HostMessage::Action {
+                            id,
+                            action: ControlAction::Wait { ms },
+                        } => {
+                            in_flight.admit().await;
+                            wait(serving, id, ms);
+                        }
                         message => {
                             if matches!(message, HostMessage::Action { .. }) {
                                 in_flight.admit().await;
@@ -920,7 +1004,7 @@ async fn signals(commands: Sender<Command>, wake: UnixStream, reap_children: boo
             _ = interrupt.recv() => {}
             _ = child.recv() => {
                 if reap_children {
-                    crate::init::reap_zombies();
+                    init::reap_zombies();
                 }
                 continue;
             }
@@ -937,7 +1021,11 @@ async fn signals(commands: Sender<Command>, wake: UnixStream, reap_children: boo
 pub struct Session {
     arbiter: Arc<Arbiter>,
     audio: Box<dyn FnMut(bool)>,
-    cdp: Option<UnboundedSender<CdpJob>>,
+    jobs: Option<UnboundedSender<IoJob>>,
+    /// What apps expose of their windows.
+    a11y: Arc<dyn A11yBackend>,
+    /// Where the last accessibility tree's refs land.
+    refs: Arc<Mutex<RefMap>>,
     /// Counts host connections, as the I/O thread does.
     epoch: u64,
 }
@@ -958,16 +1046,27 @@ impl Session {
         Self {
             arbiter,
             audio,
-            cdp: None,
+            jobs: None,
+            a11y: Arc::new(WindowsOnly),
+            refs: Arc::default(),
             epoch: 0,
         }
     }
 
-    /// Hands the `cdp` actions it admits to `jobs`, which the I/O thread
-    /// runs. Without, they fail with `cdp_unavailable`.
+    /// Hands the `cdp` and `a11y_tree` actions it admits to `jobs`, which
+    /// the I/O thread runs. Without, they fail with `cdp_unavailable` and
+    /// `a11y_unavailable`.
     #[must_use]
-    pub fn with_cdp(mut self, jobs: UnboundedSender<CdpJob>) -> Self {
-        self.cdp = Some(jobs);
+    pub fn with_jobs(mut self, jobs: UnboundedSender<IoJob>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Reads accessibility trees through `backend`, rather than only the
+    /// windows themselves.
+    #[must_use]
+    pub fn with_a11y(mut self, backend: Arc<dyn A11yBackend>) -> Self {
+        self.a11y = backend;
         self
     }
 
@@ -1017,8 +1116,8 @@ impl Session {
             ),
             HostMessage::Action {
                 id,
-                action: action @ ControlAction::Cdp { .. },
-            } => self.cdp_action(compositor, id, &action),
+                action: action @ (ControlAction::Cdp { .. } | ControlAction::A11yTree { .. }),
+            } => self.io_action(compositor, id, &action),
             HostMessage::Action { id, action } => {
                 let result = self.action(compositor, &action);
                 let ran = matches!(result, ActionOutcome::Ok { .. });
@@ -1027,7 +1126,7 @@ impl Session {
                     compositor.emit(GuestMessage::Event {
                         event: SeatEvent::ActionPerformed {
                             actor_id: AGENT_ACTOR.to_owned(),
-                            action,
+                            action: action.redacted(),
                         },
                     });
                 }
@@ -1086,24 +1185,53 @@ impl Session {
         }
     }
 
-    /// Admits a `cdp` action if the arbiter lets the agent, and hands it to
-    /// the I/O thread, which answers it. The browser runs it after the
-    /// admission: a person taking over then doesn't recall it.
-    fn cdp_action(&self, compositor: &mut Compositor, id: u64, action: &ControlAction) {
+    /// Admits a `cdp` or `a11y_tree` action if the arbiter lets the agent,
+    /// and hands it to the I/O thread, which answers it. The browser runs a
+    /// `cdp` action after the admission: a person taking over then doesn't
+    /// recall it.
+    fn io_action(&self, compositor: &mut Compositor, id: u64, action: &ControlAction) {
         let epoch = self.epoch;
         let queued = self.arbiter.dispatch_agent_action(action, || {
-            self.cdp.as_ref().is_some_and(|jobs| {
-                jobs.send(CdpJob {
-                    epoch,
-                    id,
-                    action: action.clone(),
-                })
-                .is_ok()
-            })
+            let (work, unavailable) = match action {
+                ControlAction::A11yTree {
+                    window_id,
+                    max_depth,
+                    roles,
+                } => {
+                    let Some(window) = compositor.a11y_window(window_id.as_deref()) else {
+                        return Err(no_window(window_id.as_deref()));
+                    };
+                    let viewport = compositor.viewport();
+                    let request = A11yRequest {
+                        window,
+                        screen: (viewport.width, viewport.height),
+                        depth: max_depth.unwrap_or_default().levels(),
+                        roles: roles.clone(),
+                    };
+                    let work = Work::A11y {
+                        request,
+                        backend: Arc::clone(&self.a11y),
+                        refs: Arc::clone(&self.refs),
+                    };
+                    (work, a11y_unavailable as fn() -> ActionOutcome)
+                }
+                _ => (Work::Cdp, cdp_unavailable as fn() -> ActionOutcome),
+            };
+            let job = IoJob {
+                epoch,
+                id,
+                action: action.clone(),
+                work,
+            };
+            let sent = self
+                .jobs
+                .as_ref()
+                .is_some_and(|jobs| jobs.send(job).is_ok());
+            if sent { Ok(()) } else { Err(unavailable()) }
         });
         let result = match queued {
-            Ok(true) => return,
-            Ok(false) => error("cdp_unavailable", "the Seat has no browser DevTools"),
+            Ok(Ok(())) => return,
+            Ok(Err(outcome)) => outcome,
             Err(refused) => refusal(refused),
         };
         compositor.emit(GuestMessage::ActionResult { id, result });
@@ -1113,7 +1241,8 @@ impl Session {
     /// respect to mode changes.
     fn action(&self, compositor: &mut Compositor, action: &ControlAction) -> ActionOutcome {
         let arbiter = &self.arbiter;
-        match arbiter.dispatch_agent_action(action, || run_action(arbiter, compositor, action)) {
+        let run = || run_action(arbiter, compositor, &lock(&self.refs), action);
+        match arbiter.dispatch_agent_action(action, run) {
             Ok(outcome) => outcome,
             Err(refused) => refusal(refused),
         }
@@ -1177,83 +1306,171 @@ fn error(code: &str, message: impl Into<String>) -> ActionOutcome {
     }
 }
 
-/// The pointer events a pointer action plays, or `None` for other
-/// actions.
-fn pointer_events(action: &ControlAction) -> Option<Vec<InputEvent>> {
-    let (x, y) = match action {
-        ControlAction::Click(click) => match click.target {
-            ClickTarget::Point(Point { x, y }) => (x, y),
-            ClickTarget::Ref(_) => return None,
-        },
-        ControlAction::Move { x, y } | ControlAction::Scroll { x, y, .. } => (*x, *y),
-        ControlAction::Drag { from, .. } => (from.x, from.y),
-        _ => return None,
-    };
-    let mut events = vec![InputEvent::PointerMove { x, y }];
-    match action {
-        ControlAction::Click(click) => {
-            let button = click.button;
-            events.push(InputEvent::PointerDown { x, y, button });
-            events.push(InputEvent::PointerUp { x, y, button });
-        }
-        ControlAction::Drag { to, .. } => {
-            let button = MouseButton::Left;
-            events.push(InputEvent::PointerDown { x, y, button });
-            events.push(InputEvent::PointerMove { x: to.x, y: to.y });
-            events.push(InputEvent::PointerUp {
-                x: to.x,
-                y: to.y,
-                button,
-            });
-        }
-        ControlAction::Scroll { dx, dy, .. } => events.push(InputEvent::Wheel {
-            x,
-            y,
-            dx: *dx,
-            dy: *dy,
-        }),
-        _ => {}
+fn cdp_unavailable() -> ActionOutcome {
+    error("cdp_unavailable", "the Seat has no browser DevTools")
+}
+
+fn a11y_unavailable() -> ActionOutcome {
+    error(
+        "a11y_unavailable",
+        "the Seat can't read accessibility trees",
+    )
+}
+
+fn no_window(window_id: Option<&str>) -> ActionOutcome {
+    error(
+        "window_not_found",
+        window_id.map_or_else(
+            || "no window is open".to_owned(),
+            |id| format!("no window {id:?}"),
+        ),
+    )
+}
+
+/// Plays `events` as the agent's input.
+fn play(compositor: &mut Compositor, events: &[InputEvent]) -> ActionOutcome {
+    for event in events {
+        compositor.input(event);
     }
-    Some(events)
+    ok(ActionData::Empty)
+}
+
+/// Where `click` lands: its point, or where its ref's element is in the
+/// last accessibility tree, if its window is still open.
+fn click_point(
+    compositor: &Compositor,
+    refs: &RefMap,
+    click: &ClickAction,
+) -> Result<Point, ActionOutcome> {
+    let element_ref = match &click.target {
+        ClickTarget::Point(point) => return Ok(*point),
+        ClickTarget::Ref(element_ref) => element_ref,
+    };
+    let (window_id, point) = refs.resolve(element_ref).map_err(|failure| {
+        error(
+            "element_not_found",
+            format!("{element_ref:?}: {failure}; read the accessibility tree again"),
+        )
+    })?;
+    // A minimized window isn't under its element any more: clicking there
+    // would land on whatever lies beneath.
+    let gone = match compositor
+        .windows()
+        .iter()
+        .find(|window| window.id == window_id)
+    {
+        None => "closed",
+        Some(window) if window.minimized => "is minimized",
+        Some(_) => return Ok(point),
+    };
+    Err(error(
+        "stale_ref",
+        format!("{element_ref:?}'s window {gone}; read the accessibility tree again"),
+    ))
+}
+
+/// A click's events: to the point, then the button pressed once or twice.
+fn click_events(Point { x, y }: Point, click: &ClickAction) -> Vec<InputEvent> {
+    let button = click.button;
+    let mut events = vec![InputEvent::PointerMove { x, y }];
+    for _ in 0..click.clicks.presses() {
+        events.push(InputEvent::PointerDown { x, y, button });
+        events.push(InputEvent::PointerUp { x, y, button });
+    }
+    events
+}
+
+/// A drag's events, with the left button.
+fn drag_events(from: Point, to: Point) -> [InputEvent; 4] {
+    let button = MouseButton::Left;
+    [
+        InputEvent::PointerMove {
+            x: from.x,
+            y: from.y,
+        },
+        InputEvent::PointerDown {
+            x: from.x,
+            y: from.y,
+            button,
+        },
+        InputEvent::PointerMove { x: to.x, y: to.y },
+        InputEvent::PointerUp {
+            x: to.x,
+            y: to.y,
+            button,
+        },
+    ]
+}
+
+/// Refuses an action whose window doesn't have focus.
+fn focus_mismatch(expected: &str, focused: Option<&str>) -> ActionOutcome {
+    let now = focused.map_or_else(
+        || "no window has it".to_owned(),
+        |id| format!("window {id:?} has it"),
+    );
+    error(
+        "window_focus_mismatch",
+        format!("window {expected:?} doesn't have focus; {now}"),
+    )
 }
 
 fn run_action(
     arbiter: &Arbiter,
     compositor: &mut Compositor,
+    refs: &RefMap,
     action: &ControlAction,
 ) -> ActionOutcome {
-    if let Some(events) = pointer_events(action) {
-        for event in &events {
-            compositor.input(event);
+    // Before any input: a guarded action sends none to the wrong window.
+    if let Some(expected) = action.expected_window_id() {
+        let focused = compositor.focused_window_id();
+        if focused.as_deref() != Some(expected) {
+            return focus_mismatch(expected, focused.as_deref());
         }
-        return ok(ActionData::Empty);
     }
     match action {
-        ControlAction::Click(_)
-        | ControlAction::Move { .. }
-        | ControlAction::Drag { .. }
-        | ControlAction::Scroll { .. } => unsupported("clicking accessibility refs"),
+        ControlAction::Click(click) => match click_point(compositor, refs, click) {
+            Ok(at) => play(compositor, &click_events(at, click)),
+            Err(refused) => refused,
+        },
+        &ControlAction::Move { x, y } => play(compositor, &[InputEvent::PointerMove { x, y }]),
+        &ControlAction::Drag { from, to, .. } => play(compositor, &drag_events(from, to)),
+        &ControlAction::Scroll { x, y, dx, dy, .. } => play(
+            compositor,
+            &[
+                InputEvent::PointerMove { x, y },
+                InputEvent::Wheel { x, y, dx, dy },
+            ],
+        ),
         ControlAction::Screenshot => match compositor.screenshot() {
             Ok(data) => ok(data),
             Err(failure) => error("screenshot_failed", failure.to_string()),
         },
-        ControlAction::Type { text } => match compositor.type_text(text) {
+        ControlAction::Type { text, .. } => match compositor.type_text(text) {
             Ok(()) => ok(ActionData::Empty),
             Err(c) => error(
                 "invalid_input",
                 format!("no key on the keyboard types {c:?}"),
             ),
         },
-        ControlAction::Key { chord } => {
+        ControlAction::TypeSecret { secret, .. } => match compositor.type_text(secret.expose()) {
+            Ok(()) => ok(ActionData::Empty),
+            // Never which character: it is part of the secret.
+            Err(_) => error(
+                "invalid_input",
+                "the secret holds a character no key on the keyboard types",
+            ),
+        },
+        ControlAction::Key { chord, .. } => {
             if compositor.press_chord(chord) {
                 ok(ActionData::Empty)
             } else {
                 error("invalid_input", format!("{chord:?} is not a key chord"))
             }
         }
-        ControlAction::A11yTree => unsupported("the accessibility tree"),
-        // The session hands these to the I/O thread.
-        ControlAction::Cdp { .. } => error("cdp_unavailable", "the Seat has no browser DevTools"),
+        // The I/O thread answers waits, and the session hands these to it.
+        ControlAction::Wait { .. } => ok(ActionData::Empty),
+        ControlAction::A11yTree { .. } => a11y_unavailable(),
+        ControlAction::Cdp { .. } => cdp_unavailable(),
         ControlAction::Windows => ok(ActionData::Windows {
             windows: compositor.windows(),
         }),
@@ -1261,13 +1478,19 @@ fn run_action(
             if compositor.focus_window(window_id) {
                 ok(ActionData::Empty)
             } else {
-                error("window_not_found", format!("no window {window_id:?}"))
+                no_window(Some(window_id))
             }
         }
-        ControlAction::Launch(Launch { url }) => match compositor.launch(Some(url)) {
-            Ok(()) => ok(ActionData::Empty),
-            Err(failure) => error("launch_failed", failure.to_string()),
-        },
+        ControlAction::Launch(launch) => {
+            let started = match launch {
+                Launch::Browser { url } => compositor.launch(url.as_deref()),
+                Launch::Program { program, args } => compositor.launch_program(program, args),
+            };
+            match started {
+                Ok(()) => ok(ActionData::Empty),
+                Err(failure) => error("launch_failed", failure.to_string()),
+            }
+        }
         ControlAction::ClipboardGet => ok(ActionData::Clipboard {
             text: compositor.clipboard().unwrap_or_default(),
         }),
@@ -1277,22 +1500,24 @@ fn run_action(
         }
         ControlAction::RequestHuman { reason } => {
             // The agent hands over at once; the reason reaches viewers on
-            // the mode frame and listeners on the action event. Only the
-            // driving agent hands over: an observed Seat stays read-only.
+            // the mode frame and listeners on the `human_requested` event.
+            // Only the driving agent hands over: an observed Seat stays
+            // read-only.
             match arbiter.request_human(AGENT_ACTOR, None) {
                 Ok(Some(transition)) => {
                     show_transition(compositor, transition, Some(reason.clone()));
-                    ok(ActionData::Empty)
                 }
-                Ok(None) => ok(ActionData::Empty),
-                Err(refused) => refusal(refused),
+                Ok(None) => {}
+                Err(refused) => return refusal(refused),
             }
+            compositor.emit(GuestMessage::Event {
+                event: SeatEvent::HumanRequested {
+                    reason: reason.clone(),
+                },
+            });
+            ok(ActionData::Empty)
         }
     }
-}
-
-fn unsupported(what: &str) -> ActionOutcome {
-    error("unsupported", format!("{what} is not supported yet"))
 }
 
 // ---- Wiring -----------------------------------------------------------------
@@ -1342,6 +1567,10 @@ pub struct GuestConfig {
     /// Where the Start menu's desktop entries are, most important first
     /// ([`crate::apps::default_dirs`]).
     pub apps_dirs: Vec<PathBuf>,
+    /// The `dbus-daemon` that runs the apps' session bus, which carries
+    /// their accessibility trees too; without one, a tree holds only the
+    /// window itself.
+    pub dbus_daemon: Option<OsString>,
 }
 
 impl GuestConfig {
@@ -1377,8 +1606,9 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let endpoint = config.endpoint.bind()?;
     let egress = config.egress.clone().map(Bridge::bind).transpose()?;
     let proxy = egress.as_ref().map(|bridge| bridge.url().to_owned());
-    let browser_args = browser_args(config, proxy.as_deref());
-    let (cdp_jobs_out, cdp_jobs) = tokio::sync::mpsc::unbounded_channel();
+    let (jobs_out, jobs) = tokio::sync::mpsc::unbounded_channel();
+    // Held until the Seat stops, when dropping it stops the bus.
+    let bus = session_bus(config);
 
     let frames_ready = Arc::new(Notify::new());
     let dropped_reply = Arc::new(watch::channel(false).0);
@@ -1402,7 +1632,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         egress,
         files: config.files(),
         browser: Browser::new(config.cdp_port),
-        cdp_jobs,
+        jobs,
     };
     let io = thread::Builder::new()
         .name("hotseat-control".to_owned())
@@ -1415,10 +1645,10 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         .and_then(|xwayland| bind_x11(xwayland, config.user));
     let launcher = app_launcher(
         config,
-        browser_args,
         &socket,
         proxy.as_deref(),
         x11.as_ref().map(|(socket, _)| socket.display()),
+        bus.as_ref(),
     );
     let mut compositor = Compositor::new(
         &socket,
@@ -1455,8 +1685,10 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         ));
     }
 
+    let a11y = Arc::new(AtSpi::new(config.runtime_dir.join(init::SESSION_BUS)));
     let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config))
-        .with_cdp(cdp_jobs_out);
+        .with_jobs(jobs_out)
+        .with_a11y(a11y);
     drop(encoder);
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command)
@@ -1474,6 +1706,16 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     result.map_err(GuestError::from)
 }
 
+/// The apps' session bus, if the Seat has a `dbus-daemon` and it starts.
+fn session_bus(config: &GuestConfig) -> Option<init::SessionBus> {
+    let program = config.dbus_daemon.as_deref()?;
+    init::start_session_bus(program, &config.runtime_dir, config.user)
+        .inspect_err(|error| {
+            tracing::warn!(%error, "the session bus didn't start; accessibility trees hold only windows");
+        })
+        .ok()
+}
+
 /// The browser's arguments: the configured ones, then its way out through
 /// the egress `proxy` and its `DevTools` on the Seat's loopback alone.
 fn browser_args(config: &GuestConfig, proxy: Option<&str>) -> Vec<OsString> {
@@ -1481,6 +1723,9 @@ fn browser_args(config: &GuestConfig, proxy: Option<&str>) -> Vec<OsString> {
     if let Some(url) = proxy {
         args.push(format!("--proxy-server={url}").into());
     }
+    // The pages' accessibility trees, for `a11y_tree`, whether or not a
+    // screen reader asks.
+    args.push("--force-renderer-accessibility".into());
     args.push("--remote-debugging-address=127.0.0.1".into());
     args.push(format!("--remote-debugging-port={}", config.cdp_port).into());
     // Chromium 136 and later refuse remote debugging on their default
@@ -1502,13 +1747,14 @@ fn browser_args(config: &GuestConfig, proxy: Option<&str>) -> Vec<OsString> {
 }
 
 /// What starts apps: the browser, at the Wayland `socket`, the X11
-/// `display` and through the egress `proxy`, when there are.
+/// `display`, through the egress `proxy` and on the session `bus`, when
+/// there are.
 fn app_launcher(
     config: &GuestConfig,
-    browser_args: Vec<OsString>,
     socket: &Path,
     proxy: Option<&str>,
     display: Option<String>,
+    bus: Option<&init::SessionBus>,
 ) -> AppLauncher {
     #[cfg(target_os = "linux")]
     let pulse_server = Some(crate::audio::Speaker::server(&config.runtime_dir));
@@ -1516,7 +1762,7 @@ fn app_launcher(
     let pulse_server = None;
     let launcher = AppLauncher::new(
         config.browser.clone(),
-        browser_args,
+        browser_args(config, proxy),
         socket,
         &config.runtime_dir,
         pulse_server,
@@ -1524,6 +1770,10 @@ fn app_launcher(
     );
     let launcher = match proxy {
         Some(url) => launcher.with_proxy(url),
+        None => launcher,
+    };
+    let launcher = match bus {
+        Some(bus) => launcher.with_session_bus(bus.address()),
         None => launcher,
     };
     match display {
@@ -1777,6 +2027,7 @@ mod tests {
             files_dir: None,
             cdp_port: cdp::DEFAULT_CDP_PORT,
             apps_dirs: Vec::new(),
+            dbus_daemon: None,
         };
         let profiles = |config: &GuestConfig| -> Vec<OsString> {
             browser_args(config, None)
@@ -1794,7 +2045,7 @@ mod tests {
             config.browser_args = named;
             assert_eq!(
                 browser_args(&config, None).len(),
-                config.browser_args.len() + 2
+                config.browser_args.len() + 3
             );
             assert!(!profiles(&config).contains(&seat));
         }
@@ -1824,7 +2075,7 @@ mod tests {
             egress: None,
             files: FilesRoot::new(std::env::temp_dir().join("hotseat-io-files"), None),
             browser: Browser::new(cdp::DEFAULT_CDP_PORT),
-            cdp_jobs: tokio::sync::mpsc::unbounded_channel().1,
+            jobs: tokio::sync::mpsc::unbounded_channel().1,
         };
         let io = thread::spawn(move || serve(endpoint, link));
         let host = UnixStream::connect(&path).expect("connects");

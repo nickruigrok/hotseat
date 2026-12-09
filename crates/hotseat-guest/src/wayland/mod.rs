@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use hotseat_proto::{
-    ActionData, CursorImage, GuestMessage, InputEvent, MouseButton, SeatMode, StreamFrame, Theme,
-    Viewport, WindowInfo,
+    ActionData, CursorImage, GuestMessage, InputEvent, MouseButton, SeatEvent, SeatMode,
+    StreamFrame, Theme, Viewport, WindowInfo,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use thiserror::Error;
@@ -62,6 +62,7 @@ use self::mapping::Mapping;
 #[cfg(test)]
 pub(crate) use self::x11::MAX_X11_WINDOWS;
 pub(crate) use self::x11::{X11Properties, X11Request};
+use crate::a11y::A11yWindow;
 use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
@@ -189,6 +190,8 @@ pub struct Compositor {
     cursor: Option<StreamFrame>,
     /// The next frame starts a new viewer's stream.
     restart_stream: bool,
+    /// The windows as the host last heard of them.
+    reported_windows: Vec<WindowInfo>,
     /// The X11 display, when X11 apps may run.
     xwayland: Option<XWayland>,
     /// The Xwayland serving it, while X11 apps run.
@@ -248,6 +251,7 @@ impl Compositor {
             last_frame: None,
             cursor: None,
             restart_stream: false,
+            reported_windows: Vec::new(),
             xwayland: None,
             x11_server: None,
         })
@@ -482,6 +486,7 @@ impl Compositor {
         }
         self.damage.extend(self.state.wm.take_damage());
         self.update_cursor();
+        self.report_windows();
         // Messages before the frame: a host that just connected hears
         // `Ready` before the encoder can hand over the frame, which the I/O
         // thread would otherwise drop as coming before it.
@@ -494,6 +499,33 @@ impl Compositor {
         }
         if let Err(error) = self.display.flush_clients() {
             tracing::debug!(%error, "couldn't flush a Wayland client");
+        }
+    }
+
+    /// Tells the host when a window opened, closed, was retitled,
+    /// minimized or restored, or focus moved; not when one only moved or
+    /// resized, which would flood it while a window is dragged.
+    fn report_windows(&mut self) {
+        let windows = self.windows();
+        let key = |window: &WindowInfo| {
+            (
+                window.id.clone(),
+                window.title.clone(),
+                window.app_id.clone(),
+                window.focused,
+                window.minimized,
+            )
+        };
+        let unchanged = windows.len() == self.reported_windows.len()
+            && windows
+                .iter()
+                .zip(&self.reported_windows)
+                .all(|(now, before)| key(now) == key(before));
+        if !unchanged {
+            self.reported_windows.clone_from(&windows);
+            self.state.outbox.push(GuestMessage::Event {
+                event: SeatEvent::WindowChanged { windows },
+            });
         }
     }
 
@@ -715,6 +747,36 @@ impl Compositor {
             .collect()
     }
 
+    /// The id of the window with keyboard focus, if one has it.
+    #[must_use]
+    pub fn focused_window_id(&self) -> Option<String> {
+        self.state.wm.focused().map(|id| id.get().to_string())
+    }
+
+    /// The window `id` names, or without one the focused window, else the
+    /// top one, as an accessibility tree reads it.
+    #[must_use]
+    pub fn a11y_window(&self, id: Option<&str>) -> Option<A11yWindow> {
+        let windows = self.state.wm.windows();
+        let window = if let Some(id) = id {
+            windows
+                .iter()
+                .find(|window| window.id().get().to_string() == id)
+        } else {
+            let focused = self.state.wm.focused();
+            windows
+                .iter()
+                .find(|window| Some(window.id()) == focused)
+                .or_else(|| windows.last())
+        }?;
+        Some(A11yWindow {
+            id: window.id().get().to_string(),
+            title: window.title().to_owned(),
+            frame: window.rect(),
+            client: self.state.wm.client_rect(window),
+        })
+    }
+
     /// Focuses and raises a window by the id [`Compositor::windows`] gives;
     /// `false` when there is none.
     pub fn focus_window(&mut self, id: &str) -> bool {
@@ -776,6 +838,19 @@ impl Compositor {
     /// When it can't be started.
     pub fn launch(&mut self, url: Option<&str>) -> io::Result<()> {
         (self.launcher)(LaunchRequest::Browser(url))
+    }
+
+    /// Starts `program` with `args`, directly, never through a shell.
+    ///
+    /// # Errors
+    ///
+    /// When it can't be started.
+    pub fn launch_program(&mut self, program: &str, args: &[String]) -> io::Result<()> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        (self.launcher)(LaunchRequest::Program {
+            program: OsStr::new(program),
+            args: &args,
+        })
     }
 }
 

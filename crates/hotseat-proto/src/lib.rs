@@ -26,14 +26,17 @@ pub use files::{
 pub use frame::{CursorImage, FrameTag, InputEvent, MAX_PAYLOAD_LEN, ProtocolError, StreamFrame};
 pub use rpc::{
     ActionData, ActionOutcome, FileOutcome, GuestMessage, HostMessage, MAX_CDP_MESSAGE_BYTES,
-    MAX_CDP_QUEUED_BYTES, MAX_CDP_SESSIONS, MAX_MESSAGE_LEN, RpcError, WindowInfo,
-    decode_guest_message, decode_host_message, encode_guest_message, encode_host_message,
+    MAX_CDP_QUEUED_BYTES, MAX_CDP_SESSIONS, MAX_MESSAGE_LEN, RpcError, decode_guest_message,
+    decode_host_message, encode_guest_message, encode_host_message,
 };
 pub use seat::{
-    A11yBounds, A11yNode, A11yTree, CDP_METHOD_MAX_LEN, CDP_TARGET_MAX_LEN, CdpMethod, CdpTarget,
-    ClickAction, ClickTarget, ColorScheme, ControlAction, CornerRadius, EgressPolicy, HexColor,
-    InvalidCdpMethod, InvalidCdpTarget, InvalidClickAction, InvalidCornerRadius, InvalidHexColor,
-    InvalidSeatId, Launch, MAX_CORNER_RADIUS, MouseButton, Point, Resources, SeatEvent, SeatId,
-    SeatInfo, SeatMode, SeatSpec, SeatStatus, TaskbarPosition, Theme, ThemeConfig, ThemePalette,
-    UpdateSeatSpec, Viewport, WindowChrome, WindowControlsPosition,
+    A11yBounds, A11yDepth, A11yNode, A11yTree, CDP_METHOD_MAX_LEN, CDP_TARGET_MAX_LEN, CdpMethod,
+    CdpTarget, ClickAction, ClickCount, ClickTarget, ColorScheme, ControlAction, CornerRadius,
+    DEFAULT_A11Y_DEPTH, EgressPolicy, HexColor, InvalidA11yDepth, InvalidCdpMethod,
+    InvalidCdpTarget, InvalidClickAction, InvalidClickCount, InvalidCornerRadius, InvalidHexColor,
+    InvalidLaunch, InvalidSeatId, InvalidWait, LAUNCH_ARG_MAX_LEN, LAUNCH_MAX_ARGS, Launch,
+    MAX_A11Y_DEPTH, MAX_CORNER_RADIUS, MAX_WAIT_MS, MouseButton, Point, Resources, SeatEvent,
+    SeatId, SeatInfo, SeatMode, SeatSpec, SeatStatus, SecretString, TaskbarPosition, Theme,
+    ThemeConfig, ThemePalette, UpdateSeatSpec, Viewport, WaitMs, WindowChrome,
+    WindowControlsPosition, WindowInfo,
 };

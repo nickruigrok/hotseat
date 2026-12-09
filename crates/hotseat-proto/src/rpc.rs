@@ -19,6 +19,7 @@ use thiserror::Error;
 use crate::frame::{MAX_PAYLOAD_LEN, ProtocolError, StreamFrame};
 use crate::seat::{
     A11yTree, CdpTarget, ControlAction, SeatEvent, SeatMode, SeatSpec, UpdateSeatSpec, Viewport,
+    WindowInfo,
 };
 
 /// The channel of a message holding one stream frame.
@@ -317,30 +318,6 @@ pub enum ActionData {
         /// The result.
         value: serde_json::Value,
     },
-}
-
-/// One open window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WindowInfo {
-    /// Its stable id, as `FocusWindow` takes it.
-    pub id: String,
-    /// Its title.
-    pub title: String,
-    /// The app's id, such as `chromium`.
-    pub app_id: String,
-    /// Whether it has keyboard focus.
-    pub focused: bool,
-    /// Whether it is minimized to the taskbar.
-    pub minimized: bool,
-    /// Its frame's left edge.
-    pub x: i32,
-    /// Its frame's top edge.
-    pub y: i32,
-    /// Its frame's width.
-    pub width: u32,
-    /// Its frame's height.
-    pub height: u32,
 }
 
 /// Encodes a host message, header included.
@@ -799,6 +776,7 @@ mod tests {
             id: 1,
             action: ControlAction::Type {
                 text: "a".repeat(MAX_MESSAGE_LEN),
+                expected_window_id: None,
             },
         };
         assert!(matches!(

@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 hotseat-host = { path = "crates/hotseat-host" }
 hotseat-guest = { path = "crates/hotseat-guest" }
+hotseat-mcp = { path = "crates/hotseat-mcp" }
 hotseat-proto = { path = "crates/hotseat-proto" }
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false, features = [

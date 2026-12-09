@@ -7,8 +7,10 @@
 //! hand for development starts apps as itself.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::fchown;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,11 @@ pub(crate) use crate::apps::APP_PATH;
 const HOME_FILES: &str = "files";
 /// The mode a home directory is made with.
 const DIR_MODE: RawMode = 0o755;
+/// The apps' session bus's socket in the runtime directory.
+pub const SESSION_BUS: &str = "bus";
+/// Where AT-SPI2 installs the accessibility registry's service, which the
+/// bus starts when it is first asked for.
+const ACCESSIBILITY_SERVICES: &str = "/usr/share/dbus-1/accessibility-services";
 
 /// A user and group id to run apps as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +300,12 @@ impl AppLauncher {
             ("XDG_SESSION_TYPE", OsString::from("wayland")),
             ("HOME", home.into_os_string()),
             ("PATH", OsString::from(APP_PATH)),
+            // Apps expose their accessibility trees, which `a11y_tree`
+            // reads, without waiting for a screen reader to ask. GTK 3 and
+            // 4 bridge to AT-SPI2 themselves; Chromium and Qt need asking.
+            ("ACCESSIBILITY_ENABLED", OsString::from("1")),
+            ("QT_ACCESSIBILITY", OsString::from("1")),
+            ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", OsString::from("1")),
         ];
         if let Some(server) = pulse_server {
             env.push(("PULSE_SERVER", OsString::from(server)));
@@ -309,6 +322,16 @@ impl AppLauncher {
     #[must_use]
     pub fn with_x11_display(mut self, display: &str) -> Self {
         self.env.push(("DISPLAY", OsString::from(display)));
+        self
+    }
+
+    /// Connects apps to the session bus at `address`, as their
+    /// accessibility bus too ([`start_session_bus`]).
+    #[must_use]
+    pub fn with_session_bus(mut self, address: &str) -> Self {
+        for name in ["DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS"] {
+            self.env.push((name, OsString::from(address)));
+        }
         self
     }
 
@@ -405,6 +428,96 @@ impl AppLauncher {
         }
         command.spawn().map(drop)
     }
+}
+
+/// The apps' session bus, running until it is dropped.
+#[derive(Debug)]
+pub struct SessionBus {
+    _daemon: OwnedChild,
+    address: String,
+}
+
+impl SessionBus {
+    /// Its D-Bus address.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+/// Starts `dbus-daemon` as the apps' session bus at [`SESSION_BUS`] in
+/// `runtime_dir`, as the apps' user. It is their accessibility bus too:
+/// apps register their trees on it, it starts the AT-SPI2 registry when
+/// first asked, and the guest, as root or as the apps' user, reads it.
+///
+/// # Errors
+///
+/// When its configuration can't be written or it can't be started.
+pub fn start_session_bus(
+    program: &OsStr,
+    runtime_dir: &Path,
+    user: Option<SeatUser>,
+) -> io::Result<SessionBus> {
+    let address = bus_address(&runtime_dir.join(SESSION_BUS));
+    // The address is escaped to D-Bus's few safe characters, none of which
+    // XML escapes.
+    let config = format!(
+        "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN\"
+ \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">
+<busconfig>
+  <type>session</type>
+  <listen>{address}</listen>
+  <auth>EXTERNAL</auth>
+  <servicedir>{ACCESSIBILITY_SERVICES}</servicedir>
+  <policy context=\"default\">
+    <allow user=\"root\"/>
+    <allow send_destination=\"*\" eavesdrop=\"true\"/>
+    <allow eavesdrop=\"true\"/>
+    <allow own=\"*\"/>
+  </policy>
+</busconfig>
+"
+    );
+    let config_path = runtime_dir.join("bus.conf");
+    std::fs::write(&config_path, config)?;
+    let mut config_flag = OsString::from("--config-file=");
+    config_flag.push(&config_path);
+    let mut command = Command::new(program);
+    command
+        .arg(config_flag)
+        .args(["--nofork", "--nopidfile"])
+        .env_clear()
+        .env("PATH", APP_PATH)
+        .env("HOME", seat_home(user))
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        // The registry it starts finds its bus by this.
+        .env("AT_SPI_BUS_ADDRESS", &address)
+        .env("DBUS_SESSION_BUS_ADDRESS", &address)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0);
+    if let Some(user) = user {
+        user.apply(&mut command);
+    }
+    let daemon = OwnedChild::spawn(&mut command)?;
+    Ok(SessionBus {
+        _daemon: daemon,
+        address,
+    })
+}
+
+/// The D-Bus address of the Unix socket at `path`, escaped as the D-Bus
+/// specification's address grammar asks.
+fn bus_address(path: &Path) -> String {
+    let mut address = String::from("unix:path=");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_/.\\*".contains(&byte) {
+            address.push(char::from(byte));
+        } else {
+            let _ = write!(address, "%{byte:02x}");
+        }
+    }
+    address
 }
 
 /// Children an owner stops itself, by a token of their own: their PID, and
@@ -737,7 +850,8 @@ mod tests {
             Path::new("/run/hotseat"),
             Some("unix:/run/hotseat/pulse/native".to_owned()),
             None,
-        );
+        )
+        .with_session_bus("unix:path=/run/hotseat/bus");
         launcher.launch(None).expect("starts");
         let deadline = Instant::now() + Duration::from_secs(5);
         let env = loop {
@@ -759,15 +873,33 @@ mod tests {
         assert_eq!(
             vars,
             [
+                "ACCESSIBILITY_ENABLED",
+                "AT_SPI_BUS_ADDRESS",
+                "DBUS_SESSION_BUS_ADDRESS",
                 "HOME",
                 "PATH",
                 "PULSE_SERVER",
+                "QT_ACCESSIBILITY",
+                "QT_LINUX_ACCESSIBILITY_ALWAYS_ON",
                 "WAYLAND_DISPLAY",
                 "XDG_RUNTIME_DIR",
                 "XDG_SESSION_TYPE"
             ]
         );
         assert!(env.contains("WAYLAND_DISPLAY=wayland-0\n"));
+        assert!(env.contains("AT_SPI_BUS_ADDRESS=unix:path=/run/hotseat/bus\n"));
+    }
+
+    #[test]
+    fn bus_addresses_escape_all_but_the_safe_characters() {
+        assert_eq!(
+            bus_address(Path::new("/run/hotseat/bus")),
+            "unix:path=/run/hotseat/bus"
+        );
+        assert_eq!(
+            bus_address(Path::new("/tmp/a b;c=d/bus")),
+            "unix:path=/tmp/a%20b%3bc%3dd/bus"
+        );
     }
 
     #[test]

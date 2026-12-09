@@ -97,8 +97,8 @@ impl Arbiter {
     }
 
     /// Whether the agent may run `action` now. Reading the screen, the
-    /// accessibility tree, the window list or the clipboard, and asking
-    /// for a person, are allowed in every mode.
+    /// accessibility tree, the window list or the clipboard, waiting, and
+    /// asking for a person, are allowed in every mode.
     ///
     /// # Errors
     ///
@@ -193,7 +193,8 @@ const fn is_read_only(action: &ControlAction) -> bool {
     matches!(
         action,
         ControlAction::Screenshot
-            | ControlAction::A11yTree
+            | ControlAction::A11yTree { .. }
+            | ControlAction::Wait { .. }
             | ControlAction::Windows
             | ControlAction::ClipboardGet
             | ControlAction::RequestHuman { .. }
@@ -223,11 +224,14 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use hotseat_proto::{SecretString, WaitMs};
+
     use super::*;
 
     fn click() -> ControlAction {
         ControlAction::Type {
             text: "x".to_owned(),
+            expected_window_id: None,
         }
     }
 
@@ -255,9 +259,30 @@ mod tests {
         );
         assert!(!arbiter.accepts_viewer_input());
 
+        let secret = ControlAction::TypeSecret {
+            secret: SecretString::new("hunter2"),
+            expected_window_id: None,
+        };
+        assert_eq!(
+            arbiter.check_agent_action(&secret),
+            Err(ArbiterError::SeatInObserveMode)
+        );
+        arbiter.set_mode(SeatMode::Human, "person", None);
+        assert_eq!(
+            arbiter.check_agent_action(&secret),
+            Err(ArbiterError::SeatInHumanMode)
+        );
+
         for read in [
             ControlAction::Screenshot,
-            ControlAction::A11yTree,
+            ControlAction::A11yTree {
+                window_id: None,
+                max_depth: None,
+                roles: None,
+            },
+            ControlAction::Wait {
+                ms: WaitMs::try_from(1).expect("valid"),
+            },
             ControlAction::Windows,
             ControlAction::ClipboardGet,
             ControlAction::RequestHuman {

@@ -15,14 +15,14 @@ pub const MAX_FILE_SEGMENT_LEN: usize = 255;
 /// A path that can't name a file under a Seat's files directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error(
-    "a file path is 1 to 4096 bytes of `/`-separated names, each 1 to 255 bytes, with no `.`, `..`, `\\` or NUL"
+    "a file path is 1 to 4096 bytes of `/`-separated names, each 1 to 255 bytes, with no `.`, `..`, `\\` or control character"
 )]
 pub struct InvalidFilePath;
 
 /// The segments of `path`, a relative path under a Seat's files directory:
 /// not empty, not absolute, at most [`MAX_FILE_PATH_LEN`] bytes, and no
 /// segment empty, `.`, `..`, over [`MAX_FILE_SEGMENT_LEN`] bytes, or holding
-/// a `\` or NUL.
+/// a `\` or an ASCII control character (NUL to U+001F, and DEL).
 ///
 /// # Errors
 ///
@@ -37,7 +37,7 @@ pub fn file_path_segments(path: &str) -> Result<Vec<&str>, InvalidFilePath> {
             && *segment != "."
             && *segment != ".."
             && segment.len() <= MAX_FILE_SEGMENT_LEN
-            && !segment.contains(['\0', '\\'])
+            && !segment.chars().any(|c| c == '\\' || c.is_ascii_control())
     });
     if valid {
         Ok(segments)
@@ -80,6 +80,9 @@ mod tests {
             "a//b",
             "a/",
             "a/\0b",
+            "a/b\nc",
+            "a\x1fb",
+            "a\x7fb",
             "a\\..\\b",
             &long_segment,
             &long_path,

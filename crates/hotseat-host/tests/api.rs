@@ -161,6 +161,7 @@ impl ThreadDriver {
                 files_dir: Some(dir.join("files")),
                 cdp_port: self.cdp_port,
                 apps_dirs: Vec::new(),
+                dbus_daemon: None,
             };
             std::thread::spawn(move || control::run(&config))
         };
@@ -947,11 +948,48 @@ async fn actions_reach_the_real_guest() {
     assert_eq!(windows.status, StatusCode::OK);
     assert_eq!(windows.json(), json!({ "windows": [] }));
 
+    // With no window open, there is no tree to read, no element to click
+    // and no window with focus.
     let tree = host
         .call(Method::POST, &actions, Some(json!({ "type": "a11y_tree" })))
         .await;
-    assert_eq!(tree.status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(tree.error_code(), "unsupported");
+    assert_eq!(tree.status, StatusCode::BAD_REQUEST);
+    assert_eq!(tree.error_code(), "window_not_found");
+    let by_ref = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "click", "ref": "e1" })),
+        )
+        .await;
+    assert_eq!(by_ref.status, StatusCode::NOT_FOUND);
+    assert_eq!(by_ref.error_code(), "element_not_found");
+    let guarded = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "type", "text": "x", "expectedWindowId": "7" })),
+        )
+        .await;
+    assert_eq!(guarded.status, StatusCode::CONFLICT);
+    assert_eq!(guarded.error_code(), "window_focus_mismatch");
+
+    let waited = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "wait", "ms": 50 })),
+        )
+        .await;
+    assert_eq!(waited.json(), json!({ "ok": true }));
+    let too_long = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "wait", "ms": 10_001 })),
+        )
+        .await;
+    assert_eq!(too_long.status, StatusCode::BAD_REQUEST);
 
     let moved = host
         .call(
@@ -961,6 +999,22 @@ async fn actions_reach_the_real_guest() {
         )
         .await;
     assert_eq!(moved.json(), json!({ "ok": true }));
+
+    // A secret sent as a number is refused without being echoed.
+    let numeric_secret = host
+        .call(
+            Method::POST,
+            &actions,
+            Some(json!({ "type": "type_secret", "secret": 482_913 })),
+        )
+        .await;
+    assert_eq!(numeric_secret.status, StatusCode::BAD_REQUEST);
+    assert_eq!(numeric_secret.error_code(), "invalid_request");
+    assert!(
+        !numeric_secret.text().contains("482913"),
+        "{}",
+        numeric_secret.text()
+    );
     host.stop().await;
 }
 
@@ -1117,6 +1171,19 @@ async fn a_person_takes_over_and_hands_back_over_http() {
     assert_eq!(clicked.status, StatusCode::OK, "{}", clicked.text());
     assert_eq!(clicked.json(), json!({ "ok": true }));
     assert_eq!(next_event(&mut events).await["type"], "action_performed");
+
+    // A secret is typed, and its listeners never see it.
+    let secret = json!({ "type": "type_secret", "secret": "hunter2" });
+    let typed = host.call(Method::POST, &actions, Some(secret)).await;
+    assert_eq!(typed.status, StatusCode::OK, "{}", typed.text());
+    assert_eq!(
+        next_event(&mut events).await,
+        json!({
+            "type": "action_performed",
+            "actorId": "agent",
+            "action": { "type": "type_secret", "secret": "[REDACTED]" }
+        })
+    );
 
     // Destroying the Seat tells its listeners, then closes.
     host.call(Method::DELETE, &format!("/v1/seats/{id}"), None)

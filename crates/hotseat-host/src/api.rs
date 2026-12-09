@@ -610,6 +610,13 @@ fn action_error(code: &str, message: String) -> ApiError {
         "unsupported" => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
         "invalid_input" => (StatusCode::BAD_REQUEST, "invalid_input"),
         "window_not_found" => (StatusCode::BAD_REQUEST, "window_not_found"),
+        // Another window has focus, or an element's window closed: the
+        // desktop moved on from what the agent saw.
+        "window_focus_mismatch" => (StatusCode::CONFLICT, "window_focus_mismatch"),
+        "stale_ref" => (StatusCode::CONFLICT, "stale_ref"),
+        "element_not_found" => (StatusCode::NOT_FOUND, "element_not_found"),
+        "launch_failed" => (StatusCode::BAD_GATEWAY, "launch_failed"),
+        "a11y_unavailable" => (StatusCode::BAD_GATEWAY, "a11y_unavailable"),
         "target_not_found" => (StatusCode::NOT_FOUND, "target_not_found"),
         // The browser refused the command as given.
         "cdp_error" => (StatusCode::BAD_REQUEST, "cdp_error"),
