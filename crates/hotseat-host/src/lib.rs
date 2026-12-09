@@ -4,6 +4,8 @@
 //! - [`driver`]: the one seam between Hotseat and each sandbox.
 //! - [`guest_conn`]: the host's connection to the guest inside a Seat.
 //! - [`manager`]: every Seat's lifecycle, above the driver.
+//! - [`network`]: each Seat's egress policy and the proxy enforcing it.
+//! - [`profiles`]: persistent `/home/seat` profiles, one Seat at a time.
 //! - [`tokens`]: short-lived viewer tokens for one Seat each.
 //! - [`api`]: the Seat API over HTTP and WebSocket.
 
@@ -11,11 +13,14 @@ pub mod api;
 pub mod driver;
 pub mod guest_conn;
 pub mod manager;
+pub mod network;
+pub mod profiles;
 pub mod tokens;
 mod viewer_page;
 
-pub use driver::{DriverKind, GuestTransport, RunningSeat, SeatDriver};
+pub use driver::{DriverConfig, DriverKind, GuestTransport, RunningSeat, SeatDriver};
 pub use manager::SeatManager;
+pub use network::{EgressGuard, EgressRules};
 pub use tokens::{TokenSigner, ViewerScope};
 
 use hotseat_proto::SeatId;
@@ -29,9 +34,6 @@ pub enum HostError {
     /// No driver runs on this operating system.
     #[error("no driver runs on {0}; Hotseat runs on Linux and macOS")]
     UnsupportedPlatform(String),
-    /// The driver exists but isn't built yet.
-    #[error("the {0} driver is not implemented yet; use --driver=libkrun")]
-    DriverNotImplemented(DriverKind),
     /// The driver can't run here, or failed.
     #[error("{0}")]
     Driver(String),
@@ -44,6 +46,9 @@ pub enum HostError {
     /// The Seat is paused, so it can't do that.
     #[error("seat {0} is paused")]
     SeatPaused(SeatId),
+    /// Another Seat holds the profile.
+    #[error("the profile {0:?} is in use by another seat")]
+    ProfileInUse(String),
     /// The Seat's settings can't be run.
     #[error("invalid seat spec: {0}")]
     InvalidSpec(String),

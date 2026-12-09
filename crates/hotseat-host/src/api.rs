@@ -215,10 +215,10 @@ impl From<HostError> for ApiError {
                 (StatusCode::BAD_REQUEST, "invalid_request")
             }
             HostError::SeatPaused(_) => (StatusCode::CONFLICT, "seat_paused"),
+            HostError::ProfileInUse(_) => (StatusCode::CONFLICT, "profile_in_use"),
             HostError::SnapshotsUnsupported(_) => {
                 (StatusCode::NOT_IMPLEMENTED, "snapshots_unsupported")
             }
-            HostError::DriverNotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
             HostError::GuestDisconnected | HostError::GuestProtocol(_) => {
                 (StatusCode::BAD_GATEWAY, "guest_unavailable")
             }

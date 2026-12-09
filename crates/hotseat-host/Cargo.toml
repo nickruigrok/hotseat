@@ -18,7 +18,9 @@ futures-util.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 hotseat-proto.workspace = true
-hyper.workspace = true
+http-body-util.workspace = true
+# `server` for the egress proxy; axum builds it in already.
+hyper = { workspace = true, features = ["server"] }
 hyper-util.workspace = true
 libloading.workspace = true
 serde.workspace = true
@@ -36,7 +38,6 @@ rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 hotseat-guest.workspace = true
-http-body-util.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]

@@ -4,9 +4,13 @@
 //! A Seat joins the manager only once its guest said `Ready` and has its
 //! settings; a Seat that fails to get there is destroyed at once, so no VM
 //! outlives a failed start.
+//!
+//! A paused Seat's snapshot sits in its own directory under a snapshot
+//! root only the host's user can read, and goes when the Seat does.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -16,8 +20,10 @@ use hotseat_proto::{
     SeatStatus, UpdateSeatSpec,
 };
 
-use crate::driver::{RunningSeat, SeatDriver, check_egress};
+use crate::driver::{RunningSeat, SeatDir, SeatDriver, check_egress, remove_all_blocking};
 use crate::guest_conn::GuestConn;
+use crate::network::{EgressGuard, EgressRules};
+use crate::profiles;
 use crate::tokens::{
     SignedToken, TokenError, TokenSigner, ViewerClaims, ViewerScope, hex, unix_now,
 };
@@ -47,7 +53,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// One Seat the manager runs.
 struct ManagedSeat {
     id: SeatId,
+    /// Where the Seat's snapshot goes when it pauses.
+    snapshot: PathBuf,
     spec: Mutex<SeatSpec>,
+    /// The Seat's egress policy, which its proxy follows live.
+    egress: Arc<EgressGuard>,
     live: Mutex<Live>,
     /// The driver's handle; held across a pause, resume or destroy, so those
     /// never overlap.
@@ -92,10 +102,29 @@ impl ManagedSeat {
     }
 }
 
+/// Where paused Seats' snapshots go.
+#[derive(Debug)]
+enum SnapshotRoot {
+    /// A directory the host keeps, such as one in its data directory.
+    Kept(PathBuf),
+    /// A fresh directory of this manager's own, deleted when it drops.
+    Own(SeatDir),
+}
+
+impl SnapshotRoot {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Kept(path) => path,
+            Self::Own(dir) => dir.path(),
+        }
+    }
+}
+
 /// Runs every Seat on one driver.
 pub struct SeatManager {
     driver: Arc<dyn SeatDriver>,
     signer: TokenSigner,
+    snapshots: SnapshotRoot,
     seats: Mutex<HashMap<SeatId, Arc<ManagedSeat>>>,
     /// Set once [`SeatManager::shutdown_all`] begins; Seats still booting
     /// then are destroyed instead of joining.
@@ -112,12 +141,58 @@ impl std::fmt::Debug for SeatManager {
 
 impl SeatManager {
     /// A manager running Seats on `driver`, signing viewer tokens with
-    /// `signer`.
-    #[must_use]
-    pub fn new(driver: Arc<dyn SeatDriver>, signer: TokenSigner) -> Self {
+    /// `signer`, and keeping paused Seats' snapshots in a fresh directory
+    /// of its own that only this user can read and that goes when the
+    /// manager drops.
+    ///
+    /// # Errors
+    ///
+    /// When that directory can't be made.
+    pub fn new(driver: Arc<dyn SeatDriver>, signer: TokenSigner) -> Result<Self> {
+        Ok(Self::with_root(
+            driver,
+            signer,
+            SnapshotRoot::Own(SeatDir::create()?),
+        ))
+    }
+
+    /// A manager as [`SeatManager::new`] makes, keeping paused Seats'
+    /// snapshots in `dir`, which is made, or narrowed, to be this user's
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// When `dir` can't be made, or is no directory.
+    pub fn new_with_snapshots_dir(
+        driver: Arc<dyn SeatDriver>,
+        signer: TokenSigner,
+        dir: &Path,
+    ) -> Result<Self> {
+        let dir = std::path::absolute(dir)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        // Never through a link: the snapshots must stay where they're put.
+        if !std::fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(HostError::Driver(format!(
+                "{} is not a directory for snapshots",
+                dir.display()
+            )));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(Self::with_root(driver, signer, SnapshotRoot::Kept(dir)))
+    }
+
+    fn with_root(
+        driver: Arc<dyn SeatDriver>,
+        signer: TokenSigner,
+        snapshots: SnapshotRoot,
+    ) -> Self {
         Self {
             driver,
             signer,
+            snapshots,
             seats: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
         }
@@ -151,12 +226,13 @@ impl SeatManager {
     /// the driver or the guest failed; the Seat is destroyed then.
     pub async fn create_seat(&self, spec: SeatSpec) -> Result<SeatInfo> {
         validate_spec(&spec)?;
+        let egress = Arc::new(EgressGuard::new(EgressRules::compile(&spec.egress)?));
         check_egress(self.driver.as_ref(), &spec.egress)?;
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(HostError::ShuttingDown);
         }
         let id = new_seat_id()?;
-        let running = self.driver.create(&spec).await?;
+        let running = self.driver.create(&spec, &egress).await?;
         let conn = match boot(running.as_ref(), &spec).await {
             Ok(conn) => conn,
             Err(error) => {
@@ -167,8 +243,10 @@ impl SeatManager {
             }
         };
         let seat = Arc::new(ManagedSeat {
+            snapshot: self.snapshots.path().join(id.as_str()),
             id: id.clone(),
             spec: Mutex::new(spec),
+            egress,
             live: Mutex::new(Live {
                 status: SeatStatus::Running,
                 conn: Some(Arc::new(conn)),
@@ -224,30 +302,40 @@ impl SeatManager {
         self.seat(id)?.conn()
     }
 
-    /// Changes a running Seat's theme or egress live.
+    /// Changes a running Seat's theme or egress live. New egress applies
+    /// on the host at once, before the guest hears of it: to new
+    /// connections, and to open ones it no longer allows, which close.
     ///
     /// # Errors
     ///
-    /// [`HostError::InvalidSpec`] for egress the driver can't enforce, or
-    /// when there is no such running Seat, or its guest is gone.
+    /// [`HostError::InvalidSpec`] for egress that is invalid or the driver
+    /// can't enforce, or when there is no such running Seat, or its guest
+    /// is gone.
     pub async fn update_seat(&self, id: &SeatId, update: UpdateSeatSpec) -> Result<SeatInfo> {
-        if let Some(egress) = &update.egress {
-            check_egress(self.driver.as_ref(), egress)?;
-        }
+        let egress = update
+            .egress
+            .as_ref()
+            .map(|egress| {
+                let rules = EgressRules::compile(egress)?;
+                check_egress(self.driver.as_ref(), egress)?;
+                Ok::<_, HostError>((rules, egress.clone()))
+            })
+            .transpose()?;
         let seat = self.seat(id)?;
         let conn = seat.conn()?;
+        if let Some((rules, egress)) = egress {
+            // Under the spec's lock, so concurrent updates leave the policy
+            // in force and the one reported the same.
+            let mut spec = lock(&seat.spec);
+            seat.egress.set(rules);
+            spec.egress = egress;
+        }
         conn.send(&HostMessage::UpdateSeat {
             update: update.clone(),
         })
         .await?;
-        {
-            let mut spec = lock(&seat.spec);
-            if let Some(theme) = update.theme {
-                spec.theme.apply_update(theme);
-            }
-            if let Some(egress) = update.egress {
-                spec.egress = egress;
-            }
+        if let Some(theme) = update.theme {
+            lock(&seat.spec).theme.apply_update(theme);
         }
         Ok(seat.info())
     }
@@ -358,7 +446,7 @@ impl SeatManager {
         let conn = seat.conn()?;
         // Pausing may take the guest's connection down with it.
         conn.expect_hang_up();
-        if let Err(error) = handle.pause(&snapshot_dir(id)).await {
+        if let Err(error) = handle.pause(&seat.snapshot).await {
             conn.cancel_expected_hang_up();
             return Err(error);
         }
@@ -396,7 +484,10 @@ impl SeatManager {
             return Ok(seat.info());
         }
         let spec = lock(&seat.spec).clone();
-        let restored = self.driver.restore(&snapshot_dir(id), &spec).await?;
+        let restored = self
+            .driver
+            .restore(&seat.snapshot, &spec, &seat.egress)
+            .await?;
         let conn = match boot(restored.as_ref(), &spec).await {
             Ok(conn) => conn,
             Err(error) => {
@@ -435,7 +526,7 @@ impl SeatManager {
 }
 
 /// Stops a Seat the manager no longer lists: tells its listeners, lets its
-/// guest hang up, and destroys it.
+/// guest hang up, destroys it, and deletes its snapshot, if it has one.
 async fn stop(seat: &ManagedSeat) -> Result<()> {
     let mut running = seat.running.lock().await;
     let conn = {
@@ -450,10 +541,15 @@ async fn stop(seat: &ManagedSeat) -> Result<()> {
         conn.shut_down(SHUTDOWN_GRACE).await;
         conn.close();
     }
-    match running.take() {
+    let destroyed = match running.take() {
         Some(running) => running.destroy().await,
         None => Ok(()),
-    }
+    };
+    // Deleted off the async worker, even when the VM couldn't be destroyed.
+    let removed = remove_all_blocking(seat.snapshot.clone()).await;
+    destroyed?;
+    removed?;
+    Ok(())
 }
 
 /// Connects to a booted Seat's guest and gives it its settings.
@@ -462,13 +558,6 @@ async fn boot(running: &dyn RunningSeat, spec: &SeatSpec) -> Result<GuestConn> {
     conn.send(&HostMessage::ConfigureSeat { spec: spec.clone() })
         .await?;
     Ok(conn)
-}
-
-/// Where a Seat's snapshot goes when it pauses.
-fn snapshot_dir(id: &SeatId) -> PathBuf {
-    std::env::temp_dir()
-        .join("hotseat-snapshots")
-        .join(id.as_str())
 }
 
 /// A fresh, unguessable Seat id: `seat_` and 16 hex digits.
@@ -509,6 +598,9 @@ fn validate_spec(spec: &SeatSpec) -> Result<()> {
         return Err(HostError::InvalidSpec(format!(
             "the image name must be 1 to {MAX_IMAGE_LEN} bytes"
         )));
+    }
+    if let Some(profile) = &spec.profile {
+        profiles::validate_name(profile.as_str())?;
     }
     Ok(())
 }
@@ -558,6 +650,10 @@ mod tests {
             },
             SeatSpec {
                 image: String::new(),
+                ..SeatSpec::default()
+            },
+            SeatSpec {
+                profile: Some("-work".parse().expect("a seat id")),
                 ..SeatSpec::default()
             },
         ];

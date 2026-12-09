@@ -258,7 +258,7 @@ fn reap_exited() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub use pid1::{is_pid1, mount_pseudo_filesystems, power_off, stop_all_processes};
+pub use pid1::{is_pid1, mount_home_disk, mount_pseudo_filesystems, power_off, stop_all_processes};
 
 #[cfg(target_os = "linux")]
 mod pid1 {
@@ -341,6 +341,30 @@ mod pid1 {
             if let Err(error) = mounted {
                 tracing::error!(%error, target, "mounting a pseudo-filesystem failed");
             }
+        }
+    }
+
+    /// The disk a microVM gives the Seat for `/home/seat`, its second drive.
+    const HOME_DISK: &str = "/dev/vdb";
+
+    /// Mounts the Seat's home disk at `/home/seat` when the VM has one, as
+    /// Firecracker's Seats do: their root file system is read-only.
+    pub fn mount_home_disk() {
+        if !Path::new(HOME_DISK).exists() || is_mounted(super::SEAT_HOME) {
+            return;
+        }
+        let mounted = fs::create_dir_all(super::SEAT_HOME).and_then(|()| {
+            mount(
+                HOME_DISK,
+                super::SEAT_HOME,
+                "ext4",
+                MountFlags::NOSUID.union(MountFlags::NODEV),
+                c"",
+            )
+            .map_err(io::Error::from)
+        });
+        if let Err(error) = mounted {
+            tracing::error!(%error, "mounting the home disk failed");
         }
     }
 

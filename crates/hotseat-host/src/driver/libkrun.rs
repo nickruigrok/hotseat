@@ -20,42 +20,31 @@
 
 use std::convert::Infallible;
 use std::ffi::{CString, OsStr, c_char};
-use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use hotseat_proto::SeatSpec;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::driver::{DriverKind, GuestTransport, RunningSeat, SeatDriver};
-use crate::tokens::hex;
+use crate::driver::{
+    DriverKind, GUEST_PATH, GUEST_VSOCK_PORT, GuestTransport, RunningSeat, SeatDir, SeatDriver,
+    clone_path, remove_all_blocking, stop_child,
+};
+use crate::network::EgressGuard;
 use crate::{HostError, Result};
 
 /// Overrides where `libkrun` is loaded from.
 pub const LIBRARY_ENV: &str = "HOTSEAT_LIBKRUN_PATH";
 /// The hidden `hotseat` subcommand that enters one VM.
 pub const VM_SUBCOMMAND: &str = "_krun-vm";
-/// Where the guest binary sits in the root file system.
-pub const GUEST_PATH: &str = "/sbin/hotseat-guest";
-/// The vsock port the guest listens on.
-pub const GUEST_VSOCK_PORT: u32 = 1024;
 /// The socket libkrun bridges the guest's port to, in the Seat's directory.
 const SOCKET_NAME: &str = "guest.sock";
 /// The Seat's own root file system, in its directory.
 const ROOTFS_NAME: &str = "rootfs";
-
-/// How `cp` copies a root file system, tried in order: cloned file by file
-/// with `clonefile` on APFS, else copied.
-#[cfg(target_os = "macos")]
-const COPY_ARGS: &[&[&str]] = &[&["-c", "-a"], &["-a"]];
-/// How `cp` copies a root file system: reflinked where the file system
-/// can (Btrfs, XFS), else copied.
-#[cfg(not(target_os = "macos"))]
-const COPY_ARGS: &[&[&str]] = &[&["-a", "--reflink=auto"]];
 
 /// Where `libkrun` is looked for, after [`LIBRARY_ENV`].
 #[cfg(target_os = "macos")]
@@ -162,11 +151,15 @@ impl SeatDriver for LibkrunDriver {
         false
     }
 
-    async fn create(&self, spec: &SeatSpec) -> Result<Box<dyn RunningSeat>> {
+    async fn create(
+        &self,
+        spec: &SeatSpec,
+        _egress: &Arc<EgressGuard>,
+    ) -> Result<Box<dyn RunningSeat>> {
         // Deleted with everything in it if the Seat doesn't start.
         let dir = SeatDir::create()?;
         let root = dir.path().join(ROOTFS_NAME);
-        clone_rootfs(&self.rootfs, &root).await?;
+        clone_path(&self.rootfs, &root).await?;
         let socket = dir.path().join(SOCKET_NAME);
         let child = Command::new(&self.helper)
             .arg(VM_SUBCOMMAND)
@@ -189,71 +182,13 @@ impl SeatDriver for LibkrunDriver {
         }))
     }
 
-    async fn restore(&self, _snapshot: &Path, _spec: &SeatSpec) -> Result<Box<dyn RunningSeat>> {
+    async fn restore(
+        &self,
+        _snapshot: &Path,
+        _spec: &SeatSpec,
+        _egress: &Arc<EgressGuard>,
+    ) -> Result<Box<dyn RunningSeat>> {
         Err(HostError::SnapshotsUnsupported(DriverKind::Libkrun))
-    }
-}
-
-/// Copies the root file system `template` to `target`, which doesn't exist
-/// yet, copy-on-write where the file system can.
-async fn clone_rootfs(template: &Path, target: &Path) -> Result<()> {
-    let mut failure = Vec::new();
-    for args in COPY_ARGS {
-        let copied = Command::new("cp")
-            .args(*args)
-            .arg(template)
-            .arg(target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await?;
-        if copied.status.success() {
-            return Ok(());
-        }
-        failure = copied.stderr;
-        // What a failed copy left, before the next way tries again.
-        remove_all(target)?;
-    }
-    Err(HostError::Driver(format!(
-        "couldn't copy the root file system {} for a Seat: {}",
-        template.display(),
-        String::from_utf8_lossy(&failure).trim()
-    )))
-}
-
-/// Deletes `path` and everything in it; nothing there is no error.
-fn remove_all(path: &Path) -> io::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-/// A fresh directory only this user can read, for one Seat's socket and
-/// root file system. Deleted, with everything in it, when dropped.
-#[derive(Debug)]
-struct SeatDir(PathBuf);
-
-impl SeatDir {
-    fn create() -> Result<Self> {
-        let mut id = [0; 8];
-        getrandom::fill(&mut id).map_err(|error| HostError::Random(error.to_string()))?;
-        let dir = std::env::temp_dir().join(format!("hotseat-{}", hex(&id)));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for SeatDir {
-    fn drop(&mut self) {
-        if let Err(error) = remove_all(&self.0) {
-            tracing::warn!(%error, dir = %self.0.display(), "deleting a Seat's directory failed");
-        }
     }
 }
 
@@ -286,17 +221,10 @@ impl RunningSeat for KrunSeat {
     }
 
     async fn destroy(mut self: Box<Self>) -> Result<()> {
-        let child = self.child.get_mut();
         // A VM that already stopped has nothing left to kill.
-        let stopped = match child.try_wait() {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) | Err(_) => child.kill().await,
-        };
+        let stopped = stop_child(self.child.get_mut()).await;
         // Deleted off the async worker even when the VM couldn't be stopped.
-        let dir = self.dir.path().to_path_buf();
-        let removed = tokio::task::spawn_blocking(move || remove_all(&dir))
-            .await
-            .unwrap_or_else(|error| Err(io::Error::other(error)));
+        let removed = remove_all_blocking(self.dir.path().to_path_buf()).await;
         stopped?;
         removed?;
         Ok(())
@@ -517,7 +445,7 @@ mod tests {
     async fn seat_dir_with_root(template: &Path) -> (SeatDir, PathBuf) {
         let dir = SeatDir::create().expect("creates");
         let root = dir.path().join(ROOTFS_NAME);
-        clone_rootfs(template, &root).await.expect("copies");
+        clone_path(template, &root).await.expect("copies");
         (dir, root)
     }
 
@@ -568,7 +496,7 @@ mod tests {
         let path = dir.path().to_owned();
         let missing = path.join("no-such-template");
         assert!(matches!(
-            clone_rootfs(&missing, &path.join(ROOTFS_NAME)).await,
+            clone_path(&missing, &path.join(ROOTFS_NAME)).await,
             Err(HostError::Driver(_))
         ));
         assert!(!path.join(ROOTFS_NAME).exists());

@@ -13,9 +13,13 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use hotseat_host::api::{self, ApiConfig};
 use hotseat_host::driver::libkrun::{self, KrunVm, LibkrunStatus};
-use hotseat_host::driver::open_driver;
+use hotseat_host::driver::{GUEST_PATH, firecracker, gvisor, open_driver};
+use hotseat_host::guest_conn::GuestConn;
 use hotseat_host::tokens::DEFAULT_TTL_SECONDS;
-use hotseat_host::{DriverKind, HostError, SeatManager, TokenSigner, ViewerScope};
+use hotseat_host::{
+    DriverConfig, DriverKind, EgressGuard, EgressRules, HostError, SeatManager, TokenSigner,
+    ViewerScope,
+};
 use hotseat_proto::{SeatId, SeatInfo, SeatSpec};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::http::uri::Authority;
@@ -29,6 +33,8 @@ const DEFAULT_HOST: &str = "http://127.0.0.1:7420";
 const MAX_RESPONSE_LEN: usize = 4 * 1024 * 1024;
 /// How long a host has to answer, connecting included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a golden snapshot's Seat may take to boot.
+const GOLDEN_BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The desktop runtime for AI agents.
 #[derive(Debug, Parser)]
@@ -38,13 +44,53 @@ struct Cli {
     command: Command,
 }
 
-/// Where Seats boot from.
+/// Where Seats boot from, and the sandboxes' own programs.
 #[derive(Debug, Clone, clap::Args)]
-struct RootfsArgs {
+struct SandboxArgs {
     /// The Seat root file system: a directory built by
-    /// `image/rootfs/build.sh --format=dir`.
+    /// `image/rootfs/build.sh --format=dir` for libkrun and gVisor, or its
+    /// `rootfs.squashfs` for Firecracker. In the data directory by default.
     #[arg(long, env = "HOTSEAT_ROOTFS")]
     rootfs: Option<PathBuf>,
+    /// The guest kernel Firecracker boots, built by `image/kernel/build.sh`.
+    /// `vmlinux` in the data directory by default.
+    #[arg(long, env = "HOTSEAT_KERNEL")]
+    kernel: Option<PathBuf>,
+    /// Where root file systems, kernels and persistent profiles live.
+    /// `$XDG_DATA_HOME/hotseat` by default.
+    #[arg(long, env = "HOTSEAT_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// The `firecracker` binary.
+    #[arg(long, default_value = firecracker::DEFAULT_BIN)]
+    firecracker_bin: PathBuf,
+    /// The `runsc` binary.
+    #[arg(long, default_value = gvisor::DEFAULT_BIN)]
+    runsc_bin: PathBuf,
+}
+
+impl SandboxArgs {
+    /// What the `kind` driver boots from: what was asked for, or the
+    /// data directory's.
+    fn config(&self, kind: DriverKind) -> DriverConfig {
+        let data_dir = self.data_dir.clone().unwrap_or_else(default_data_dir);
+        let rootfs_name = match kind {
+            DriverKind::Firecracker => "rootfs.squashfs",
+            DriverKind::Libkrun | DriverKind::Gvisor => "rootfs",
+        };
+        DriverConfig {
+            rootfs: self
+                .rootfs
+                .clone()
+                .unwrap_or_else(|| data_dir.join(rootfs_name)),
+            kernel: self
+                .kernel
+                .clone()
+                .unwrap_or_else(|| data_dir.join("vmlinux")),
+            data_dir,
+            firecracker_bin: self.firecracker_bin.clone(),
+            runsc_bin: self.runsc_bin.clone(),
+        }
+    }
 }
 
 /// Which host to talk to.
@@ -73,7 +119,7 @@ enum Command {
         #[arg(long, env = "HOTSEAT_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
         #[command(flatten)]
-        rootfs: RootfsArgs,
+        sandbox: SandboxArgs,
     },
     /// Start a Seat and open it in the browser.
     Up {
@@ -81,7 +127,7 @@ enum Command {
         #[arg(long)]
         driver: Option<DriverKind>,
         #[command(flatten)]
-        rootfs: RootfsArgs,
+        sandbox: SandboxArgs,
         /// The address to serve the Seat on; a free port by default.
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: SocketAddr,
@@ -128,7 +174,7 @@ enum Command {
     /// Check that this machine can run Seats.
     Doctor {
         #[command(flatten)]
-        rootfs: RootfsArgs,
+        sandbox: SandboxArgs,
     },
     /// Build Seat images.
     Image {
@@ -138,7 +184,7 @@ enum Command {
     /// Build golden snapshots.
     Snapshot {
         #[command(subcommand)]
-        command: BuildCommand,
+        command: SnapshotCommand,
     },
     /// Run one libkrun VM in this process; the libkrun driver starts it.
     #[command(name = "_krun-vm", hide = true)]
@@ -158,6 +204,19 @@ enum Command {
 enum BuildCommand {
     /// Build it.
     Build,
+}
+
+#[derive(Debug, Subcommand)]
+enum SnapshotCommand {
+    /// Boot a Seat in Firecracker until its desktop is ready, and save it
+    /// as a snapshot.
+    Build {
+        /// The directory to write the snapshot to.
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        sandbox: SandboxArgs,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -180,6 +239,8 @@ enum CliError {
     },
     #[error("this machine can't run Seats yet; see the checks above")]
     NotReady,
+    #[error("stopped by a signal")]
+    Interrupted,
 }
 
 /// The driver to run Seats with: the one asked for, or the host's best.
@@ -188,21 +249,19 @@ fn resolve_driver(driver: Option<DriverKind>) -> Result<DriverKind, HostError> {
     driver.map_or_else(DriverKind::detect, Ok)
 }
 
-/// The root file system: the one asked for, or the default place.
-fn resolve_rootfs(rootfs: &RootfsArgs) -> PathBuf {
-    rootfs.rootfs.clone().unwrap_or_else(|| {
-        // An empty variable is unset, as the XDG Base Directory spec has it.
-        std::env::var_os("XDG_DATA_HOME")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|home| !home.is_empty())
-                    .map(|home| Path::new(&home).join(".local/share"))
-            })
-            .unwrap_or_default()
-            .join("hotseat/rootfs")
-    })
+/// Hotseat's data directory: `hotseat` in the XDG data directory.
+fn default_data_dir() -> PathBuf {
+    // An empty variable is unset, as the XDG Base Directory spec has it.
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| Path::new(&home).join(".local/share"))
+        })
+        .unwrap_or_default()
+        .join("hotseat")
 }
 
 fn main() -> ExitCode {
@@ -243,14 +302,14 @@ async fn run(command: Command) -> Result<(), CliError> {
             listen,
             driver,
             api_key,
-            rootfs,
-        } => serve(listen, driver, api_key, &rootfs).await,
+            sandbox,
+        } => serve(listen, driver, api_key, &sandbox).await,
         Command::Up {
             driver,
-            rootfs,
+            sandbox,
             listen,
             no_open,
-        } => up(listen, driver, &rootfs, no_open).await,
+        } => up(listen, driver, &sandbox, no_open).await,
         Command::Ls { host } => ls(&Client::new(&host)?).await,
         Command::Open { id, host, no_open } => {
             let client = Client::new(&host)?;
@@ -293,13 +352,13 @@ async fn run(command: Command) -> Result<(), CliError> {
             println!("Resumed {id}");
             Ok(())
         }
-        Command::Doctor { rootfs } => doctor(&resolve_rootfs(&rootfs)),
+        Command::Doctor { sandbox } => doctor(&sandbox),
         Command::Image { .. } => Err(CliError::NotYetImplemented {
             command: "image build",
         }),
-        Command::Snapshot { .. } => Err(CliError::NotYetImplemented {
-            command: "snapshot build",
-        }),
+        Command::Snapshot {
+            command: SnapshotCommand::Build { out, sandbox },
+        } => build_snapshot(&out, &sandbox).await,
         Command::KrunVm { .. } => Err(CliError::Usage(
             "_krun-vm runs outside the async runtime".to_owned(),
         )),
@@ -340,12 +399,17 @@ async fn start_host(
     listen: SocketAddr,
     driver: Option<DriverKind>,
     api_key: Option<String>,
-    rootfs: &RootfsArgs,
+    sandbox: &SandboxArgs,
 ) -> Result<LocalHost, CliError> {
     let api_key = checked_api_key(api_key)?;
     let kind = resolve_driver(driver)?;
-    let driver = open_driver(kind, &resolve_rootfs(rootfs))?;
-    let manager = Arc::new(SeatManager::new(driver, TokenSigner::generate()?));
+    let config = sandbox.config(kind);
+    let driver = open_driver(kind, &config)?;
+    let manager = Arc::new(SeatManager::new_with_snapshots_dir(
+        driver,
+        TokenSigner::generate()?,
+        &config.data_dir.join("snapshots"),
+    )?);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;
     if api_key.is_none() && !addr.ip().is_loopback() {
@@ -413,10 +477,10 @@ async fn serve(
     listen: SocketAddr,
     driver: Option<DriverKind>,
     api_key: Option<String>,
-    rootfs: &RootfsArgs,
+    sandbox: &SandboxArgs,
 ) -> Result<(), CliError> {
     init_logging();
-    let host = start_host(listen, driver, api_key, rootfs).await?;
+    let host = start_host(listen, driver, api_key, sandbox).await?;
     tracing::info!(address = %host.addr, driver = host.manager.driver_name(), "serving the Seat API");
     host.run_until_signal().await
 }
@@ -424,11 +488,11 @@ async fn serve(
 async fn up(
     listen: SocketAddr,
     driver: Option<DriverKind>,
-    rootfs: &RootfsArgs,
+    sandbox: &SandboxArgs,
     no_open: bool,
 ) -> Result<(), CliError> {
     init_logging();
-    let host = start_host(listen, driver, None, rootfs).await?;
+    let host = start_host(listen, driver, None, sandbox).await?;
     // Ctrl+C while the Seat boots stops it too: the boot is dropped, which
     // kills its VM. However `up` ends, every Seat goes with it.
     let up = tokio::select! {
@@ -462,6 +526,44 @@ async fn open_seat(host: &LocalHost, no_open: bool) -> Result<(), CliError> {
         no_open,
     );
     Ok(())
+}
+
+/// Boots a Seat in Firecracker, waits for its desktop, and pauses it into
+/// `out`: a golden snapshot. The Seat goes either way, Ctrl+C or `SIGTERM`
+/// included.
+async fn build_snapshot(out: &Path, sandbox: &SandboxArgs) -> Result<(), CliError> {
+    init_logging();
+    let driver = open_driver(
+        DriverKind::Firecracker,
+        &sandbox.config(DriverKind::Firecracker),
+    )?;
+    let egress = Arc::new(EgressGuard::new(EgressRules::deny()));
+    let spec = SeatSpec::default();
+    // A boot cut short is dropped, which kills its VM and deletes its
+    // directory.
+    let seat = tokio::select! {
+        seat = driver.create(&spec, &egress) => seat?,
+        signal = shutdown_signal() => return Err(interrupted(signal)),
+    };
+    let built = tokio::select! {
+        built = async {
+            let (conn, _ready) = GuestConn::connect(seat.transport(), GOLDEN_BOOT_TIMEOUT).await?;
+            // The guest waits for its next host, as it does in every snapshot.
+            drop(conn);
+            seat.pause(out).await
+        } => built.map_err(CliError::from),
+        signal = shutdown_signal() => Err(interrupted(signal)),
+    };
+    let destroyed = seat.destroy().await;
+    built?;
+    destroyed?;
+    println!("Wrote a golden snapshot to {}", out.display());
+    Ok(())
+}
+
+/// Why a command stopped when a signal came, or waiting for one failed.
+fn interrupted(signal: std::io::Result<()>) -> CliError {
+    signal.map_or_else(CliError::from, |()| CliError::Interrupted)
 }
 
 /// Prints the viewer's address and, unless `no_open`, opens it.
@@ -684,13 +786,55 @@ fn check(ok: bool, what: &str, detail: &str) {
     println!("[{mark}] {what}: {detail}");
 }
 
-fn on_path(program: &str) -> Option<PathBuf> {
+fn on_path(program: &Path) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(program))
         .find(|path| path.is_file())
 }
 
-fn doctor(rootfs: &Path) -> Result<(), CliError> {
+/// Where `program` runs from: itself when it is a path, else from `PATH`.
+fn find_program(program: &Path) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        program.is_file().then(|| program.to_owned())
+    } else {
+        on_path(program)
+    }
+}
+
+/// Checks that `program` can run, by its `what`.
+fn check_program(what: &str, program: &Path) -> bool {
+    let found = find_program(program);
+    let detail = found.as_ref().map_or_else(
+        || format!("{} not found", program.display()),
+        |path| path.display().to_string(),
+    );
+    check(found.is_some(), what, &detail);
+    found.is_some()
+}
+
+/// Checks the root file system the `kind` driver boots.
+fn check_rootfs(kind: DriverKind, rootfs: &Path) -> bool {
+    let (ready, build) = match kind {
+        DriverKind::Firecracker => (rootfs.is_file(), "--format=squashfs"),
+        DriverKind::Libkrun | DriverKind::Gvisor => (
+            rootfs.join(GUEST_PATH.trim_start_matches('/')).is_file(),
+            "--format=dir",
+        ),
+    };
+    let detail = if ready {
+        rootfs.display().to_string()
+    } else {
+        format!(
+            "{} is no Seat root file system for {kind}; build one with image/rootfs/build.sh \
+             {build} and pass --rootfs",
+            rootfs.display()
+        )
+    };
+    check(ready, "Root file system", &detail);
+    ready
+}
+
+fn doctor(sandbox: &SandboxArgs) -> Result<(), CliError> {
     let os = std::env::consts::OS;
     check(
         matches!(os, "linux" | "macos"),
@@ -702,19 +846,49 @@ fn doctor(rootfs: &Path) -> Result<(), CliError> {
         Ok(kind) => check(true, "Driver", kind.name()),
         Err(error) => check(false, "Driver", &error.to_string()),
     }
+    let Ok(kind) = driver else {
+        return Err(CliError::NotReady);
+    };
+    let config = sandbox.config(kind);
+    let mut firecracker_ready = false;
+    let mut gvisor_ready = false;
     if os == "linux" {
         let kvm = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/kvm");
-        match kvm {
-            Ok(_) => check(true, "/dev/kvm", "readable and writable"),
-            Err(error) => check(false, "/dev/kvm", &error.to_string()),
-        }
-        match on_path("runsc") {
-            Some(path) => check(true, "runsc", &path.display().to_string()),
-            None => check(false, "runsc", "not on PATH"),
-        }
+        let kvm_ready = match kvm {
+            Ok(_) => {
+                check(true, "/dev/kvm", "readable and writable");
+                true
+            }
+            Err(error) => {
+                check(false, "/dev/kvm", &error.to_string());
+                false
+            }
+        };
+        let firecracker = check_program("firecracker", &config.firecracker_bin);
+        let kernel = config.kernel.is_file();
+        check(
+            kernel,
+            "Kernel",
+            &if kernel {
+                config.kernel.display().to_string()
+            } else {
+                format!(
+                    "{} not found; build one with image/kernel/build.sh and pass --kernel",
+                    config.kernel.display()
+                )
+            },
+        );
+        // Firecracker formats each Seat's home disk with it.
+        let mkfs = kind != DriverKind::Firecracker
+            || check_program(
+                "mkfs.ext4",
+                &firecracker::FirecrackerConfig::new(&config).mkfs_bin,
+            );
+        firecracker_ready = kvm_ready && firecracker && kernel && mkfs;
+        gvisor_ready = check_program("runsc", &config.runsc_bin);
     }
     let libkrun = libkrun::probe();
     match &libkrun {
@@ -725,33 +899,13 @@ fn doctor(rootfs: &Path) -> Result<(), CliError> {
             &format!("not found; {}", libkrun::INSTALL_GUIDANCE),
         ),
     }
-    let guest = rootfs.join(libkrun::GUEST_PATH.trim_start_matches('/'));
-    let rootfs_ready = guest.is_file();
-    check(
-        rootfs_ready,
-        "Root file system",
-        &if rootfs_ready {
-            rootfs.display().to_string()
-        } else {
-            format!(
-                "{} has no {}; build one with image/rootfs/build.sh --format=dir and pass --rootfs",
-                rootfs.display(),
-                libkrun::GUEST_PATH
-            )
-        },
-    );
-    let ready = match driver {
-        Ok(DriverKind::Libkrun) => matches!(libkrun, LibkrunStatus::Available(_)) && rootfs_ready,
-        Ok(kind) => {
-            check(
-                false,
-                "Driver",
-                &HostError::DriverNotImplemented(kind).to_string(),
-            );
-            false
-        }
-        Err(_) => false,
-    };
+    let rootfs = check_rootfs(kind, &config.rootfs);
+    let ready = rootfs
+        && match kind {
+            DriverKind::Firecracker => firecracker_ready,
+            DriverKind::Gvisor => gvisor_ready,
+            DriverKind::Libkrun => matches!(libkrun, LibkrunStatus::Available(_)),
+        };
     if ready {
         println!("Ready: `hotseat up` starts a Seat.");
         Ok(())
@@ -798,7 +952,7 @@ mod tests {
         let up = Cli::try_parse_from(["hotseat", "up", "--no-open", "--rootfs", "/r"]).expect("up");
         assert!(matches!(
             up.command,
-            Command::Up { no_open: true, rootfs: RootfsArgs { rootfs: Some(ref path) }, .. }
+            Command::Up { no_open: true, sandbox: SandboxArgs { rootfs: Some(ref path), .. }, .. }
                 if path == Path::new("/r")
         ));
         let ls =
@@ -814,7 +968,7 @@ mod tests {
             &["hotseat", "resume", "seat_1"],
             &["hotseat", "doctor"],
             &["hotseat", "image", "build"],
-            &["hotseat", "snapshot", "build"],
+            &["hotseat", "snapshot", "build", "--out", "/golden"],
             &[
                 "hotseat",
                 "_krun-vm",
@@ -830,6 +984,55 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn each_driver_boots_from_the_data_directory_by_default() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).expect("parses");
+            let Command::Doctor { sandbox } = cli.command else {
+                panic!("doctor");
+            };
+            sandbox
+        };
+        let sandbox = parse(&["hotseat", "doctor", "--data-dir", "/data"]);
+        let firecracker = sandbox.config(DriverKind::Firecracker);
+        assert_eq!(firecracker.rootfs, Path::new("/data/rootfs.squashfs"));
+        assert_eq!(firecracker.kernel, Path::new("/data/vmlinux"));
+        assert_eq!(firecracker.firecracker_bin, Path::new("firecracker"));
+        let gvisor = sandbox.config(DriverKind::Gvisor);
+        assert_eq!(gvisor.rootfs, Path::new("/data/rootfs"));
+        assert_eq!(gvisor.runsc_bin, Path::new("runsc"));
+        assert_eq!(gvisor.data_dir, Path::new("/data"));
+
+        let sandbox = parse(&[
+            "hotseat",
+            "doctor",
+            "--rootfs",
+            "/r.squashfs",
+            "--kernel",
+            "/k",
+            "--firecracker-bin",
+            "/opt/fc",
+            "--runsc-bin",
+            "/opt/runsc",
+        ]);
+        let config = sandbox.config(DriverKind::Firecracker);
+        assert_eq!(
+            (
+                config.rootfs.as_path(),
+                config.kernel.as_path(),
+                config.firecracker_bin.as_path(),
+                config.runsc_bin.as_path()
+            ),
+            (
+                Path::new("/r.squashfs"),
+                Path::new("/k"),
+                Path::new("/opt/fc"),
+                Path::new("/opt/runsc")
+            )
+        );
+        assert!(Cli::try_parse_from(["hotseat", "snapshot", "build"]).is_err());
     }
 
     #[test]

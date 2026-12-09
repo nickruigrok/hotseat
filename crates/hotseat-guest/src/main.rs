@@ -24,7 +24,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 mod guest {
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
     use std::process::ExitCode;
 
@@ -36,6 +36,22 @@ mod guest {
 
     /// The browser's arguments before the page: draw on Wayland.
     const BROWSER_ARGS: &[&str] = &["--ozone-platform=wayland"];
+    /// Names the sandbox the host runs the Seat in, when it isn't a VM.
+    const SANDBOX_ENV: &str = "HOTSEAT_SANDBOX";
+    /// The browser's arguments in gVisor, which is the sandbox: the
+    /// browser's own needs kernel features gVisor doesn't offer, and its
+    /// `/dev/shm` is small.
+    const GVISOR_BROWSER_ARGS: &[&str] = &["--no-sandbox", "--disable-dev-shm-usage"];
+
+    /// The browser's arguments in the sandbox named by [`SANDBOX_ENV`].
+    fn browser_args(sandbox: Option<&OsStr>) -> Vec<OsString> {
+        let gvisor = sandbox == Some(OsStr::new("gvisor"));
+        BROWSER_ARGS
+            .iter()
+            .chain(if gvisor { GVISOR_BROWSER_ARGS } else { &[] })
+            .map(OsString::from)
+            .collect()
+    }
 
     /// PID 1 inside a Seat: the desktop, its stream and the link to the
     /// host.
@@ -109,7 +125,7 @@ mod guest {
             runtime_dir: args.runtime_dir,
             viewport,
             browser: args.browser,
-            browser_args: BROWSER_ARGS.iter().map(OsString::from).collect(),
+            browser_args: browser_args(std::env::var_os(SANDBOX_ENV).as_deref()),
             user: SeatUser::from_system(),
             reap_children: pid1,
         })
@@ -146,6 +162,7 @@ mod guest {
     #[cfg(target_os = "linux")]
     fn boot() {
         hotseat_guest::init::mount_pseudo_filesystems();
+        hotseat_guest::init::mount_home_disk();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -175,6 +192,21 @@ mod guest {
         #[test]
         fn the_command_line_is_well_formed() {
             Args::command().debug_assert();
+        }
+
+        #[test]
+        fn in_gvisor_the_browser_runs_without_its_own_sandbox() {
+            assert_eq!(
+                browser_args(Some(OsStr::new("gvisor"))),
+                [
+                    "--ozone-platform=wayland",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage"
+                ]
+            );
+            for sandbox in [None, Some(OsStr::new("")), Some(OsStr::new("firecracker"))] {
+                assert_eq!(browser_args(sandbox), ["--ozone-platform=wayland"]);
+            }
         }
 
         #[test]
