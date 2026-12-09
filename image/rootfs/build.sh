@@ -142,7 +142,8 @@ find "$root" -newermt "@$SOURCE_DATE_EPOCH" -print0 |
 mkdir -p "$out"
 if [[ $format == squashfs ]]; then
   image=$out/rootfs.squashfs
-  mksquashfs "$root" "$image" -noappend -comp zstd -no-xattrs \
+  # mksquashfs 4.6+ refuses -mkfs-time/-all-time when SOURCE_DATE_EPOCH is also set.
+  env -u SOURCE_DATE_EPOCH mksquashfs "$root" "$image" -noappend -comp zstd -no-xattrs \
     -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH"
   (cd "$out" && sha256sum rootfs.squashfs >rootfs.squashfs.sha256)
   echo "Built $image"
