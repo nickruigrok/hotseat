@@ -436,6 +436,7 @@ dependencies = [
  "bytes",
  "clap",
  "hotseat-host",
+ "hotseat-mcp",
  "hotseat-proto",
  "http-body-util",
  "hyper",
@@ -507,6 +508,19 @@ dependencies = [
 [[package]]
 name = "hotseat-mcp"
 version = "0.0.0"
+dependencies = [
+ "axum",
+ "base64",
+ "bytes",
+ "hotseat-proto",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "hotseat-proto"

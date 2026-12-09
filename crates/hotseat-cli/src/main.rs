@@ -200,6 +200,15 @@ enum Command {
         #[command(flatten)]
         host: HostArgs,
     },
+    /// Serve a Seat's tools to an MCP client over standard input and
+    /// output.
+    Mcp {
+        #[command(flatten)]
+        host: HostArgs,
+        /// The Seat the tools act on when a call names none.
+        #[arg(long, env = "HOTSEAT_SEAT")]
+        seat: Option<SeatId>,
+    },
     /// Check that this machine can run Seats.
     Doctor {
         #[command(flatten)]
@@ -401,6 +410,7 @@ async fn run(command: Command, overrides: &[&str]) -> Result<(), CliError> {
             println!("Resumed {id}");
             Ok(())
         }
+        Command::Mcp { host, seat } => mcp(&host, seat).await,
         Command::Doctor { sandbox } => doctor(&sandbox),
         Command::Image { .. } => Err(CliError::NotYetImplemented {
             command: "image build",
@@ -555,6 +565,18 @@ async fn serve(
     let host = start_host(listen, driver, api_key, sandbox).await?;
     tracing::info!(address = %host.addr, driver = host.manager.driver_name(), "serving the Seat API");
     host.run_until_signal().await
+}
+
+/// Serves MCP on standard input and output, logging to standard error
+/// alone: standard output carries nothing but the protocol.
+async fn mcp(host: &HostArgs, seat: Option<SeatId>) -> Result<(), CliError> {
+    init_logging();
+    let client = hotseat_mcp::HostClient::new(&host.host, host.api_key.clone())
+        .map_err(|error| CliError::Usage(error.to_string()))?;
+    let server = hotseat_mcp::Server::new(client, seat);
+    let input = tokio::io::BufReader::new(tokio::io::stdin());
+    hotseat_mcp::serve(server, input, tokio::io::stdout()).await?;
+    Ok(())
 }
 
 /// Where `up` starts its Seat.
@@ -1203,6 +1225,14 @@ mod tests {
         assert!(
             matches!(ls.command, Command::Ls { host: HostArgs { ref host, .. } } if host == "http://10.0.0.2:7420")
         );
+        let mcp = Cli::try_parse_from(["hotseat", "mcp", "--seat", "seat_1", "--api-key", "k"])
+            .expect("mcp");
+        assert!(matches!(
+            mcp.command,
+            Command::Mcp { seat: Some(ref seat), host: HostArgs { api_key: Some(ref key), .. } }
+                if seat.to_string() == "seat_1" && key == "k"
+        ));
+        assert!(Cli::try_parse_from(["hotseat", "mcp", "--seat", "../x"]).is_err());
         let open = Cli::try_parse_from(["hotseat", "open", "seat_1", "--no-open"]).expect("open");
         assert!(matches!(open.command, Command::Open { no_open: true, .. }));
         for args in [

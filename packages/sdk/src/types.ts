@@ -174,36 +174,147 @@ export interface A11yTree {
   nodes: A11yNode[];
 }
 
-/** Target accepted by `seat.click`: exact coordinates or an accessibility element `ref`. */
-export type ClickOptions =
-  | { x: number; y: number; button?: MouseButton }
-  | { ref: string; button?: MouseButton };
-
-/** What `seat.launch` opens inside the Seat. */
-export interface LaunchTarget {
-  /** Page URL to open in the Seat's browser. */
-  url: string;
+/** Names the window that must have focus, so input never lands in another one. */
+export interface WindowGuard {
+  /**
+   * The window, as `seat.windows()` lists it. When another window has focus
+   * the action fails with `window_focus_mismatch` and sends no input.
+   */
+  expectedWindowId?: string;
 }
+
+/** How a click presses: once, or twice for a double click. */
+export type ClickCount = 1 | 2;
+
+/** How `seat.click` presses, besides where. */
+export interface ClickPress extends WindowGuard {
+  /** `left` when left out. */
+  button?: MouseButton;
+  /** `1` when left out; `2` double-clicks. */
+  clicks?: ClickCount;
+}
+
+/**
+ * Target accepted by `seat.click`: exact coordinates, or an accessibility
+ * element `ref` from the last `seat.a11yTree()`.
+ */
+export type ClickOptions = ClickPress &
+  ({ x: number; y: number } | { ref: string });
+
+/** Where and how far `seat.scroll` scrolls. */
+export interface ScrollOptions extends Point, WindowGuard {
+  /** Horizontal distance in pixels. */
+  dx: number;
+  /** Vertical distance in pixels. */
+  dy: number;
+}
+
+/** Which tree `seat.a11yTree()` reads. */
+export interface A11yTreeOptions {
+  /** The window, as `seat.windows()` lists it; the focused one by default. */
+  windowId?: string;
+  /** How many levels to read, `1` to `32`; `12` by default. */
+  maxDepth?: number;
+  /** Only elements of these roles, matched without regard to case. */
+  roles?: string[];
+}
+
+/**
+ * What `seat.launch` opens inside the Seat: a page in its browser (the
+ * browser alone without a URL), or a program run directly with its
+ * arguments, without a shell.
+ */
+export type LaunchTarget =
+  | { url?: string }
+  | { program: string; args?: string[] };
+
+/** The longest `seat.wait`, in milliseconds. */
+export const MAX_WAIT_MS = 10_000;
 
 /** One agent action. Input actions fail with `seat_in_human_mode` while a person drives. */
 export type ControlAction =
   | { type: "screenshot" }
-  | { type: "click"; x: number; y: number; button?: MouseButton }
-  | { type: "click"; ref: string; button?: MouseButton }
+  | ({ type: "click"; x: number; y: number } & ClickPress)
+  | ({ type: "click"; ref: string } & ClickPress)
   | { type: "move"; x: number; y: number }
-  | { type: "drag"; from: Point; to: Point }
-  | { type: "scroll"; x: number; y: number; dx: number; dy: number }
-  | { type: "type"; text: string }
-  | { type: "key"; chord: string }
-  | { type: "a11y_tree" }
+  | ({ type: "drag"; from: Point; to: Point } & WindowGuard)
+  | ({ type: "scroll" } & ScrollOptions)
+  | ({ type: "type"; text: string } & WindowGuard)
+  /** Typed like `type`, but never logged and reported as `[REDACTED]`. */
+  | ({ type: "type_secret"; secret: string } & WindowGuard)
+  | ({ type: "key"; chord: string } & WindowGuard)
+  /** Answers after `ms`, at most {@link MAX_WAIT_MS}. */
+  | { type: "wait"; ms: number }
+  | ({ type: "a11y_tree" } & A11yTreeOptions)
   | { type: "windows" }
   | { type: "focus_window"; windowId: string }
-  | { type: "launch"; url: string }
+  | ({ type: "launch" } & LaunchTarget)
   | { type: "clipboard_get" }
   | { type: "clipboard_set"; text: string }
   | { type: "request_human"; reason: string }
   /** A DevTools command to a browser target (the first page by default); answers `{ result }`. */
   | { type: "cdp"; method: string; params?: unknown; target?: string };
+
+/** One open window on the Seat's desktop. */
+export interface WindowInfo {
+  /** Its stable id, as `seat.focusWindow` takes it. */
+  id: string;
+  title: string;
+  /** The app's id, such as `chromium`. */
+  appId: string;
+  /** Whether it has keyboard focus. */
+  focused: boolean;
+  /** Whether it is minimized to the taskbar. */
+  minimized: boolean;
+  /** Its frame's left edge. */
+  x: number;
+  /** Its frame's top edge. */
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Something that happened on a Seat, as `seat.connectEvents` delivers it. */
+export type SeatEvent =
+  | { type: "status_changed"; status: SeatStatus }
+  | {
+      type: "mode_changed";
+      from: SeatMode;
+      to: SeatMode;
+      actorId: string;
+      /** What the person left for the agent on hand back. */
+      note?: string;
+    }
+  /** An action ran; a secret in it reads `[REDACTED]`. */
+  | { type: "action_performed"; actorId: string; action: ControlAction }
+  /** A window opened, closed, was retitled, minimized or restored, or focus moved. */
+  | { type: "window_changed"; windows: WindowInfo[] }
+  | { type: "human_requested"; reason: string };
+
+/** What `client.health()` answers. */
+export interface Health {
+  status: "ok";
+  /** The driver the host runs Seats with, such as `libkrun`. */
+  driver: string;
+  /** How many Seats the host runs. */
+  seats: number;
+}
+
+/** What `seat.setMode` records besides the mode. */
+export interface SetModeOptions {
+  /** Who switched it; `api` when left out. */
+  actorId?: string;
+  /** What the person leaves for the agent on hand back. */
+  note?: string;
+}
+
+/** What `seat.files.put` answers. */
+export interface FileWritten {
+  /** The file's path under the Seat's files directory. */
+  path: string;
+  /** How many bytes were written. */
+  bytes: number;
+}
 
 /** A short-lived token that lets one viewer watch, or drive, one Seat. */
 export interface ViewerToken {

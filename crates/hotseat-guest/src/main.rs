@@ -133,6 +133,10 @@ mod guest {
         /// Where the X11 display's socket goes.
         #[arg(long, default_value = DEFAULT_SOCKET_DIR)]
         x11_dir: PathBuf,
+        /// The `dbus-daemon` that runs the apps' session bus, which carries
+        /// their accessibility trees too.
+        #[arg(long, default_value = "dbus-daemon")]
+        dbus_daemon: OsString,
         /// Where files put on the Seat go; by default `files` in the apps'
         /// home.
         #[arg(long)]
@@ -195,6 +199,7 @@ mod guest {
             files_dir: args.files_dir,
             cdp_port: args.cdp_port,
             apps_dirs: apps::default_dirs(&seat_home(user)),
+            dbus_daemon: Some(args.dbus_daemon),
         })
         .map_err(|error| error.to_string())
     }

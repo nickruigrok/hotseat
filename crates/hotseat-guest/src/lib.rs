@@ -7,6 +7,7 @@
 //! - [`shell`]: the desktop and its software renderer.
 //! - [`encoder`]: WebP tiles, H.264 and Opus for the live stream.
 //! - [`wayland`]: the compositor apps draw into.
+//! - [`a11y`]: windows' accessibility trees, and the refs agents click.
 //! - [`audio`]: the speaker, into the encoder.
 //! - [`control`]: the link to the host, and the session behind it.
 //! - [`files`]: files the host puts on the Seat and gets from it.
@@ -15,6 +16,8 @@
 //! - [`init`]: PID 1's duties and starting apps.
 //! - [`xwayland`]: X11 apps, through Xwayland started when one connects.
 
+#[cfg(unix)]
+pub mod a11y;
 pub mod apps;
 pub mod arbiter;
 #[cfg(unix)]

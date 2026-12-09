@@ -17,13 +17,20 @@ path = "src/main.rs"
 bytes.workspace = true
 clap.workspace = true
 hotseat-host.workspace = true
+hotseat-mcp.workspace = true
 hotseat-proto.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
+tokio = { workspace = true, features = [
+  "io-std",
+  "io-util",
+  "rt-multi-thread",
+  "signal",
+  "time",
+] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 

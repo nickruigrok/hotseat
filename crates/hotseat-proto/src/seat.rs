@@ -407,12 +407,92 @@ pub enum EgressPolicy {
     },
 }
 
-/// What to launch inside a Seat (`ControlAction::Launch`).
+/// The longest [`Launch::Program`] program or argument, in bytes.
+pub const LAUNCH_ARG_MAX_LEN: usize = 4096;
+/// The most arguments a [`Launch::Program`] takes.
+pub const LAUNCH_MAX_ARGS: usize = 64;
+
+/// What to launch inside a Seat (`ControlAction::Launch`): the Seat's
+/// browser, at a page or blank, or a desktop program, started directly and
+/// never through a shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawLaunch", into = "RawLaunch")]
+pub enum Launch {
+    /// The Seat's browser.
+    Browser {
+        /// The page to open; blank without one.
+        url: Option<String>,
+    },
+    /// A program on the Seat's `PATH`, or at an absolute path.
+    Program {
+        /// The program: 1 to [`LAUNCH_ARG_MAX_LEN`] bytes with no control
+        /// characters.
+        program: String,
+        /// Its arguments: at most [`LAUNCH_MAX_ARGS`], each at most
+        /// [`LAUNCH_ARG_MAX_LEN`] bytes with no NUL.
+        args: Vec<String>,
+    },
+}
+
+/// Invalid [`Launch`] wire payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error(
+    "launch takes a `url`, or a `program` of 1 to 4096 bytes with no control characters and at most 64 `args` of up to 4096 bytes with no NUL, not both"
+)]
+pub struct InvalidLaunch;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Launch {
-    /// The page to open in the Seat's browser.
-    pub url: String,
+struct RawLaunch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    args: Option<Vec<String>>,
+}
+
+impl TryFrom<RawLaunch> for Launch {
+    type Error = InvalidLaunch;
+
+    fn try_from(raw: RawLaunch) -> Result<Self, Self::Error> {
+        match (raw.url, raw.program, raw.args) {
+            (url, None, None) => Ok(Self::Browser { url }),
+            (None, Some(program), args) => {
+                let args = args.unwrap_or_default();
+                let valid = !program.is_empty()
+                    && program.len() <= LAUNCH_ARG_MAX_LEN
+                    && !program.chars().any(char::is_control)
+                    && args.len() <= LAUNCH_MAX_ARGS
+                    && args
+                        .iter()
+                        .all(|arg| arg.len() <= LAUNCH_ARG_MAX_LEN && !arg.contains('\0'));
+                if valid {
+                    Ok(Self::Program { program, args })
+                } else {
+                    Err(InvalidLaunch)
+                }
+            }
+            _ => Err(InvalidLaunch),
+        }
+    }
+}
+
+impl From<Launch> for RawLaunch {
+    fn from(launch: Launch) -> Self {
+        match launch {
+            Launch::Browser { url } => Self {
+                url,
+                program: None,
+                args: None,
+            },
+            Launch::Program { program, args } => Self {
+                url: None,
+                program: Some(program),
+                args: (!args.is_empty()).then_some(args),
+            },
+        }
+    }
 }
 
 /// The request body of `POST /v1/seats`. Every field has a default.
@@ -545,6 +625,30 @@ pub struct A11yTree {
     pub nodes: Vec<A11yNode>,
 }
 
+/// One open window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowInfo {
+    /// Its stable id, as `FocusWindow` takes it.
+    pub id: String,
+    /// Its title.
+    pub title: String,
+    /// The app's id, such as `chromium`.
+    pub app_id: String,
+    /// Whether it has keyboard focus.
+    pub focused: bool,
+    /// Whether it is minimized to the taskbar.
+    pub minimized: bool,
+    /// Its frame's left edge.
+    pub x: i32,
+    /// Its frame's top edge.
+    pub y: i32,
+    /// Its frame's width.
+    pub width: u32,
+    /// Its frame's height.
+    pub height: u32,
+}
+
 /// Where a click lands: exact CSS coordinates or an accessibility element ref.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickTarget {
@@ -552,6 +656,52 @@ pub enum ClickTarget {
     Point(Point),
     /// Accessibility element ref returned by [`A11yTree`] (e.g. `"e14"`).
     Ref(String),
+}
+
+/// How many times a click presses the button: once, or twice for a
+/// double click. `1` or `2` on the wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum ClickCount {
+    /// A single click.
+    #[default]
+    Single,
+    /// A double click.
+    Double,
+}
+
+/// A click count other than `1` or `2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("clicks is 1 or 2")]
+pub struct InvalidClickCount;
+
+impl ClickCount {
+    /// How many times the button is pressed.
+    #[must_use]
+    pub const fn presses(self) -> u8 {
+        match self {
+            Self::Single => 1,
+            Self::Double => 2,
+        }
+    }
+}
+
+impl TryFrom<u8> for ClickCount {
+    type Error = InvalidClickCount;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Single),
+            2 => Ok(Self::Double),
+            _ => Err(InvalidClickCount),
+        }
+    }
+}
+
+impl From<ClickCount> for u8 {
+    fn from(count: ClickCount) -> Self {
+        count.presses()
+    }
 }
 
 /// Parameters of [`ControlAction::Click`].
@@ -562,6 +712,24 @@ pub struct ClickAction {
     pub target: ClickTarget,
     /// Which mouse button to click.
     pub button: MouseButton,
+    /// A single or a double click.
+    pub clicks: ClickCount,
+    /// The window that must have focus, or the click is refused with
+    /// `window_focus_mismatch`.
+    pub expected_window_id: Option<String>,
+}
+
+impl ClickAction {
+    /// A single left click on `target`, whatever has focus.
+    #[must_use]
+    pub const fn left(target: ClickTarget) -> Self {
+        Self {
+            target,
+            button: MouseButton::Left,
+            clicks: ClickCount::Single,
+            expected_window_id: None,
+        }
+    }
 }
 
 /// Invalid [`ClickAction`] wire payload.
@@ -570,7 +738,7 @@ pub struct ClickAction {
 pub struct InvalidClickAction;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawClickAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     x: Option<u16>,
@@ -580,42 +748,262 @@ struct RawClickAction {
     element_ref: Option<String>,
     #[serde(default)]
     button: MouseButton,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clicks: Option<ClickCount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_window_id: Option<String>,
 }
 
 impl TryFrom<RawClickAction> for ClickAction {
     type Error = InvalidClickAction;
 
     fn try_from(raw: RawClickAction) -> Result<Self, Self::Error> {
-        match (raw.x, raw.y, raw.element_ref) {
-            (Some(x), Some(y), None) => Ok(Self {
-                target: ClickTarget::Point(Point { x, y }),
-                button: raw.button,
-            }),
-            (None, None, Some(element_ref)) if !element_ref.is_empty() => Ok(Self {
-                target: ClickTarget::Ref(element_ref),
-                button: raw.button,
-            }),
-            _ => Err(InvalidClickAction),
-        }
+        let target = match (raw.x, raw.y, raw.element_ref) {
+            (Some(x), Some(y), None) => ClickTarget::Point(Point { x, y }),
+            (None, None, Some(element_ref)) if !element_ref.is_empty() => {
+                ClickTarget::Ref(element_ref)
+            }
+            _ => return Err(InvalidClickAction),
+        };
+        Ok(Self {
+            target,
+            button: raw.button,
+            clicks: raw.clicks.unwrap_or_default(),
+            expected_window_id: raw.expected_window_id,
+        })
     }
 }
 
 impl From<ClickAction> for RawClickAction {
     fn from(click: ClickAction) -> Self {
-        match click.target {
-            ClickTarget::Point(Point { x, y }) => Self {
-                x: Some(x),
-                y: Some(y),
-                element_ref: None,
-                button: click.button,
-            },
-            ClickTarget::Ref(element_ref) => Self {
-                x: None,
-                y: None,
-                element_ref: Some(element_ref),
-                button: click.button,
-            },
+        let (x, y, element_ref) = match click.target {
+            ClickTarget::Point(Point { x, y }) => (Some(x), Some(y), None),
+            ClickTarget::Ref(element_ref) => (None, None, Some(element_ref)),
+        };
+        Self {
+            x,
+            y,
+            element_ref,
+            button: click.button,
+            // A single click, the default, goes unsaid.
+            clicks: (click.clicks != ClickCount::Single).then_some(click.clicks),
+            expected_window_id: click.expected_window_id,
         }
+    }
+}
+
+/// Text that must never be shown: its `Debug` is `[REDACTED]`, it has no
+/// `Display`, and [`ControlAction::redacted`] replaces it before an action
+/// is reported. It serializes as the plain string, so it reaches the guest.
+/// It deserializes from a string only, and refuses anything else without
+/// naming the value, so a secret sent as a number never lands in an error.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// What a redacted secret reads as.
+    pub const REDACTED: &'static str = "[REDACTED]";
+
+    /// Wraps `secret`.
+    #[must_use]
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self(secret.into())
+    }
+
+    /// The secret itself, for the one place that types it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(Self::REDACTED)
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // `deserialize_any`, not `deserialize_string`: a format's own
+        // string path reports a mismatch with the value it found (serde_json
+        // says "invalid type: integer `482913`"), and so do serde's default
+        // `visit_*` methods. Every one is overridden below to say nothing of
+        // the value.
+        deserializer.deserialize_any(SecretVisitor)
+    }
+}
+
+/// Takes a string and refuses everything else without naming it.
+struct SecretVisitor;
+
+impl SecretVisitor {
+    fn refuse<T, E: serde::de::Error>() -> Result<T, E> {
+        Err(E::custom("a secret must be a string"))
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for SecretVisitor {
+    type Value = SecretString;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<SecretString, E> {
+        Ok(SecretString::new(v))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<SecretString, E> {
+        Ok(SecretString(v))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_i128<E: serde::de::Error>(self, _: i128) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_u128<E: serde::de::Error>(self, _: u128) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, _: D) -> Result<SecretString, D::Error> {
+        Self::refuse()
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<SecretString, E> {
+        Self::refuse()
+    }
+
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+        self,
+        _: D,
+    ) -> Result<SecretString, D::Error> {
+        Self::refuse()
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<SecretString, A::Error> {
+        Self::refuse()
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, _: A) -> Result<SecretString, A::Error> {
+        Self::refuse()
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, _: A) -> Result<SecretString, A::Error> {
+        Self::refuse()
+    }
+}
+
+/// The longest [`ControlAction::Wait`], in milliseconds: 10 seconds.
+pub const MAX_WAIT_MS: u32 = 10_000;
+
+/// How long a [`ControlAction::Wait`] waits: at most [`MAX_WAIT_MS`]
+/// milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct WaitMs(u32);
+
+/// A wait longer than [`MAX_WAIT_MS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("a wait is at most {MAX_WAIT_MS} milliseconds")]
+pub struct InvalidWait;
+
+impl WaitMs {
+    /// Milliseconds.
+    #[must_use]
+    pub const fn millis(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for WaitMs {
+    type Error = InvalidWait;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        if value <= MAX_WAIT_MS {
+            Ok(Self(value))
+        } else {
+            Err(InvalidWait)
+        }
+    }
+}
+
+impl From<WaitMs> for u32 {
+    fn from(wait: WaitMs) -> Self {
+        wait.0
+    }
+}
+
+/// How deep an accessibility tree goes by default.
+pub const DEFAULT_A11Y_DEPTH: u8 = 12;
+/// The deepest accessibility tree.
+pub const MAX_A11Y_DEPTH: u8 = 32;
+
+/// How many levels of an accessibility tree to read: `1` to
+/// [`MAX_A11Y_DEPTH`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct A11yDepth(u8);
+
+/// A depth outside `1..=32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("maxDepth is 1 to {MAX_A11Y_DEPTH}")]
+pub struct InvalidA11yDepth;
+
+impl A11yDepth {
+    /// Levels.
+    #[must_use]
+    pub const fn levels(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for A11yDepth {
+    fn default() -> Self {
+        Self(DEFAULT_A11Y_DEPTH)
+    }
+}
+
+impl TryFrom<u8> for A11yDepth {
+    type Error = InvalidA11yDepth;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        if (1..=MAX_A11Y_DEPTH).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(InvalidA11yDepth)
+        }
+    }
+}
+
+impl From<A11yDepth> for u8 {
+    fn from(depth: A11yDepth) -> Self {
+        depth.0
     }
 }
 
@@ -722,7 +1110,9 @@ impl fmt::Display for CdpTarget {
 }
 
 /// One agent action (`POST /v1/seats/:id/actions`, or an MCP tool). Input
-/// actions fail with `seat_in_human_mode` while a person drives.
+/// actions fail with `seat_in_human_mode` while a person drives. Those
+/// with an `expectedWindowId` fail with `window_focus_mismatch`, sending no
+/// input, unless that window has focus.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -748,6 +1138,9 @@ pub enum ControlAction {
         from: Point,
         /// Where it ends.
         to: Point,
+        /// The window that must have focus.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_window_id: Option<String>,
     },
     /// Scroll at a point.
     Scroll {
@@ -759,19 +1152,55 @@ pub enum ControlAction {
         dx: i32,
         /// Vertical distance in pixels.
         dy: i32,
+        /// The window that must have focus.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_window_id: Option<String>,
     },
     /// Type text.
     Type {
         /// The text, as typed.
         text: String,
+        /// The window that must have focus.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_window_id: Option<String>,
+    },
+    /// Type a secret, such as a password: never logged, and reported on
+    /// the events as `[REDACTED]`.
+    TypeSecret {
+        /// The secret.
+        secret: SecretString,
+        /// The window that must have focus.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_window_id: Option<String>,
     },
     /// Press a key chord, such as `Ctrl+C` or `Enter`.
     Key {
         /// The chord.
         chord: String,
+        /// The window that must have focus.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_window_id: Option<String>,
     },
-    /// Read the active window's accessibility tree.
-    A11yTree,
+    /// Wait, such as for a page to load, then answer.
+    Wait {
+        /// How long.
+        ms: WaitMs,
+    },
+    /// Read a window's accessibility tree: the focused one by default.
+    /// Each read numbers its elements afresh (`e1`, `e2`, ...), and only
+    /// the last read's refs can be clicked.
+    A11yTree {
+        /// The window, as `Windows` lists it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+        /// How many levels to read; [`DEFAULT_A11Y_DEPTH`] by default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<A11yDepth>,
+        /// Only elements of these roles, matched without regard to case;
+        /// the others give way to their matching descendants.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roles: Option<Vec<String>>,
+    },
     /// List the open windows.
     Windows,
     /// Focus a window.
@@ -779,7 +1208,7 @@ pub enum ControlAction {
         /// The window, as `Windows` lists it.
         window_id: String,
     },
-    /// Open a page in the Seat's browser.
+    /// Open a page in the Seat's browser, or start a program.
     Launch(Launch),
     /// Read the clipboard's text.
     ClipboardGet,
@@ -808,6 +1237,50 @@ pub enum ControlAction {
     },
 }
 
+impl ControlAction {
+    /// The window that must have focus for the action to run, if it names
+    /// one.
+    #[must_use]
+    pub fn expected_window_id(&self) -> Option<&str> {
+        match self {
+            Self::Click(ClickAction {
+                expected_window_id, ..
+            })
+            | Self::Drag {
+                expected_window_id, ..
+            }
+            | Self::Scroll {
+                expected_window_id, ..
+            }
+            | Self::Type {
+                expected_window_id, ..
+            }
+            | Self::TypeSecret {
+                expected_window_id, ..
+            }
+            | Self::Key {
+                expected_window_id, ..
+            } => expected_window_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The action as it may be reported: a secret reads
+    /// [`SecretString::REDACTED`].
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        match self {
+            Self::TypeSecret {
+                expected_window_id, ..
+            } => Self::TypeSecret {
+                secret: SecretString::new(SecretString::REDACTED),
+                expected_window_id,
+            },
+            other => other,
+        }
+    }
+}
+
 /// One event on `WS /v1/seats/:id/events`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -834,12 +1307,23 @@ pub enum SeatEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
-    /// An action ran.
+    /// An action ran, a secret in it redacted.
     ActionPerformed {
         /// Who ran it.
         actor_id: String,
         /// What ran.
         action: ControlAction,
+    },
+    /// A window opened, closed, was retitled, minimized or restored, or
+    /// focus moved.
+    WindowChanged {
+        /// The open windows now, bottom to top.
+        windows: Vec<WindowInfo>,
+    },
+    /// The agent asked for a person.
+    HumanRequested {
+        /// Why, shown to the person.
+        reason: String,
     },
 }
 
@@ -974,27 +1458,35 @@ mod tests {
         let cases = [
             (ControlAction::Screenshot, json!({ "type": "screenshot" })),
             (
-                ControlAction::Click(ClickAction {
-                    target: ClickTarget::Point(Point { x: 420, y: 180 }),
-                    button: MouseButton::Left,
-                }),
+                ControlAction::Click(ClickAction::left(ClickTarget::Point(Point {
+                    x: 420,
+                    y: 180,
+                }))),
                 json!({ "type": "click", "x": 420, "y": 180, "button": "left" }),
             ),
             (
                 ControlAction::Click(ClickAction {
                     target: ClickTarget::Ref("e14".to_owned()),
                     button: MouseButton::Right,
+                    clicks: ClickCount::Double,
+                    expected_window_id: Some("7".to_owned()),
                 }),
-                json!({ "type": "click", "ref": "e14", "button": "right" }),
+                json!({
+                    "type": "click",
+                    "ref": "e14",
+                    "button": "right",
+                    "clicks": 2,
+                    "expectedWindowId": "7"
+                }),
             ),
             (
                 ControlAction::Drag {
                     from: Point { x: 1, y: 2 },
                     to: Point { x: 3, y: 4 },
+                    expected_window_id: None,
                 },
                 json!({ "type": "drag", "from": { "x": 1, "y": 2 }, "to": { "x": 3, "y": 4 } }),
             ),
-            (ControlAction::A11yTree, json!({ "type": "a11y_tree" })),
             (
                 ControlAction::FocusWindow {
                     window_id: "w1".to_owned(),
@@ -1002,8 +1494,8 @@ mod tests {
                 json!({ "type": "focus_window", "windowId": "w1" }),
             ),
             (
-                ControlAction::Launch(Launch {
-                    url: "https://example.com".to_owned(),
+                ControlAction::Launch(Launch::Browser {
+                    url: Some("https://example.com".to_owned()),
                 }),
                 json!({ "type": "launch", "url": "https://example.com" }),
             ),
@@ -1045,24 +1537,85 @@ mod tests {
     }
 
     #[test]
+    fn guarded_secret_waiting_reading_and_launching_actions_round_trip() {
+        let cases = [
+            (
+                ControlAction::Type {
+                    text: "hi".to_owned(),
+                    expected_window_id: Some("3".to_owned()),
+                },
+                json!({ "type": "type", "text": "hi", "expectedWindowId": "3" }),
+            ),
+            (
+                ControlAction::TypeSecret {
+                    secret: SecretString::new("hunter2"),
+                    expected_window_id: None,
+                },
+                json!({ "type": "type_secret", "secret": "hunter2" }),
+            ),
+            (
+                ControlAction::Wait {
+                    ms: WaitMs::try_from(250).expect("valid"),
+                },
+                json!({ "type": "wait", "ms": 250 }),
+            ),
+            (
+                ControlAction::A11yTree {
+                    window_id: None,
+                    max_depth: None,
+                    roles: None,
+                },
+                json!({ "type": "a11y_tree" }),
+            ),
+            (
+                ControlAction::A11yTree {
+                    window_id: Some("4".to_owned()),
+                    max_depth: Some(A11yDepth::try_from(3).expect("valid")),
+                    roles: Some(vec!["button".to_owned()]),
+                },
+                json!({ "type": "a11y_tree", "windowId": "4", "maxDepth": 3, "roles": ["button"] }),
+            ),
+            (
+                ControlAction::Launch(Launch::Browser { url: None }),
+                json!({ "type": "launch" }),
+            ),
+            (
+                ControlAction::Launch(Launch::Program {
+                    program: "foot".to_owned(),
+                    args: vec!["-e".to_owned(), "top".to_owned()],
+                }),
+                json!({ "type": "launch", "program": "foot", "args": ["-e", "top"] }),
+            ),
+            (
+                ControlAction::Launch(Launch::Program {
+                    program: "foot".to_owned(),
+                    args: Vec::new(),
+                }),
+                json!({ "type": "launch", "program": "foot" }),
+            ),
+        ];
+        for (action, wire) in cases {
+            assert_eq!(to_json(&action), wire);
+            assert_eq!(
+                serde_json::from_value::<ControlAction>(wire).expect("parses"),
+                action
+            );
+        }
+    }
+
+    #[test]
     fn click_defaults_to_the_left_button_for_both_targets() {
         let by_point: ControlAction =
             serde_json::from_value(json!({ "type": "click", "x": 1, "y": 2 })).expect("parses");
         assert_eq!(
             by_point,
-            ControlAction::Click(ClickAction {
-                target: ClickTarget::Point(Point { x: 1, y: 2 }),
-                button: MouseButton::Left,
-            })
+            ControlAction::Click(ClickAction::left(ClickTarget::Point(Point { x: 1, y: 2 })))
         );
         let by_ref: ControlAction =
             serde_json::from_value(json!({ "type": "click", "ref": "e3" })).expect("parses");
         assert_eq!(
             by_ref,
-            ControlAction::Click(ClickAction {
-                target: ClickTarget::Ref("e3".to_owned()),
-                button: MouseButton::Left,
-            })
+            ControlAction::Click(ClickAction::left(ClickTarget::Ref("e3".to_owned())))
         );
     }
 
@@ -1083,10 +1636,133 @@ mod tests {
             json!({ "type": "cdp", "method": "x".repeat(CDP_METHOD_MAX_LEN + 1) }),
             json!({ "type": "cdp", "method": "Page.reload", "target": "../x" }),
             json!({ "type": "cdp", "method": "Page.reload", "target": "" }),
+            json!({ "type": "click", "x": 1, "y": 2, "clicks": 0 }),
+            json!({ "type": "click", "x": 1, "y": 2, "clicks": 3 }),
+            json!({ "type": "wait", "ms": MAX_WAIT_MS + 1 }),
+            json!({ "type": "wait" }),
+            json!({ "type": "a11y_tree", "maxDepth": 0 }),
+            json!({ "type": "a11y_tree", "maxDepth": MAX_A11Y_DEPTH + 1 }),
+            json!({ "type": "type_secret" }),
+            json!({ "type": "launch", "url": "https://a.example", "program": "foot" }),
+            json!({ "type": "launch", "args": ["x"] }),
+            json!({ "type": "launch", "program": "" }),
+            json!({ "type": "launch", "program": "foot\n" }),
+            json!({ "type": "launch", "program": "foot", "args": ["a\u{0}b"] }),
+            json!({ "type": "launch", "program": "foot", "args": vec!["x"; LAUNCH_MAX_ARGS + 1] }),
+            json!({ "type": "launch", "program": "x".repeat(LAUNCH_ARG_MAX_LEN + 1) }),
         ] {
             assert!(
                 serde_json::from_value::<ControlAction>(wire.clone()).is_err(),
                 "{wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_that_is_not_a_string_is_refused_without_its_value() {
+        for secret in [
+            json!(482_913),
+            json!(-482_913),
+            json!(4829.13),
+            json!(true),
+            json!(null),
+            json!([482_913]),
+            json!({ "pin": 482_913 }),
+        ] {
+            let wire = json!({ "type": "type_secret", "secret": secret });
+            let error = serde_json::from_value::<ControlAction>(wire.clone())
+                .expect_err("refused")
+                .to_string();
+            assert!(!error.contains("482"), "{wire}: {error}");
+            assert!(
+                error.contains("a secret must be a string"),
+                "{wire}: {error}"
+            );
+            // From text, not only from a `Value`.
+            let error = serde_json::from_str::<ControlAction>(&wire.to_string())
+                .expect_err("refused")
+                .to_string();
+            assert!(!error.contains("482"), "{wire}: {error}");
+        }
+        let direct = serde_json::from_str::<SecretString>("482913")
+            .expect_err("refused")
+            .to_string();
+        assert!(!direct.contains("482"), "{direct}");
+        assert_eq!(
+            serde_json::from_str::<SecretString>("\"482913\"")
+                .expect("a string")
+                .expose(),
+            "482913"
+        );
+    }
+
+    #[test]
+    fn a_secret_never_shows_in_debug_or_reported_actions() {
+        let action = ControlAction::TypeSecret {
+            secret: SecretString::new("hunter2"),
+            expected_window_id: Some("9".to_owned()),
+        };
+        let debug = format!("{action:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        let event = SeatEvent::ActionPerformed {
+            actor_id: "agent".to_owned(),
+            action: action.clone().redacted(),
+        };
+        assert_eq!(
+            to_json(&event),
+            json!({
+                "type": "action_performed",
+                "actorId": "agent",
+                "action": { "type": "type_secret", "secret": "[REDACTED]", "expectedWindowId": "9" }
+            })
+        );
+        assert_eq!(action.expected_window_id(), Some("9"));
+        // Every other action is reported as it ran.
+        let typed = ControlAction::Type {
+            text: "hi".to_owned(),
+            expected_window_id: None,
+        };
+        assert_eq!(typed.clone().redacted(), typed);
+    }
+
+    #[test]
+    fn window_and_human_events_round_trip() {
+        let cases = [
+            (
+                SeatEvent::WindowChanged {
+                    windows: vec![WindowInfo {
+                        id: "1".to_owned(),
+                        title: "Inbox".to_owned(),
+                        app_id: "mail".to_owned(),
+                        focused: true,
+                        minimized: false,
+                        x: 0,
+                        y: 0,
+                        width: 640,
+                        height: 480,
+                    }],
+                },
+                json!({
+                    "type": "window_changed",
+                    "windows": [{
+                        "id": "1", "title": "Inbox", "appId": "mail", "focused": true,
+                        "minimized": false, "x": 0, "y": 0, "width": 640, "height": 480
+                    }]
+                }),
+            ),
+            (
+                SeatEvent::HumanRequested {
+                    reason: "MFA code".to_owned(),
+                },
+                json!({ "type": "human_requested", "reason": "MFA code" }),
+            ),
+        ];
+        for (event, wire) in cases {
+            assert_eq!(to_json(&event), wire);
+            assert_eq!(
+                serde_json::from_value::<SeatEvent>(wire).expect("parses"),
+                event
             );
         }
     }

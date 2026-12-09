@@ -2,54 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { HotseatClient, HotseatError } from "../src/index.ts";
 import type { A11yTree, SeatInfo } from "../src/index.ts";
-
-interface Sent {
-  method: string;
-  url: string;
-  headers: Record<string, string>;
-  body: unknown;
-}
-
-const seat: SeatInfo = {
-  id: "seat_1",
-  mode: "agent",
-  spec: {
-    audio: false,
-    egress: { policy: "deny" },
-    image: "hotseat/default",
-    record: false,
-    resources: { memoryMb: 1024, vcpus: 2 },
-    theme: "light",
-    viewport: { dpr: 1, height: 900, width: 1440 },
-  },
-  status: "running",
-};
-
-/** A host that answers every request with `answer`, recording each request. */
-const seatJson = (): Response => json(seat);
-
-const host = (answer: () => Response) => {
-  const sent: Sent[] = [];
-  const fetchStub: typeof fetch = async (input, init) => {
-    const headers = new Headers(init?.headers);
-    sent.push({
-      body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
-      headers: Object.fromEntries(headers),
-      method: init?.method ?? "GET",
-      url: input instanceof Request ? input.url : input.toString(),
-    });
-    return await Promise.resolve(answer());
-  };
-  const client = new HotseatClient({
-    apiKey: "hs_test",
-    baseUrl: "http://127.0.0.1:7420/",
-    fetch: fetchStub,
-  });
-  return { client, sent };
-};
-
-const json = (body: unknown, status = 200): Response =>
-  Response.json(body, { status });
+import { host, json, seat, seatJson } from "./host.ts";
 
 describe(HotseatClient, () => {
   it("creates a Seat with a custom light/dark theme and an API key", async () => {
@@ -279,6 +232,62 @@ describe(HotseatClient, () => {
       message: "502 Bad Gateway",
       status: 502,
     });
+  });
+
+  it("reads the host's health", async () => {
+    const health = { driver: "libkrun", seats: 2, status: "ok" };
+    const { client, sent } = host(() => json(health));
+    await expect(client.health()).resolves.toStrictEqual(health);
+    expect(sent[0]).toMatchObject({
+      method: "GET",
+      url: "http://127.0.0.1:7420/v1/health",
+    });
+  });
+
+  it("manages a Seat by its id alone", async () => {
+    const token = {
+      expiresAt: 1_800_000_000,
+      streamUrl: "ws://127.0.0.1:7420/v1/seats/seat_1/stream",
+      token: "tok_abc",
+    };
+    const { client, sent } = host(({ url }) =>
+      url.endsWith("/viewer-tokens") ? json(token, 201) : json(seat)
+    );
+    const answered = [
+      await client.seats.update("seat_1", { egress: { policy: "deny" } }),
+      await client.seats.pause("seat_1"),
+      await client.seats.resume("seat_1"),
+      await client.seats.setMode("seat_1", "agent", {
+        actorId: "ops@example.com",
+        note: "Signed in",
+      }),
+      await client.seats.createViewerToken("seat_1", { mode: "human" }),
+    ];
+    expect(answered).toStrictEqual([seat, seat, seat, seat, token]);
+    await client.seats.destroy("seat_1");
+
+    expect(
+      sent.map(({ method, url, body }) => [method, url, body])
+    ).toStrictEqual([
+      [
+        "PATCH",
+        "http://127.0.0.1:7420/v1/seats/seat_1",
+        { egress: { policy: "deny" } },
+      ],
+      ["POST", "http://127.0.0.1:7420/v1/seats/seat_1/pause", undefined],
+      ["POST", "http://127.0.0.1:7420/v1/seats/seat_1/resume", undefined],
+      [
+        "POST",
+        "http://127.0.0.1:7420/v1/seats/seat_1/mode",
+        { actorId: "ops@example.com", mode: "agent", note: "Signed in" },
+      ],
+      [
+        "POST",
+        "http://127.0.0.1:7420/v1/seats/seat_1/viewer-tokens",
+        { mode: "human" },
+      ],
+      ["DELETE", "http://127.0.0.1:7420/v1/seats/seat_1", undefined],
+    ]);
   });
 
   it("sends no authorization without an API key", async () => {

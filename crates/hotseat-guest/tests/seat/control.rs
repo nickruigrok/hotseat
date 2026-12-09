@@ -14,9 +14,10 @@ use hotseat_guest::egress::Upstream;
 use hotseat_guest::shell::wm::{TITLEBAR_HEIGHT, WindowManager};
 use hotseat_guest::xwayland::XWaylandConfig;
 use hotseat_proto::{
-    ActionData, ActionOutcome, ClickAction, ClickTarget, ControlAction, GuestMessage, HostMessage,
-    InputEvent, Launch, MouseButton, Point, RpcError, SeatEvent, SeatMode, SeatSpec, StreamFrame,
-    Theme, Viewport, WindowInfo, decode_guest_message, encode_host_message,
+    A11yBounds, ActionData, ActionOutcome, ClickAction, ClickCount, ClickTarget, ControlAction,
+    GuestMessage, HostMessage, InputEvent, Launch, MouseButton, Point, RpcError, SeatEvent,
+    SeatMode, SeatSpec, SecretString, StreamFrame, Theme, Viewport, WaitMs, WindowInfo,
+    decode_guest_message, encode_host_message,
 };
 
 use crate::app::{Client, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel};
@@ -74,6 +75,7 @@ impl Guest {
             files_dir: Some(dir.join("files")),
             cdp_port: hotseat_guest::cdp::DEFAULT_CDP_PORT,
             apps_dirs: Vec::new(),
+            dbus_daemon: None,
         };
         configure(&mut config);
         let thread = thread::spawn(move || control::run(&config));
@@ -214,10 +216,30 @@ fn point(window: &WindowInfo, x: i32, y: i32) -> Point {
 }
 
 fn click_at(at: Point) -> ControlAction {
-    ControlAction::Click(ClickAction {
-        target: ClickTarget::Point(at),
-        button: MouseButton::Left,
-    })
+    ControlAction::Click(ClickAction::left(ClickTarget::Point(at)))
+}
+
+fn type_text(text: &str) -> ControlAction {
+    ControlAction::Type {
+        text: text.to_owned(),
+        expected_window_id: None,
+    }
+}
+
+fn a11y_tree(window_id: Option<&str>) -> ControlAction {
+    ControlAction::A11yTree {
+        window_id: window_id.map(str::to_owned),
+        max_depth: None,
+        roles: None,
+    }
+}
+
+/// The error code of an action that must fail.
+fn refused(outcome: ActionOutcome) -> String {
+    match outcome {
+        ActionOutcome::Err { code, .. } => code,
+        ActionOutcome::Ok { data } => panic!("ran: {data:?}"),
+    }
 }
 
 #[test]
@@ -306,10 +328,7 @@ fn the_host_configures_the_seat_and_the_agent_drives_an_app() {
         app.app.pointer
     );
 
-    let text = ControlAction::Type {
-        text: "hi".to_owned(),
-    };
-    assert_eq!(guest.ok(text), ActionData::Empty);
+    assert_eq!(guest.ok(type_text("hi")), ActionData::Empty);
     app.roundtrip();
     assert_eq!(
         app.app.keys,
@@ -396,10 +415,12 @@ fn a_person_takes_over_and_hands_back() {
         guest.ok(click_at(point(&window, 10, 10))),
         ActionData::Empty
     );
-    let ActionOutcome::Err { code, .. } = guest.act(ControlAction::A11yTree) else {
-        panic!("the accessibility tree isn't served yet");
+    // Reading the accessibility tree is allowed whoever drives.
+    guest.set_mode(SeatMode::Human, "person-1");
+    let ActionData::A11yTree { tree } = guest.ok(a11y_tree(None)) else {
+        panic!("not a tree");
     };
-    assert_eq!(code, "unsupported");
+    assert_eq!(tree.window_id, window.id);
 }
 
 #[test]
@@ -412,8 +433,10 @@ fn the_agent_asks_for_a_person_and_stops_driving() {
         id: 1,
         action: request,
     });
-    // Viewers hear of the handover before the agent hears back.
+    // Viewers and listeners hear of the handover before the agent hears
+    // back.
     let mut frame = None;
+    let mut requested = None;
     let result = guest.until(|message| match message {
         GuestMessage::Stream(StreamFrame::Mode {
             mode,
@@ -423,9 +446,16 @@ fn the_agent_asks_for_a_person_and_stops_driving() {
             frame = Some((mode, actor_id, reason));
             None
         }
+        GuestMessage::Event {
+            event: SeatEvent::HumanRequested { reason },
+        } => {
+            requested = Some(reason);
+            None
+        }
         GuestMessage::ActionResult { result, .. } => Some(result),
         _ => None,
     });
+    assert_eq!(requested.as_deref(), Some("MFA code needed"));
     assert_eq!(
         result,
         ActionOutcome::Ok {
@@ -440,12 +470,16 @@ fn the_agent_asks_for_a_person_and_stops_driving() {
             Some("MFA code needed".to_owned())
         ))
     );
-    let ActionOutcome::Err { code, .. } = guest.act(ControlAction::Type {
-        text: "123456".to_owned(),
-    }) else {
-        panic!("the agent typed after handing over");
+    assert_eq!(
+        refused(guest.act(type_text("123456"))),
+        "seat_in_human_mode"
+    );
+    // So is a secret.
+    let secret = ControlAction::TypeSecret {
+        secret: SecretString::new("hunter2"),
+        expected_window_id: None,
     };
-    assert_eq!(code, "seat_in_human_mode");
+    assert_eq!(refused(guest.act(secret)), "seat_in_human_mode");
     // Looking stays allowed.
     assert_eq!(guest.windows(), []);
 }
@@ -512,6 +546,7 @@ fn an_agent_on_a_read_only_seat_cant_hand_it_to_a_person() {
     // Still read-only: a viewer's input goes nowhere, and the agent is
     // refused as before.
     let ActionOutcome::Err { code, .. } = guest.act(ControlAction::Type {
+        expected_window_id: None,
         text: "x".to_owned(),
     }) else {
         panic!("the agent typed on a read-only Seat");
@@ -776,8 +811,8 @@ fn apps_reach_the_hosts_egress_proxy_through_the_seats_loopback() {
         config.browser_args = vec!["-c".into(), script.into(), "sh".into()];
         config.egress = Some(Upstream::Unix(egress));
     });
-    guest.ok(ControlAction::Launch(Launch {
-        url: "https://example.test/".to_owned(),
+    guest.ok(ControlAction::Launch(Launch::Browser {
+        url: Some("https://example.test/".to_owned()),
     }));
     let deadline = Instant::now() + TIMEOUT;
     let started = loop {
@@ -802,9 +837,10 @@ fn apps_reach_the_hosts_egress_proxy_through_the_seats_loopback() {
             .display()
     );
     assert_eq!(
-        lines.get(1..6),
+        lines.get(1..7),
         Some(
             &[
+                "--force-renderer-accessibility",
                 "--remote-debugging-address=127.0.0.1",
                 "--remote-debugging-port=9222",
                 profile.as_str(),
@@ -877,8 +913,8 @@ fn apps_find_the_x11_display_when_x11_apps_may_run() {
             socket_dir: configured,
         });
     });
-    guest.ok(ControlAction::Launch(Launch {
-        url: "https://example.test/".to_owned(),
+    guest.ok(ControlAction::Launch(Launch::Browser {
+        url: Some("https://example.test/".to_owned()),
     }));
     let deadline = Instant::now() + TIMEOUT;
     let env = loop {
@@ -997,11 +1033,10 @@ fn the_start_menu_starts_an_app_or_the_browser_with_its_flags() {
     // Searching and pressing Enter starts the browser with the Seat's
     // flags.
     guest.ok(click_at(launcher));
-    guest.ok(ControlAction::Type {
-        text: "web".to_owned(),
-    });
+    guest.ok(type_text("web"));
     guest.ok(ControlAction::Key {
         chord: "Enter".to_owned(),
+        expected_window_id: None,
     });
     let started = written(&browser_out);
     assert!(
@@ -1011,4 +1046,281 @@ fn the_start_menu_starts_an_app_or_the_browser_with_its_flags() {
         "{started}"
     );
     assert!(guest.shut_down().is_ok());
+}
+
+/// The pointer events `app` got, once the compositor's are in.
+fn pointer(app: &mut Client) -> Vec<PointerEvent> {
+    app.roundtrip();
+    app.app.pointer.clone()
+}
+
+fn presses(events: &[PointerEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| **event == PointerEvent::Button(0x110, true))
+        .count()
+}
+
+#[test]
+fn the_agent_clicks_an_element_by_its_ref_until_the_ref_goes_stale() {
+    let mut guest = Guest::start(Viewport::default());
+    let mut app = Client::connect(&guest.wayland);
+    open_red_window(&mut app);
+    let window = guest.until(|message| match message {
+        GuestMessage::Event {
+            event: SeatEvent::WindowChanged { windows },
+        } if windows.len() == 1 => windows.into_iter().next(),
+        _ => None,
+    });
+    assert!(window.focused);
+
+    // An app that exposes nothing is still its window's own element.
+    let ActionData::A11yTree { tree } = guest.ok(a11y_tree(None)) else {
+        panic!("not a tree");
+    };
+    assert_eq!(tree.window_id, window.id);
+    let [element] = tree.nodes.as_slice() else {
+        panic!("one element: {tree:?}");
+    };
+    assert_eq!(
+        (
+            element.element_ref.as_str(),
+            element.role.as_str(),
+            element.name.as_str()
+        ),
+        ("e1", "window", "Inbox")
+    );
+    let bounds = element.bounds.expect("on the screen");
+    assert_eq!(
+        bounds,
+        A11yBounds {
+            x: u16::try_from(window.x).expect("x"),
+            y: u16::try_from(window.y).expect("y"),
+            width: u16::try_from(window.width).expect("width"),
+            height: u16::try_from(window.height).expect("height"),
+        }
+    );
+
+    // The click lands in its middle, in the app's own coordinates.
+    let by_ref = |clicks, expected: Option<&str>| {
+        ControlAction::Click(ClickAction {
+            target: ClickTarget::Ref("e1".to_owned()),
+            button: MouseButton::Left,
+            clicks,
+            expected_window_id: expected.map(str::to_owned),
+        })
+    };
+    let before = presses(&pointer(&mut app));
+    assert_eq!(
+        guest.ok(by_ref(ClickCount::Single, Some(&window.id))),
+        ActionData::Empty
+    );
+    let middle = (
+        f64::from(bounds.width / 2),
+        f64::from(bounds.y + bounds.height / 2) - f64::from(window.y + TITLEBAR_HEIGHT),
+    );
+    let events = pointer(&mut app);
+    assert!(
+        events.contains(&PointerEvent::Motion(middle.0, middle.1)),
+        "{events:?}"
+    );
+    assert_eq!(presses(&events), before + 1);
+    assert_eq!(
+        guest.ok(by_ref(ClickCount::Double, None)),
+        ActionData::Empty
+    );
+    assert_eq!(presses(&pointer(&mut app)), before + 3);
+
+    // Guarded by another window's focus, nothing reaches the app.
+    assert_eq!(
+        refused(guest.act(by_ref(ClickCount::Single, Some("999")))),
+        "window_focus_mismatch"
+    );
+    let guarded = ControlAction::Type {
+        text: "x".to_owned(),
+        expected_window_id: Some("999".to_owned()),
+    };
+    assert_eq!(refused(guest.act(guarded)), "window_focus_mismatch");
+    assert_eq!(presses(&pointer(&mut app)), before + 3);
+    assert_eq!(app.app.keys, []);
+
+    // A ref the last tree didn't give is no element.
+    let missing = ControlAction::Click(ClickAction::left(ClickTarget::Ref("e2".to_owned())));
+    assert_eq!(refused(guest.act(missing)), "element_not_found");
+
+    // Once its window closes, the ref clicks nothing.
+    drop(app);
+    let deadline = Instant::now() + TIMEOUT;
+    while !guest.windows().is_empty() {
+        assert!(Instant::now() < deadline, "the window never closed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        refused(guest.act(by_ref(ClickCount::Single, None))),
+        "stale_ref"
+    );
+    assert_eq!(refused(guest.act(a11y_tree(None))), "window_not_found");
+    assert_eq!(
+        refused(guest.act(a11y_tree(Some(&window.id)))),
+        "window_not_found"
+    );
+}
+
+#[test]
+fn a_ref_whose_window_is_minimized_clicks_nothing_beneath_it() {
+    let mut guest = Guest::start(Viewport::default());
+    let mut app = Client::connect(&guest.wayland);
+    let (_surface, _xdg, toplevel) = open_red_toplevel(&mut app);
+    let ActionData::A11yTree { tree } = guest.ok(a11y_tree(None)) else {
+        panic!("not a tree");
+    };
+    assert_eq!(tree.nodes[0].element_ref, "e1");
+
+    toplevel.set_minimized();
+    app.roundtrip();
+    let deadline = Instant::now() + TIMEOUT;
+    while !guest.windows().iter().all(|window| window.minimized) {
+        assert!(Instant::now() < deadline, "the window never minimized");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let before = presses(&pointer(&mut app));
+    let by_ref = ControlAction::Click(ClickAction::left(ClickTarget::Ref("e1".to_owned())));
+    assert_eq!(refused(guest.act(by_ref)), "stale_ref");
+    assert_eq!(presses(&pointer(&mut app)), before);
+    assert!(guest.windows().iter().all(|window| window.minimized));
+}
+
+#[test]
+fn a_ref_whose_window_moved_or_resized_is_stale() {
+    let mut guest = Guest::start(Viewport::default());
+    let mut app = Client::connect(&guest.wayland);
+    let (_surface, _xdg, toplevel) = open_red_toplevel(&mut app);
+    let ActionData::A11yTree { tree } = guest.ok(a11y_tree(None)) else {
+        panic!("not a tree");
+    };
+    assert_eq!(tree.nodes[0].element_ref, "e1");
+    let before = presses(&pointer(&mut app));
+
+    // Maximizing resizes/moves the window without refreshing `a11y_tree`.
+    toplevel.set_maximized();
+    app.roundtrip();
+    let by_ref = ControlAction::Click(ClickAction::left(ClickTarget::Ref("e1".to_owned())));
+    assert_eq!(refused(guest.act(by_ref)), "stale_ref");
+    assert_eq!(presses(&pointer(&mut app)), before);
+}
+
+#[test]
+fn a_secret_is_typed_but_reported_redacted() {
+    let mut guest = Guest::start(Viewport::default());
+    let mut app = Client::connect(&guest.wayland);
+    open_red_window(&mut app);
+    let window = guest.windows().remove(0);
+    let secret = ControlAction::TypeSecret {
+        secret: SecretString::new("hi"),
+        expected_window_id: Some(window.id),
+    };
+    assert_eq!(guest.ok(secret), ActionData::Empty);
+    let reported = guest.until(|message| match message {
+        GuestMessage::Event {
+            event: SeatEvent::ActionPerformed { action, .. },
+        } => Some(action),
+        _ => None,
+    });
+    let ControlAction::TypeSecret { secret, .. } = reported else {
+        panic!("not the secret: {reported:?}");
+    };
+    assert_eq!(secret.expose(), SecretString::REDACTED);
+    app.roundtrip();
+    assert_eq!(
+        app.app.keys,
+        [(35, true), (35, false), (23, true), (23, false)]
+    );
+
+    // A character no key types is refused without naming it.
+    let untypable = ControlAction::TypeSecret {
+        secret: SecretString::new("pass\u{1F511}"),
+        expected_window_id: None,
+    };
+    let ActionOutcome::Err { code, message } = guest.act(untypable) else {
+        panic!("typed the untypable");
+    };
+    assert_eq!(code, "invalid_input");
+    assert!(
+        !message.contains('\u{1F511}') && !message.contains("pass"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_wait_answers_after_its_time_while_other_actions_carry_on() {
+    let mut guest = Guest::start(Viewport::default());
+    let started = Instant::now();
+    guest.send(&HostMessage::Action {
+        id: 100,
+        action: ControlAction::Wait {
+            ms: WaitMs::try_from(300).expect("valid"),
+        },
+    });
+    // The desktop answers meanwhile.
+    assert_eq!(guest.windows(), []);
+    assert!(started.elapsed() < Duration::from_millis(300));
+    let result = guest.until(|message| match message {
+        GuestMessage::ActionResult { id: 100, result } => Some(result),
+        _ => None,
+    });
+    assert_eq!(
+        result,
+        ActionOutcome::Ok {
+            data: ActionData::Empty
+        }
+    );
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    // Reported once it ran, as every action is.
+    let reported = guest.until(|message| match message {
+        GuestMessage::Event {
+            event: SeatEvent::ActionPerformed { action, .. },
+        } => Some(action),
+        _ => None,
+    });
+    assert_eq!(
+        reported,
+        ControlAction::Wait {
+            ms: WaitMs::try_from(300).expect("valid"),
+        }
+    );
+}
+
+#[test]
+fn a_program_launches_directly_with_its_arguments() {
+    let mut guest = Guest::start(Viewport::default());
+    let out = guest.dir.join("launched");
+    let script = format!(
+        "printf '%s\\n' \"$@\" > {0}.tmp && mv {0}.tmp {0}",
+        out.display()
+    );
+    guest.ok(ControlAction::Launch(Launch::Program {
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            script,
+            "sh".to_owned(),
+            "a b".to_owned(),
+            "$HOME;".to_owned(),
+        ],
+    }));
+    let deadline = Instant::now() + TIMEOUT;
+    let launched = loop {
+        if let Ok(launched) = std::fs::read_to_string(&out) {
+            break launched;
+        }
+        assert!(Instant::now() < deadline, "the program never started");
+        thread::sleep(Duration::from_millis(20));
+    };
+    // Each argument as given, with no shell between.
+    assert_eq!(launched, "a b\n$HOME;\n");
+    let missing = ControlAction::Launch(Launch::Program {
+        program: "/no/such/program".to_owned(),
+        args: Vec::new(),
+    });
+    assert_eq!(refused(guest.act(missing)), "launch_failed");
 }
