@@ -98,13 +98,12 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             if toplevel.window.is_some() {
                 return;
             }
-            if state.windows.len() >= super::MAX_WINDOWS {
-                let surface = surface.clone();
+            let title = toplevel.title.clone();
+            let surface = surface.clone();
+            if state.window_count() >= super::MAX_WINDOWS {
                 super::protocol::post_no_memory(&state.dh, &surface, "too many windows");
                 return;
             }
-            let title = toplevel.title.clone();
-            let surface = surface.clone();
             let window = state.wm.add_window(title);
             state.wm_has_damage = true;
             state.windows.insert(window, id.clone());

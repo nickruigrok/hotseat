@@ -5,3 +5,4 @@
 mod app;
 mod compositor;
 mod control;
+mod xwayland;

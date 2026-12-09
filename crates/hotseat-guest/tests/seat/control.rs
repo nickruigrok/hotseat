@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
 use hotseat_guest::egress::Upstream;
 use hotseat_guest::shell::wm::TITLEBAR_HEIGHT;
+use hotseat_guest::xwayland::XWaylandConfig;
 use hotseat_proto::{
     ActionData, ActionOutcome, ClickAction, ClickTarget, ControlAction, GuestMessage, HostMessage,
     InputEvent, Launch, MouseButton, Point, RpcError, SeatEvent, SeatMode, SeatSpec, StreamFrame,
@@ -68,6 +69,7 @@ impl Guest {
             egress: None,
             user: None,
             reap_children: false,
+            xwayland: None,
         };
         configure(&mut config);
         let thread = thread::spawn(move || control::run(&config));
@@ -734,6 +736,10 @@ fn apps_reach_the_hosts_egress_proxy_through_the_seats_loopback() {
             "{name}: {started}"
         );
     }
+    assert!(
+        !lines.iter().any(|line| line.starts_with("DISPLAY=")),
+        "no X11 display without Xwayland: {started}"
+    );
 
     // What an app sends there reaches the host's proxy, and back.
     let mut app = std::net::TcpStream::connect(format!("127.0.0.1:{address}")).expect("connects");
@@ -754,4 +760,40 @@ fn apps_reach_the_hosts_egress_proxy_through_the_seats_loopback() {
     assert_eq!(answered, answer);
     assert!(guest.shut_down().is_ok());
     let _ = std::fs::remove_dir_all(&host_dir);
+}
+
+#[test]
+fn apps_find_the_x11_display_when_x11_apps_may_run() {
+    let dir = test_dir();
+    let socket_dir = dir.join(".X11-unix");
+    let started = dir.join("browser.txt");
+    let script = format!("env > {0}.tmp && mv {0}.tmp {0}", started.display());
+    let configured = socket_dir.clone();
+    let mut guest = Guest::start_in(dir, Viewport::default(), move |config| {
+        config.browser = "/bin/sh".into();
+        config.browser_args = vec!["-c".into(), script.into(), "sh".into()];
+        // Never started here: no X11 app connects.
+        config.xwayland = Some(XWaylandConfig {
+            binary: "no-such-xwayland".into(),
+            socket_dir: configured,
+        });
+    });
+    guest.ok(ControlAction::Launch(Launch {
+        url: "https://example.test/".to_owned(),
+    }));
+    let deadline = Instant::now() + TIMEOUT;
+    let env = loop {
+        if let Ok(env) = std::fs::read_to_string(&started) {
+            break env;
+        }
+        assert!(Instant::now() < deadline, "the browser never started");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(env.lines().any(|line| line == "DISPLAY=:0"), "{env}");
+    assert!(socket_dir.join("X0").exists());
+    assert!(guest.shut_down().is_ok());
+    assert!(
+        !socket_dir.join("X0").exists(),
+        "the display goes with the guest"
+    );
 }

@@ -10,6 +10,7 @@
 //! - [`control`]: the link to the host, and the session behind it.
 //! - [`egress`]: the apps' way out, through the host's egress proxy.
 //! - [`init`]: PID 1's duties and starting apps.
+//! - [`xwayland`]: X11 apps, through Xwayland started when one connects.
 
 pub mod arbiter;
 #[cfg(unix)]
@@ -29,3 +30,5 @@ pub mod shell;
 mod vsock;
 #[cfg(unix)]
 pub mod wayland;
+#[cfg(unix)]
+pub mod xwayland;

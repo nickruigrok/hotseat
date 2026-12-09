@@ -33,6 +33,7 @@ mod guest {
     use hotseat_guest::egress::Upstream;
     use hotseat_guest::init::SeatUser;
     use hotseat_guest::wayland::MAX_SCREEN_SIDE;
+    use hotseat_guest::xwayland::{DEFAULT_BINARY, DEFAULT_SOCKET_DIR, XWaylandConfig};
     use hotseat_proto::Viewport;
 
     /// The browser's arguments before the page: draw on Wayland.
@@ -97,6 +98,12 @@ mod guest {
         /// The browser `launch` starts.
         #[arg(long, default_value = "chromium")]
         browser: OsString,
+        /// The X server started for X11 apps when the first connects.
+        #[arg(long, default_value = DEFAULT_BINARY)]
+        xwayland: OsString,
+        /// Where the X11 display's socket goes.
+        #[arg(long, default_value = DEFAULT_SOCKET_DIR)]
+        x11_dir: PathBuf,
     }
 
     pub(super) fn main() -> ExitCode {
@@ -139,6 +146,10 @@ mod guest {
             browser_args: browser_args(std::env::var_os(SANDBOX_ENV).as_deref()),
             user: SeatUser::from_system(),
             reap_children: pid1,
+            xwayland: Some(XWaylandConfig {
+                binary: args.xwayland,
+                socket_dir: args.x11_dir,
+            }),
         })
         .map_err(|error| error.to_string())
     }

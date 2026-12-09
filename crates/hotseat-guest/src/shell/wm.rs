@@ -183,6 +183,36 @@ impl Window {
     }
 }
 
+/// An unframed surface above the windows: an X11 menu, dropdown or
+/// tooltip, placed by its app. It takes the pointer but never the focus,
+/// and has no taskbar pill.
+#[derive(Debug)]
+pub struct Overlay {
+    id: WindowId,
+    rect: Rect,
+    buffer: Option<Pixmap>,
+}
+
+impl Overlay {
+    /// The overlay's id, from the windows' ids.
+    #[must_use]
+    pub const fn id(&self) -> WindowId {
+        self.id
+    }
+
+    /// Where it is on the screen.
+    #[must_use]
+    pub const fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// The app's last committed pixels, premultiplied RGBA.
+    #[must_use]
+    pub const fn buffer(&self) -> Option<&Pixmap> {
+        self.buffer.as_ref()
+    }
+}
+
 /// The taskbar's parts on the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskbarLayout {
@@ -252,6 +282,7 @@ enum Part {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Overlay(WindowId),
     Launcher,
     Pill(WindowId),
     Taskbar,
@@ -351,6 +382,8 @@ pub struct WindowManager {
     mode: SeatMode,
     /// Bottom to top.
     windows: Vec<Window>,
+    /// Bottom to top, all above the windows and the taskbar.
+    overlays: Vec<Overlay>,
     next_id: u32,
     damage: DamageTracker,
     pointer: (i32, i32),
@@ -380,6 +413,7 @@ impl WindowManager {
             theme,
             mode,
             windows: Vec::new(),
+            overlays: Vec::new(),
             next_id: 1,
             damage,
             pointer: (0, 0),
@@ -431,6 +465,26 @@ impl WindowManager {
     #[must_use]
     pub fn window(&self, id: WindowId) -> Option<&Window> {
         self.windows.iter().find(|window| window.id == id)
+    }
+
+    /// Every overlay, bottom to top.
+    #[must_use]
+    pub fn overlays(&self) -> &[Overlay] {
+        &self.overlays
+    }
+
+    /// An overlay by id.
+    #[must_use]
+    pub fn overlay(&self, id: WindowId) -> Option<&Overlay> {
+        self.overlays.iter().find(|overlay| overlay.id == id)
+    }
+
+    /// Where a window's or an overlay's app draws.
+    #[must_use]
+    pub fn client_area(&self, id: WindowId) -> Option<Rect> {
+        self.window(id)
+            .map(|window| self.client_rect(window))
+            .or_else(|| self.overlay(id).map(Overlay::rect))
     }
 
     /// The windows on screen, bottom to top: all but the minimized ones,
@@ -667,10 +721,15 @@ impl WindowManager {
 
     // ---- Changes from the compositor and the host ----------------------
 
-    /// Opens a window, cascaded from the last, focused and on top.
-    pub fn add_window(&mut self, title: impl Into<String>) -> WindowId {
+    fn next_id(&mut self) -> WindowId {
         let id = WindowId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Opens a window, cascaded from the last, focused and on top.
+    pub fn add_window(&mut self, title: impl Into<String>) -> WindowId {
+        let id = self.next_id();
         let work = self.work_area();
         let slot = i32::try_from(self.windows.len()).unwrap_or(0) % CASCADE_SLOTS;
         let width = DEFAULT_WIDTH.min(work.width() - 2 * 48).max(MIN_WIDTH);
@@ -693,6 +752,76 @@ impl WindowManager {
         self.relayout();
         self.damage_all_windows_and_taskbar();
         id
+    }
+
+    /// Sizes a floating window so its app draws `width` by `height`, as
+    /// an X11 app asks, within the work area and the smallest frame.
+    /// Maximized and snapped windows, and borderless chrome, keep their
+    /// size.
+    pub fn request_client_size(&mut self, id: WindowId, width: i32, height: i32) {
+        if self.is_borderless() {
+            return;
+        }
+        let Some(index) = self.index(id) else {
+            return;
+        };
+        let rect = self.windows[index].rect;
+        if self.windows[index].placement != Placement::Normal {
+            return;
+        }
+        let work = self.work_area();
+        let width = between(width, MIN_WIDTH, work.width());
+        let height = between(
+            height.saturating_add(TITLEBAR_HEIGHT),
+            MIN_HEIGHT,
+            work.height(),
+        );
+        let rect = Rect::new_clamped(
+            between(
+                rect.x(),
+                work.x() - width + KEEP_VISIBLE,
+                work.right() - KEEP_VISIBLE,
+            ),
+            rect.y(),
+            width,
+            height,
+        );
+        self.set_rect(index, rect, Placement::Normal);
+    }
+
+    /// Shows an overlay at `rect`, above everything but the switcher.
+    pub fn add_overlay(&mut self, rect: Rect) -> WindowId {
+        let id = self.next_id();
+        self.overlays.push(Overlay {
+            id,
+            rect,
+            buffer: None,
+        });
+        self.damage.add(rect);
+        id
+    }
+
+    /// Moves or resizes an overlay, as its app placed it.
+    pub fn move_overlay(&mut self, id: WindowId, rect: Rect) {
+        let Some(overlay) = self.overlays.iter_mut().find(|overlay| overlay.id == id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut overlay.rect, rect);
+        if old != rect {
+            self.damage.add(old);
+            self.damage.add(rect);
+        }
+    }
+
+    /// Removes an overlay, after its app hid it.
+    pub fn remove_overlay(&mut self, id: WindowId) -> bool {
+        let Some(index) = self.overlays.iter().position(|overlay| overlay.id == id) else {
+            return false;
+        };
+        let overlay = self.overlays.remove(index);
+        self.damage.add(overlay.rect);
+        self.cancel_drag_of(id);
+        true
     }
 
     /// Closes a window for good, after its app went away.
@@ -749,7 +878,7 @@ impl WindowManager {
     /// damaged on the screen.
     pub fn commit_client_buffer(&mut self, id: WindowId, buffer: Pixmap, damage: &[Rect]) -> bool {
         let Some(index) = self.index(id) else {
-            return false;
+            return self.commit_overlay_buffer(id, buffer, damage);
         };
         let visible = self.visible_windows().any(|window| window.id == id);
         let client = self.client_rect(&self.windows[index]);
@@ -771,6 +900,50 @@ impl WindowManager {
             for rect in damage {
                 if let Some(rect) = rect.translate(client.x(), client.y()).intersect(client) {
                     self.damage.add(rect);
+                }
+            }
+        }
+        true
+    }
+
+    /// Drops a window's pixels after its app took them away, keeping its
+    /// frame, place and state; `false` when it had none.
+    pub fn clear_client_buffer(&mut self, id: WindowId) -> bool {
+        let Some(index) = self.index(id) else {
+            return false;
+        };
+        let visible = self.visible_windows().any(|window| window.id == id);
+        let client = self.client_rect(&self.windows[index]);
+        if self.windows[index].buffer.take().is_none() {
+            return false;
+        }
+        if self.switcher.is_some() {
+            self.damage_switcher();
+        }
+        if visible {
+            self.damage.add(client);
+        }
+        true
+    }
+
+    fn commit_overlay_buffer(&mut self, id: WindowId, buffer: Pixmap, damage: &[Rect]) -> bool {
+        let Some(overlay) = self.overlays.iter_mut().find(|overlay| overlay.id == id) else {
+            return false;
+        };
+        let rect = overlay.rect;
+        let resized = overlay
+            .buffer
+            .as_ref()
+            .is_none_or(|old| old.width() != buffer.width() || old.height() != buffer.height());
+        overlay.buffer = Some(buffer);
+        // Drawn clipped to its rectangle: the whole of it covers both the
+        // old buffer's extent and the new one's.
+        if resized || damage.is_empty() {
+            self.damage.add(rect);
+        } else {
+            for part in damage {
+                if let Some(part) = part.translate(rect.x(), rect.y()).intersect(rect) {
+                    self.damage.add(part);
                 }
             }
         }
@@ -934,7 +1107,9 @@ impl WindowManager {
                 let hit = self.hit_test(x, y);
                 self.update_hover(hit);
                 match hit {
-                    Hit::Window(id, Part::Client) => self.pointer_action(id, x, y),
+                    Hit::Window(id, Part::Client) | Hit::Overlay(id) => {
+                        self.pointer_action(id, x, y)
+                    }
                     _ => None,
                 }
             }
@@ -962,7 +1137,9 @@ impl WindowManager {
         if let Hit::Window(id, _) = hit {
             self.raise(id);
         }
-        if let Hit::Window(id, Part::Client) = hit {
+        // An overlay takes the press, as a window's app does, but never
+        // the focus.
+        if let Hit::Window(id, Part::Client) | Hit::Overlay(id) = hit {
             self.drag = Some(Drag::Client {
                 id,
                 buttons: button_bit(button),
@@ -978,7 +1155,7 @@ impl WindowManager {
                 self.click_pill(id);
                 None
             }
-            Hit::Taskbar | Hit::Desktop | Hit::Window(_, Part::Client) => None,
+            Hit::Taskbar | Hit::Desktop | Hit::Window(_, Part::Client) | Hit::Overlay(_) => None,
             Hit::Window(id, Part::Button(button)) => {
                 self.drag = Some(Drag::Button(id, button));
                 self.damage_button(id, button);
@@ -1071,14 +1248,14 @@ impl WindowManager {
             Some(Drag::Client { id, .. }) => self.pointer_action(id, x, y),
             Some(_) => None,
             None => match self.hit_test(x, y) {
-                Hit::Window(id, Part::Client) => self.pointer_action(id, x, y),
+                Hit::Window(id, Part::Client) | Hit::Overlay(id) => self.pointer_action(id, x, y),
                 _ => None,
             },
         }
     }
 
     fn pointer_action(&self, id: WindowId, x: i32, y: i32) -> Option<ShellAction> {
-        let client = self.client_rect(self.window(id)?);
+        let client = self.client_area(id)?;
         Some(ShellAction::Pointer {
             window: id,
             x: x - client.x(),
@@ -1152,6 +1329,14 @@ impl WindowManager {
     // ---- Behaviors ---------------------------------------------------------
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
+        if let Some(overlay) = self
+            .overlays
+            .iter()
+            .rev()
+            .find(|overlay| overlay.rect.contains(x, y))
+        {
+            return Hit::Overlay(overlay.id);
+        }
         if let Some(layout) = self.taskbar_layout()
             && layout.bar.contains(x, y)
         {

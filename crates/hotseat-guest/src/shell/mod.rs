@@ -15,7 +15,7 @@ pub use render::ShellRenderer;
 pub use text::TextRenderer;
 pub use theme::{Palette, ShellStyle};
 pub use wm::{
-    Hover, Placement, ShellAction, Switcher, TaskbarLayout, TitleButton, Window, WindowId,
+    Hover, Overlay, Placement, ShellAction, Switcher, TaskbarLayout, TitleButton, Window, WindowId,
     WindowManager,
 };
 

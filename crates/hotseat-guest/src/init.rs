@@ -22,7 +22,7 @@ pub const SEAT_USER: &str = "seat";
 /// The account's home, where its browser profile lives.
 pub const SEAT_HOME: &str = "/home/seat";
 /// The programs apps find, and nothing from the guest's own environment.
-const APP_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+pub(crate) const APP_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// A user and group id to run apps as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,13 @@ impl AppLauncher {
             env,
             user,
         }
+    }
+
+    /// Points X11 apps at the Seat's X11 `display`, such as `:0`.
+    #[must_use]
+    pub fn with_x11_display(mut self, display: &str) -> Self {
+        self.env.push(("DISPLAY", OsString::from(display)));
+        self
     }
 
     /// Sends the apps' traffic through the HTTP proxy at `url`, by the

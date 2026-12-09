@@ -136,6 +136,7 @@ impl ThreadDriver {
                 egress: None,
                 user: None,
                 reap_children: false,
+                xwayland: None,
             };
             std::thread::spawn(move || control::run(&config))
         };
