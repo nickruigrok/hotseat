@@ -163,6 +163,7 @@ impl Dispatch<WlCompositor, ()> for State {
                     post_no_memory(dh, &surface, "too many surfaces");
                     return;
                 }
+                let xwayland = state.is_xwayland(&surface);
                 state.surfaces.insert(
                     surface.id(),
                     Surface {
@@ -174,6 +175,11 @@ impl Dispatch<WlCompositor, ()> for State {
                         children: Vec::new(),
                     },
                 );
+                // Xwayland may name a window's surface before the
+                // compositor reads its creation.
+                if xwayland {
+                    state.x11_pair_pending();
+                }
             }
             wl_compositor::Request::CreateRegion { id } => {
                 data_init.init(id, ());
@@ -458,12 +464,13 @@ impl State {
             None => damage.clear(),
         }
 
-        if self
-            .surfaces
-            .get(&id)
-            .is_some_and(|surface| matches!(surface.role, Role::Xdg(_)))
-        {
-            super::xdg::commit(self, &id, detached);
+        match self.surfaces.get(&id).map(|surface| &surface.role) {
+            Some(Role::Xdg(_)) => super::xdg::commit(self, &id, detached),
+            Some(Role::X11(window)) => {
+                let window = *window;
+                self.x11_committed(window, detached);
+            }
+            _ => {}
         }
 
         // Where the change lands in its window's client area.
@@ -589,6 +596,7 @@ impl State {
                 }
             }
             Role::Cursor => self.cursor_dirty = true,
+            Role::X11(window) => self.x11_surface_destroyed(window),
             Role::Xdg(_) | Role::None => {}
         }
         for child in surface.children {

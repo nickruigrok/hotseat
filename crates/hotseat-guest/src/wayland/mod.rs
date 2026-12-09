@@ -6,7 +6,9 @@
 //! `wl_compositor` and subsurfaces, `wl_shm`, `xdg_wm_base` toplevels and
 //! popups with server-side decorations, a pointer and keyboard seat, the
 //! clipboard, and one virtual `wl_output`. Every app window becomes a
-//! [`WindowManager`] window, so the shell draws one uniform titlebar.
+//! [`WindowManager`] window, so the shell draws one uniform titlebar. X11
+//! apps join through a lazily started [Xwayland](crate::xwayland), whose
+//! windows the shell frames the same way.
 //!
 //! [`Compositor`] runs on one thread around a synchronous `poll` loop over
 //! the Wayland socket, its clients and a wake-up socket for host commands.
@@ -18,6 +20,7 @@ mod keys;
 mod mapping;
 mod protocol;
 mod shm;
+mod x11;
 mod xdg;
 
 use std::collections::{HashMap, VecDeque};
@@ -55,9 +58,13 @@ use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Client, Display, DisplayHandle, ListeningSocket, Resource};
 
 use self::mapping::Mapping;
+#[cfg(test)]
+pub(crate) use self::x11::MAX_X11_WINDOWS;
+pub(crate) use self::x11::{X11Properties, X11Request};
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
 use crate::shell::{ShellAction, ShellRenderer, WindowId, WindowManager};
+use crate::xwayland::{Server, XWayland};
 
 /// Frames and frame callbacks run at most this often: 60 a second.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -166,6 +173,10 @@ pub struct Compositor {
     cursor: Option<StreamFrame>,
     /// The next frame starts a new viewer's stream.
     restart_stream: bool,
+    /// The X11 display, when X11 apps may run.
+    xwayland: Option<XWayland>,
+    /// The Xwayland serving it, while X11 apps run.
+    x11_server: Option<Server>,
 }
 
 impl fmt::Debug for Compositor {
@@ -221,7 +232,27 @@ impl Compositor {
             last_frame: None,
             cursor: None,
             restart_stream: false,
+            xwayland: None,
+            x11_server: None,
         })
+    }
+
+    /// Serves X11 apps on `xwayland`'s display: Xwayland starts when the
+    /// first one connects and stops with the last, so an idle Seat runs no
+    /// X server.
+    pub fn enable_xwayland(&mut self, xwayland: XWayland) {
+        self.xwayland = Some(xwayland);
+    }
+
+    /// Serves an X server started elsewhere, which is ready: `wayland` is
+    /// its Wayland connection and `wm` its window manager's.
+    #[cfg(test)]
+    pub(crate) fn adopt_xwayland(&mut self, wayland: UnixStream, wm: UnixStream) -> io::Result<()> {
+        if self.x11_server.take().is_some() {
+            self.state.x11_reset();
+        }
+        self.x11_server = Some(Server::start(&mut self.state, None, None, wayland, wm)?);
+        Ok(())
     }
 
     /// Where apps connect: their `WAYLAND_DISPLAY`.
@@ -285,6 +316,7 @@ impl Compositor {
             .frame_deadline(now)
             .into_iter()
             .chain(self.state.clipboard_deadline())
+            .chain(self.x11_server.as_ref().and_then(Server::deadline))
             .min()
             .map(|at| at.saturating_duration_since(now));
         let timeout = match (due, limit) {
@@ -293,12 +325,22 @@ impl Compositor {
         };
         let extra_ready = {
             let display_fd = self.display.as_fd();
+            // The X11 display while no Xwayland runs, or the Xwayland that
+            // does.
+            let x11_fd = match &self.x11_server {
+                Some(server) => Some(server.as_fd()),
+                None => self.xwayland.as_ref().map(XWayland::as_fd),
+            };
             let mut fds = vec![
                 PollFd::new(&display_fd, PollFlags::IN),
                 PollFd::new(&self.socket, PollFlags::IN),
             ];
             if let Some(extra) = &extra {
                 fds.push(PollFd::new(extra, PollFlags::IN));
+            }
+            let x11_index = fds.len();
+            if let Some(x11) = &x11_fd {
+                fds.push(PollFd::new(x11, PollFlags::IN));
             }
             let pipes = fds.len();
             for read in &self.state.clipboard_reads {
@@ -317,10 +359,11 @@ impl Compositor {
             }
             let ready = |fd: &PollFd<'_>| !fd.revents().is_empty();
             let extra_ready = extra.is_some() && fds.get(2).is_some_and(ready);
+            let x11_ready = x11_fd.is_some() && fds.get(x11_index).is_some_and(ready);
             let io_ready = fds.get(pipes..).is_some_and(|rest| rest.iter().any(ready));
-            (extra_ready, io_ready)
+            (extra_ready, x11_ready, io_ready)
         };
-        let (extra_ready, io_ready) = extra_ready;
+        let (extra_ready, x11_ready, io_ready) = extra_ready;
         self.accept_clients();
         loop {
             match self.display.dispatch_clients(&mut self.state) {
@@ -329,6 +372,7 @@ impl Compositor {
                 Err(error) => return Err(error.into()),
             }
         }
+        self.pump_x11(x11_ready);
         if io_ready || !self.state.clipboard_writes.is_empty() {
             self.state.pump_clipboard();
         }
@@ -358,10 +402,49 @@ impl Compositor {
         }
     }
 
+    /// Starts Xwayland for the first X11 app, or hands what its server
+    /// sent to the window manager; a server that stopped is let go, and its
+    /// windows with it.
+    fn pump_x11(&mut self, readable: bool) {
+        match self.x11_server.take() {
+            Some(server) => match server.pump(readable, &mut self.state) {
+                Ok(server) => self.x11_server = Some(server),
+                Err(stopped) => self.stop_x11(&stopped),
+            },
+            None if readable => {
+                if let Some(xwayland) = &mut self.xwayland {
+                    self.x11_server = xwayland.start(&mut self.state);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn stop_x11(&mut self, stopped: &crate::xwayland::Stopped) {
+        self.state.x11_reset();
+        if stopped.failed_start() {
+            tracing::warn!(%stopped, "Xwayland didn't start; X11 apps waiting for it are turned away");
+            if let Some(xwayland) = &self.xwayland {
+                xwayland.turn_away();
+            }
+        } else {
+            tracing::info!(%stopped, "Xwayland stopped; the next X11 app starts it again");
+        }
+    }
+
     /// After events: tells apps what changed, draws a due frame, and sends
     /// what the host should hear.
     fn settle(&mut self) {
         self.state.sync_windows();
+        if let Some(server) = &mut self.x11_server
+            && let Err(stopped) = server.apply(&mut self.state)
+        {
+            self.x11_server = None;
+            self.stop_x11(&stopped);
+            // Its windows left: the keyboard and the host hear where focus
+            // went now.
+            self.state.sync_windows();
+        }
         for _ in 0..std::mem::take(&mut self.state.launches) {
             if let Err(error) = (self.launcher)(None) {
                 tracing::warn!(%error, "couldn't start the launcher's app");
@@ -663,6 +746,8 @@ enum Role {
     Subsurface(Subsurface),
     Xdg(Xdg),
     Cursor,
+    /// An X11 window's, by its X11 id.
+    X11(u32),
 }
 
 #[derive(Debug)]
@@ -824,6 +909,8 @@ pub(crate) struct State {
     scratch: Vec<u8>,
     /// The app's cursor changed since it was last sent.
     cursor_dirty: bool,
+    /// The X11 windows of the running Xwayland.
+    x11: x11::X11,
 }
 
 impl fmt::Debug for State {
@@ -863,6 +950,7 @@ impl State {
             launches: 0,
             scratch: Vec::new(),
             cursor_dirty: false,
+            x11: x11::X11::default(),
         })
     }
 
@@ -919,6 +1007,7 @@ impl State {
                 kind: XdgKind::Toplevel(toplevel),
                 ..
             }) => Some(toplevel.app_id.clone()),
+            Role::X11(window) => self.x11_app_id(*window),
             _ => None,
         }
     }
@@ -938,7 +1027,8 @@ impl State {
                 Role::Xdg(Xdg {
                     kind: XdgKind::Toplevel(_),
                     ..
-                }) => return Some(id),
+                })
+                | Role::X11(_) => return Some(id),
                 _ => return None,
             }
         }
@@ -952,6 +1042,11 @@ impl State {
                 kind: XdgKind::Toplevel(toplevel),
                 ..
             }) => toplevel.window,
+            Role::X11(_) => self
+                .windows
+                .iter()
+                .find(|(_, shown)| **shown == root)
+                .map(|(window, _)| *window),
             _ => None,
         }
     }
@@ -982,6 +1077,7 @@ impl State {
                 kind: XdgKind::Toplevel(_),
                 ..
             }) => Some((gx.saturating_neg(), gy.saturating_neg())),
+            Role::X11(_) => Some((0, 0)),
             Role::Xdg(Xdg {
                 kind: XdgKind::Popup(popup),
                 ..
@@ -1051,11 +1147,7 @@ impl State {
         let Some(root) = self.windows.get(&window).cloned() else {
             return;
         };
-        let Some(client) = self
-            .wm
-            .window(window)
-            .map(|frame| self.wm.client_rect(frame))
-        else {
+        let Some(client) = self.wm.client_area(window) else {
             return;
         };
         let (Ok(width), Ok(height)) = (
@@ -1094,6 +1186,7 @@ impl State {
     /// resized, focused or closed windows.
     fn sync_windows(&mut self) {
         self.sync_keyboard_focus();
+        self.sync_x11();
         let focused = self.wm.focused();
         let windows: Vec<(WindowId, ObjectId)> = self
             .windows
@@ -1148,20 +1241,20 @@ impl State {
         let Some(surface) = self.windows.get(&window) else {
             return;
         };
-        if let Some(Surface {
-            role:
-                Role::Xdg(Xdg {
-                    kind: XdgKind::Toplevel(toplevel),
-                    ..
-                }),
-            ..
-        }) = self.surfaces.get(surface)
-        {
-            toplevel.resource.close();
+        match self.surfaces.get(surface).map(|surface| &surface.role) {
+            Some(Role::Xdg(Xdg {
+                kind: XdgKind::Toplevel(toplevel),
+                ..
+            })) => toplevel.resource.close(),
+            Some(Role::X11(window)) => {
+                let window = *window;
+                self.x11_close(window);
+            }
+            _ => {}
         }
     }
 
-    /// Drops a window when its toplevel goes away.
+    /// Drops a window or overlay when its toplevel goes away.
     fn unmap_window(&mut self, window: WindowId) {
         let grab_belongs = self
             .pointer
@@ -1181,7 +1274,7 @@ impl State {
             self.pointer_leave();
         }
         self.windows.remove(&window);
-        if self.wm.remove_window(window) {
+        if self.wm.remove_window(window) || self.wm.remove_overlay(window) {
             self.wm_has_damage = true;
         }
     }

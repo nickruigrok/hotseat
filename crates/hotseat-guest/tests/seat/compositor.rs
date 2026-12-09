@@ -35,17 +35,17 @@ use crate::app::{
 type Job = Box<dyn FnOnce(&mut Compositor) + Send>;
 
 /// The compositor on its own thread, driven by closures.
-struct Seat {
+pub(crate) struct Seat {
     jobs: Option<Sender<Job>>,
     wake: UnixStream,
     thread: Option<JoinHandle<()>>,
-    socket: PathBuf,
+    pub(crate) socket: PathBuf,
     stream: Receiver<StreamFrame>,
     messages: Receiver<GuestMessage>,
 }
 
 impl Seat {
-    fn start(viewport: Viewport) -> Self {
+    pub(crate) fn start(viewport: Viewport) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let socket = std::env::temp_dir().join(format!(
             "hotseat-wl-{}-{}",
@@ -93,7 +93,7 @@ impl Seat {
     }
 
     /// Runs `job` on the compositor thread and returns what it returns.
-    fn with<T: Send + 'static>(
+    pub(crate) fn with<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Compositor) -> T + Send + 'static,
     ) -> T {

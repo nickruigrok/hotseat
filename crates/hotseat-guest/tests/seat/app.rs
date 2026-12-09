@@ -359,8 +359,12 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn connect(socket: &Path) -> Self {
-        let conn = Connection::from_socket(UnixStream::connect(socket).expect("connect"))
-            .expect("connection");
+        Self::from_stream(UnixStream::connect(socket).expect("connect"))
+    }
+
+    /// An app on a connection the compositor already has, as Xwayland's.
+    pub(crate) fn from_stream(stream: UnixStream) -> Self {
+        let conn = Connection::from_socket(stream).expect("connection");
         let (globals, mut queue) = registry_queue_init::<App>(&conn).expect("registry");
         let qh = queue.handle();
         let compositor = globals.bind(&qh, 4..=6, ()).expect("wl_compositor");

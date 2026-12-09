@@ -349,6 +349,7 @@ fn draw_scene(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
         if let Some(window) = wm.visible_windows().last() {
             draw_client(canvas, wm, window);
         }
+        draw_overlays(canvas, wm);
         return;
     }
 
@@ -372,7 +373,18 @@ fn draw_scene(canvas: &mut Canvas, wm: &WindowManager, labels: &mut Labels) {
         draw_window(canvas, wm, window, Some(window.id()) == focused, labels);
     }
     draw_taskbar(canvas, wm, labels);
+    draw_overlays(canvas, wm);
     draw_switcher(canvas, wm, labels);
+}
+
+/// Apps' menus and tooltips, unframed where they placed them.
+fn draw_overlays(canvas: &mut Canvas, wm: &WindowManager) {
+    for overlay in wm.overlays() {
+        let rect = overlay.rect();
+        if let Some(buffer) = overlay.buffer() {
+            canvas.image_in(buffer, (rect.x(), rect.y()), 1.0, rect);
+        }
+    }
 }
 
 fn draw_window(

@@ -43,6 +43,7 @@ use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::init::{AppLauncher, SeatUser};
 use crate::wayland::{Compositor, CompositorError, Desktop};
+use crate::xwayland::{X11Socket, XWayland, XWaylandConfig};
 
 /// Who the guest says ran an agent action.
 const AGENT_ACTOR: &str = "agent";
@@ -939,6 +940,8 @@ pub struct GuestConfig {
     pub user: Option<SeatUser>,
     /// Reap exited children on `SIGCHLD`, as PID 1 must.
     pub reap_children: bool,
+    /// Run X11 apps through Xwayland, started when the first connects.
+    pub xwayland: Option<XWaylandConfig>,
 }
 
 /// The Wayland socket apps connect to under `runtime_dir`.
@@ -994,22 +997,17 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         .spawn(move || serve(endpoint, link))?;
 
     let socket = wayland_socket(&config.runtime_dir);
-    #[cfg(target_os = "linux")]
-    let pulse_server = Some(crate::audio::Speaker::server(&config.runtime_dir));
-    #[cfg(not(target_os = "linux"))]
-    let pulse_server = None;
-    let launcher = AppLauncher::new(
-        config.browser.clone(),
+    let x11 = config
+        .xwayland
+        .as_ref()
+        .and_then(|xwayland| bind_x11(xwayland, config.user));
+    let launcher = app_launcher(
+        config,
         browser_args,
         &socket,
-        &config.runtime_dir,
-        pulse_server,
-        config.user,
+        proxy.as_deref(),
+        x11.as_ref().map(|(socket, _)| socket.display()),
     );
-    let launcher = match &proxy {
-        Some(url) => launcher.with_proxy(url),
-        None => launcher,
-    };
     let mut compositor = Compositor::new(
         &socket,
         Desktop {
@@ -1035,6 +1033,14 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     if let Some(user) = config.user {
         std::os::unix::fs::chown(&socket, Some(user.uid), Some(user.gid))?;
     }
+    if let Some((socket, binary)) = x11 {
+        compositor.enable_xwayland(XWayland::new(
+            socket,
+            binary,
+            config.user,
+            &config.runtime_dir,
+        ));
+    }
 
     let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config));
     drop(encoder);
@@ -1052,6 +1058,54 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         Ok(Ok(())) => {}
     }
     result.map_err(GuestError::from)
+}
+
+/// What starts apps: the browser, at the Wayland `socket`, the X11
+/// `display` and through the egress `proxy`, when there are.
+fn app_launcher(
+    config: &GuestConfig,
+    browser_args: Vec<OsString>,
+    socket: &Path,
+    proxy: Option<&str>,
+    display: Option<String>,
+) -> AppLauncher {
+    #[cfg(target_os = "linux")]
+    let pulse_server = Some(crate::audio::Speaker::server(&config.runtime_dir));
+    #[cfg(not(target_os = "linux"))]
+    let pulse_server = None;
+    let launcher = AppLauncher::new(
+        config.browser.clone(),
+        browser_args,
+        socket,
+        &config.runtime_dir,
+        pulse_server,
+        config.user,
+    );
+    let launcher = match proxy {
+        Some(url) => launcher.with_proxy(url),
+        None => launcher,
+    };
+    match display {
+        Some(display) => launcher.with_x11_display(&display),
+        None => launcher,
+    }
+}
+
+/// The X11 display's socket and the X server to start for it; `None`, with
+/// a warning, when it can't be bound: a Seat without X11 still runs every
+/// Wayland app.
+fn bind_x11(xwayland: &XWaylandConfig, user: Option<SeatUser>) -> Option<(X11Socket, OsString)> {
+    match X11Socket::bind(&xwayland.socket_dir, user) {
+        Ok(socket) => Some((socket, xwayland.binary.clone())),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                dir = %xwayland.socket_dir.display(),
+                "the X11 display couldn't be bound; X11 apps won't run"
+            );
+            None
+        }
+    }
 }
 
 /// Turns the virtual speaker on and off: a no-op where there is none.

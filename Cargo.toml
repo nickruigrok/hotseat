@@ -59,6 +59,11 @@ tracing-subscriber = { version = "0.3.23", default-features = false }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", default-features = false }
 wayland-server = "0.31.14"
+# `composite` (with `xfixes`) for the window manager's startup: pure Rust,
+# no further crates.
+x11rb = { version = "0.14.0", default-features = false, features = [
+  "composite",
+] }
 tiny-skia = { version = "0.12.0", default-features = false, features = [
   "std",
   "simd",
