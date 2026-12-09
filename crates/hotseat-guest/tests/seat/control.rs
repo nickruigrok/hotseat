@@ -194,15 +194,46 @@ impl Guest {
 impl Drop for Guest {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
+            let give_up = Instant::now() + TIMEOUT;
             if let Ok(bytes) = encode_host_message(&HostMessage::Shutdown) {
-                // A guest that hung up on this host waits for the next.
-                if self.host.write_all(&bytes).is_err()
-                    && let Ok(mut host) = UnixStream::connect(self.dir.join("host.sock"))
-                {
-                    let _ = host.write_all(&bytes);
+                let drain = |host: &mut UnixStream| {
+                    let _ = host.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut sink = [0_u8; 4096];
+                    while !thread.is_finished() && Instant::now() < give_up {
+                        match host.read(&mut sink) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    ErrorKind::WouldBlock
+                                        | ErrorKind::TimedOut
+                                        | ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => break,
+                        }
+                    }
+                };
+                if self.host.write_all(&bytes).is_ok() {
+                    drain(&mut self.host);
+                }
+                // A guest that hung up on this host waits for the next. Keep
+                // the reconnect socket open until EOF so `write_guest` cannot
+                // hit EPIPE on `Ready` before `read_host` reads `Shutdown`.
+                let socket = self.dir.join("host.sock");
+                while !thread.is_finished() && Instant::now() < give_up {
+                    if let Ok(mut host) = UnixStream::connect(&socket) {
+                        if host.write_all(&bytes).is_ok() {
+                            drain(&mut host);
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
-            let _ = thread.join();
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }

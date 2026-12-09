@@ -3,7 +3,7 @@
 //! `SeatManager`, and the real HTTP and WebSocket server on a TCP port.
 #![cfg(test)]
 
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -295,15 +295,42 @@ impl RunningSeat for ThreadSeat {
             while !thread.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // A guest whose host hung up waits for the next one.
-            if !thread.is_finished()
-                && let Ok(mut host) = UnixStream::connect(&socket)
-            {
-                let shutdown = encode_host_message(&HostMessage::Shutdown).expect("encodes");
-                let _ = host.write_all(&shutdown);
+            // A guest whose host hung up waits for the next one. Keep the
+            // connection open while draining until EOF so `write_guest` cannot
+            // hit EPIPE on `Ready` and drop `read_host` before it reads
+            // `Shutdown`.
+            let shutdown = encode_host_message(&HostMessage::Shutdown).expect("encodes");
+            let give_up = Instant::now() + TIMEOUT;
+            while !thread.is_finished() && Instant::now() < give_up {
+                if let Ok(mut host) = UnixStream::connect(&socket) {
+                    let _ = host.set_read_timeout(Some(Duration::from_millis(50)));
+                    if host.write_all(&shutdown).is_ok() {
+                        let mut sink = [0_u8; 4096];
+                        while !thread.is_finished() && Instant::now() < give_up {
+                            match host.read(&mut sink) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        ErrorKind::WouldBlock
+                                            | ErrorKind::TimedOut
+                                            | ErrorKind::Interrupted
+                                    ) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
-            let _ = thread.join();
+            let finished = thread.is_finished();
+            if finished {
+                let _ = thread.join();
+            }
             let _ = std::fs::remove_dir_all(&dir);
+            assert!(finished, "test guest thread did not stop after Shutdown");
         })
         .await
         .expect("joins");
