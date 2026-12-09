@@ -129,28 +129,6 @@ impl Guest {
         }
     }
 
-    /// Takes everything the guest sends until it goes quiet for `quiet`.
-    fn settle(&mut self, quiet: Duration) {
-        self.host.set_read_timeout(Some(quiet)).expect("timeout");
-        let mut chunk = [0; 16 * 1024];
-        loop {
-            match self.host.read(&mut chunk) {
-                Ok(0) => panic!("the guest hung up"),
-                Ok(read) => self.received.extend_from_slice(&chunk[..read]),
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
-                    break;
-                }
-                Err(error) => panic!("reading the guest failed: {error}"),
-            }
-        }
-        self.host.set_read_timeout(Some(TIMEOUT)).expect("timeout");
-        while let Ok((_, used)) = decode_guest_message(&self.received) {
-            self.received.drain(..used);
-        }
-    }
-
     /// Skips messages until `pick` takes one.
     fn until<T>(&mut self, mut pick: impl FnMut(GuestMessage) -> Option<T>) -> T {
         loop {
@@ -681,20 +659,52 @@ fn a_host_that_stops_reading_is_disconnected_rather_than_lose_a_result() {
 #[test]
 fn a_recorded_seat_streams_a_small_change_as_video_with_no_viewer() {
     for record in [true, false] {
-        let mut guest = Guest::start(Viewport::default());
+        let viewport = Viewport::default();
+        let mut guest = Guest::start(viewport);
+        // Wait for the initial handshake and `ConfigureSeat` to take effect
+        // before opening the window, so `set_theme` can't queue a second
+        // full-screen red frame behind `open_red_toplevel`.
+        assert!(matches!(guest.recv(), GuestMessage::Ready { .. }));
+        guest.until(|message| {
+            matches!(message, GuestMessage::Stream(StreamFrame::Config { .. })).then_some(())
+        });
         guest.send(&HostMessage::ConfigureSeat {
             spec: SeatSpec {
                 record,
                 ..SeatSpec::default()
             },
         });
+        guest.until(|message| {
+            matches!(message, GuestMessage::Stream(StreamFrame::Config { .. })).then_some(())
+        });
+
         let mut app = Client::connect(&guest.wayland);
         let (surface, ..) = open_red_toplevel(&mut app);
         let (width, height) = app.app.configured.expect("configured");
+        // Wait for the red window's crisp full-screen refresh tile BEFORE
+        // calling `guest.windows()` (which discards earlier stream frames).
+        // Receiving that tile proves the encoder finished both the window's
+        // initial video frame and its post-motion refresh, even when debug
+        // OpenH264 takes > 1 s on a busy CI runner.
+        guest.until(|message| match message {
+            GuestMessage::Stream(StreamFrame::Tile {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                webp,
+            }) if width == viewport.width && height == viewport.height => {
+                let (_, _, rgba) = decode_webp(&webp);
+                rgba.as_chunks::<4>()
+                    .0
+                    .contains(&[255, 0, 0, 255])
+                    .then_some(())
+            }
+            _ => None,
+        });
         assert_eq!(guest.windows().len(), 1);
-        // Past the update rate's second and the crisp refresh after it.
+        // Past the 1-second motion rate window before the single small update.
         thread::sleep(Duration::from_millis(1100));
-        guest.settle(Duration::from_millis(300));
 
         let buffer = app.buffer(width, height, [0, 255, 0, 255]);
         surface.attach(Some(&buffer), 0, 0);
