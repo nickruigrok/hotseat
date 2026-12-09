@@ -55,9 +55,9 @@ pub fn run() -> Result<(), SettingsError> {
     Ok(())
 }
 
-/// The WebP images directly in `dir` a person can pick as a wallpaper, by
-/// name: regular files only, never through a link, and at most
-/// [`MAX_IMAGES`] of them.
+/// The PNG and WebP images directly in `dir` a person can pick as a
+/// wallpaper, by name: regular files only, never through a link, and at
+/// most [`MAX_IMAGES`] of them.
 #[must_use]
 pub fn wallpaper_images(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -70,8 +70,9 @@ pub fn wallpaper_images(dir: &Path) -> Vec<PathBuf> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
         .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("webp"))
+            path.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("png") || extension.eq_ignore_ascii_case("webp")
+            })
         })
         .collect();
     images.sort();
@@ -80,8 +81,9 @@ pub fn wallpaper_images(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The image at `path` as a wallpaper, read without following a link or
-/// waiting on anything but a regular file; `None` when it isn't a WebP
-/// image of at most [`MAX_WALLPAPER_BYTES`] that the desktop can draw.
+/// waiting on anything but a regular file; `None` when it isn't a PNG or
+/// WebP image of at most [`MAX_WALLPAPER_BYTES`] that the desktop can
+/// draw.
 #[must_use]
 pub fn read_wallpaper(path: &Path) -> Option<Wallpaper> {
     let file = File::from(
@@ -95,12 +97,12 @@ pub fn read_wallpaper(path: &Path) -> Option<Wallpaper> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let mut webp = Vec::new();
+    let mut bytes = Vec::new();
     file.take(u64::try_from(MAX_WALLPAPER_BYTES).ok()? + 1)
-        .read_to_end(&mut webp)
+        .read_to_end(&mut bytes)
         .ok()?;
-    let image = WallpaperImage::new(webp).ok()?;
-    wallpaper::decodes(image.webp()).then_some(Wallpaper::Image(image))
+    let image = WallpaperImage::new(bytes).ok()?;
+    wallpaper::decodes(image.bytes()).then_some(Wallpaper::Image(image))
 }
 
 #[cfg(test)]
@@ -116,10 +118,14 @@ mod tests {
         image_webp::WebPEncoder::new(&mut webp)
             .encode(&[20, 160, 90].repeat(4), 2, 2, image_webp::ColorType::Rgb8)
             .expect("encodes");
+        let mut png_src = tiny_skia::Pixmap::new(2, 2).expect("pixmap");
+        png_src.fill(tiny_skia::Color::from_rgba8(20, 120, 220, 255));
+        let png = png_src.encode_png().expect("png");
         let mut corrupt = b"RIFF\0\0\0\0WEBP".to_vec();
         corrupt.resize(32, 0);
         std::fs::write(dir.join("b.WEBP"), &webp).expect("image");
         std::fs::write(dir.join("a.webp"), &webp).expect("image");
+        std::fs::write(dir.join("c.png"), &png).expect("png");
         std::fs::write(dir.join("corrupt.webp"), &corrupt).expect("corrupt");
         std::fs::write(dir.join("notes.txt"), "text").expect("text");
         std::fs::write(dir.join("fake.webp"), "not an image").expect("fake");
@@ -138,9 +144,16 @@ mod tests {
             .iter()
             .filter_map(|path| path.file_name()?.to_str())
             .collect();
-        assert_eq!(names, ["a.webp", "b.WEBP", "corrupt.webp", "fake.webp"]);
+        assert_eq!(
+            names,
+            ["a.webp", "b.WEBP", "c.png", "corrupt.webp", "fake.webp"]
+        );
         assert!(matches!(
             read_wallpaper(&dir.join("a.webp")),
+            Some(Wallpaper::Image(_))
+        ));
+        assert!(matches!(
+            read_wallpaper(&dir.join("c.png")),
             Some(Wallpaper::Image(_))
         ));
         assert_eq!(read_wallpaper(&dir.join("fake.webp")), None);

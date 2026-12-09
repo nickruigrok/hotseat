@@ -1290,6 +1290,8 @@ fn a_secret_is_typed_but_reported_redacted() {
 #[test]
 fn a_wait_answers_after_its_time_while_other_actions_carry_on() {
     let mut guest = Guest::start(Viewport::default());
+    // Let the first desktop frame finish before timing the concurrent Wait.
+    assert_eq!(guest.windows(), []);
     let started = Instant::now();
     guest.send(&HostMessage::Action {
         id: 100,

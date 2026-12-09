@@ -161,13 +161,64 @@ struct Shadow {
     core: i32,
 }
 
-/// The shadows for one corner radius and scheme.
+/// The shadows for one corner radius and scheme, each blurred the first
+/// time a floating window or popup needs it.
 #[derive(Debug)]
 struct Shadows {
     key: (u8, ColorScheme),
-    focused: Option<Shadow>,
-    unfocused: Option<Shadow>,
-    popup: Option<Shadow>,
+    focused: OnceCell<Option<Shadow>>,
+    unfocused: OnceCell<Option<Shadow>>,
+    popup: OnceCell<Option<Shadow>>,
+}
+
+impl Shadows {
+    fn new(key: (u8, ColorScheme)) -> Self {
+        Self {
+            key,
+            focused: OnceCell::new(),
+            unfocused: OnceCell::new(),
+            popup: OnceCell::new(),
+        }
+    }
+
+    fn focused_layers(&self) -> [(i32, usize, f32); 2] {
+        let (wide, tight) = if self.key.1 == ColorScheme::Dark {
+            (0.5, 0.35)
+        } else {
+            (0.2, 0.1)
+        };
+        [(10, WIDE_BLUR, wide), (1, TIGHT_BLUR, tight)]
+    }
+
+    fn focused(&self) -> Option<&Shadow> {
+        self.focused
+            .get_or_init(|| bake_shadow(self.key.0, &self.focused_layers()))
+            .as_ref()
+    }
+
+    fn unfocused(&self) -> Option<&Shadow> {
+        self.unfocused
+            .get_or_init(|| {
+                let rest = if self.key.1 == ColorScheme::Dark {
+                    0.3
+                } else {
+                    0.11
+                };
+                bake_shadow(self.key.0, &[(5, WIDE_BLUR, rest)])
+            })
+            .as_ref()
+    }
+
+    fn popup(&self) -> Option<&Shadow> {
+        self.popup
+            .get_or_init(|| {
+                bake_shadow(
+                    u8::try_from(POPUP_RADIUS).unwrap_or(u8::MAX),
+                    &self.focused_layers(),
+                )
+            })
+            .as_ref()
+    }
 }
 
 impl ShellRenderer {
@@ -346,27 +397,13 @@ impl ShellRenderer {
         }
     }
 
-    /// The shadows for `style`'s corner radius and scheme, blurred again
-    /// only when either changed.
+    /// The shadows for `style`'s corner radius and scheme, blurred lazily
+    /// on first use and reset only when either changed.
     fn shadows(&mut self, style: &ShellStyle) -> Shadows {
         let key = (style.radius, style.scheme);
         match self.shadows.take() {
             Some(cached) if cached.key == key => cached,
-            _ => {
-                let dark = style.scheme == ColorScheme::Dark;
-                let (wide, tight, rest) = if dark {
-                    (0.5, 0.35, 0.3)
-                } else {
-                    (0.2, 0.1, 0.11)
-                };
-                let focused = [(10, WIDE_BLUR, wide), (1, TIGHT_BLUR, tight)];
-                Shadows {
-                    key,
-                    focused: bake_shadow(style.radius, &focused),
-                    unfocused: bake_shadow(style.radius, &[(5, WIDE_BLUR, rest)]),
-                    popup: bake_shadow(u8::try_from(POPUP_RADIUS).unwrap_or(u8::MAX), &focused),
-                }
-            }
+            _ => Shadows::new(key),
         }
     }
 }
@@ -979,10 +1016,12 @@ fn draw_scene(
             canvas.fill_round(inner, radii, with_alpha(palette.accent, 56));
             canvas.outline(inner, radii, 1.0, with_alpha(palette.accent, 160));
         }
-        let shadow = if focused {
-            shadows.focused.as_ref()
+        let shadow = if window.placement() != Placement::Normal {
+            None
+        } else if focused {
+            shadows.focused()
         } else {
-            shadows.unfocused.as_ref()
+            shadows.unfocused()
         };
         let motion = wm.window_motion(window);
         if motion.is_rest() {
@@ -993,8 +1032,12 @@ fn draw_scene(
     }
     draw_taskbar(canvas, wm, labels);
     draw_overlays(canvas, wm);
-    draw_launcher_menu(canvas, wm, shadows.popup.as_ref(), labels);
-    draw_switcher(canvas, wm, shadows.popup.as_ref(), labels);
+    if wm.drawn_launcher_menu().is_some() {
+        draw_launcher_menu(canvas, wm, shadows.popup(), labels);
+    }
+    if wm.switcher().is_some() {
+        draw_switcher(canvas, wm, shadows.popup(), labels);
+    }
 }
 
 /// A window on its way in or out: drawn on a layer of what of it lands on

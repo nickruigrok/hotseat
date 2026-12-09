@@ -29,9 +29,13 @@ export type WallpaperPreset = "mist" | "mesh" | "dunes" | "arcs";
 
 /**
  * The desktop's wallpaper: a built-in {@link WallpaperPreset}, or a custom
- * WebP image as a `data:image/webp;base64,` URL of at most 512 KiB.
+ * PNG or WebP image as a `data:image/png;base64,` or `data:image/webp;base64,`
+ * URL of at most 512 KiB.
  */
-export type Wallpaper = WallpaperPreset | `data:image/webp;base64,${string}`;
+export type Wallpaper =
+  | WallpaperPreset
+  | `data:image/png;base64,${string}`
+  | `data:image/webp;base64,${string}`;
 
 /** Overrides applied for one {@link ColorScheme} (`light` or `dark`). */
 export interface ThemePalette {

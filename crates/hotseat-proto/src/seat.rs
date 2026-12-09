@@ -132,8 +132,10 @@ impl fmt::Display for HexColor {
 /// one, base64 in one theme, still fit the host API's 2 MiB request body.
 pub const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 
-/// The data URL prefix of a custom [`Wallpaper`] image.
+/// The data URL prefixes of a custom [`Wallpaper`] image.
 const WEBP_DATA_URL: &str = "data:image/webp;base64,";
+const PNG_DATA_URL: &str = "data:image/png;base64,";
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// A built-in desktop wallpaper, drawn by the Seat at any size.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -167,8 +169,8 @@ impl WallpaperPreset {
 }
 
 /// The desktop backdrop: a built-in preset (`"mist"`, `"mesh"`, `"dunes"`,
-/// `"arcs"`), or a custom WebP image as a `data:image/webp;base64,` URL of
-/// at most [`MAX_WALLPAPER_BYTES`].
+/// `"arcs"`), or a custom PNG or WebP image as a `data:image/png;base64,`
+/// or `data:image/webp;base64,` URL of at most [`MAX_WALLPAPER_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Wallpaper {
@@ -184,8 +186,9 @@ impl Default for Wallpaper {
     }
 }
 
-/// A custom wallpaper's WebP file: 1 to [`MAX_WALLPAPER_BYTES`] bytes with
-/// a WebP header. Cloning and comparing a clone are cheap.
+/// A custom wallpaper's PNG or WebP file: 1 to [`MAX_WALLPAPER_BYTES`]
+/// bytes with a PNG or WebP header. Cloning and comparing a clone are
+/// cheap.
 #[derive(Clone, Eq)]
 pub struct WallpaperImage(Arc<[u8]>);
 
@@ -197,25 +200,39 @@ impl PartialEq for WallpaperImage {
 }
 
 impl WallpaperImage {
-    /// `webp` as a wallpaper image.
+    /// `bytes` as a wallpaper image.
     ///
     /// # Errors
     ///
-    /// When it is empty, larger than [`MAX_WALLPAPER_BYTES`] or not WebP.
-    pub fn new(webp: Vec<u8>) -> Result<Self, InvalidWallpaper> {
-        let is_webp = webp.get(..4) == Some(b"RIFF") && webp.get(8..12) == Some(b"WEBP");
-        if is_webp && webp.len() <= MAX_WALLPAPER_BYTES {
-            Ok(Self(webp.into()))
+    /// When it is empty, larger than [`MAX_WALLPAPER_BYTES`] or neither
+    /// PNG nor WebP.
+    pub fn new(bytes: Vec<u8>) -> Result<Self, InvalidWallpaper> {
+        if (is_png(&bytes) || is_webp(&bytes)) && bytes.len() <= MAX_WALLPAPER_BYTES {
+            Ok(Self(bytes.into()))
         } else {
             Err(InvalidWallpaper)
         }
     }
 
-    /// The WebP file.
+    /// The PNG or WebP file.
     #[must_use]
-    pub fn webp(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// Whether this image is PNG (otherwise WebP).
+    #[must_use]
+    pub fn is_png(&self) -> bool {
+        is_png(&self.0)
+    }
+}
+
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(PNG_SIGNATURE)
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
 }
 
 impl fmt::Debug for WallpaperImage {
@@ -227,7 +244,7 @@ impl fmt::Debug for WallpaperImage {
 /// A string that is not a valid [`Wallpaper`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error(
-    "a wallpaper is \"mist\", \"mesh\", \"dunes\", \"arcs\" or a data:image/webp;base64 URL of a WebP image of at most 512 KiB"
+    "a wallpaper is \"mist\", \"mesh\", \"dunes\", \"arcs\" or a data:image/png;base64 or data:image/webp;base64 URL of at most 512 KiB"
 )]
 pub struct InvalidWallpaper;
 
@@ -235,13 +252,24 @@ impl TryFrom<String> for Wallpaper {
     type Error = InvalidWallpaper;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if let Some(encoded) = value.strip_prefix(WEBP_DATA_URL) {
+        let image = value
+            .strip_prefix(PNG_DATA_URL)
+            .map(|encoded| (encoded, is_png as fn(&[u8]) -> bool))
+            .or_else(|| {
+                value
+                    .strip_prefix(WEBP_DATA_URL)
+                    .map(|encoded| (encoded, is_webp as fn(&[u8]) -> bool))
+            });
+        if let Some((encoded, matches)) = image {
             // Checked before decoding, so an oversized URL allocates nothing.
             if encoded.len() > MAX_WALLPAPER_BYTES.div_ceil(3) * 4 {
                 return Err(InvalidWallpaper);
             }
-            let webp = STANDARD.decode(encoded).map_err(|_| InvalidWallpaper)?;
-            return WallpaperImage::new(webp).map(Self::Image);
+            let bytes = STANDARD.decode(encoded).map_err(|_| InvalidWallpaper)?;
+            if !matches(&bytes) {
+                return Err(InvalidWallpaper);
+            }
+            return WallpaperImage::new(bytes).map(Self::Image);
         }
         WallpaperPreset::ALL
             .into_iter()
@@ -263,7 +291,14 @@ impl From<Wallpaper> for String {
     fn from(wallpaper: Wallpaper) -> Self {
         match wallpaper {
             Wallpaper::Preset(preset) => preset.as_str().to_owned(),
-            Wallpaper::Image(image) => format!("{WEBP_DATA_URL}{}", STANDARD.encode(image.webp())),
+            Wallpaper::Image(image) => {
+                let prefix = if image.is_png() {
+                    PNG_DATA_URL
+                } else {
+                    WEBP_DATA_URL
+                };
+                format!("{prefix}{}", STANDARD.encode(image.bytes()))
+            }
         }
     }
 }
@@ -1531,19 +1566,31 @@ mod tests {
             bytes.resize(len, 0);
             bytes
         };
-        let url = |bytes: &[u8]| format!("data:image/webp;base64,{}", STANDARD.encode(bytes));
-        let largest = url(&webp(MAX_WALLPAPER_BYTES));
-        let wallpaper: Wallpaper = largest.parse().expect("the largest image");
-        assert_eq!(String::from(wallpaper), largest);
+        let png = |len: usize| {
+            let mut bytes = PNG_SIGNATURE.to_vec();
+            bytes.resize(len, 0);
+            bytes
+        };
+        let webp_url = |bytes: &[u8]| format!("{WEBP_DATA_URL}{}", STANDARD.encode(bytes));
+        let png_url = |bytes: &[u8]| format!("{PNG_DATA_URL}{}", STANDARD.encode(bytes));
+        for largest in [
+            webp_url(&webp(MAX_WALLPAPER_BYTES)),
+            png_url(&png(MAX_WALLPAPER_BYTES)),
+        ] {
+            let wallpaper: Wallpaper = largest.parse().expect("the largest image");
+            assert_eq!(String::from(wallpaper), largest);
+        }
         for bad in [
             String::new(),
             "Mist".to_owned(),
             "#F6F9FC".to_owned(),
             "data:image/webp;base64,".to_owned(),
+            "data:image/png;base64,".to_owned(),
             "data:image/webp;base64,not base64!".to_owned(),
-            url(&webp(MAX_WALLPAPER_BYTES + 1)),
-            url(b"\x89PNG\r\n\x1a\n0000"),
-            format!("data:image/png;base64,{}", STANDARD.encode(webp(64))),
+            webp_url(&webp(MAX_WALLPAPER_BYTES + 1)),
+            png_url(&png(MAX_WALLPAPER_BYTES + 1)),
+            webp_url(&png(64)),
+            png_url(&webp(64)),
         ] {
             assert_eq!(bad.parse::<Wallpaper>(), Err(InvalidWallpaper), "{bad:.40}");
         }

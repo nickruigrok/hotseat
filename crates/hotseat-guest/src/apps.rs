@@ -288,7 +288,7 @@ fn load_icon(path: &Path) -> Option<Arc<Pixmap>> {
 
 /// A PNG's width and height, from its `IHDR` chunk, which comes first,
 /// right after the signature.
-fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let rest = bytes.strip_prefix(PNG_SIGNATURE)?;
     let header = rest.get(4..16)?;
     if header.get(..4)? != PNG_HEADER {

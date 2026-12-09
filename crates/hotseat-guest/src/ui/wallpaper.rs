@@ -1,6 +1,6 @@
 //! The desktop's wallpapers: four built-in presets drawn with `tiny-skia`
-//! at any size in light and dark, and custom WebP images drawn to cover
-//! the screen.
+//! at any size in light and dark, and custom PNG or WebP images drawn to
+//! cover the screen.
 
 use std::io::Cursor;
 
@@ -35,7 +35,7 @@ pub fn render(
     let preset = match wallpaper {
         Wallpaper::Preset(preset) => *preset,
         Wallpaper::Image(image) => {
-            if let Some(image) = decode_webp(image.webp()) {
+            if let Some(image) = decode_image(image.bytes()) {
                 let base = match scheme {
                     ColorScheme::Light => IMAGE_BASE[0],
                     ColorScheme::Dark => IMAGE_BASE[1],
@@ -58,11 +58,23 @@ pub fn render(
     Some(pixmap)
 }
 
-/// Whether `webp` decodes as a custom wallpaper: a WebP image of at most
-/// [`MAX_IMAGE_SIDE`] on a side.
+/// Whether `bytes` decodes as a custom wallpaper: a PNG or WebP image of
+/// at most [`MAX_IMAGE_SIDE`] on a side.
 #[must_use]
-pub fn decodes(webp: &[u8]) -> bool {
-    decode_webp(webp).is_some()
+pub fn decodes(bytes: &[u8]) -> bool {
+    decode_image(bytes).is_some()
+}
+
+/// A PNG or WebP image as a premultiplied pixmap, or `None` when it
+/// doesn't decode or is larger than [`MAX_IMAGE_SIDE`] on a side.
+fn decode_image(bytes: &[u8]) -> Option<Pixmap> {
+    if let Some((width, height)) = crate::apps::png_size(bytes) {
+        if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+            return None;
+        }
+        return Pixmap::decode_png(bytes).ok();
+    }
+    decode_webp(bytes)
 }
 
 /// A WebP image as a premultiplied pixmap, or `None` when it doesn't
@@ -533,6 +545,21 @@ mod tests {
                 "{scheme:?} is opaque"
             );
         }
+    }
+
+    #[test]
+    fn a_custom_png_covers_the_screen_and_rejects_oversized_headers() {
+        let mut src = Pixmap::new(8, 2).expect("allocates");
+        src.fill(Color::from_rgba8(30, 110, 210, 180));
+        let png = src.encode_png().expect("encodes");
+        let image = Wallpaper::Image(WallpaperImage::new(png.clone()).expect("PNG"));
+        let pixmap = render(&image, 40, 30, ColorScheme::Dark).expect("allocates");
+        assert!(pixmap.pixels().iter().all(|pixel| pixel.alpha() == 255));
+        assert!(decodes(&png));
+
+        let mut giant = png;
+        giant[16..20].copy_from_slice(&(MAX_IMAGE_SIDE + 1).to_be_bytes());
+        assert!(!decodes(&giant), "oversized PNG header is refused");
     }
 
     #[test]

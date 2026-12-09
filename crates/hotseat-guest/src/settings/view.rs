@@ -106,8 +106,8 @@ pub struct SettingsView {
     info: ShellInfo,
     style: ShellStyle,
     section: Section,
-    /// WebP images in the files folder a person can pick, listed each
-    /// time the picker opens.
+    /// PNG and WebP images in the files folder a person can pick, listed
+    /// each time the picker opens.
     images: Vec<PathBuf>,
     /// The image last picked, while it is the wallpaper.
     picked: Option<PathBuf>,
@@ -211,8 +211,9 @@ impl SettingsView {
                     .get(index)
                     .and_then(|path| super::read_wallpaper(path))
                 else {
-                    self.notice =
-                        Some("That image can't be used: pick a WebP image of 512 KiB or less.");
+                    self.notice = Some(
+                        "That image can't be used: pick a PNG or WebP image of 512 KiB or less.",
+                    );
                     return;
                 };
                 set_palettes(&mut config, |palette| {
@@ -613,7 +614,7 @@ impl SettingsView {
             (left + lead, y),
             width - lead,
             "Custom image",
-            Some("A WebP image from your Files folder"),
+            Some("A PNG or WebP image from your Files folder"),
             size,
         );
         if custom {
@@ -635,7 +636,10 @@ impl SettingsView {
     fn image_picker(&self, ui: &mut Ui<'_, Action>, left: i32, y: i32, width: i32, custom: bool) {
         let palette = ui.palette;
         if self.images.is_empty() {
-            let note = format!("No .webp images in {} yet", self.info.files_dir.display());
+            let note = format!(
+                "No PNG or WebP images in {} yet",
+                self.info.files_dir.display()
+            );
             ui.label_centered(
                 &note,
                 (left + CARD_INSET, y + 17),
