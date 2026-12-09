@@ -67,19 +67,24 @@ struct Walk {
 }
 
 impl Walk {
-    /// The first app window titled `title`.
+    /// The sole app window titled `title`, or `None` when none or more than
+    /// one share that title.
     fn find_window(&mut self, title: &str) -> Result<Option<Object>, DbusError> {
         let registry = (REGISTRY.to_owned(), ROOT.to_owned());
+        let mut matched = None;
         for app in self.children_of(&registry)? {
             // An app that went, or answers nothing, has no windows.
             let windows = tolerate(self.children_of(&app))?.unwrap_or_default();
             for window in windows {
                 if tolerate(self.name(&window))?.as_deref() == Some(title) {
-                    return Ok(Some(window));
+                    if matched.is_some() {
+                        return Ok(None);
+                    }
+                    matched = Some(window);
                 }
             }
         }
-        Ok(None)
+        Ok(matched)
     }
 
     /// `object`'s children, `depth` levels down.
@@ -440,6 +445,36 @@ mod tests {
         ]);
         let backend = AtSpi::new(fake_bus(elements));
         assert_eq!(backend.snapshot("Calendar", 4).expect("reads"), []);
+    }
+
+    #[test]
+    fn ambiguous_window_titles_fall_back_to_nothing() {
+        let elements = HashMap::from([
+            (
+                ROOT,
+                element("desktop frame", "main", None, &["/app1", "/app2"]),
+            ),
+            ("/app1", element("application", "ed1", None, &["/win1"])),
+            ("/app2", element("application", "ed2", None, &["/win2"])),
+            (
+                "/win1",
+                element("frame", "Untitled", Some((0, 0, 400, 300)), &["/btn1"]),
+            ),
+            (
+                "/win2",
+                element("frame", "Untitled", Some((0, 0, 400, 300)), &["/btn2"]),
+            ),
+            (
+                "/btn1",
+                element("push button", "Save", Some((10, 10, 60, 24)), &[]),
+            ),
+            (
+                "/btn2",
+                element("push button", "Delete", Some((10, 10, 60, 24)), &[]),
+            ),
+        ]);
+        let backend = AtSpi::new(fake_bus(elements));
+        assert_eq!(backend.snapshot("Untitled", 4).expect("reads"), []);
     }
 
     #[test]

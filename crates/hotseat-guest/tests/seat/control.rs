@@ -1191,6 +1191,25 @@ fn a_ref_whose_window_is_minimized_clicks_nothing_beneath_it() {
 }
 
 #[test]
+fn a_ref_whose_window_moved_or_resized_is_stale() {
+    let mut guest = Guest::start(Viewport::default());
+    let mut app = Client::connect(&guest.wayland);
+    let (_surface, _xdg, toplevel) = open_red_toplevel(&mut app);
+    let ActionData::A11yTree { tree } = guest.ok(a11y_tree(None)) else {
+        panic!("not a tree");
+    };
+    assert_eq!(tree.nodes[0].element_ref, "e1");
+    let before = presses(&pointer(&mut app));
+
+    // Maximizing resizes/moves the window without refreshing `a11y_tree`.
+    toplevel.set_maximized();
+    app.roundtrip();
+    let by_ref = ControlAction::Click(ClickAction::left(ClickTarget::Ref("e1".to_owned())));
+    assert_eq!(refused(guest.act(by_ref)), "stale_ref");
+    assert_eq!(presses(&pointer(&mut app)), before);
+}
+
+#[test]
 fn a_secret_is_typed_but_reported_redacted() {
     let mut guest = Guest::start(Viewport::default());
     let mut app = Client::connect(&guest.wayland);

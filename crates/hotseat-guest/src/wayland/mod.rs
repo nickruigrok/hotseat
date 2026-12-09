@@ -769,11 +769,17 @@ impl Compositor {
                 .find(|window| Some(window.id()) == focused)
                 .or_else(|| windows.last())
         }?;
+        let unique_title = windows
+            .iter()
+            .filter(|other| other.title() == window.title())
+            .count()
+            == 1;
         Some(A11yWindow {
             id: window.id().get().to_string(),
             title: window.title().to_owned(),
             frame: window.rect(),
             client: self.state.wm.client_rect(window),
+            unique_title,
         })
     }
 

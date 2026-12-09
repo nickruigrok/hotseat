@@ -1352,8 +1352,8 @@ fn click_point(
             format!("{element_ref:?}: {failure}; read the accessibility tree again"),
         )
     })?;
-    // A minimized window isn't under its element any more: clicking there
-    // would land on whatever lies beneath.
+    // A minimized, moved or resized window isn't under its element any more:
+    // clicking there would land on another control or whatever lies beneath.
     let gone = match compositor
         .windows()
         .iter()
@@ -1361,7 +1361,15 @@ fn click_point(
     {
         None => "closed",
         Some(window) if window.minimized => "is minimized",
-        Some(_) => return Ok(point),
+        Some(_) => {
+            let current = compositor
+                .a11y_window(Some(window_id))
+                .map(|window| (window.frame, window.client));
+            if current.is_some() && current == refs.window_rects() {
+                return Ok(point);
+            }
+            "moved or resized"
+        }
     };
     Err(error(
         "stale_ref",

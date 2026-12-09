@@ -77,6 +77,8 @@ pub struct A11yWindow {
     pub frame: Rect,
     /// Where its app draws, on the screen.
     pub client: Rect,
+    /// Whether no other open window on the desktop shares `title`.
+    pub unique_title: bool,
 }
 
 /// What an `a11y_tree` action asks for.
@@ -96,16 +98,17 @@ pub struct A11yRequest {
 /// backend that fails leaves the window's node alone.
 #[must_use]
 pub fn snapshot(backend: &dyn A11yBackend, request: &A11yRequest) -> (A11yTree, RefMap) {
-    let children = if request.depth > 1 {
-        backend
-            .snapshot(&request.window.title, request.depth - 1)
-            .unwrap_or_else(|error| {
-                tracing::debug!(%error, "no accessibility tree; the window stands alone");
-                Vec::new()
-            })
-    } else {
-        Vec::new()
-    };
+    let children =
+        if request.depth > 1 && request.window.unique_title && !request.window.title.is_empty() {
+            backend
+                .snapshot(&request.window.title, request.depth - 1)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, "no accessibility tree; the window stands alone");
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
     build(request, children)
 }
 
@@ -132,6 +135,8 @@ pub fn build(request: &A11yRequest, children: Vec<RawA11yNode>) -> (A11yTree, Re
     };
     let mut refs = RefMap {
         window_id: window.id.clone(),
+        frame: Some(window.frame),
+        client: Some(window.client),
         points: Vec::new(),
     };
     let nodes = number(roots, request.screen, &mut refs);
@@ -262,11 +267,21 @@ pub enum RefError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefMap {
     window_id: String,
+    /// The window's frame and client area when the tree was read, so
+    /// moving or resizing the window invalidates its cached points.
+    frame: Option<Rect>,
+    client: Option<Rect>,
     /// Each ref's click point, `e1` first.
     points: Vec<Option<Point>>,
 }
 
 impl RefMap {
+    /// The window's frame and client area when this snapshot was taken.
+    #[must_use]
+    pub fn window_rects(&self) -> Option<(Rect, Rect)> {
+        Some((self.frame?, self.client?))
+    }
+
     /// The window `element_ref` is in, and where a click on it lands.
     ///
     /// # Errors
@@ -321,6 +336,7 @@ mod tests {
                 title: "Inbox".to_owned(),
                 frame: Rect::new_clamped(100, 50, 640, 510),
                 client: Rect::new_clamped(100, 80, 640, 480),
+                unique_title: true,
             },
             screen: (1280, 800),
             depth,
@@ -508,5 +524,25 @@ mod tests {
             tree.nodes[0].children[0].name.chars().count(),
             MAX_LABEL_CHARS
         );
+    }
+
+    #[test]
+    fn ambiguous_or_empty_window_title_skips_the_backend() {
+        #[derive(Debug)]
+        struct ShouldNotRun;
+        impl A11yBackend for ShouldNotRun {
+            fn snapshot(&self, _: &str, _: u8) -> Result<Vec<RawA11yNode>, A11yError> {
+                panic!("ambiguous title must not query AT-SPI2 by title");
+            }
+        }
+        let mut ambiguous = request(12, None);
+        ambiguous.window.unique_title = false;
+        let (tree, _) = snapshot(&ShouldNotRun, &ambiguous);
+        assert_eq!(flatten(&tree.nodes), [row("e1", "window", "Inbox")]);
+
+        let mut untitled = request(12, None);
+        untitled.window.title.clear();
+        let (tree, _) = snapshot(&ShouldNotRun, &untitled);
+        assert_eq!(flatten(&tree.nodes), [row("e1", "window", "")]);
     }
 }
