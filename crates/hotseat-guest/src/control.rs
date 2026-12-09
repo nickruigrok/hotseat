@@ -1,0 +1,1280 @@
+//! The guest's link to the host, and the Seat session behind it.
+//!
+//! - [`serve`] is the I/O thread: a `current_thread` Tokio runtime on
+//!   `epoll` (or `kqueue`), never `io_uring`. It accepts the host on a Unix
+//!   socket or, on Linux, vsock, speaks [`hotseat_proto::rpc`], hands host
+//!   messages to the compositor's thread and sends back what the compositor
+//!   and the encoder produce.
+//! - [`Session`] runs on the compositor's thread and turns host messages
+//!   into desktop changes, every one through the [`Arbiter`].
+//! - [`run`] wires the compositor, encoder and I/O threads together.
+
+use std::cell::Cell;
+use std::ffi::OsString;
+use std::fmt;
+use std::io::{self, Write};
+use std::ops::ControlFlow;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use hotseat_proto::{
+    ActionData, ActionOutcome, ClickTarget, ControlAction, GuestMessage, HostMessage, InputEvent,
+    Launch, MouseButton, Point, RpcError, SeatEvent, SeatMode, StreamFrame, Theme, Viewport,
+    decode_host_message, encode_guest_message,
+};
+use thiserror::Error;
+#[cfg(target_os = "linux")]
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Receiver as MessageReceiver, channel};
+use tokio::sync::watch;
+
+use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
+use crate::encoder::{EncodeError, EncoderPipeline};
+use crate::init::{AppLauncher, SeatUser};
+use crate::wayland::{Compositor, CompositorError, Desktop};
+
+/// Who the guest says ran an agent action.
+const AGENT_ACTOR: &str = "agent";
+/// The Wayland socket's name in the runtime directory.
+const WAYLAND_SOCKET: &str = "wayland-0";
+/// Bytes read from the host at a time.
+const READ_CHUNK: usize = 64 * 1024;
+/// The most messages waiting for the host. Past this the host isn't
+/// reading: newer messages are dropped rather than held, and a dropped
+/// action result closes the connection rather than leave the host waiting.
+const MAX_QUEUED_MESSAGES: usize = 1024;
+/// The most agent actions a connection may have run whose results haven't
+/// gone back. Past this the guest stops reading the host until they have,
+/// so a burst of actions waits in the host's socket and its results never
+/// overflow the queue.
+const MAX_IN_FLIGHT_ACTIONS: usize = 64;
+/// How long to wait after the host's socket fails to accept, so a lasting
+/// failure (no file descriptors left) doesn't spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// What the I/O thread hands the compositor's thread.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// The host connected: send it `Ready` and the whole screen.
+    Connected,
+    /// A message from the host.
+    Host(HostMessage),
+}
+
+/// Where the host connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// A Unix socket at this path.
+    Unix(PathBuf),
+    /// A vsock port, for any host CID.
+    #[cfg(target_os = "linux")]
+    Vsock(u32),
+}
+
+/// A bound endpoint, not yet on the runtime.
+#[derive(Debug)]
+pub enum BoundEndpoint {
+    /// A Unix socket.
+    Unix(UnixListener),
+    /// A vsock socket.
+    #[cfg(target_os = "linux")]
+    Vsock(OwnedFd),
+}
+
+impl Endpoint {
+    /// Binds the endpoint, replacing a stale Unix socket.
+    ///
+    /// # Errors
+    ///
+    /// When it can't be bound.
+    pub fn bind(&self) -> io::Result<BoundEndpoint> {
+        match self {
+            Self::Unix(path) => {
+                match std::fs::remove_file(path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+                let listener = UnixListener::bind(path)?;
+                listener.set_nonblocking(true)?;
+                Ok(BoundEndpoint::Unix(listener))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Vsock(port) => crate::vsock::listen(*port).map(BoundEndpoint::Vsock),
+        }
+    }
+}
+
+/// The I/O thread's ends of the channels to the other two threads.
+#[derive(Debug)]
+pub struct Link {
+    /// To the compositor's thread.
+    pub commands: Sender<Command>,
+    /// Written to after each command, to wake the compositor's loop.
+    pub wake: UnixStream,
+    /// From the compositor's thread.
+    pub messages: MessageReceiver<GuestMessage>,
+    /// From the encoder thread.
+    pub frames: Receiver<StreamFrame>,
+    /// Notified by the encoder thread when `frames` has more.
+    pub frames_ready: Arc<Notify>,
+    /// Set when a message the host waits for (an action's result) didn't
+    /// fit `messages`: the connection then closes instead.
+    pub dropped_reply: Arc<AtomicBool>,
+    /// Closed when the Seat shuts down: the thread stops at once, even in
+    /// the middle of writing to a host that stopped reading.
+    pub shutdown: watch::Receiver<()>,
+    /// Reap exited children on `SIGCHLD`, as PID 1 must.
+    pub reap_children: bool,
+}
+
+/// Whether the host waits for `message`, so it may never be dropped.
+fn awaited(message: &GuestMessage) -> bool {
+    matches!(
+        message,
+        GuestMessage::Ready { .. } | GuestMessage::ActionResult { .. }
+    )
+}
+
+/// The agent actions a connection sent whose results haven't been written
+/// back yet, up to [`MAX_IN_FLIGHT_ACTIONS`].
+#[derive(Debug, Default)]
+struct InFlight {
+    count: Cell<usize>,
+    replied: Notify,
+}
+
+impl InFlight {
+    /// Waits for room for one more action, and takes it.
+    async fn admit(&self) {
+        while self.count.get() >= MAX_IN_FLIGHT_ACTIONS {
+            self.replied.notified().await;
+        }
+        self.count.set(self.count.get() + 1);
+    }
+
+    /// An action's result went to the host.
+    fn reply(&self) {
+        self.count.set(self.count.get().saturating_sub(1));
+        self.replied.notify_one();
+    }
+}
+
+/// Sends `command` to the compositor and wakes it; `false` when it is gone.
+fn send(commands: &Sender<Command>, wake: &UnixStream, command: Command) -> bool {
+    if commands.send(command).is_err() {
+        return false;
+    }
+    // A full socket already holds a wake-up.
+    while matches!(
+        (&*wake).write(&[1]),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted
+    ) {}
+    true
+}
+
+/// Runs the I/O thread until the compositor stops: serves one host
+/// connection at a time, and waits for the next when it drops.
+///
+/// # Errors
+///
+/// When the runtime can't start.
+pub fn serve(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
+    link.wake.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    runtime.block_on(serve_async(endpoint, link))
+}
+
+async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
+    let listener = Listener::new(endpoint)?;
+    let Link {
+        commands,
+        wake,
+        mut messages,
+        frames,
+        frames_ready,
+        dropped_reply,
+        mut shutdown,
+        reap_children,
+    } = link;
+    #[cfg(target_os = "linux")]
+    tokio::spawn(signals(commands.clone(), wake.try_clone()?, reap_children));
+    #[cfg(not(target_os = "linux"))]
+    let _ = reap_children;
+    loop {
+        // Nobody listens until the host connects: drop what comes out.
+        let connection = loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok(connection) => break connection,
+                    Err(error) => {
+                        tracing::warn!(%error, "accepting the host failed");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    }
+                },
+                message = messages.recv() => if message.is_none() {
+                    return Ok(());
+                },
+                () = frames_ready.notified() => frames.try_iter().for_each(drop),
+                _ = shutdown.changed() => return Ok(()),
+            }
+        };
+        // What was queued for no one is stale: the new host starts at
+        // `Ready`.
+        frames.try_iter().for_each(drop);
+        loop {
+            match messages.try_recv() {
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        dropped_reply.store(false, Ordering::Release);
+        if !send(&commands, &wake, Command::Connected) {
+            return Ok(());
+        }
+        let in_flight = InFlight::default();
+        let reading = read_host(&connection, &commands, &wake, &in_flight);
+        let writing = write_guest(
+            &connection,
+            &mut messages,
+            Outgoing {
+                frames: &frames,
+                frames_ready: &frames_ready,
+                in_flight: &in_flight,
+                dropped_reply: &dropped_reply,
+            },
+        );
+        // Writing first: on shutdown, what can still go out without
+        // waiting does.
+        tokio::select! {
+            biased;
+            result = writing => match result {
+                Ok(()) => return Ok(()),
+                Err(error) => tracing::warn!(%error, "writing to the host failed"),
+            },
+            result = reading => match result {
+                Ok(()) => tracing::info!("the host disconnected"),
+                Err(error) => tracing::warn!(%error, "the host connection failed"),
+            },
+            _ = shutdown.changed() => return Ok(()),
+        }
+    }
+}
+
+/// Reads host messages until the host hangs up, pausing while
+/// [`MAX_IN_FLIGHT_ACTIONS`] actions wait for their results.
+async fn read_host(
+    connection: &Connection,
+    commands: &Sender<Command>,
+    wake: &UnixStream,
+    in_flight: &InFlight,
+) -> io::Result<()> {
+    let mut buffer = Vec::new();
+    let mut chunk = vec![0; READ_CHUNK];
+    loop {
+        let read = connection.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        let mut used = 0;
+        loop {
+            match decode_host_message(&buffer[used..]) {
+                Ok((message, len)) => {
+                    used += len;
+                    if matches!(message, HostMessage::Action { .. }) {
+                        in_flight.admit().await;
+                    }
+                    if !send(commands, wake, Command::Host(message)) {
+                        return Ok(());
+                    }
+                }
+                Err(RpcError::Incomplete { .. }) => break,
+                Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+            }
+        }
+        buffer.drain(..used);
+    }
+}
+
+/// What [`write_guest`] sends besides the compositor's messages, and the
+/// connection's bookkeeping.
+#[derive(Debug, Clone, Copy)]
+struct Outgoing<'a> {
+    /// The encoder's stream frames.
+    frames: &'a Receiver<StreamFrame>,
+    /// Notified when `frames` has more.
+    frames_ready: &'a Notify,
+    /// Told of each action result written.
+    in_flight: &'a InFlight,
+    /// Set when an action's result was dropped.
+    dropped_reply: &'a AtomicBool,
+}
+
+/// Writes what the compositor and encoder produce until the compositor
+/// stops, which returns `Ok`. The host hears nothing before `Ready`: what
+/// was meant for an earlier connection is dropped. Video starts at a
+/// keyframe, so the host's decoder never gets a frame it can't decode.
+///
+/// Messages go first, and at most one stream frame between them, so a
+/// steady stream of video and audio never holds back an action's result
+/// or a mode change. When an action's result was dropped because the host
+/// stopped reading, the connection fails instead of carrying on without
+/// it.
+async fn write_guest(
+    connection: &Connection,
+    messages: &mut MessageReceiver<GuestMessage>,
+    outgoing: Outgoing<'_>,
+) -> io::Result<()> {
+    let Outgoing {
+        frames,
+        frames_ready,
+        in_flight,
+        dropped_reply,
+    } = outgoing;
+    let mut ready = false;
+    let mut keyframe_sent = false;
+    loop {
+        tokio::select! {
+            biased;
+            message = messages.recv() => {
+                let Some(message) = message else {
+                    return Ok(());
+                };
+                if dropped_reply.load(Ordering::Acquire) {
+                    return Err(io::Error::other(
+                        "the host stopped reading and an action's result was dropped",
+                    ));
+                }
+                ready |= matches!(message, GuestMessage::Ready { .. });
+                if ready {
+                    write_message(connection, &message).await?;
+                    if matches!(message, GuestMessage::ActionResult { .. }) {
+                        in_flight.reply();
+                    }
+                }
+            }
+            () = frames_ready.notified() => {
+                if let Ok(frame) = frames.try_recv() {
+                    // More waits: come back for it after the messages.
+                    if !frames.is_empty() {
+                        frames_ready.notify_one();
+                    }
+                    let before_keyframe =
+                        !keyframe_sent && matches!(frame, StreamFrame::Video { keyframe: false, .. });
+                    if ready && !before_keyframe {
+                        keyframe_sent |= matches!(frame, StreamFrame::Video { keyframe: true, .. });
+                        write_message(connection, &GuestMessage::Stream(frame)).await?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes one message. A result too large to send is answered with
+/// `payload_too_large`, so the host never waits on it; anything else that
+/// can't be encoded is dropped.
+async fn write_message(connection: &Connection, message: &GuestMessage) -> io::Result<()> {
+    let bytes = match encode_guest_message(message) {
+        Ok(bytes) => bytes,
+        Err(failure) => {
+            tracing::warn!(%failure, "a message for the host couldn't be encoded");
+            let GuestMessage::ActionResult { id, .. } = message else {
+                return Ok(());
+            };
+            let refusal = GuestMessage::ActionResult {
+                id: *id,
+                result: error(
+                    "payload_too_large",
+                    format!("the action's result is too large to send: {failure}"),
+                ),
+            };
+            match encode_guest_message(&refusal) {
+                Ok(bytes) => bytes,
+                Err(_) => return Ok(()),
+            }
+        }
+    };
+    connection.write_all(&bytes).await
+}
+
+/// The listening socket, on the runtime.
+enum Listener {
+    Unix(tokio::net::UnixListener),
+    #[cfg(target_os = "linux")]
+    Vsock(AsyncFd<OwnedFd>),
+}
+
+/// The host's connection, on the runtime.
+enum Connection {
+    Unix(tokio::net::UnixStream),
+    #[cfg(target_os = "linux")]
+    Vsock(AsyncFd<OwnedFd>),
+}
+
+impl Listener {
+    fn new(endpoint: BoundEndpoint) -> io::Result<Self> {
+        match endpoint {
+            BoundEndpoint::Unix(listener) => {
+                tokio::net::UnixListener::from_std(listener).map(Self::Unix)
+            }
+            #[cfg(target_os = "linux")]
+            BoundEndpoint::Vsock(socket) => crate::vsock::register(socket).map(Self::Vsock),
+        }
+    }
+
+    /// Accepts the host, retrying a call a signal interrupted.
+    async fn accept(&self) -> io::Result<Connection> {
+        match self {
+            Self::Unix(listener) => loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => return Ok(Connection::Unix(stream)),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            },
+            #[cfg(target_os = "linux")]
+            Self::Vsock(socket) => loop {
+                use rustix::net::{SocketFlags, accept_with};
+                let mut guard = socket.readable().await?;
+                match guard.try_io(|socket| {
+                    accept_with(
+                        socket.get_ref(),
+                        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+                    )
+                    .map_err(io::Error::from)
+                }) {
+                    Ok(Ok(accepted)) => {
+                        return crate::vsock::register(accepted).map(Connection::Vsock);
+                    }
+                    Ok(Err(error)) if error.kind() != io::ErrorKind::Interrupted => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+            },
+        }
+    }
+}
+
+/// Whether an I/O call should just be tried again: the socket wasn't
+/// ready after all, or a signal (`SIGCHLD`, as PID 1) interrupted it.
+fn retry(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+impl Connection {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(stream) => loop {
+                stream.readable().await?;
+                match stream.try_read(buffer) {
+                    Err(error) if retry(&error) => {}
+                    result => return result,
+                }
+            },
+            #[cfg(target_os = "linux")]
+            Self::Vsock(socket) => loop {
+                let mut guard = socket.readable().await?;
+                match guard.try_io(|socket| {
+                    rustix::io::read(socket.get_ref(), &mut *buffer).map_err(io::Error::from)
+                }) {
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Ok(result) => return result,
+                    Err(_would_block) => {}
+                }
+            },
+        }
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(stream) => loop {
+                stream.writable().await?;
+                match stream.try_write(bytes) {
+                    Err(error) if retry(&error) => {}
+                    result => return result,
+                }
+            },
+            #[cfg(target_os = "linux")]
+            Self::Vsock(socket) => loop {
+                let mut guard = socket.writable().await?;
+                match guard.try_io(|socket| {
+                    rustix::io::write(socket.get_ref(), bytes).map_err(io::Error::from)
+                }) {
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Ok(result) => return result,
+                    Err(_would_block) => {}
+                }
+            },
+        }
+    }
+
+    async fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match self.write(bytes).await? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                written => bytes = &bytes[written..],
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `SIGTERM` and `SIGINT` shut the Seat down; `SIGCHLD` reaps exited
+/// apps when the guest is PID 1.
+#[cfg(target_os = "linux")]
+async fn signals(commands: Sender<Command>, wake: UnixStream, reap_children: bool) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut terminate), Ok(mut interrupt), Ok(mut child)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::child()),
+    ) else {
+        tracing::warn!("signal handlers couldn't be installed");
+        return;
+    };
+    loop {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = child.recv() => {
+                if reap_children {
+                    crate::init::reap_zombies();
+                }
+                continue;
+            }
+        }
+        tracing::info!("shutting down on a signal");
+        send(&commands, &wake, Command::Host(HostMessage::Shutdown));
+    }
+}
+
+// ---- The session, on the compositor's thread --------------------------------
+
+/// Turns host messages into desktop changes. Who drives is decided by the
+/// [`Arbiter`] alone.
+pub struct Session {
+    arbiter: Arc<Arbiter>,
+    audio: Box<dyn FnMut(bool)>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("arbiter", &self.arbiter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// A session enforcing `arbiter`, which turns the speaker on and off
+    /// through `audio`.
+    #[must_use]
+    pub fn new(arbiter: Arc<Arbiter>, audio: Box<dyn FnMut(bool)>) -> Self {
+        Self { arbiter, audio }
+    }
+
+    /// Handles one command; breaks on `Shutdown`.
+    pub fn handle(&mut self, compositor: &mut Compositor, command: Command) -> ControlFlow<()> {
+        let message = match command {
+            Command::Connected => {
+                compositor.emit(GuestMessage::Ready {
+                    viewport: compositor.viewport(),
+                    mode: self.arbiter.mode(),
+                });
+                compositor.emit(GuestMessage::Stream(compositor.config_frame()));
+                compositor.refresh();
+                return ControlFlow::Continue(());
+            }
+            Command::Host(message) => message,
+        };
+        match message {
+            HostMessage::Stream(frame) => self.viewer_frame(compositor, frame),
+            HostMessage::ConfigureSeat { spec } => {
+                compositor.set_theme(spec.theme);
+                if !compositor.resize(spec.viewport) {
+                    tracing::warn!(viewport = ?spec.viewport, "the host asked for a screen the Seat can't show; it keeps its size");
+                }
+                (self.audio)(spec.audio);
+                compositor.emit(GuestMessage::Stream(compositor.config_frame()));
+            }
+            HostMessage::UpdateSeat { update } => {
+                // Egress is the host's to enforce; the guest only draws.
+                if let Some(theme) = update.theme {
+                    compositor.set_theme(theme);
+                }
+            }
+            HostMessage::SetMode {
+                mode,
+                actor_id,
+                note,
+            } => switch_mode(
+                &self.arbiter,
+                compositor,
+                mode,
+                actor_id,
+                note.clone(),
+                note,
+            ),
+            HostMessage::Action { id, action } => {
+                let result = self.action(compositor, &action);
+                let ran = matches!(result, ActionOutcome::Ok { .. });
+                compositor.emit(GuestMessage::ActionResult { id, result });
+                if ran {
+                    compositor.emit(GuestMessage::Event {
+                        event: SeatEvent::ActionPerformed {
+                            actor_id: AGENT_ACTOR.to_owned(),
+                            action,
+                        },
+                    });
+                }
+            }
+            HostMessage::Shutdown => return ControlFlow::Break(()),
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// A viewer's frame: input and clipboard only while a person drives.
+    fn viewer_frame(&self, compositor: &mut Compositor, frame: StreamFrame) {
+        match frame {
+            StreamFrame::Input(event) => {
+                if self.arbiter.accepts_viewer_input() {
+                    compositor.input(&event);
+                }
+            }
+            StreamFrame::Clipboard { data, .. } => {
+                if self.arbiter.accepts_viewer_input() {
+                    compositor.set_clipboard(&data);
+                }
+            }
+            StreamFrame::Resize(viewport) => {
+                // A screen the Seat can't show keeps the current one, which
+                // the config frame tells the viewer.
+                if !compositor.resize(viewport) {
+                    tracing::debug!(?viewport, "a viewer asked for a screen the Seat can't show");
+                }
+                compositor.emit(GuestMessage::Stream(compositor.config_frame()));
+            }
+            StreamFrame::Mode {
+                mode,
+                actor_id,
+                reason,
+            } => switch_mode(
+                &self.arbiter,
+                compositor,
+                mode,
+                actor_id,
+                reason.clone(),
+                reason,
+            ),
+            // Frames only the guest sends.
+            StreamFrame::Config { .. }
+            | StreamFrame::Tile { .. }
+            | StreamFrame::Video { .. }
+            | StreamFrame::Cursor { .. }
+            | StreamFrame::Audio { .. } => {}
+        }
+    }
+
+    /// Runs an agent action if the arbiter lets the agent, atomically with
+    /// respect to mode changes.
+    fn action(&self, compositor: &mut Compositor, action: &ControlAction) -> ActionOutcome {
+        let arbiter = &self.arbiter;
+        match arbiter.dispatch_agent_action(action, || run_action(arbiter, compositor, action)) {
+            Ok(outcome) => outcome,
+            Err(refused) => refusal(refused),
+        }
+    }
+}
+
+/// The outcome of an action the arbiter refused.
+fn refusal(refused: ArbiterError) -> ActionOutcome {
+    error(
+        refused.code(),
+        match refused {
+            ArbiterError::SeatInHumanMode => "a person drives the Seat",
+            ArbiterError::SeatInObserveMode => "the Seat is read-only",
+        },
+    )
+}
+
+/// Switches who drives, releasing what the last driver held, and tells
+/// the host and viewers. `note` goes to the `mode_changed` event, `reason`
+/// to the viewers' `Mode` frame.
+fn switch_mode(
+    arbiter: &Arbiter,
+    compositor: &mut Compositor,
+    mode: SeatMode,
+    actor_id: String,
+    note: Option<String>,
+    reason: Option<String>,
+) {
+    if let Some(transition) = arbiter.set_mode(mode, actor_id, note) {
+        show_transition(compositor, transition, reason);
+    }
+}
+
+/// Shows a mode change on the desktop and tells the host and viewers.
+fn show_transition(
+    compositor: &mut Compositor,
+    transition: ModeTransition,
+    reason: Option<String>,
+) {
+    let mode = transition.to;
+    let actor_id = transition.actor_id.clone();
+    compositor.set_mode(mode);
+    compositor.emit(GuestMessage::Event {
+        event: transition.into_event(),
+    });
+    compositor.emit(GuestMessage::Stream(StreamFrame::Mode {
+        mode,
+        actor_id,
+        reason,
+    }));
+}
+
+fn ok(data: ActionData) -> ActionOutcome {
+    ActionOutcome::Ok { data }
+}
+
+fn error(code: &str, message: impl Into<String>) -> ActionOutcome {
+    ActionOutcome::Err {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+/// The pointer events a pointer action plays, or `None` for other
+/// actions.
+fn pointer_events(action: &ControlAction) -> Option<Vec<InputEvent>> {
+    let (x, y) = match action {
+        ControlAction::Click(click) => match click.target {
+            ClickTarget::Point(Point { x, y }) => (x, y),
+            ClickTarget::Ref(_) => return None,
+        },
+        ControlAction::Move { x, y } | ControlAction::Scroll { x, y, .. } => (*x, *y),
+        ControlAction::Drag { from, .. } => (from.x, from.y),
+        _ => return None,
+    };
+    let mut events = vec![InputEvent::PointerMove { x, y }];
+    match action {
+        ControlAction::Click(click) => {
+            let button = click.button;
+            events.push(InputEvent::PointerDown { x, y, button });
+            events.push(InputEvent::PointerUp { x, y, button });
+        }
+        ControlAction::Drag { to, .. } => {
+            let button = MouseButton::Left;
+            events.push(InputEvent::PointerDown { x, y, button });
+            events.push(InputEvent::PointerMove { x: to.x, y: to.y });
+            events.push(InputEvent::PointerUp {
+                x: to.x,
+                y: to.y,
+                button,
+            });
+        }
+        ControlAction::Scroll { dx, dy, .. } => events.push(InputEvent::Wheel {
+            x,
+            y,
+            dx: *dx,
+            dy: *dy,
+        }),
+        _ => {}
+    }
+    Some(events)
+}
+
+fn run_action(
+    arbiter: &Arbiter,
+    compositor: &mut Compositor,
+    action: &ControlAction,
+) -> ActionOutcome {
+    if let Some(events) = pointer_events(action) {
+        for event in &events {
+            compositor.input(event);
+        }
+        return ok(ActionData::Empty);
+    }
+    match action {
+        ControlAction::Click(_)
+        | ControlAction::Move { .. }
+        | ControlAction::Drag { .. }
+        | ControlAction::Scroll { .. } => unsupported("clicking accessibility refs"),
+        ControlAction::Screenshot => match compositor.screenshot() {
+            Ok(data) => ok(data),
+            Err(failure) => error("screenshot_failed", failure.to_string()),
+        },
+        ControlAction::Type { text } => match compositor.type_text(text) {
+            Ok(()) => ok(ActionData::Empty),
+            Err(c) => error(
+                "invalid_input",
+                format!("no key on the keyboard types {c:?}"),
+            ),
+        },
+        ControlAction::Key { chord } => {
+            if compositor.press_chord(chord) {
+                ok(ActionData::Empty)
+            } else {
+                error("invalid_input", format!("{chord:?} is not a key chord"))
+            }
+        }
+        ControlAction::A11yTree => unsupported("the accessibility tree"),
+        ControlAction::Windows => ok(ActionData::Windows {
+            windows: compositor.windows(),
+        }),
+        ControlAction::FocusWindow { window_id } => {
+            if compositor.focus_window(window_id) {
+                ok(ActionData::Empty)
+            } else {
+                error("window_not_found", format!("no window {window_id:?}"))
+            }
+        }
+        ControlAction::Launch(Launch { url }) => match compositor.launch(Some(url)) {
+            Ok(()) => ok(ActionData::Empty),
+            Err(failure) => error("launch_failed", failure.to_string()),
+        },
+        ControlAction::ClipboardGet => ok(ActionData::Clipboard {
+            text: compositor.clipboard().unwrap_or_default(),
+        }),
+        ControlAction::ClipboardSet { text } => {
+            compositor.set_clipboard(text.as_bytes());
+            ok(ActionData::Empty)
+        }
+        ControlAction::RequestHuman { reason } => {
+            // The agent hands over at once; the reason reaches viewers on
+            // the mode frame and listeners on the action event. Only the
+            // driving agent hands over: an observed Seat stays read-only.
+            match arbiter.request_human(AGENT_ACTOR, None) {
+                Ok(Some(transition)) => {
+                    show_transition(compositor, transition, Some(reason.clone()));
+                    ok(ActionData::Empty)
+                }
+                Ok(None) => ok(ActionData::Empty),
+                Err(refused) => refusal(refused),
+            }
+        }
+    }
+}
+
+fn unsupported(what: &str) -> ActionOutcome {
+    error("unsupported", format!("{what} is not supported yet"))
+}
+
+// ---- Wiring -----------------------------------------------------------------
+
+/// Why the guest stopped.
+#[derive(Debug, Error)]
+pub enum GuestError {
+    /// A socket, directory or thread couldn't be set up.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// The encoder couldn't start.
+    #[error(transparent)]
+    Encoder(#[from] EncodeError),
+    /// The compositor couldn't start or failed.
+    #[error(transparent)]
+    Compositor(#[from] CompositorError),
+}
+
+/// How the guest runs.
+#[derive(Debug, Clone)]
+pub struct GuestConfig {
+    /// Where the host connects.
+    pub endpoint: Endpoint,
+    /// Where the Wayland socket and the speaker's socket go.
+    pub runtime_dir: PathBuf,
+    /// The virtual screen until the host configures the Seat.
+    pub viewport: Viewport,
+    /// The browser the launcher and `Launch` start.
+    pub browser: OsString,
+    /// Its arguments, before the page.
+    pub browser_args: Vec<OsString>,
+    /// Who apps run as, if not the guest's own user.
+    pub user: Option<SeatUser>,
+    /// Reap exited children on `SIGCHLD`, as PID 1 must.
+    pub reap_children: bool,
+}
+
+/// The Wayland socket apps connect to under `runtime_dir`.
+#[must_use]
+pub fn wayland_socket(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(WAYLAND_SOCKET)
+}
+
+/// Runs the Seat until the host or a signal shuts it down: the compositor
+/// on this thread, the encoder and the I/O thread beside it.
+///
+/// # Errors
+///
+/// When a thread, socket or the compositor can't start, or the compositor
+/// fails.
+pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
+    std::fs::create_dir_all(&config.runtime_dir)?;
+    std::fs::set_permissions(&config.runtime_dir, std::fs::Permissions::from_mode(0o700))?;
+    if let Some(user) = config.user {
+        std::os::unix::fs::chown(&config.runtime_dir, Some(user.uid), Some(user.gid))?;
+    }
+    let endpoint = config.endpoint.bind()?;
+
+    let frames_ready = Arc::new(Notify::new());
+    let dropped_reply = Arc::new(AtomicBool::new(false));
+    let (stop_io, shutdown) = watch::channel(());
+    let notify = Arc::clone(&frames_ready);
+    let (pipeline, frames) =
+        EncoderPipeline::spawn_with_waker(Instant::now(), move || notify.notify_one())?;
+    let encoder = Arc::new(pipeline);
+    let (commands, commands_in) = unbounded();
+    let (wake, wake_in) = UnixStream::pair()?;
+    let (messages_out, messages) = channel(MAX_QUEUED_MESSAGES);
+    let link = Link {
+        commands,
+        wake,
+        messages,
+        frames,
+        frames_ready,
+        dropped_reply: Arc::clone(&dropped_reply),
+        shutdown,
+        reap_children: config.reap_children,
+    };
+    let io = thread::Builder::new()
+        .name("hotseat-control".to_owned())
+        .spawn(move || serve(endpoint, link))?;
+
+    let socket = wayland_socket(&config.runtime_dir);
+    #[cfg(target_os = "linux")]
+    let pulse_server = Some(crate::audio::Speaker::server(&config.runtime_dir));
+    #[cfg(not(target_os = "linux"))]
+    let pulse_server = None;
+    let launcher = AppLauncher::new(
+        config.browser.clone(),
+        config.browser_args.clone(),
+        &socket,
+        &config.runtime_dir,
+        pulse_server,
+        config.user,
+    );
+    let mut compositor = Compositor::new(
+        &socket,
+        Desktop {
+            viewport: config.viewport,
+            theme: Theme::default(),
+            mode: SeatMode::default(),
+        },
+        Arc::clone(&encoder),
+        Box::new(move |message| {
+            if let Err(TrySendError::Full(message)) = messages_out.try_send(message) {
+                if awaited(&message) {
+                    tracing::warn!(
+                        "the host isn't reading; its connection closes rather than lose an action's result"
+                    );
+                    dropped_reply.store(true, Ordering::Release);
+                } else {
+                    tracing::warn!("the host isn't reading; a message for it was dropped");
+                }
+            }
+        }),
+        Box::new(move |url| launcher.launch(url)),
+    )?;
+    if let Some(user) = config.user {
+        std::os::unix::fs::chown(&socket, Some(user.uid), Some(user.gid))?;
+    }
+
+    let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config));
+    drop(encoder);
+    let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
+        session.handle(compositor, command)
+    });
+    // Stopping the compositor closes the I/O thread's channels, and the
+    // shutdown signal stops it even mid-write to a host that isn't reading.
+    drop(session);
+    drop(compositor);
+    drop(stop_io);
+    match io.join() {
+        Ok(Err(error)) => tracing::warn!(%error, "the I/O thread failed"),
+        Err(_) => tracing::warn!("the I/O thread panicked"),
+        Ok(Ok(())) => {}
+    }
+    result.map_err(GuestError::from)
+}
+
+/// Turns the virtual speaker on and off: a no-op where there is none.
+#[cfg(target_os = "linux")]
+fn audio_switch(encoder: &Arc<EncoderPipeline>, config: &GuestConfig) -> Box<dyn FnMut(bool)> {
+    let encoder = Arc::clone(encoder);
+    let runtime_dir = config.runtime_dir.clone();
+    let user = config.user;
+    let mut speaker = None;
+    Box::new(move |on| {
+        if !on {
+            speaker = None;
+        } else if speaker.is_none() {
+            speaker = Some(crate::audio::Speaker::start(
+                Arc::clone(&encoder),
+                &runtime_dir,
+                user,
+            ));
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn audio_switch(_encoder: &Arc<EncoderPipeline>, _config: &GuestConfig) -> Box<dyn FnMut(bool)> {
+    Box::new(|on| {
+        if on {
+            tracing::info!("the virtual speaker needs Linux; the Seat stays silent");
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use hotseat_proto::{RpcError, decode_guest_message};
+
+    use super::*;
+
+    /// Reads the next guest message from `host`.
+    fn next(host: &mut UnixStream, received: &mut Vec<u8>) -> GuestMessage {
+        loop {
+            match decode_guest_message(received) {
+                Ok((message, used)) => {
+                    received.drain(..used);
+                    return message;
+                }
+                Err(RpcError::Incomplete { .. }) => {}
+                Err(error) => panic!("bad message: {error}"),
+            }
+            let mut chunk = vec![0; 1 << 20];
+            let read = host.read(&mut chunk).expect("reads");
+            assert_ne!(read, 0, "the writer hung up");
+            received.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// `write_guest` on its own thread, and its other ends.
+    struct Writer {
+        host: UnixStream,
+        messages: tokio::sync::mpsc::Sender<GuestMessage>,
+        frames: Sender<StreamFrame>,
+        frames_ready: Arc<Notify>,
+        thread: thread::JoinHandle<io::Result<()>>,
+    }
+
+    fn writer() -> Writer {
+        let (host, guest) = UnixStream::pair().expect("pair");
+        guest.set_nonblocking(true).expect("non-blocking");
+        let (messages_out, mut messages) = channel(16);
+        let (frames_out, frames) = unbounded();
+        let frames_ready = Arc::new(Notify::new());
+        let ready = Arc::clone(&frames_ready);
+        let thread = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let connection =
+                    Connection::Unix(tokio::net::UnixStream::from_std(guest).expect("socket"));
+                let in_flight = InFlight::default();
+                let dropped_reply = AtomicBool::new(false);
+                let outgoing = Outgoing {
+                    frames: &frames,
+                    frames_ready: &ready,
+                    in_flight: &in_flight,
+                    dropped_reply: &dropped_reply,
+                };
+                write_guest(&connection, &mut messages, outgoing).await
+            })
+        });
+        Writer {
+            host,
+            messages: messages_out,
+            frames: frames_out,
+            frames_ready,
+            thread,
+        }
+    }
+
+    fn video(keyframe: bool) -> StreamFrame {
+        StreamFrame::Video {
+            ts_us: 0,
+            keyframe,
+            h264: vec![0, 0, 0, 1],
+        }
+    }
+
+    #[test]
+    fn a_result_never_waits_behind_a_backlog_of_stream_frames() {
+        let Writer {
+            mut host,
+            messages: messages_out,
+            frames: frames_out,
+            frames_ready,
+            thread: writer,
+        } = writer();
+        let mut received = Vec::new();
+        messages_out
+            .blocking_send(GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            })
+            .expect("queued");
+        assert!(matches!(
+            next(&mut host, &mut received),
+            GuestMessage::Ready { .. }
+        ));
+
+        // A backlog of large frames: the writer blocks on the first, as the
+        // host isn't reading, while a result comes in behind them.
+        for _ in 0..20 {
+            frames_out
+                .send(StreamFrame::Tile {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    webp: vec![0; 1 << 20],
+                })
+                .expect("queued");
+        }
+        frames_ready.notify_one();
+        thread::sleep(Duration::from_millis(200));
+        messages_out
+            .blocking_send(GuestMessage::ActionResult {
+                id: 7,
+                result: ok(ActionData::Empty),
+            })
+            .expect("queued");
+
+        let position = (0..20)
+            .position(|_| {
+                matches!(
+                    next(&mut host, &mut received),
+                    GuestMessage::ActionResult { id: 7, .. }
+                )
+            })
+            .expect("the result arrives");
+        assert!(position <= 1, "the result came after {position} frames");
+        drop(messages_out);
+        drop(host);
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn a_new_host_gets_no_video_before_a_keyframe() {
+        let Writer {
+            mut host,
+            messages: messages_out,
+            frames: frames_out,
+            frames_ready,
+            thread: writer,
+        } = writer();
+        messages_out
+            .blocking_send(GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            })
+            .expect("queued");
+        let mut received = Vec::new();
+        assert!(matches!(
+            next(&mut host, &mut received),
+            GuestMessage::Ready { .. }
+        ));
+        // Deltas encoded before the host connected depend on frames it
+        // never got.
+        for frame in [video(false), video(false), video(true), video(false)] {
+            frames_out.send(frame).expect("queued");
+            frames_ready.notify_one();
+        }
+        assert_eq!(
+            next(&mut host, &mut received),
+            GuestMessage::Stream(video(true))
+        );
+        assert_eq!(
+            next(&mut host, &mut received),
+            GuestMessage::Stream(video(false))
+        );
+        drop(messages_out);
+        assert!(writer.join().expect("no panic").is_ok());
+    }
+
+    #[test]
+    fn shutdown_stops_the_io_thread_while_it_writes_to_a_host_that_stopped_reading() {
+        let path = std::env::temp_dir().join(format!("hotseat-io-{}", std::process::id()));
+        let endpoint = Endpoint::Unix(path.clone()).bind().expect("binds");
+        let (commands, commands_in) = unbounded();
+        let (wake, _wake_in) = UnixStream::pair().expect("pair");
+        let (messages_out, messages) = channel(64);
+        let (_frames_out, frames) = unbounded();
+        let (stop_io, shutdown) = watch::channel(());
+        let link = Link {
+            commands,
+            wake,
+            messages,
+            frames,
+            frames_ready: Arc::new(Notify::new()),
+            dropped_reply: Arc::new(AtomicBool::new(false)),
+            shutdown,
+            reap_children: false,
+        };
+        let io = thread::spawn(move || serve(endpoint, link));
+        let host = UnixStream::connect(&path).expect("connects");
+        assert_eq!(
+            commands_in.recv_timeout(Duration::from_secs(5)),
+            Ok(Command::Connected)
+        );
+        // Far more than the socket holds: the host reads none of it.
+        messages_out
+            .blocking_send(GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            })
+            .expect("queued");
+        for _ in 0..32 {
+            let tile = StreamFrame::Tile {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                webp: vec![0; 1 << 20],
+            };
+            messages_out
+                .blocking_send(GuestMessage::Stream(tile))
+                .expect("queued");
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert!(!io.is_finished(), "the writer must be stuck on the host");
+
+        // The Seat shuts down as `run` does: the compositor's end closes,
+        // then the signal.
+        drop(messages_out);
+        drop(stop_io);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !io.is_finished() {
+            assert!(Instant::now() < deadline, "the I/O thread hung on shutdown");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(io.join().expect("no panic").is_ok());
+        drop(host);
+        let _ = std::fs::remove_file(&path);
+    }
+}

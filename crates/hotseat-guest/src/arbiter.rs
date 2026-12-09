@@ -156,6 +156,36 @@ impl Arbiter {
             note,
         })
     }
+
+    /// The agent asks for a person: the Seat switches to
+    /// [`SeatMode::Human`] if the agent drives, and stays there if a person
+    /// already does. Returns the transition, or `None` when nothing
+    /// changed.
+    ///
+    /// # Errors
+    ///
+    /// [`ArbiterError::SeatInObserveMode`] when the Seat is read-only:
+    /// nobody drives it, and the agent can't hand it to anyone.
+    pub fn request_human(
+        &self,
+        actor_id: impl Into<String>,
+        note: Option<String>,
+    ) -> Result<Option<ModeTransition>, ArbiterError> {
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.mode() {
+            SeatMode::Agent => {
+                self.mode.store(encode(SeatMode::Human), Ordering::Release);
+                Ok(Some(ModeTransition {
+                    from: SeatMode::Agent,
+                    to: SeatMode::Human,
+                    actor_id: actor_id.into(),
+                    note,
+                }))
+            }
+            SeatMode::Human => Ok(None),
+            SeatMode::Observe => Err(ArbiterError::SeatInObserveMode),
+        }
+    }
 }
 
 /// Actions that don't change the desktop.
@@ -270,6 +300,28 @@ mod tests {
                 note: Some("logged in".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn only_a_driving_agent_hands_over_to_a_person() {
+        let arbiter = Arbiter::default();
+        let transition = arbiter
+            .request_human("agent", None)
+            .expect("allowed")
+            .expect("mode changed");
+        assert_eq!(
+            (transition.from, transition.to),
+            (SeatMode::Agent, SeatMode::Human)
+        );
+        assert_eq!(arbiter.request_human("agent", None), Ok(None));
+        assert_eq!(arbiter.mode(), SeatMode::Human);
+
+        arbiter.set_mode(SeatMode::Observe, "host", None);
+        assert_eq!(
+            arbiter.request_human("agent", None),
+            Err(ArbiterError::SeatInObserveMode)
+        );
+        assert_eq!(arbiter.mode(), SeatMode::Observe);
     }
 
     /// Agents hammer the Seat from several threads while a person takes

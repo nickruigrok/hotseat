@@ -105,6 +105,9 @@ pub struct VideoFrame {
     pub damage: Vec<Rect>,
     /// When it was rendered.
     pub at: Instant,
+    /// A new viewer starts here: the frame must stand on its own, an H.264
+    /// keyframe or tiles, never a delta on frames the viewer never saw.
+    pub restart: bool,
 }
 
 /// Encodes frames as WebP tiles or H.264, whichever suits the change.
@@ -144,6 +147,9 @@ impl VideoEncoder {
     /// When an encoder fails or a frame can't fit the stream; the encoder
     /// then [resyncs](VideoEncoder::resync).
     pub fn encode(&mut self, frame: VideoFrame) -> Result<Vec<StreamFrame>, EncodeError> {
+        if frame.restart {
+            self.h264.encoder.force_intra_frame();
+        }
         let damage = coalesce(&frame.pixmap, &frame.damage)?;
         if damage.is_empty() {
             return Ok(Vec::new());
@@ -384,6 +390,20 @@ fn split(rect: Rect) -> Option<[Rect; 2]> {
     }
 }
 
+/// All of `pixmap` as one lossless WebP image, in straight alpha.
+///
+/// # Errors
+///
+/// When the image is larger than WebP allows or the encoder fails.
+pub fn encode_webp(pixmap: &Pixmap) -> Result<Vec<u8>, EncodeError> {
+    let screen = Rect::new(0, 0, side(pixmap.width())?, side(pixmap.height())?)
+        .ok_or(EncodeError::ScreenTooLarge)?;
+    if screen.width() > WEBP_MAX_SIDE || screen.height() > WEBP_MAX_SIDE {
+        return Err(EncodeError::ScreenTooLarge);
+    }
+    webp(pixmap, screen)
+}
+
 /// A lossless WebP of `rect`, in straight (not premultiplied) RGBA.
 fn webp(pixmap: &Pixmap, rect: Rect) -> Result<Vec<u8>, EncodeError> {
     let index = |value: i32| usize::try_from(value).map_err(|_| EncodeError::ScreenTooLarge);
@@ -538,6 +558,20 @@ impl EncoderPipeline {
     ///
     /// When an encoder or the thread can't start.
     pub fn spawn(epoch: Instant) -> Result<(Self, Receiver<StreamFrame>), EncodeError> {
+        Self::spawn_with_waker(epoch, || {})
+    }
+
+    /// As [`EncoderPipeline::spawn`], calling `wake` from the encoder
+    /// thread after each stream frame it hands over, so an event loop
+    /// elsewhere drains the receiver without polling it.
+    ///
+    /// # Errors
+    ///
+    /// When an encoder or the thread can't start.
+    pub fn spawn_with_waker(
+        epoch: Instant,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<(Self, Receiver<StreamFrame>), EncodeError> {
         let video = VideoEncoder::new(epoch)?;
         let audio = AudioEncoder::new(epoch)?;
         let (frames, frames_in) = bounded(FRAME_QUEUE);
@@ -551,7 +585,15 @@ impl EncoderPipeline {
             .name("hotseat-encoder".to_owned())
             .spawn(move || {
                 let _exited = exited;
-                run(video, audio, &frames_in, audio_in, &stop_in, &output_out);
+                run(
+                    video,
+                    audio,
+                    &frames_in,
+                    audio_in,
+                    &stop_in,
+                    &output_out,
+                    &wake,
+                );
             })?;
         let pipeline = Self {
             frames: Some(frames),
@@ -639,6 +681,7 @@ impl Drop for ClearOnExit {
 /// bounded like any frame's. A stale frame of another size leaves the
 /// viewer's picture at that size, so all of `frame` is damaged.
 fn take_over(frame: &mut VideoFrame, stale: VideoFrame) {
+    frame.restart |= stale.restart;
     let resized = (stale.pixmap.width(), stale.pixmap.height())
         != (frame.pixmap.width(), frame.pixmap.height());
     let damage = if resized {
@@ -659,6 +702,7 @@ fn run(
     mut pcm: Receiver<(Vec<i16>, Instant)>,
     stop: &Receiver<()>,
     output: &Sender<StreamFrame>,
+    wake: &dyn Fn(),
 ) {
     loop {
         let idle = video.idle_deadline().map_or_else(never, at);
@@ -688,6 +732,8 @@ fn run(
             select! {
                 send(output, frame) -> sent => if sent.is_err() {
                     return;
+                } else {
+                    wake();
                 },
                 recv(stop) -> _ => return,
             }
@@ -761,6 +807,7 @@ mod tests {
             pixmap: pixmap.clone(),
             damage,
             at,
+            restart: false,
         }
     }
 
@@ -895,6 +942,45 @@ mod tests {
                 .expect("polls"),
             []
         );
+    }
+
+    #[test]
+    fn a_restart_during_motion_sends_a_keyframe_next() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let mut screen = pixmap(64, 48, ColorU8::from_rgba(30, 30, 30, 255));
+        let full = rect(0, 0, 64, 48);
+        let keyframe = |frames: Vec<StreamFrame>| match frames.as_slice() {
+            [StreamFrame::Video { keyframe, h264, .. }] => (*keyframe, h264.clone()),
+            other => panic!("expected one video frame, got {other:?}"),
+        };
+        let mut at = start;
+        let mut step = |screen: &mut Pixmap, restart: bool| {
+            at += Duration::from_millis(16);
+            let shade = u8::try_from(at.duration_since(start).as_millis() % 200).expect("shade");
+            paint(
+                screen,
+                rect(0, 0, 40, 30),
+                ColorU8::from_rgba(shade, 255 - shade, 90, 255).premultiply(),
+            );
+            VideoFrame {
+                restart,
+                ..frame(screen, vec![full], at)
+            }
+        };
+        assert!(keyframe(video.encode(step(&mut screen, false)).expect("encodes")).0);
+        for _ in 0..3 {
+            let (key, _) = keyframe(video.encode(step(&mut screen, false)).expect("encodes"));
+            assert!(!key, "motion goes on in deltas");
+        }
+
+        // A new viewer: the next frame stands alone and decodes alone.
+        let (key, h264) = keyframe(video.encode(step(&mut screen, true)).expect("encodes"));
+        assert!(key, "a restart must start at a keyframe");
+        let mut decoder = openh264::decoder::Decoder::new().expect("decoder");
+        assert!(decoder.decode(&h264).expect("decodes").is_some());
+        let (key, _) = keyframe(video.encode(step(&mut screen, false)).expect("encodes"));
+        assert!(!key, "deltas follow from there");
     }
 
     #[test]
