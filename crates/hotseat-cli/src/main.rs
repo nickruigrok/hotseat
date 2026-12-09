@@ -3,14 +3,15 @@
 // The CLI's output is its interface; libraries log through `tracing`.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hotseat_host::api::{self, ApiConfig};
 use hotseat_host::driver::libkrun::{self, KrunVm, LibkrunStatus};
 use hotseat_host::driver::{GUEST_PATH, firecracker, gvisor, open_driver};
@@ -26,15 +27,34 @@ use hyper::http::uri::Authority;
 use hyper::{Method, Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// The host `ls`, `open`, `rm`, `pause` and `resume` talk to by default.
 const DEFAULT_HOST: &str = "http://127.0.0.1:7420";
+/// Where `serve` and `up` listen by default: [`DEFAULT_HOST`]'s address.
+const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7420);
+/// How long a host already listening has to say it is a Hotseat host.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a host has to boot a Seat: longer than the host itself waits
+/// for one.
+const CREATE_SEAT_TIMEOUT: Duration = Duration::from_secs(90);
 /// The largest answer the CLI reads from a host: 4 MiB.
 const MAX_RESPONSE_LEN: usize = 4 * 1024 * 1024;
 /// How long a host has to answer, connecting included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a golden snapshot's Seat may take to boot.
 const GOLDEN_BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The sandbox settings, by argument id and flag, that only a host `up`
+/// starts itself can take.
+const SANDBOX_FLAGS: [(&str, &str); 5] = [
+    ("rootfs", "--rootfs"),
+    ("kernel", "--kernel"),
+    ("data_dir", "--data-dir"),
+    ("firecracker_bin", "--firecracker-bin"),
+    ("runsc_bin", "--runsc-bin"),
+];
 
 /// The desktop runtime for AI agents.
 #[derive(Debug, Parser)]
@@ -122,15 +142,24 @@ enum Command {
         sandbox: SandboxArgs,
     },
     /// Start a Seat and open it in the browser.
+    ///
+    /// Without `--listen`, the Seat starts on the host already serving
+    /// 127.0.0.1:7420 if there is one, and `up` returns; otherwise `up`
+    /// serves there itself until Ctrl+C, so `ls`, `open` and `rm` reach it.
     Up {
         /// The sandbox to run the Seat in: firecracker, libkrun or gvisor.
         #[arg(long)]
         driver: Option<DriverKind>,
         #[command(flatten)]
         sandbox: SandboxArgs,
-        /// The address to serve the Seat on; a free port by default.
-        #[arg(long, default_value = "127.0.0.1:0")]
-        listen: SocketAddr,
+        /// Serve the Seat on this address, always on a host of its own,
+        /// such as 127.0.0.1:0 for a free port.
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        /// The key every API call must bear: the running host's, or the
+        /// one to serve with.
+        #[arg(long, env = "HOTSEAT_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
         /// Print the viewer's address instead of opening the browser.
         #[arg(long)]
         no_open: bool,
@@ -231,6 +260,8 @@ enum CliError {
     Usage(String),
     #[error("couldn't reach the host at {host}: {reason}")]
     Unreachable { host: String, reason: String },
+    #[error("no Hotseat host is running at {host}; start one with `hotseat up` or `hotseat serve`")]
+    NoHost { host: String },
     #[error("{message} ({code}, HTTP {status})")]
     Api {
         status: u16,
@@ -264,8 +295,26 @@ fn default_data_dir() -> PathBuf {
         .join("hotseat")
 }
 
+/// The sandbox flags given on `up`'s command line itself, not taken from
+/// the environment or defaults.
+fn sandbox_overrides(matches: &ArgMatches) -> Vec<&'static str> {
+    let Some(("up", up)) = matches.subcommand() else {
+        return Vec::new();
+    };
+    SANDBOX_FLAGS
+        .into_iter()
+        .filter(|(id, _)| up.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|(_, flag)| flag)
+        .collect()
+}
+
 fn main() -> ExitCode {
-    let command = Cli::parse().command;
+    let matches = Cli::command().get_matches();
+    let overrides = sandbox_overrides(&matches);
+    let command = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli.command,
+        Err(error) => error.exit(),
+    };
     let result = match command {
         // Never returns on success: the process becomes the VM.
         Command::KrunVm {
@@ -285,7 +334,7 @@ fn main() -> ExitCode {
             .enable_all()
             .build()
             .map_err(CliError::from)
-            .and_then(|runtime| runtime.block_on(run(command))),
+            .and_then(|runtime| runtime.block_on(run(command, &overrides))),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -296,7 +345,9 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(command: Command) -> Result<(), CliError> {
+/// Runs `command`; `overrides` are the sandbox flags given on `up`'s
+/// command line.
+async fn run(command: Command, overrides: &[&str]) -> Result<(), CliError> {
     match command {
         Command::Serve {
             listen,
@@ -308,27 +359,25 @@ async fn run(command: Command) -> Result<(), CliError> {
             driver,
             sandbox,
             listen,
+            api_key,
             no_open,
-        } => up(listen, driver, &sandbox, no_open).await,
+        } => {
+            up(
+                UpArgs {
+                    listen,
+                    driver,
+                    api_key,
+                    overrides,
+                },
+                &sandbox,
+                no_open,
+            )
+            .await
+        }
         Command::Ls { host } => ls(&Client::new(&host)?).await,
         Command::Open { id, host, no_open } => {
             let client = Client::new(&host)?;
-            let token = client
-                .json(
-                    Method::POST,
-                    &format!("/v1/seats/{id}/viewer-tokens"),
-                    Some(json!({ "mode": "human" })),
-                )
-                .await?;
-            // The token goes into a URL as is, so it must be one.
-            let token = token["token"]
-                .as_str()
-                .filter(|token| is_token(token))
-                .ok_or_else(|| CliError::Usage("the host answered without a token".to_owned()))?;
-            show_viewer(
-                &format!("{}/viewer/{id}#token={token}", client.base),
-                no_open,
-            );
+            show_viewer(&client.viewer_url(&id).await?, no_open);
             Ok(())
         }
         Command::Rm { id, host } => {
@@ -466,10 +515,33 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
+/// What to log, by `rust_log`: a level, such as `debug`, and levels for
+/// targets, such as `info,hotseat_guest=debug` for what each Seat's VM
+/// writes. Targets it names nothing for log at `info`, as does everything
+/// when it is unset or can't be read.
+fn log_filter(rust_log: Option<&str>) -> Targets {
+    let targets = rust_log
+        .map(str::trim)
+        .filter(|directives| !directives.is_empty())
+        .and_then(|directives| directives.parse::<Targets>().ok())
+        .unwrap_or_default();
+    if targets.default_level().is_some() {
+        targets
+    } else {
+        targets.with_default(LevelFilter::INFO)
+    }
+}
+
+/// Logs to standard error as [`log_filter`] reads `RUST_LOG`.
 fn init_logging() {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_target(false)
+    let rust_log = std::env::var("RUST_LOG").ok();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_target(false),
+        )
+        .with(log_filter(rust_log.as_deref()))
         .init();
 }
 
@@ -485,14 +557,105 @@ async fn serve(
     host.run_until_signal().await
 }
 
-async fn up(
-    listen: SocketAddr,
+/// Where `up` starts its Seat.
+#[derive(Debug)]
+enum UpPlan {
+    /// On the Hotseat host already serving there.
+    Attach(Client),
+    /// On a host of its own, serving this address.
+    Serve(SocketAddr),
+}
+
+/// What `up` was asked for, beyond the sandbox's settings.
+#[derive(Debug)]
+struct UpArgs<'a> {
+    /// The address to serve on, when given.
+    listen: Option<SocketAddr>,
     driver: Option<DriverKind>,
-    sandbox: &SandboxArgs,
-    no_open: bool,
-) -> Result<(), CliError> {
+    api_key: Option<String>,
+    /// The sandbox flags given on the command line, which a running host
+    /// can't take.
+    overrides: &'a [&'a str],
+}
+
+/// Where `up` starts its Seat: on a host of its own on `listen` when one
+/// is given; else on the Hotseat host already serving `default`, or on a
+/// host of its own there when nothing Hotseat answers. A running host
+/// keeps its own driver and sandbox, so `up` refuses to attach when asked
+/// for others.
+async fn plan_up(
+    args: &UpArgs<'_>,
+    default: SocketAddr,
+    api_key: Option<&str>,
+) -> Result<UpPlan, CliError> {
+    if let Some(listen) = args.listen {
+        return Ok(UpPlan::Serve(listen));
+    }
+    let client = Client::new(&HostArgs {
+        host: format!("http://{default}"),
+        api_key: api_key.map(str::to_owned),
+    })?;
+    let Some(running) = client.running_driver().await else {
+        return Ok(UpPlan::Serve(default));
+    };
+    if let Some(driver) = args.driver.filter(|&driver| driver != running) {
+        return Err(CliError::Usage(format!(
+            "the Hotseat host at {} runs Seats with {running}, not {driver}; stop it, or pass \
+             --listen to serve a host of your own",
+            client.base
+        )));
+    }
+    if !args.overrides.is_empty() {
+        return Err(CliError::Usage(format!(
+            "a Hotseat host is already running at {}, with its own settings, so {} can't apply; \
+             stop it, or pass --listen <addr> to start a separate host with them",
+            client.base,
+            args.overrides.join(", ")
+        )));
+    }
+    Ok(UpPlan::Attach(client))
+}
+
+/// What a failure to start serving on `listen` means: an address in use
+/// is named plainly, as one `up` probed and found no Hotseat host on when
+/// it chose the address itself (`requested` is false).
+fn serve_error(error: CliError, listen: SocketAddr, requested: bool) -> CliError {
+    match error {
+        CliError::Io(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            CliError::Usage(if requested {
+                format!(
+                    "{listen} is already in use; stop what serves there, or pass --listen with \
+                     another address"
+                )
+            } else {
+                format!(
+                    "{listen} is in use by something other than a Hotseat host; stop it, or \
+                     pass --listen to serve elsewhere"
+                )
+            })
+        }
+        error => error,
+    }
+}
+
+async fn up(args: UpArgs<'_>, sandbox: &SandboxArgs, no_open: bool) -> Result<(), CliError> {
     init_logging();
-    let host = start_host(listen, driver, None, sandbox).await?;
+    let api_key = checked_api_key(args.api_key.clone())?;
+    let listen = match plan_up(&args, DEFAULT_LISTEN, api_key.as_deref()).await? {
+        UpPlan::Attach(client) => {
+            let (id, url) = client.start_seat().await?;
+            println!(
+                "Seat {id} is up on the host at {}. `hotseat rm {id}` stops it.",
+                client.base
+            );
+            show_viewer(&url, no_open);
+            return Ok(());
+        }
+        UpPlan::Serve(listen) => listen,
+    };
+    let host = start_host(listen, args.driver, api_key, sandbox)
+        .await
+        .map_err(|error| serve_error(error, listen, args.listen.is_some()))?;
     // Ctrl+C while the Seat boots stops it too: the boot is dropped, which
     // kills its VM. However `up` ends, every Seat goes with it.
     let up = tokio::select! {
@@ -650,14 +813,86 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<Bytes, CliError> {
-        tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(method, path, body))
+        self.call_within(REQUEST_TIMEOUT, method, path, body).await
+    }
+
+    /// [`Client::call`], with `timeout` to answer.
+    async fn call_within(
+        &self,
+        timeout: Duration,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Bytes, CliError> {
+        tokio::time::timeout(timeout, self.exchange(method, path, body))
             .await
             .map_err(|_| {
-                self.unreachable(&format!(
-                    "no answer within {} seconds",
-                    REQUEST_TIMEOUT.as_secs()
-                ))
+                self.unreachable(&format!("no answer within {} seconds", timeout.as_secs()))
             })?
+    }
+
+    /// The driver of the Hotseat host at this address, or `None` when
+    /// nothing answers as one within [`PROBE_TIMEOUT`]: a health check
+    /// that is `ok`, names a driver Hotseat has and counts its Seats.
+    async fn running_driver(&self) -> Option<DriverKind> {
+        let body = self
+            .call_within(PROBE_TIMEOUT, Method::GET, "/v1/health", None)
+            .await
+            .ok()?;
+        let health: Value = serde_json::from_slice(&body).ok()?;
+        if health["status"] != "ok" || !health["seats"].is_u64() {
+            return None;
+        }
+        health["driver"].as_str()?.parse().ok()
+    }
+
+    /// The address of `id`'s viewer, with a new token for a person.
+    async fn viewer_url(&self, id: &SeatId) -> Result<String, CliError> {
+        let token = self
+            .json(
+                Method::POST,
+                &format!("/v1/seats/{id}/viewer-tokens"),
+                Some(json!({ "mode": "human" })),
+            )
+            .await?;
+        // The token goes into a URL as is, so it must be one.
+        let token = token["token"]
+            .as_str()
+            .filter(|token| is_token(token))
+            .ok_or_else(|| CliError::Usage("the host answered without a token".to_owned()))?;
+        Ok(format!("{}/viewer/{id}#token={token}", self.base))
+    }
+
+    /// Starts a Seat on the host: its id and its viewer's address.
+    async fn start_seat(&self) -> Result<(SeatId, String), CliError> {
+        let body = self
+            .call_within(
+                CREATE_SEAT_TIMEOUT,
+                Method::POST,
+                "/v1/seats",
+                Some(json!({})),
+            )
+            .await?;
+        let seat: SeatInfo = serde_json::from_slice(&body).map_err(|error| {
+            CliError::Usage(format!("the host answered with a bad seat: {error}"))
+        })?;
+        match self.viewer_url(&seat.id).await {
+            Ok(url) => Ok((seat.id, url)),
+            Err(error) => {
+                if self
+                    .call(Method::DELETE, &format!("/v1/seats/{}", seat.id), None)
+                    .await
+                    .is_err()
+                {
+                    return Err(CliError::Usage(format!(
+                        "{error}; created seat {} may still be running (stop it with `hotseat rm \
+                         {}`)",
+                        seat.id, seat.id
+                    )));
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn exchange(
@@ -668,7 +903,15 @@ impl Client {
     ) -> Result<Bytes, CliError> {
         let stream = tokio::net::TcpStream::connect(&self.authority)
             .await
-            .map_err(|error| self.unreachable(&error))?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::ConnectionRefused {
+                    CliError::NoHost {
+                        host: self.base.clone(),
+                    }
+                } else {
+                    self.unreachable(&error)
+                }
+            })?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|error| self.unreachable(&error))?;
@@ -1157,14 +1400,421 @@ mod tests {
     }
 
     #[test]
+    fn up_listens_only_where_asked() {
+        let up = |args: &[&str]| match Cli::try_parse_from(args).expect("parses").command {
+            Command::Up { listen, .. } => listen,
+            _ => panic!("up"),
+        };
+        assert_eq!(up(&["hotseat", "up"]), None);
+        assert_eq!(
+            up(&["hotseat", "up", "--listen", "127.0.0.1:0"]),
+            Some("127.0.0.1:0".parse().expect("address"))
+        );
+        assert_eq!(format!("http://{DEFAULT_LISTEN}"), DEFAULT_HOST);
+    }
+
+    /// What a stand-in host was asked.
+    #[derive(Debug, Default)]
+    struct Asked {
+        seats_created: usize,
+        authorization: Vec<String>,
+    }
+
+    /// A stand-in Hotseat host running Seats with `driver`, on a free port.
+    async fn fake_host(driver: &'static str) -> (SocketAddr, Arc<std::sync::Mutex<Asked>>) {
+        use axum::extract::State;
+        use axum::routing::{get, post};
+
+        type Shared = Arc<std::sync::Mutex<Asked>>;
+        let asked = Shared::default();
+        let record = |asked: &Shared, headers: &axum::http::HeaderMap| {
+            if let Some(value) = headers.get(header::AUTHORIZATION) {
+                let value = value.to_str().expect("ascii").to_owned();
+                asked.lock().expect("lock").authorization.push(value);
+            }
+        };
+        let router = axum::Router::new()
+            .route(
+                "/v1/health",
+                get(move || async move {
+                    axum::Json(json!({ "status": "ok", "driver": driver, "seats": 0 }))
+                }),
+            )
+            .route(
+                "/v1/seats",
+                post(
+                    move |State(asked): State<Shared>, headers: axum::http::HeaderMap| async move {
+                        record(&asked, &headers);
+                        asked.lock().expect("lock").seats_created += 1;
+                        let seat = SeatInfo {
+                            id: "seat_42".parse().expect("id"),
+                            status: SeatStatus::Running,
+                            mode: SeatMode::Agent,
+                            spec: SeatSpec::default(),
+                        };
+                        (StatusCode::CREATED, axum::Json(seat))
+                    },
+                ),
+            )
+            .route(
+                "/v1/seats/{id}/viewer-tokens",
+                post(
+                    move |State(asked): State<Shared>, headers: axum::http::HeaderMap| async move {
+                        record(&asked, &headers);
+                        axum::Json(json!({ "token": "tok.sig" }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&asked));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let addr = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (addr, asked)
+    }
+
+    /// An address nothing listens on.
+    async fn closed_port() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        listener.local_addr().expect("address")
+    }
+
+    /// `up`'s arguments, serving on `listen` when given.
+    fn up_args(
+        listen: Option<SocketAddr>,
+        driver: Option<DriverKind>,
+        overrides: &'static [&'static str],
+    ) -> UpArgs<'static> {
+        UpArgs {
+            listen,
+            driver,
+            api_key: None,
+            overrides,
+        }
+    }
+
+    /// A stand-in for anything answering `GET /v1/health` with `health`.
+    async fn health_answering(health: Value) -> SocketAddr {
+        use axum::routing::get;
+
+        let router = axum::Router::new().route(
+            "/v1/health",
+            get(move || {
+                let health = health.clone();
+                async move { axum::Json(health) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let addr = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        addr
+    }
+
+    #[tokio::test]
+    async fn up_starts_its_seat_on_the_host_already_running() {
+        let (addr, asked) = fake_host("libkrun").await;
+        let plan = plan_up(
+            &up_args(None, Some(DriverKind::Libkrun), &[]),
+            addr,
+            Some("k"),
+        )
+        .await
+        .expect("plans");
+        let UpPlan::Attach(client) = plan else {
+            panic!("attaches, got {plan:?}");
+        };
+        let (id, url) = client.start_seat().await.expect("starts");
+        assert_eq!(id.to_string(), "seat_42");
+        assert_eq!(url, format!("http://{addr}/viewer/seat_42#token=tok.sig"));
+        let asked = asked.lock().expect("lock");
+        assert_eq!(asked.seats_created, 1);
+        assert_eq!(asked.authorization, ["Bearer k", "Bearer k"]);
+    }
+
+    #[tokio::test]
+    async fn up_serves_on_its_own_when_no_host_runs_or_an_address_is_given() {
+        let closed = closed_port().await;
+        assert!(matches!(
+            plan_up(&up_args(None, None, &["--rootfs"]), closed, None).await,
+            Ok(UpPlan::Serve(addr)) if addr == closed
+        ));
+        // An address given always gets a host of its own, even with one
+        // running at the default.
+        let (running, asked) = fake_host("gvisor").await;
+        let own: SocketAddr = "127.0.0.1:0".parse().expect("address");
+        assert!(matches!(
+            plan_up(&up_args(Some(own), None, &["--rootfs"]), running, None).await,
+            Ok(UpPlan::Serve(addr)) if addr == own
+        ));
+        assert_eq!(asked.lock().expect("lock").seats_created, 0);
+    }
+
+    #[tokio::test]
+    async fn up_refuses_a_running_host_on_another_driver() {
+        let (addr, _asked) = fake_host("gvisor").await;
+        let refused = plan_up(
+            &up_args(None, Some(DriverKind::Firecracker), &[]),
+            addr,
+            None,
+        )
+        .await
+        .expect_err("refuses");
+        assert!(
+            refused
+                .to_string()
+                .contains("runs Seats with gvisor, not firecracker"),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn up_refuses_sandbox_flags_a_running_host_cant_take() {
+        let (addr, asked) = fake_host("libkrun").await;
+        let refused = plan_up(&up_args(None, None, &["--rootfs", "--kernel"]), addr, None)
+            .await
+            .expect_err("refuses");
+        let message = refused.to_string();
+        assert!(
+            message.contains("already running")
+                && message.contains("--rootfs, --kernel")
+                && message.contains("--listen <addr>"),
+            "{message}"
+        );
+        assert_eq!(asked.lock().expect("lock").seats_created, 0);
+    }
+
+    #[test]
+    fn only_sandbox_flags_on_the_command_line_count_as_overrides() {
+        let overrides = |args: &[&str]| {
+            let matches = Cli::command().try_get_matches_from(args).expect("parses");
+            sandbox_overrides(&matches)
+        };
+        assert_eq!(overrides(&["hotseat", "up"]), Vec::<&str>::new());
+        assert_eq!(
+            overrides(&[
+                "hotseat",
+                "up",
+                "--rootfs",
+                "/r",
+                "--runsc-bin",
+                "/bin/runsc"
+            ]),
+            ["--rootfs", "--runsc-bin"]
+        );
+        assert_eq!(
+            overrides(&["hotseat", "up", "--driver", "libkrun", "--no-open"]),
+            Vec::<&str>::new()
+        );
+        // Other commands take their sandbox flags as given.
+        assert_eq!(
+            overrides(&["hotseat", "serve", "--rootfs", "/r"]),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_address_in_use_is_named_by_whether_it_was_asked_for() {
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let addr = taken.local_addr().expect("address");
+        let in_use = || async {
+            CliError::from(
+                tokio::net::TcpListener::bind(addr)
+                    .await
+                    .expect_err("the address is taken"),
+            )
+        };
+        assert_eq!(
+            serve_error(in_use().await, addr, true).to_string(),
+            format!(
+                "{addr} is already in use; stop what serves there, or pass --listen with another \
+                 address"
+            )
+        );
+        assert_eq!(
+            serve_error(in_use().await, addr, false).to_string(),
+            format!(
+                "{addr} is in use by something other than a Hotseat host; stop it, or pass \
+                 --listen to serve elsewhere"
+            )
+        );
+        assert_eq!(
+            serve_error(CliError::NotReady, addr, true).to_string(),
+            CliError::NotReady.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_hotseat_health_check_counts_as_a_running_host() {
+        let probe = |addr: SocketAddr| async move {
+            Client::new(&HostArgs {
+                host: format!("http://{addr}"),
+                api_key: None,
+            })
+            .expect("valid")
+            .running_driver()
+            .await
+        };
+        for unrelated in [
+            json!({ "status": "ok", "driver": "postgres" }),
+            json!({ "status": "ok", "driver": "postgres", "seats": 0 }),
+            json!({ "status": "ok", "driver": "libkrun" }),
+            json!({ "status": "ok", "driver": "libkrun", "seats": "none" }),
+            json!({ "status": "down", "driver": "libkrun", "seats": 0 }),
+        ] {
+            let addr = health_answering(unrelated.clone()).await;
+            assert_eq!(probe(addr).await, None, "{unrelated}");
+        }
+        let addr =
+            health_answering(json!({ "status": "ok", "driver": "gvisor", "seats": 2 })).await;
+        assert_eq!(probe(addr).await, Some(DriverKind::Gvisor));
+    }
+
+    #[test]
+    fn rust_log_names_levels_for_targets() {
+        use tracing::Level;
+
+        let guest = log_filter(Some("hotseat_guest=debug"));
+        assert!(guest.would_enable("hotseat_guest", &Level::DEBUG));
+        assert!(!guest.would_enable("hotseat_guest", &Level::TRACE));
+        assert!(
+            guest.would_enable("hotseat_host", &Level::INFO),
+            "the rest at info"
+        );
+        assert!(!guest.would_enable("hyper", &Level::DEBUG));
+
+        let mixed = log_filter(Some("warn,hotseat_guest=trace"));
+        assert!(mixed.would_enable("hotseat_guest", &Level::TRACE));
+        assert!(!mixed.would_enable("hotseat_host", &Level::INFO));
+
+        let all = log_filter(Some(" debug "));
+        assert!(all.would_enable("hyper", &Level::DEBUG));
+
+        for unset in [None, Some(""), Some("not a level=nope")] {
+            let default = log_filter(unset);
+            assert!(
+                default.would_enable("hotseat_host", &Level::INFO),
+                "{unset:?}"
+            );
+            assert!(
+                !default.would_enable("hotseat_guest", &Level::DEBUG),
+                "{unset:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_isnt_running_is_named_plainly() {
+        let closed = closed_port().await;
+        let client = Client::new(&HostArgs {
+            host: format!("http://{closed}"),
+            api_key: None,
+        })
+        .expect("valid");
+        let error = client
+            .call(Method::GET, "/v1/seats", None)
+            .await
+            .expect_err("nothing listens");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "no Hotseat host is running at http://{closed}; start one with `hotseat up` or \
+                 `hotseat serve`"
+            )
+        );
+        assert!(client.running_driver().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn start_seat_deletes_the_new_seat_when_the_viewer_token_fails() {
+        use axum::extract::Path as AxumPath;
+        use axum::routing::{delete, post};
+        use std::sync::{Arc, Mutex};
+
+        async fn run_case(seat_id: &SeatId, delete_status: StatusCode) -> (CliError, Vec<String>) {
+            let deleted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let deleted_route = Arc::clone(&deleted);
+            let created = SeatInfo {
+                id: seat_id.clone(),
+                status: SeatStatus::Running,
+                mode: SeatMode::Human,
+                spec: SeatSpec::default(),
+            };
+            let app = axum::Router::new()
+                .route(
+                    "/v1/seats",
+                    post(move || {
+                        let body = serde_json::to_string(&created).expect("json");
+                        async move { (StatusCode::CREATED, body) }
+                    }),
+                )
+                .route(
+                    "/v1/seats/{id}/viewer-tokens",
+                    post(|| async {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            r#"{"error":{"code":"token_error","message":"signing failed"}}"#,
+                        )
+                    }),
+                )
+                .route(
+                    "/v1/seats/{id}",
+                    delete(move |AxumPath(id): AxumPath<String>| {
+                        let deleted = Arc::clone(&deleted_route);
+                        async move {
+                            deleted.lock().expect("lock").push(id);
+                            delete_status
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("binds");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let client = Client::new(&HostArgs {
+                host: format!("http://{addr}"),
+                api_key: None,
+            })
+            .expect("valid");
+            let error = client.start_seat().await.expect_err("token fails");
+            server.abort();
+            let removed = deleted.lock().expect("lock").clone();
+            (error, removed)
+        }
+
+        let seat_id: SeatId = "seat_tokenfail".parse().expect("id");
+        let (error, removed) = run_case(&seat_id, StatusCode::NO_CONTENT).await;
+        assert!(error.to_string().contains("signing failed"), "{error}");
+        assert_eq!(removed, vec![seat_id.as_str().to_owned()]);
+
+        let (error, _) = run_case(&seat_id, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(
+            error.to_string().contains(&format!("hotseat rm {seat_id}")),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn unbuilt_commands_report_not_implemented() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
         let error = runtime
-            .block_on(run(Command::Image {
-                command: BuildCommand::Build,
-            }))
+            .block_on(run(
+                Command::Image {
+                    command: BuildCommand::Build,
+                },
+                &[],
+            ))
             .expect_err("not built yet");
         assert_eq!(
             error.to_string(),

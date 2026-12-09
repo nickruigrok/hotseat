@@ -432,6 +432,7 @@ dependencies = [
 name = "hotseat-cli"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "bytes",
  "clap",
  "hotseat-host",

@@ -1,6 +1,7 @@
 //! `hotseat-guest`'s core, kept apart from its PID 1 entry point so it is
 //! tested on any platform:
 //!
+//! - [`apps`]: the apps the Start menu offers, from desktop entries.
 //! - [`arbiter`]: who drives the Seat, enforced atomically.
 //! - [`damage`]: screen geometry and changed regions.
 //! - [`shell`]: the desktop and its software renderer.
@@ -14,6 +15,7 @@
 //! - [`init`]: PID 1's duties and starting apps.
 //! - [`xwayland`]: X11 apps, through Xwayland started when one connects.
 
+pub mod apps;
 pub mod arbiter;
 #[cfg(unix)]
 pub mod audio;

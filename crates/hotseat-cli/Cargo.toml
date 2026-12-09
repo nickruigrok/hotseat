@@ -27,5 +27,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
+[dev-dependencies]
+# A stand-in host for the client's tests.
+axum.workspace = true
+
 [lints]
 workspace = true

@@ -1,4 +1,6 @@
-//! `hotseat-guest`: PID 1 inside every Seat, one static binary.
+//! `hotseat-guest`: PID 1 inside every Seat, one static binary. Under
+//! libkrun, whose own init is PID 1, it is that init's one child, and sets
+//! the VM up just the same.
 //!
 //! It runs on three threads:
 //!
@@ -29,31 +31,57 @@ mod guest {
     use std::process::ExitCode;
 
     use clap::Parser;
+    use hotseat_guest::apps;
     use hotseat_guest::cdp::DEFAULT_CDP_PORT;
     use hotseat_guest::control::{self, Endpoint, GuestConfig};
     use hotseat_guest::egress::Upstream;
-    use hotseat_guest::init::SeatUser;
+    use hotseat_guest::init::{SeatUser, seat_home};
     use hotseat_guest::wayland::MAX_SCREEN_SIDE;
     use hotseat_guest::xwayland::{DEFAULT_BINARY, DEFAULT_SOCKET_DIR, XWaylandConfig};
     use hotseat_proto::Viewport;
 
-    /// The browser's arguments before the page: draw on Wayland.
-    const BROWSER_ARGS: &[&str] = &["--ozone-platform=wayland"];
-    /// Names the sandbox the host runs the Seat in, when it isn't a VM.
+    /// The browser's arguments before the page: draw on Wayland, in
+    /// software, as a Seat has no GPU, and open straight to the page, with
+    /// no first-run dialogs.
+    const BROWSER_ARGS: &[&str] = &[
+        "--ozone-platform=wayland",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ];
+    /// Names the sandbox the host runs the Seat in, when it isn't
+    /// Firecracker: `gvisor` or `libkrun`.
     const SANDBOX_ENV: &str = "HOTSEAT_SANDBOX";
-    /// The browser's arguments in gVisor, which is the sandbox: the
-    /// browser's own needs kernel features gVisor doesn't offer, and its
-    /// `/dev/shm` is small.
-    const GVISOR_BROWSER_ARGS: &[&str] = &["--no-sandbox", "--disable-dev-shm-usage"];
+    /// The sandbox that boots the guest under its own init.
+    const LIBKRUN: &str = "libkrun";
+    /// The sandboxes where the browser's own sandbox can't start: gVisor,
+    /// which is the sandbox and lacks the kernel features it needs, and
+    /// libkrun, whose kernel ships with libkrun and whose root file system,
+    /// shared by an unprivileged user on the host, keeps no setuid helper.
+    /// Both have a small `/dev/shm`.
+    const UNSANDBOXED_BROWSER: &[&str] = &["gvisor", LIBKRUN];
+    /// The browser's arguments in those.
+    const UNSANDBOXED_BROWSER_ARGS: &[&str] = &["--no-sandbox", "--disable-dev-shm-usage"];
 
     /// The browser's arguments in the sandbox named by [`SANDBOX_ENV`].
     fn browser_args(sandbox: Option<&OsStr>) -> Vec<OsString> {
-        let gvisor = sandbox == Some(OsStr::new("gvisor"));
+        let unsandboxed =
+            sandbox.is_some_and(|sandbox| UNSANDBOXED_BROWSER.iter().any(|name| sandbox == *name));
         BROWSER_ARGS
             .iter()
-            .chain(if gvisor { GVISOR_BROWSER_ARGS } else { &[] })
+            .chain(if unsandboxed {
+                UNSANDBOXED_BROWSER_ARGS
+            } else {
+                &[]
+            })
             .map(OsString::from)
             .collect()
+    }
+
+    /// Whether the guest sets the VM up: as its init, or as the one child
+    /// of libkrun's.
+    fn sets_up_vm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
+        pid1 || sandbox == Some(OsStr::new(LIBKRUN))
     }
 
     /// PID 1 inside a Seat: the desktop, its stream and the link to the
@@ -121,10 +149,12 @@ mod guest {
             .init();
         let args = Args::parse();
         let pid1 = is_pid1();
-        if pid1 {
+        let sandbox = std::env::var_os(SANDBOX_ENV);
+        // Each step skips what is set up already.
+        if sets_up_vm(pid1, sandbox.as_deref()) {
             boot();
         }
-        let code = match run(args, pid1) {
+        let code = match run(args, pid1, sandbox.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 tracing::error!(%error, "the Seat stopped");
@@ -132,14 +162,17 @@ mod guest {
             }
         };
         if pid1 {
-            // PID 1 must never exit: the kernel would panic.
+            // PID 1 must never exit: the kernel would panic. Under libkrun
+            // the guest just exits, and its init stops the VM.
             shut_down();
         }
         code
     }
 
-    fn run(args: Args, pid1: bool) -> Result<(), String> {
+    fn run(args: Args, pid1: bool, sandbox: Option<&OsStr>) -> Result<(), String> {
         let endpoint = endpoint(&args)?;
+        let user = SeatUser::from_system();
+        prepare_home(user);
         let viewport = Viewport {
             width: args.width,
             height: args.height,
@@ -151,15 +184,17 @@ mod guest {
             runtime_dir: args.runtime_dir,
             viewport,
             browser: args.browser,
-            browser_args: browser_args(std::env::var_os(SANDBOX_ENV).as_deref()),
-            user: SeatUser::from_system(),
-            reap_children: pid1,
+            browser_args: browser_args(sandbox),
+            user,
+            // Under libkrun's init the guest still reaps its own apps.
+            reap_children: sets_up_vm(pid1, sandbox),
             xwayland: Some(XWaylandConfig {
                 binary: args.xwayland,
                 socket_dir: args.x11_dir,
             }),
             files_dir: args.files_dir,
             cdp_port: args.cdp_port,
+            apps_dirs: apps::default_dirs(&seat_home(user)),
         })
         .map_err(|error| error.to_string())
     }
@@ -215,6 +250,15 @@ mod guest {
     #[cfg(not(target_os = "linux"))]
     fn boot() {}
 
+    #[cfg(target_os = "linux")]
+    fn prepare_home(user: Option<SeatUser>) {
+        hotseat_guest::init::ensure_seat_home(user);
+    }
+
+    /// A guest run by hand elsewhere uses its own user's home as it is.
+    #[cfg(not(target_os = "linux"))]
+    fn prepare_home(_user: Option<SeatUser>) {}
+
     /// How long apps get to exit on shutdown before they are killed.
     #[cfg(target_os = "linux")]
     const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
@@ -242,18 +286,39 @@ mod guest {
         }
 
         #[test]
-        fn in_gvisor_the_browser_runs_without_its_own_sandbox() {
-            assert_eq!(
-                browser_args(Some(OsStr::new("gvisor"))),
-                [
-                    "--ozone-platform=wayland",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage"
-                ]
-            );
-            for sandbox in [None, Some(OsStr::new("")), Some(OsStr::new("firecracker"))] {
-                assert_eq!(browser_args(sandbox), ["--ozone-platform=wayland"]);
+        fn the_browser_drops_its_own_sandbox_only_where_the_kernel_lacks_it() {
+            const ALWAYS: [&str; 4] = [
+                "--ozone-platform=wayland",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ];
+            for sandbox in ["gvisor", "libkrun"] {
+                let mut expected: Vec<&str> = ALWAYS.to_vec();
+                expected.extend(["--no-sandbox", "--disable-dev-shm-usage"]);
+                assert_eq!(
+                    browser_args(Some(OsStr::new(sandbox))),
+                    expected,
+                    "{sandbox}"
+                );
             }
+            for sandbox in [
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new("firecracker")),
+                Some(OsStr::new("libkrun2")),
+            ] {
+                assert_eq!(browser_args(sandbox), ALWAYS, "{sandbox:?}");
+            }
+        }
+
+        #[test]
+        fn the_vm_is_set_up_as_init_or_under_libkruns_init() {
+            assert!(sets_up_vm(true, None));
+            assert!(sets_up_vm(true, Some(OsStr::new("gvisor"))));
+            assert!(sets_up_vm(false, Some(OsStr::new("libkrun"))));
+            assert!(!sets_up_vm(false, None));
+            assert!(!sets_up_vm(false, Some(OsStr::new("gvisor"))));
         }
 
         #[test]

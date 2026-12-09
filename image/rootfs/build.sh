@@ -17,6 +17,7 @@ set -euo pipefail
 SUITE=trixie
 PACKAGES=(
   chromium
+  foot
   dbus
   at-spi2-core
   xwayland
@@ -25,6 +26,7 @@ PACKAGES=(
   ca-certificates
   fonts-inter
   fonts-noto-core
+  fonts-noto-mono
   fonts-noto-color-emoji
 )
 SEAT_UID=1000
@@ -116,6 +118,33 @@ in_root useradd --uid "$SEAT_UID" --user-group --create-home \
   --home-dir /home/seat --shell /usr/sbin/nologin seat
 
 install -m 0755 "$guest" "$root/sbin/hotseat-guest"
+
+# Expose foot in the launcher as a single clean "Terminal" entry running bash
+# (seat's passwd shell stays /usr/sbin/nologin) and hide foot-server/footclient.
+install -d -m 0755 "$root/usr/local/share/applications"
+cat <<'EOF' >"$root/usr/local/share/applications/foot.desktop"
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Comment=Command line terminal
+Exec=foot /bin/bash
+EOF
+chmod 0644 "$root/usr/local/share/applications/foot.desktop"
+for hidden in foot-server footclient; do
+  cat <<'EOF' >"$root/usr/local/share/applications/${hidden}.desktop"
+[Desktop Entry]
+Type=Application
+NoDisplay=true
+EOF
+  chmod 0644 "$root/usr/local/share/applications/${hidden}.desktop"
+done
+install -d -m 0755 "$root/etc/xdg/foot"
+cat <<'EOF' >"$root/etc/xdg/foot/foot.ini"
+[main]
+font=Noto Sans Mono:size=11
+pad=10x8
+EOF
+chmod 0644 "$root/etc/xdg/foot/foot.ini"
 
 umount "$root/proc"
 in_root apt-get clean

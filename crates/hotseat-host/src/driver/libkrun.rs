@@ -16,10 +16,18 @@
 //! device and no socket impersonation: a Seat on this driver has no egress.
 //!
 //! `libkrun` is loaded with `dlopen`, so `hotseat` builds, and its other
-//! drivers run, where it isn't installed.
+//! drivers run, where it isn't installed. It loads `libkrunfw` by bare name
+//! in turn, so each VM process gets the directory `libkrun` came from on its
+//! loader's search path ([`library_search_env`]).
+//!
+//! The VM process never shares the terminal `hotseat` runs in: libkrun puts
+//! a terminal on its standard streams into raw mode, which would garble the
+//! CLI's output and swallow Ctrl+C. Its streams are pipes instead, logged at
+//! `debug` level under the `hotseat_guest` target, and it runs in its own
+//! process group, so Ctrl+C reaches `hotseat`, which stops the VM itself.
 
 use std::convert::Infallible;
-use std::ffi::{CString, OsStr, c_char};
+use std::ffi::{CString, OsStr, OsString, c_char};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,6 +35,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hotseat_proto::SeatSpec;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -46,6 +55,23 @@ pub const VM_SUBCOMMAND: &str = "_krun-vm";
 const SOCKET_NAME: &str = "guest.sock";
 /// The Seat's own root file system, in its directory.
 const ROOTFS_NAME: &str = "rootfs";
+/// The longest line of the VM process's output logged as one event; a
+/// longer one is logged in pieces.
+const MAX_LOG_LINE: u64 = 4096;
+
+/// The variable the dynamic loader searches for a library loaded by bare
+/// name, after the places it always searches.
+#[cfg(target_os = "macos")]
+const LIBRARY_SEARCH_VAR: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+#[cfg(not(target_os = "macos"))]
+const LIBRARY_SEARCH_VAR: &str = "LD_LIBRARY_PATH";
+/// What the loader searches when [`LIBRARY_SEARCH_VAR`] is unset, which
+/// setting it replaces: kept after the library's own directory. Linux's
+/// loader searches its defaults either way.
+#[cfg(target_os = "macos")]
+const LIBRARY_SEARCH_DEFAULTS: &[&str] = &["/usr/local/lib", "/usr/lib"];
+#[cfg(not(target_os = "macos"))]
+const LIBRARY_SEARCH_DEFAULTS: &[&str] = &[];
 
 /// Where `libkrun` is looked for, after [`LIBRARY_ENV`].
 #[cfg(target_os = "macos")]
@@ -101,11 +127,29 @@ pub fn probe() -> LibkrunStatus {
     LibkrunStatus::Missing { tried }
 }
 
+/// The loader search path a VM process needs to find what `library`, a
+/// `libkrun` loaded by that path, loads by bare name: `library`'s directory
+/// first, then `current`, the variable's value now, or the loader's
+/// defaults when it is unset. `None` when `library` is a bare name, which
+/// the loader found on its own search path already.
+#[must_use]
+pub fn library_search_env(library: &Path, current: Option<&OsStr>) -> Option<OsString> {
+    let dir = library.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+    let current: Vec<PathBuf> = match current.filter(|value| !value.is_empty()) {
+        Some(value) => std::env::split_paths(value).collect(),
+        None => LIBRARY_SEARCH_DEFAULTS.iter().map(PathBuf::from).collect(),
+    };
+    let rest = current.into_iter().filter(|entry| entry != dir);
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)).ok()
+}
+
 /// Runs Seats as libkrun microVMs.
 #[derive(Debug)]
 pub struct LibkrunDriver {
     rootfs: PathBuf,
     helper: PathBuf,
+    /// The `libkrun` that loaded, which each VM process loads too.
+    library: PathBuf,
 }
 
 impl LibkrunDriver {
@@ -118,11 +162,11 @@ impl LibkrunDriver {
     /// system has no guest, or this executable can't be found to start VMs
     /// with.
     pub fn new(rootfs: &Path) -> Result<Self> {
-        if let LibkrunStatus::Missing { .. } = probe() {
+        let LibkrunStatus::Available(library) = probe() else {
             return Err(HostError::Driver(format!(
                 "libkrun is not installed: {INSTALL_GUIDANCE}"
             )));
-        }
+        };
         let guest = rootfs.join(GUEST_PATH.trim_start_matches('/'));
         if !guest.is_file() {
             return Err(HostError::Driver(format!(
@@ -133,7 +177,11 @@ impl LibkrunDriver {
         }
         let rootfs = rootfs.canonicalize()?;
         let helper = std::env::current_exe()?;
-        Ok(Self { rootfs, helper })
+        Ok(Self {
+            rootfs,
+            helper,
+            library,
+        })
     }
 }
 
@@ -162,7 +210,8 @@ impl SeatDriver for LibkrunDriver {
         let root = dir.path().join(ROOTFS_NAME);
         clone_path(&self.rootfs, &root).await?;
         let socket = dir.path().join(SOCKET_NAME);
-        let child = Command::new(&self.helper)
+        let mut command = Command::new(&self.helper);
+        command
             .arg(VM_SUBCOMMAND)
             .arg("--root")
             .arg(&root)
@@ -172,10 +221,27 @@ impl SeatDriver for LibkrunDriver {
             .arg(spec.resources.vcpus.to_string())
             .arg("--memory-mb")
             .arg(spec.resources.memory_mb.to_string())
+            // The same library this driver probed, not whichever loads
+            // first in the VM process.
+            .env(LIBRARY_ENV, &self.library)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Out of the terminal's foreground group: Ctrl+C stops
+            // `hotseat`, which stops the VM.
+            .process_group(0)
+            .kill_on_drop(true);
+        let current = std::env::var_os(LIBRARY_SEARCH_VAR);
+        if let Some(search) = library_search_env(&self.library, current.as_deref()) {
+            command.env(LIBRARY_SEARCH_VAR, search);
+        }
+        let mut child = command.spawn()?;
+        if let Some(stdout) = child.stdout.take() {
+            tokio::spawn(log_output(stdout));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(log_output(stderr));
+        }
         Ok(Box::new(KrunSeat {
             child: Mutex::new(child),
             transport: GuestTransport::Unix(socket),
@@ -192,6 +258,32 @@ impl SeatDriver for LibkrunDriver {
     ) -> Result<Box<dyn RunningSeat>> {
         Err(HostError::SnapshotsUnsupported(DriverKind::Libkrun))
     }
+}
+
+/// Logs what the VM process writes, the guest's console included, a line
+/// at a time, until it closes its end.
+async fn log_output(output: impl AsyncRead + Unpin) {
+    let mut output = BufReader::new(output);
+    let mut line = Vec::new();
+    while let Ok(true) = read_bounded_line(&mut output, &mut line).await {
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end();
+        if !text.is_empty() {
+            tracing::debug!(target: "hotseat_guest", "{text}");
+        }
+    }
+}
+
+/// Reads the next line of `reader` into `line`, at most [`MAX_LOG_LINE`]
+/// bytes of it; the rest of a longer line is the next read's. `false` at
+/// the end.
+async fn read_bounded_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    line.clear();
+    let read = reader.take(MAX_LOG_LINE).read_until(b'\n', line).await?;
+    Ok(read > 0)
 }
 
 /// One Seat's VM process.
@@ -266,7 +358,11 @@ pub fn enter_vm(vm: &KrunVm) -> Result<Infallible> {
         c_string("--vsock-port")?,
         c_string(&GUEST_VSOCK_PORT.to_string())?,
     ];
-    let env = [c_string("PATH=/usr/sbin:/usr/bin:/sbin:/bin")?];
+    let env = [
+        c_string("PATH=/usr/sbin:/usr/bin:/sbin:/bin")?,
+        // Tells the guest it runs under libkrun's own init.
+        c_string("HOTSEAT_SANDBOX=libkrun")?,
+    ];
     krun.enter(&ffi::VmConfig {
         vcpus: vm.vcpus,
         memory_mb: vm.memory_mb,
@@ -456,6 +552,57 @@ mod tests {
         fs::create_dir(template.path().join("etc")).expect("mkdir");
         fs::write(template.path().join("etc/hostname"), "template").expect("writes");
         template
+    }
+
+    #[test]
+    fn the_libraries_directory_leads_the_loaders_search_path() {
+        let library = Path::new("/opt/lib/libkrun.so");
+        let join = |entries: &[&str]| std::env::join_paths(entries).expect("joins");
+        // Unset or empty: the directory, then the loader's own defaults.
+        let defaults: Vec<&str> = std::iter::once("/opt/lib")
+            .chain(LIBRARY_SEARCH_DEFAULTS.iter().copied())
+            .collect();
+        for unset in [None, Some(OsStr::new(""))] {
+            assert_eq!(library_search_env(library, unset), Some(join(&defaults)));
+        }
+        // What is there stays, after it.
+        assert_eq!(
+            library_search_env(library, Some(OsStr::new("/a:/b"))),
+            Some(join(&["/opt/lib", "/a", "/b"]))
+        );
+        // Never twice, wherever it was.
+        assert_eq!(
+            library_search_env(library, Some(OsStr::new("/a:/opt/lib:/b"))),
+            Some(join(&["/opt/lib", "/a", "/b"]))
+        );
+        assert_eq!(
+            library_search_env(library, Some(OsStr::new("/opt/lib"))),
+            Some(join(&["/opt/lib"]))
+        );
+        // A bare name was found on the loader's own path: nothing to add.
+        assert_eq!(library_search_env(Path::new("libkrun.so.1"), None), None);
+    }
+
+    #[tokio::test]
+    async fn output_is_read_a_bounded_line_at_a_time() {
+        let long = "x".repeat(usize::try_from(MAX_LOG_LINE).expect("fits") + 10);
+        let input = format!("first\n{long}\nlast");
+        let mut reader = BufReader::new(input.as_bytes());
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        while read_bounded_line(&mut reader, &mut line)
+            .await
+            .expect("reads")
+        {
+            lines.push(String::from_utf8(line.clone()).expect("utf-8"));
+        }
+        let lengths: Vec<usize> = lines.iter().map(String::len).collect();
+        assert_eq!(lines.first().map(String::as_str), Some("first\n"));
+        assert_eq!(
+            lengths,
+            [6, usize::try_from(MAX_LOG_LINE).expect("fits"), 11, 4]
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("last"));
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! A classic stacking window manager: floating windows with
-//! titlebars, a taskbar, edge snapping, `Alt+Tab` and the usual keyboard
-//! shortcuts, so a person taking over finds their way at once.
+//! titlebars, a taskbar with a searchable Start menu, edge snapping,
+//! `Alt+Tab` and the usual keyboard shortcuts, so a person taking over
+//! finds their way at once.
 //!
 //! It owns layout and interaction only. It records exactly which screen
 //! rectangles changed; [`super::ShellRenderer`] redraws just those.
@@ -14,6 +15,7 @@ use tiny_skia::Pixmap;
 
 use super::text::clip_label;
 use super::theme::ShellStyle;
+use crate::apps::AppEntry;
 use crate::damage::{DamageTracker, Rect};
 
 /// Height of a window's titlebar.
@@ -58,6 +60,18 @@ const SWITCHER_PADDING: i32 = 16;
 /// Keys whose press was forwarded to a window, so their release returns to
 /// that same window and shell shortcuts never leak unpaired releases.
 const MAX_FORWARDED_KEYS: usize = 32;
+/// The Start menu: its width, its gap to the screen's and taskbar's
+/// edges, its padding, and the most apps it lists at once.
+const MENU_WIDTH: i32 = 320;
+const MENU_MARGIN: i32 = 8;
+const MENU_PADDING: i32 = 8;
+/// Height of the Start menu's search box.
+pub const MENU_SEARCH_HEIGHT: i32 = 36;
+/// Height of one app in the Start menu.
+pub const MENU_ROW_HEIGHT: i32 = 44;
+const MENU_MAX_ROWS: usize = 8;
+/// The longest search, in characters.
+const MAX_QUERY_CHARS: usize = 64;
 
 /// A window's stable id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -108,7 +122,7 @@ pub enum Hover {
 
 /// What the shell asks of the compositor after an input event. Events the
 /// shell used itself (chrome, taskbar, shortcuts) produce nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellAction {
     /// Forward the pointer event to this window's app, at `x`, `y` in its
     /// client area.
@@ -127,8 +141,8 @@ pub enum ShellAction {
     },
     /// Ask this window's app to close.
     Close(WindowId),
-    /// The taskbar launcher was clicked.
-    Launch,
+    /// Start this app, chosen in the Start menu.
+    LaunchApp(AppEntry),
 }
 
 /// One window.
@@ -228,6 +242,121 @@ pub struct TaskbarLayout {
     pub clock: Option<Rect>,
 }
 
+/// The open Start menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LauncherMenu {
+    /// What was typed to search the apps.
+    pub query: String,
+    /// The highlighted app, an index into [`LauncherMenu::matches`]; Enter
+    /// starts it.
+    pub selected: usize,
+    /// The app under the pointer, an index into the matches too.
+    pub hovered: Option<usize>,
+    /// The first match listed, when there are more than fit.
+    first: usize,
+    /// The apps matching `query`, as indices into
+    /// [`WindowManager::apps`], found again only when `query` or the apps
+    /// change, never on a pointer move, a key that moves the highlight, or
+    /// a redraw.
+    matches: Vec<usize>,
+}
+
+impl LauncherMenu {
+    /// The apps matching the search, in the menu's order, as indices into
+    /// [`WindowManager::apps`].
+    #[must_use]
+    pub fn matches(&self) -> &[usize] {
+        &self.matches
+    }
+}
+
+/// An app's text the Start menu searches, in lower case, and the initial
+/// its icon shows, worked out once when the apps are set.
+#[derive(Debug)]
+struct AppKey {
+    name: String,
+    comment: Option<String>,
+    initial: String,
+}
+
+impl AppKey {
+    fn new(app: &AppEntry) -> Self {
+        Self {
+            name: app.name.to_lowercase(),
+            comment: app.comment.as_deref().map(str::to_lowercase),
+            initial: app
+                .name
+                .chars()
+                .take(1)
+                .flat_map(char::to_uppercase)
+                .collect(),
+        }
+    }
+
+    /// Whether the lower-case `query` is in the name or description.
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.name.contains(query)
+            || self
+                .comment
+                .as_ref()
+                .is_some_and(|comment| comment.contains(query))
+    }
+}
+
+/// The Start menu's parts on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LauncherMenuLayout {
+    /// The whole card.
+    pub card: Rect,
+    /// The search box.
+    pub search: Rect,
+    /// Where the apps are listed, or that none match.
+    pub list: Rect,
+    /// The first match listed.
+    first: usize,
+    /// How many matches are listed.
+    shown: usize,
+}
+
+impl LauncherMenuLayout {
+    /// One row per app listed: its index among the matches, and where.
+    pub fn rows(&self) -> impl Iterator<Item = (usize, Rect)> + use<> {
+        let list = self.list;
+        (self.first..self.first + self.shown)
+            .zip(0..)
+            .map(move |(index, row)| (index, Self::row_rect(list, row)))
+    }
+
+    /// Where the `index`th match is listed, if it is.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<Rect> {
+        let row = index
+            .checked_sub(self.first)
+            .filter(|&row| row < self.shown)?;
+        Some(Self::row_rect(self.list, i32::try_from(row).ok()?))
+    }
+
+    /// The match listed at `x`, `y`.
+    #[must_use]
+    pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !self.list.contains(x, y) {
+            return None;
+        }
+        let row = usize::try_from((y - self.list.y()) / MENU_ROW_HEIGHT).ok()?;
+        (row < self.shown).then_some(self.first + row)
+    }
+
+    fn row_rect(list: Rect, row: i32) -> Rect {
+        Rect::new_clamped(
+            list.x(),
+            list.y() + row * MENU_ROW_HEIGHT,
+            list.width(),
+            MENU_ROW_HEIGHT,
+        )
+    }
+}
+
 /// The open `Alt+Tab` switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switcher {
@@ -282,6 +411,7 @@ enum Part {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Menu,
     Overlay(WindowId),
     Launcher,
     Pill(WindowId),
@@ -352,6 +482,7 @@ impl Modifier {
 #[derive(Debug, Clone, Copy, Default)]
 struct Modifiers {
     alt: Modifier,
+    ctrl: Modifier,
     shift: Modifier,
     logo: Modifier,
 }
@@ -362,6 +493,8 @@ impl Modifiers {
         let key = match code {
             "AltLeft" => &mut self.alt.left,
             "AltRight" => &mut self.alt.right,
+            "ControlLeft" => &mut self.ctrl.left,
+            "ControlRight" => &mut self.ctrl.right,
             "ShiftLeft" => &mut self.shift.left,
             "ShiftRight" => &mut self.shift.right,
             "MetaLeft" | "OSLeft" => &mut self.logo.left,
@@ -397,6 +530,11 @@ pub struct WindowManager {
     forwarded_keys: Vec<(String, WindowId)>,
     last_click: Option<(Instant, (i32, i32), WindowId)>,
     clock: String,
+    /// What the Start menu offers.
+    apps: Vec<AppEntry>,
+    /// What the Start menu searches, one per app.
+    app_keys: Vec<AppKey>,
+    launcher_menu: Option<LauncherMenu>,
 }
 
 impl WindowManager {
@@ -426,6 +564,9 @@ impl WindowManager {
             forwarded_keys: Vec::new(),
             last_click: None,
             clock: String::new(),
+            apps: Vec::new(),
+            app_keys: Vec::new(),
+            launcher_menu: None,
         }
     }
 
@@ -552,6 +693,42 @@ impl WindowManager {
         &self.clock
     }
 
+    /// The apps the Start menu offers.
+    #[must_use]
+    pub fn apps(&self) -> &[AppEntry] {
+        &self.apps
+    }
+
+    /// The open Start menu.
+    #[must_use]
+    pub const fn launcher_menu(&self) -> Option<&LauncherMenu> {
+        self.launcher_menu.as_ref()
+    }
+
+    /// The capital the Start menu's icon for `apps()[app]` shows.
+    #[must_use]
+    pub fn app_initial(&self, app: usize) -> &str {
+        self.app_keys
+            .get(app)
+            .map_or("", |key| key.initial.as_str())
+    }
+
+    /// The apps matching the Start menu's search, in the menu's order:
+    /// those whose name or description holds it, ignoring case. All of
+    /// them while the menu is closed or nothing is typed.
+    pub fn launcher_matches(&self) -> impl Iterator<Item = &AppEntry> {
+        let menu = self.launcher_menu.as_ref();
+        let all = menu.is_none().then(|| self.apps.iter());
+        let found = menu.map(|menu| menu.matches.iter().filter_map(|&app| self.apps.get(app)));
+        all.into_iter().flatten().chain(found.into_iter().flatten())
+    }
+
+    /// The `index`th match of the open Start menu's search.
+    fn launcher_match(&self, index: usize) -> Option<&AppEntry> {
+        let app = *self.launcher_menu.as_ref()?.matches.get(index)?;
+        self.apps.get(app)
+    }
+
     /// The screen minus the taskbar.
     #[must_use]
     pub fn work_area(&self) -> Rect {
@@ -633,16 +810,34 @@ impl WindowManager {
         )
     }
 
-    /// The taskbar's parts, or `None` when it is hidden.
-    #[must_use]
-    pub fn taskbar_layout(&self) -> Option<TaskbarLayout> {
+    /// The taskbar, or `None` when it is hidden.
+    fn taskbar_bar(&self) -> Option<Rect> {
         let y = match self.style.taskbar {
             _ if self.is_borderless() => return None,
             TaskbarPosition::Hidden => return None,
             TaskbarPosition::Bottom => self.height - TASKBAR_HEIGHT,
             TaskbarPosition::Top => 0,
         };
-        let bar = Rect::new_clamped(0, y, self.width, TASKBAR_HEIGHT);
+        Some(Rect::new_clamped(0, y, self.width, TASKBAR_HEIGHT))
+    }
+
+    /// The taskbar's launcher button, or `None` when the taskbar is hidden.
+    fn launcher_rect(&self) -> Option<Rect> {
+        let bar = self.taskbar_bar()?;
+        let inset = (TASKBAR_HEIGHT - LAUNCHER_SIZE) / 2;
+        Some(Rect::new_clamped(
+            inset,
+            bar.y() + inset,
+            LAUNCHER_SIZE,
+            LAUNCHER_SIZE,
+        ))
+    }
+
+    /// The taskbar's parts, or `None` when it is hidden.
+    #[must_use]
+    pub fn taskbar_layout(&self) -> Option<TaskbarLayout> {
+        let bar = self.taskbar_bar()?;
+        let y = bar.y();
         let inset = (TASKBAR_HEIGHT - LAUNCHER_SIZE) / 2;
         let launcher = Rect::new_clamped(inset, y + inset, LAUNCHER_SIZE, LAUNCHER_SIZE);
 
@@ -685,6 +880,56 @@ impl WindowManager {
             mode_dot,
             clock,
         })
+    }
+
+    /// The open Start menu's parts, just off the taskbar at the launcher's
+    /// end, or `None` when it is closed. Hit testing and drawing both use
+    /// it.
+    #[must_use]
+    pub fn launcher_menu_layout(&self) -> Option<LauncherMenuLayout> {
+        let menu = self.launcher_menu.as_ref()?;
+        let bar = self.taskbar_bar()?;
+        let matches = menu.matches.len();
+        let shown = self.menu_rows(matches);
+        let width = MENU_WIDTH.min(self.width - 2 * MENU_MARGIN);
+        let list_height = i32::try_from(shown.max(1)).unwrap_or(1) * MENU_ROW_HEIGHT;
+        let height = MENU_SEARCH_HEIGHT + list_height + 3 * MENU_PADDING;
+        // On a screen too short for it, it keeps its top on the screen.
+        let y = if bar.y() == 0 {
+            bar.bottom() + MENU_MARGIN
+        } else {
+            (bar.y() - MENU_MARGIN - height).max(0)
+        };
+        let card = Rect::new_clamped(MENU_MARGIN, y, width, height);
+        let inner = card.width() - 2 * MENU_PADDING;
+        let search = Rect::new_clamped(
+            card.x() + MENU_PADDING,
+            card.y() + MENU_PADDING,
+            inner,
+            MENU_SEARCH_HEIGHT,
+        );
+        let list = Rect::new_clamped(
+            search.x(),
+            search.bottom() + MENU_PADDING,
+            inner,
+            list_height,
+        );
+        Some(LauncherMenuLayout {
+            card,
+            search,
+            list,
+            first: menu.first,
+            shown: shown.min(matches.saturating_sub(menu.first)),
+        })
+    }
+
+    /// How many of `matches` apps the Start menu lists at once: up to
+    /// [`MENU_MAX_ROWS`], as many as fit in the work area.
+    fn menu_rows(&self, matches: usize) -> usize {
+        let room =
+            self.work_area().height() - 2 * MENU_MARGIN - MENU_SEARCH_HEIGHT - 3 * MENU_PADDING;
+        let fit = usize::try_from(room / MENU_ROW_HEIGHT).unwrap_or(0);
+        matches.min(MENU_MAX_ROWS).min(fit)
     }
 
     /// The `Alt+Tab` card and one tile per window, or `None` when closed.
@@ -1012,12 +1257,26 @@ impl WindowManager {
         matches!(self.drag, Some(Drag::Resize { id: resized, .. }) if resized == id)
     }
 
-    /// Forgets held buttons, keys, drags and the switcher, when someone
-    /// else takes over the Seat mid-gesture.
+    /// Sets what the Start menu offers, in its order.
+    pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
+        self.damage_menu_card();
+        self.app_keys = apps.iter().map(AppKey::new).collect();
+        self.apps = apps;
+        self.find_matches();
+        if let Some(menu) = &mut self.launcher_menu {
+            menu.hovered = None;
+        }
+        self.keep_selection_listed();
+        self.damage_menu_card();
+    }
+
+    /// Forgets held buttons, keys, drags, the switcher and the Start menu,
+    /// when someone else takes over the Seat mid-gesture.
     pub fn reset_input(&mut self) {
         if self.switcher.take().is_some() {
             self.damage.add_all();
         }
+        self.close_launcher_menu();
         if let Some(Drag::Button(id, button)) = self.drag {
             self.damage_button(id, button);
         }
@@ -1051,9 +1310,10 @@ impl WindowManager {
     }
 
     fn clear_chrome_interaction(&mut self) {
-        // What the pointer, a drag or the switcher pointed at moved or is
-        // gone. An app keeps the pointer it holds.
+        // What the pointer, a drag, the switcher or the Start menu pointed
+        // at moved or is gone. An app keeps the pointer it holds.
         self.switcher = None;
+        self.launcher_menu = None;
         self.snap_preview = None;
         self.hover = None;
         self.cursor = DEFAULT_CURSOR;
@@ -1080,7 +1340,7 @@ impl WindowManager {
                 self.pointer_up(i32::from(*x), i32::from(*y), *button)
             }
             InputEvent::Wheel { x, y, .. } => self.forward_pointer(i32::from(*x), i32::from(*y)),
-            InputEvent::KeyDown { code, .. } => self.key_down(code),
+            InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym),
             InputEvent::KeyUp { code, .. } => self.key_up(code),
         }
     }
@@ -1106,6 +1366,7 @@ impl WindowManager {
             None => {
                 let hit = self.hit_test(x, y);
                 self.update_hover(hit);
+                self.hover_menu_row(x, y);
                 match hit {
                     Hit::Window(id, Part::Client) | Hit::Overlay(id) => {
                         self.pointer_action(id, x, y)
@@ -1134,6 +1395,16 @@ impl WindowManager {
             None => {}
         }
         let hit = self.hit_test(x, y);
+        if self.launcher_menu.is_some() {
+            match hit {
+                Hit::Menu => return self.press_menu(x, y, button),
+                // The launcher toggles it, below.
+                Hit::Launcher => {}
+                // A press elsewhere dismisses it, and then does what it
+                // does.
+                _ => self.close_launcher_menu(),
+            }
+        }
         if let Hit::Window(id, _) = hit {
             self.raise(id);
         }
@@ -1150,12 +1421,19 @@ impl WindowManager {
             return None;
         }
         match hit {
-            Hit::Launcher => Some(ShellAction::Launch),
+            Hit::Launcher => {
+                self.toggle_launcher_menu();
+                None
+            }
             Hit::Pill(id) => {
                 self.click_pill(id);
                 None
             }
-            Hit::Taskbar | Hit::Desktop | Hit::Window(_, Part::Client) | Hit::Overlay(_) => None,
+            Hit::Menu
+            | Hit::Taskbar
+            | Hit::Desktop
+            | Hit::Window(_, Part::Client)
+            | Hit::Overlay(_) => None,
             Hit::Window(id, Part::Button(button)) => {
                 self.drag = Some(Drag::Button(id, button));
                 self.damage_button(id, button);
@@ -1263,8 +1541,12 @@ impl WindowManager {
         })
     }
 
-    fn key_down(&mut self, code: &str) -> Option<ShellAction> {
+    fn key_down(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
         self.modifiers.update(code, true);
+        // The open Start menu takes every key; none reaches a window.
+        if self.launcher_menu.is_some() {
+            return self.menu_key(code, keysym);
+        }
         if self.is_borderless() {
             return self.forward_key_down(code);
         }
@@ -1329,6 +1611,12 @@ impl WindowManager {
     // ---- Behaviors ---------------------------------------------------------
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
+        if self
+            .launcher_menu_layout()
+            .is_some_and(|layout| layout.card.contains(x, y))
+        {
+            return Hit::Menu;
+        }
         if let Some(overlay) = self
             .overlays
             .iter()
@@ -1441,6 +1729,227 @@ impl WindowManager {
                 None
             }
             TitleButton::Close => Some(ShellAction::Close(id)),
+        }
+    }
+
+    // ---- The Start menu --------------------------------------------------
+
+    /// Opens the Start menu, empty and at its first app, or closes it.
+    fn toggle_launcher_menu(&mut self) {
+        if self.launcher_menu.is_some() {
+            self.close_launcher_menu();
+        } else {
+            self.open_launcher_menu();
+        }
+    }
+
+    /// Opens the Start menu, and closes the `Alt+Tab` switcher: only one
+    /// of them is ever open.
+    fn open_launcher_menu(&mut self) {
+        if self.switcher.is_some() {
+            self.damage_switcher();
+            self.switcher = None;
+        }
+        self.launcher_menu = Some(LauncherMenu::default());
+        self.find_matches();
+        self.damage_menu_card();
+        self.damage_launcher();
+    }
+
+    fn close_launcher_menu(&mut self) {
+        if self.launcher_menu.is_some() {
+            self.damage_menu_card();
+            self.launcher_menu = None;
+            self.damage_launcher();
+        }
+    }
+
+    /// Finds the apps matching the open Start menu's search again.
+    fn find_matches(&mut self) {
+        let Some(menu) = &mut self.launcher_menu else {
+            return;
+        };
+        let query = menu.query.to_lowercase();
+        menu.matches.clear();
+        menu.matches.extend(
+            self.app_keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| key.matches(&query))
+                .map(|(app, _)| app),
+        );
+    }
+
+    /// Keeps the highlighted app among the matches and listed.
+    fn keep_selection_listed(&mut self) {
+        let Some(matches) = self.launcher_menu.as_ref().map(|menu| menu.matches.len()) else {
+            return;
+        };
+        let shown = self.menu_rows(matches).max(1);
+        if let Some(menu) = &mut self.launcher_menu {
+            menu.selected = menu.selected.min(matches.saturating_sub(1));
+            menu.hovered = menu.hovered.filter(|&index| index < matches);
+            menu.first = menu
+                .first
+                .min(menu.selected)
+                .max((menu.selected + 1).saturating_sub(shown));
+        }
+    }
+
+    /// Redraws the open Start menu's card and shadow.
+    fn damage_menu_card(&mut self) {
+        if let Some(layout) = self.launcher_menu_layout() {
+            self.damage_card(layout.card);
+        }
+    }
+
+    /// Redraws a Start menu `card` and its shadow, which reaches onto the
+    /// taskbar: with the whole launcher when it touches it, as a damage
+    /// edge across the launcher's rounded corners would draw them a shade
+    /// off.
+    fn damage_card(&mut self, card: Rect) {
+        let area = card.outset(SHADOW_EXTENT);
+        self.damage.add(area);
+        if let Some(launcher) = self.launcher_rect()
+            && area.intersect(launcher).is_some()
+        {
+            self.damage.add(launcher);
+        }
+    }
+
+    /// Redraws the launcher, whose look follows the Start menu.
+    fn damage_launcher(&mut self) {
+        if let Some(launcher) = self.launcher_rect() {
+            self.damage.add(launcher);
+        }
+    }
+
+    fn hover_menu_row(&mut self, x: i32, y: i32) {
+        let Some(layout) = self.launcher_menu_layout() else {
+            return;
+        };
+        let hovered = layout.row_at(x, y);
+        let Some(menu) = &mut self.launcher_menu else {
+            return;
+        };
+        if menu.hovered == hovered {
+            return;
+        }
+        let old = std::mem::replace(&mut menu.hovered, hovered);
+        for index in [old, hovered].into_iter().flatten() {
+            if let Some(row) = layout.row(index) {
+                self.damage.add(row);
+            }
+        }
+    }
+
+    /// A press on the open Start menu: an app starts with the primary
+    /// button; anywhere else on it, nothing happens, and nothing behind it
+    /// gets the press.
+    fn press_menu(&mut self, x: i32, y: i32, button: MouseButton) -> Option<ShellAction> {
+        if button != MouseButton::Left {
+            return None;
+        }
+        let index = self.launcher_menu_layout()?.row_at(x, y)?;
+        self.launch_match(index)
+    }
+
+    /// Closes the Start menu and starts its `index`th match.
+    fn launch_match(&mut self, index: usize) -> Option<ShellAction> {
+        let app = self.launcher_match(index)?.clone();
+        self.close_launcher_menu();
+        Some(ShellAction::LaunchApp(app))
+    }
+
+    /// Highlights the `next` match: redraws the two rows that changed, or
+    /// the list when it scrolls.
+    fn select_match(&mut self, next: usize) {
+        let Some(layout) = self.launcher_menu_layout() else {
+            return;
+        };
+        let Some(menu) = &mut self.launcher_menu else {
+            return;
+        };
+        if menu.selected == next {
+            return;
+        }
+        let old = std::mem::replace(&mut menu.selected, next);
+        let first = menu.first;
+        self.keep_selection_listed();
+        if self.launcher_menu.as_ref().map(|menu| menu.first) == Some(first) {
+            for index in [old, next] {
+                if let Some(row) = layout.row(index) {
+                    self.damage.add(row);
+                }
+            }
+        } else {
+            self.damage.add(layout.list);
+        }
+    }
+
+    /// A key pressed while the Start menu is open: it moves the highlight,
+    /// starts the highlighted app, closes the menu or edits the search.
+    fn menu_key(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
+        let (matches, selected) = self
+            .launcher_menu
+            .as_ref()
+            .map_or((0, 0), |menu| (menu.matches.len(), menu.selected));
+        let backwards = code == "ArrowUp" || (code == "Tab" && self.modifiers.shift.held());
+        match code {
+            "Escape" => self.close_launcher_menu(),
+            "Enter" | "NumpadEnter" => return self.launch_match(selected),
+            "ArrowUp" | "ArrowDown" | "Tab" if matches > 0 => {
+                let next = if backwards {
+                    selected.checked_sub(1).unwrap_or(matches - 1)
+                } else {
+                    (selected + 1) % matches
+                };
+                self.select_match(next);
+            }
+            "Backspace" => self.edit_query(|query| query.pop().is_some()),
+            _ => {
+                let modifiers = self.modifiers;
+                let chord = modifiers.ctrl.held() || modifiers.alt.held() || modifiers.logo.held();
+                if !chord && let Some(typed) = typed_char(keysym, code, modifiers.shift.held()) {
+                    self.edit_query(|query| {
+                        let room = query.chars().count() < MAX_QUERY_CHARS;
+                        if room {
+                            query.push(typed);
+                        }
+                        room
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Changes the Start menu's search, which highlights its first match,
+    /// when `edit` says it changed. The search box and the list are
+    /// redrawn; the whole card and its shadow only when its size changed.
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String) -> bool) {
+        let Some(before) = self.launcher_menu_layout() else {
+            return;
+        };
+        let Some(menu) = &mut self.launcher_menu else {
+            return;
+        };
+        if !edit(&mut menu.query) {
+            return;
+        }
+        menu.selected = 0;
+        menu.first = 0;
+        menu.hovered = None;
+        self.find_matches();
+        let Some(after) = self.launcher_menu_layout() else {
+            return;
+        };
+        if before.card == after.card {
+            self.damage.add(after.search);
+            self.damage.add(after.list);
+        } else {
+            self.damage_card(before.card);
+            self.damage_card(after.card);
         }
     }
 
@@ -1799,6 +2308,20 @@ impl WindowManager {
     }
 }
 
+/// The character a key press types into the Start menu's search: by its
+/// XKB `keysym` (Latin-1, or Unicode above `0x0100_0000`), or, for presses
+/// without one, as an agent's typing sends, by its US-layout letter, digit,
+/// space or punctuation `code`.
+fn typed_char(keysym: u32, code: &str, shift: bool) -> Option<char> {
+    const UNICODE_KEYSYM: u32 = 0x0100_0000;
+    let typed = match keysym {
+        0 => crate::wayland::keys::key_char(code, shift),
+        0x20..=0x7e | 0xa0..=0xff => char::from_u32(keysym),
+        _ => keysym.checked_sub(UNICODE_KEYSYM).and_then(char::from_u32),
+    };
+    typed.filter(|typed| !typed.is_control())
+}
+
 /// `value` limited to `low..=high`, where `low` wins when the range is
 /// empty (a window larger than a tiny screen keeps its titlebar's top on
 /// it), unlike `i32::clamp`, which panics then.
@@ -2107,7 +2630,7 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_pills_focus_minimize_and_restore_and_the_launcher_launches() {
+    fn taskbar_pills_focus_minimize_and_restore_and_the_launcher_opens_the_menu() {
         let mut desk = Desk::new(Theme::default());
         let first = desk.wm.add_window("One");
         let second = desk.wm.add_window("Two");
@@ -2133,10 +2656,464 @@ mod tests {
         assert_eq!(desk.wm.focused(), Some(first));
 
         let launcher = layout.launcher;
-        assert_eq!(
-            desk.down(launcher.x() + 2, launcher.y() + 2),
-            Some(ShellAction::Launch)
+        assert_eq!(desk.down(launcher.x() + 2, launcher.y() + 2), None);
+        assert!(desk.wm.launcher_menu().is_some());
+    }
+
+    fn entry(id: &str, name: &str, comment: Option<&str>, is_browser: bool) -> AppEntry {
+        AppEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            comment: comment.map(str::to_owned),
+            program: id.into(),
+            args: vec!["--from-menu".into()],
+            is_browser,
+        }
+    }
+
+    /// A desk offering a browser and three apps, in the menu's order.
+    fn desk_with_apps(theme: Theme) -> Desk {
+        let mut desk = Desk::new(theme);
+        desk.wm.set_apps(vec![
+            entry("chromium", "Chromium", Some("Browse the web"), true),
+            entry("calc", "Calculator", Some("Do sums"), false),
+            entry("editor", "Text Editor", Some("Edit plain text"), false),
+            entry("files", "Files", None, false),
+        ]);
+        desk
+    }
+
+    impl Desk {
+        fn launcher(&self) -> (i32, i32) {
+            let launcher = self.wm.taskbar_layout().expect("taskbar").launcher;
+            (launcher.x() + 4, launcher.y() + 4)
+        }
+
+        fn open_menu(&mut self) {
+            let (x, y) = self.launcher();
+            assert_eq!(self.click(x, y), None, "the launcher only opens the menu");
+            assert!(self.wm.launcher_menu().is_some());
+        }
+
+        fn menu(&self) -> LauncherMenuLayout {
+            self.wm.launcher_menu_layout().expect("open")
+        }
+
+        /// The middle of the menu's `index`th listed app.
+        fn row(&self, index: usize) -> (i32, i32) {
+            let (_, row) = self.menu().rows().nth(index).expect("listed");
+            (row.x() + row.width() / 2, row.y() + row.height() / 2)
+        }
+
+        fn matches(&self) -> Vec<String> {
+            self.wm
+                .launcher_matches()
+                .map(|app| app.name.clone())
+                .collect()
+        }
+
+        fn tap(&mut self, code: &str) -> Option<ShellAction> {
+            let action = self.key(code, true);
+            self.key(code, false);
+            action
+        }
+
+        fn type_keysyms(&mut self, text: &str) {
+            for typed in text.chars() {
+                let keysym = u32::from(typed);
+                let code = "KeyQ".to_owned();
+                assert_eq!(
+                    self.input(&InputEvent::KeyDown { keysym, code }),
+                    None,
+                    "typing goes to the menu"
+                );
+            }
+        }
+    }
+
+    fn launched(name: &str) -> impl Fn(&Option<ShellAction>) -> bool + '_ {
+        move |action| matches!(action, Some(ShellAction::LaunchApp(app)) if app.name == name)
+    }
+
+    #[test]
+    fn the_launcher_toggles_the_menu_just_above_the_taskbar() {
+        let mut desk = desk_with_apps(Theme::default());
+        assert!(desk.wm.launcher_menu_layout().is_none());
+        desk.wm.take_damage();
+        desk.open_menu();
+        let menu = desk.menu();
+        let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
+        assert_eq!(menu.card.x(), MENU_MARGIN);
+        assert_eq!(menu.card.bottom(), bar.y() - MENU_MARGIN);
+        assert_eq!(menu.rows().count(), 4);
+        assert!(menu.card.contains(menu.search.x(), menu.search.y()));
+        let damage = desk.wm.take_damage();
+        assert!(
+            damage
+                .iter()
+                .any(|rect| rect.contains(menu.card.x(), menu.card.y())),
+            "the menu is drawn"
         );
+
+        let (x, y) = desk.launcher();
+        assert_eq!(desk.click(x, y), None);
+        assert!(
+            desk.wm.launcher_menu().is_none(),
+            "clicked again, it closes"
+        );
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.contains(menu.card.x(), menu.card.y())),
+            "where it was is redrawn"
+        );
+
+        // With the taskbar on top, it opens below it.
+        desk.wm.set_theme(Theme::Config(Box::new(ThemeConfig {
+            taskbar: Some(TaskbarPosition::Top),
+            ..ThemeConfig::default()
+        })));
+        desk.open_menu();
+        let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
+        assert_eq!(desk.menu().card.y(), bar.bottom() + MENU_MARGIN);
+    }
+
+    #[test]
+    fn a_click_elsewhere_or_escape_closes_the_menu() {
+        let mut desk = desk_with_apps(Theme::default());
+        let window = desk.wm.add_window("Doc");
+        let client = desk.wm.client_rect(desk.wm.window(window).expect("window"));
+
+        desk.open_menu();
+        // A press on the menu but off its apps keeps it open, and nothing
+        // behind it hears it.
+        let search = desk.menu().search;
+        assert_eq!(desk.click(search.x() + 4, search.y() + 4), None);
+        assert!(desk.wm.launcher_menu().is_some());
+
+        // A press elsewhere closes it and then does what it does.
+        let (x, y) = (client.right() - 10, client.y() + 10);
+        assert!(!desk.menu().card.contains(x, y));
+        assert_eq!(desk.down(x, y), Some(desk.to_app(window, x, y)));
+        desk.up(x, y);
+        assert!(desk.wm.launcher_menu().is_none());
+
+        desk.open_menu();
+        assert_eq!(desk.tap("Escape"), None);
+        assert!(desk.wm.launcher_menu().is_none());
+        // Closed, keys go to the focused window again.
+        assert_eq!(desk.tap("KeyA"), Some(ShellAction::Key { window }));
+    }
+
+    #[test]
+    fn clicking_an_app_starts_it_and_closes_the_menu() {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.open_menu();
+        let (x, y) = desk.row(2);
+        // Hovering highlights it without moving the keyboard's choice.
+        desk.move_to(x, y);
+        let menu = desk.wm.launcher_menu().expect("open");
+        assert_eq!((menu.hovered, menu.selected), (Some(2), 0));
+        let pressed = desk.down(x, y);
+        assert!(launched("Text Editor")(&pressed), "{pressed:?}");
+        assert_eq!(desk.up(x, y), None);
+        assert!(desk.wm.launcher_menu().is_none());
+    }
+
+    #[test]
+    fn typing_filters_the_apps_and_backspace_brings_them_back() {
+        let mut desk = desk_with_apps(Theme::default());
+        let window = desk.wm.add_window("Doc");
+        desk.open_menu();
+        // By name or description, ignoring case, keysyms or not.
+        desk.type_keysyms("TE");
+        assert_eq!(desk.matches(), ["Text Editor"]);
+        assert_eq!(desk.tap("Backspace"), None);
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, "T");
+        assert_eq!(desk.tap("Backspace"), None);
+        assert_eq!(desk.matches().len(), 4);
+
+        for code in ["ShiftLeft", "KeyS"] {
+            desk.key(code, true);
+        }
+        desk.key("KeyS", false);
+        desk.key("ShiftLeft", false);
+        desk.tap("KeyU");
+        desk.tap("KeyM");
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, "Sum");
+        assert_eq!(desk.matches(), ["Calculator"]);
+        desk.tap("KeyX");
+        assert_eq!(desk.matches(), Vec::<String>::new());
+        assert!(
+            desk.menu().rows().next().is_none(),
+            "nothing listed, not nothing shown"
+        );
+        assert_eq!(desk.tap("Enter"), None, "nothing to start");
+        assert!(desk.wm.launcher_menu().is_some());
+
+        // Chords type nothing, and no key reached the window meanwhile.
+        desk.key("ControlLeft", true);
+        desk.tap("KeyA");
+        desk.key("ControlLeft", false);
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, "Sumx");
+        desk.tap("Escape");
+        assert_eq!(desk.tap("KeyB"), Some(ShellAction::Key { window }));
+    }
+
+    #[test]
+    fn arrows_pick_an_app_and_enter_starts_it() {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.open_menu();
+        assert_eq!(desk.tap("ArrowDown"), None);
+        assert_eq!(desk.tap("ArrowDown"), None);
+        assert_eq!(desk.tap("ArrowUp"), None);
+        assert_eq!(desk.wm.launcher_menu().expect("open").selected, 1);
+        // Around the ends.
+        desk.tap("ArrowUp");
+        desk.tap("ArrowUp");
+        assert_eq!(desk.wm.launcher_menu().expect("open").selected, 3);
+        desk.tap("Tab");
+        assert_eq!(desk.wm.launcher_menu().expect("open").selected, 0);
+        desk.tap("Tab");
+        let started = desk.tap("Enter");
+        assert!(launched("Calculator")(&started), "{started:?}");
+        assert!(desk.wm.launcher_menu().is_none());
+    }
+
+    #[test]
+    fn a_long_list_scrolls_to_keep_the_choice_in_view() {
+        let mut desk = Desk::new(Theme::default());
+        desk.wm.set_apps(
+            (0..20)
+                .map(|index| {
+                    entry(
+                        &format!("app{index:02}"),
+                        &format!("App {index:02}"),
+                        None,
+                        false,
+                    )
+                })
+                .collect(),
+        );
+        desk.open_menu();
+        assert_eq!(desk.menu().rows().count(), MENU_MAX_ROWS);
+        for _ in 0..10 {
+            desk.tap("ArrowDown");
+        }
+        let rows: Vec<(usize, Rect)> = desk.menu().rows().collect();
+        assert_eq!(rows.last().map(|&(index, _)| index), Some(10));
+        assert_eq!(rows.first().map(|&(index, _)| index), Some(3));
+        let (x, y) = desk.row(MENU_MAX_ROWS - 1);
+        assert!(launched("App 10")(&desk.down(x, y)));
+
+        // On a short screen it lists only what fits.
+        let mut short = Desk::new(Theme::default());
+        short.wm.resize_viewport(400, 260);
+        short.wm.set_apps(vec![entry("a", "A", None, false); 6]);
+        short.open_menu();
+        let menu = short.menu();
+        assert!(menu.rows().count() < 6, "{}", menu.rows().count());
+        assert!(menu.card.y() >= 0);
+    }
+
+    /// A desk offering twenty apps, all matching `a`, so the menu stays as
+    /// tall while a search for it is typed.
+    fn desk_with_many_apps() -> Desk {
+        let mut desk = Desk::new(Theme::default());
+        desk.wm.set_apps(
+            (0..20)
+                .map(|index| {
+                    entry(
+                        &format!("app{index:02}"),
+                        &format!("App {index:02}"),
+                        None,
+                        false,
+                    )
+                })
+                .collect(),
+        );
+        desk
+    }
+
+    /// Whether every rectangle in `damage` lies within `area`.
+    fn all_within(damage: &[Rect], area: Rect) -> bool {
+        damage
+            .iter()
+            .all(|rect| rect.intersect(area) == Some(*rect))
+    }
+
+    #[test]
+    fn hovering_from_row_to_row_redraws_only_those_rows() {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.open_menu();
+        let (x, y) = desk.row(1);
+        desk.move_to(x, y);
+        desk.wm.take_damage();
+
+        let (x, y) = desk.row(2);
+        desk.move_to(x, y);
+        let menu = desk.menu();
+        let rows = menu
+            .row(1)
+            .expect("listed")
+            .union(menu.row(2).expect("listed"));
+        let damage = desk.wm.take_damage();
+        assert_ne!(damage, [], "the rows are redrawn");
+        assert!(all_within(&damage, rows), "{damage:?} beyond {rows:?}");
+        let launcher = desk.wm.taskbar_layout().expect("taskbar").launcher;
+        assert!(
+            damage
+                .iter()
+                .all(|rect| rect.intersect(launcher).is_none()
+                    && rect.intersect(menu.search).is_none()),
+            "{damage:?}"
+        );
+
+        // The same row again, or off the rows on the card: nothing, then
+        // only the row left.
+        desk.move_to(x + 1, y);
+        assert_eq!(desk.wm.take_damage(), []);
+        desk.move_to(menu.search.x() + 2, menu.search.y() + 2);
+        assert!(all_within(
+            &desk.wm.take_damage(),
+            menu.row(2).expect("listed")
+        ));
+    }
+
+    #[test]
+    fn arrows_redraw_the_two_rows_and_scroll_redraws_the_list() {
+        let mut desk = desk_with_many_apps();
+        desk.open_menu();
+        desk.wm.take_damage();
+        desk.tap("ArrowDown");
+        let menu = desk.menu();
+        let rows = menu
+            .row(0)
+            .expect("listed")
+            .union(menu.row(1).expect("listed"));
+        let damage = desk.wm.take_damage();
+        assert_ne!(damage, [], "something is redrawn");
+        assert!(all_within(&damage, rows), "{damage:?}");
+
+        // Past the last row listed, the list scrolls and only it redraws.
+        for _ in 1..MENU_MAX_ROWS {
+            desk.tap("ArrowDown");
+        }
+        let damage = desk.wm.take_damage();
+        assert!(all_within(&damage, menu.list), "{damage:?}");
+    }
+
+    #[test]
+    fn typing_redraws_the_search_and_list_unless_the_card_resizes() {
+        let mut desk = desk_with_many_apps();
+        desk.open_menu();
+        desk.wm.take_damage();
+        let menu = desk.menu();
+        desk.type_keysyms("a");
+        let damage = desk.wm.take_damage();
+        assert_ne!(damage, [], "something is redrawn");
+        assert!(
+            all_within(&damage, menu.search.union(menu.list)),
+            "{damage:?}"
+        );
+
+        // A search that lists fewer apps shrinks the card: it and its
+        // shadow redraw, where it was and is.
+        desk.type_keysyms("pp 05");
+        let damage = desk.wm.take_damage();
+        let (width, height) = desk.wm.size();
+        let outset = menu
+            .card
+            .outset(SHADOW_EXTENT)
+            .intersect(Rect::new_clamped(0, 0, width, height))
+            .expect("on the screen");
+        assert!(
+            damage
+                .iter()
+                .any(|rect| rect.intersect(outset) == Some(outset)),
+            "{damage:?}"
+        );
+    }
+
+    #[test]
+    fn keys_that_change_nothing_redraw_nothing() {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.open_menu();
+        desk.wm.take_damage();
+        assert_eq!(desk.tap("Backspace"), None);
+        assert_eq!(desk.wm.take_damage(), [], "backspace on an empty search");
+
+        desk.type_keysyms("sum");
+        assert_eq!(desk.matches(), ["Calculator"]);
+        desk.wm.take_damage();
+        for code in ["ArrowDown", "ArrowUp", "Tab"] {
+            desk.tap(code);
+            assert_eq!(desk.wm.take_damage(), [], "{code} with one match");
+        }
+
+        desk.type_keysyms(&"x".repeat(MAX_QUERY_CHARS));
+        desk.wm.take_damage();
+        desk.type_keysyms("y");
+        assert_eq!(desk.wm.take_damage(), [], "typing past the longest search");
+        assert_eq!(
+            desk.wm.launcher_menu().expect("open").query.chars().count(),
+            MAX_QUERY_CHARS
+        );
+    }
+
+    #[test]
+    fn an_agent_types_punctuation_into_the_search() {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.wm.set_apps(vec![
+            entry("gimp", "GIMP-2.10", None, false),
+            entry("tool", "my_tool", Some("Runs ./bin/x"), false),
+        ]);
+        desk.open_menu();
+        for code in ["Minus", "Digit2", "Period"] {
+            desk.tap(code);
+        }
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, "-2.");
+        assert_eq!(desk.matches(), ["GIMP-2.10"]);
+        for _ in 0..3 {
+            desk.tap("Backspace");
+        }
+        desk.key("ShiftLeft", true);
+        desk.tap("Minus");
+        desk.key("ShiftLeft", false);
+        assert_eq!(desk.matches(), ["my_tool"]);
+        desk.tap("Backspace");
+        desk.tap("Period");
+        desk.tap("Slash");
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, "./");
+        assert_eq!(desk.matches(), ["my_tool"]);
+    }
+
+    #[test]
+    fn opening_the_menu_closes_the_switcher() {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.wm.add_window("A");
+        desk.wm.add_window("B");
+        desk.key("AltLeft", true);
+        desk.key("Tab", true);
+        let (card, _) = desk.wm.switcher_layout().expect("the switcher is open");
+        desk.wm.take_damage();
+
+        let (x, y) = desk.launcher();
+        desk.click(x, y);
+        assert!(desk.wm.launcher_menu().is_some());
+        assert_eq!(desk.wm.switcher(), None, "only one of them is open");
+        let outset = card.outset(SHADOW_EXTENT);
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.intersect(outset) == Some(outset)),
+            "where the switcher was is redrawn"
+        );
+        let focused = desk.wm.focused();
+        desk.key("AltLeft", false);
+        assert_eq!(desk.wm.focused(), focused, "releasing Alt switches nothing");
     }
 
     #[test]
@@ -2651,5 +3628,37 @@ mod tests {
                 .iter()
                 .any(|damaged| damaged.intersect(exposed) == Some(exposed))
         );
+    }
+
+    #[test]
+    fn start_menu_search_accepts_every_agent_typed_punctuation_mark() {
+        let mut desk = Desk::new(Theme::default());
+        desk.wm.set_apps(vec![AppEntry {
+            id: "cpp".to_owned(),
+            name: "C++ Studio".to_owned(),
+            comment: Some("a+b@2.0".to_owned()),
+            program: "cpp-studio".into(),
+            args: Vec::new(),
+            is_browser: false,
+        }]);
+        let launcher = desk.wm.taskbar_layout().expect("taskbar").launcher;
+        desk.down(launcher.x() + 2, launcher.y() + 2);
+        desk.up(launcher.x() + 2, launcher.y() + 2);
+        for event in crate::wayland::keys::type_text("C++").expect("typeable") {
+            desk.wm.handle_input(&event, desk.now);
+        }
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, "C++");
+        assert_eq!(desk.wm.launcher_menu().expect("open").matches.len(), 1);
+
+        // Close and reopen to verify every printable ASCII punctuation mark
+        // emitted by `type_text` reaches the Start menu query unchanged.
+        desk.key("Escape", true);
+        desk.down(launcher.x() + 2, launcher.y() + 2);
+        desk.up(launcher.x() + 2, launcher.y() + 2);
+        let all_punct = " !@#$%^&*()_+-=[]{}|;':\",.<>/?~`\\";
+        for event in crate::wayland::keys::type_text(all_punct).expect("typeable") {
+            desk.wm.handle_input(&event, desk.now);
+        }
+        assert_eq!(desk.wm.launcher_menu().expect("open").query, all_punct);
     }
 }
