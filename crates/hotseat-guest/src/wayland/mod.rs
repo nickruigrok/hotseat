@@ -425,7 +425,9 @@ impl Compositor {
         let frame = self.state.cursor_frame();
         if self.cursor.as_ref() != Some(&frame) {
             self.cursor = Some(frame.clone());
-            (self.sink)(GuestMessage::Stream(frame));
+            // Through the outbox, after `Ready` when a host just connected:
+            // the I/O thread drops what reaches a new host before it.
+            self.state.outbox.push(GuestMessage::Stream(frame));
         }
     }
 

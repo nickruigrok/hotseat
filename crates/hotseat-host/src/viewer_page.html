@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Hotseat</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font:
+          13px system-ui,
+          sans-serif;
+      }
+      body {
+        margin: 0;
+        background: #111;
+        color: #ddd;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+      }
+      header {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        padding: 8px 12px;
+      }
+      #status {
+        flex: 1;
+      }
+      button {
+        font: inherit;
+        padding: 4px 12px;
+      }
+      main {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 0;
+      }
+      canvas {
+        max-width: 100%;
+        max-height: 100%;
+        outline: none;
+        background: #000;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span id="status">Connecting…</span>
+      <button id="drive" type="button" hidden>Take over</button>
+    </header>
+    <main><canvas id="screen" tabindex="0"></canvas></main>
+    <script>
+      "use strict";
+      (() => {
+        const MODES = ["agent", "human", "observe"];
+        const BUTTONS = ["left", "middle", "right"];
+        const CURSORS = new Set([
+          "alias",
+          "all-scroll",
+          "auto",
+          "cell",
+          "col-resize",
+          "context-menu",
+          "copy",
+          "crosshair",
+          "default",
+          "e-resize",
+          "ew-resize",
+          "grab",
+          "grabbing",
+          "help",
+          "move",
+          "n-resize",
+          "ne-resize",
+          "nesw-resize",
+          "no-drop",
+          "none",
+          "not-allowed",
+          "ns-resize",
+          "nw-resize",
+          "nwse-resize",
+          "pointer",
+          "progress",
+          "row-resize",
+          "s-resize",
+          "se-resize",
+          "sw-resize",
+          "text",
+          "vertical-text",
+          "w-resize",
+          "wait",
+          "zoom-in",
+          "zoom-out",
+        ]);
+        const KEYSYMS = new Map([
+          ["AltGraph", 0xfe03],
+          ["ArrowDown", 0xff54],
+          ["ArrowLeft", 0xff51],
+          ["ArrowRight", 0xff53],
+          ["ArrowUp", 0xff52],
+          ["Backspace", 0xff08],
+          ["CapsLock", 0xffe5],
+          ["Delete", 0xffff],
+          ["End", 0xff57],
+          ["Enter", 0xff0d],
+          ["Escape", 0xff1b],
+          ["Home", 0xff50],
+          ["Insert", 0xff63],
+          ["PageDown", 0xff56],
+          ["PageUp", 0xff55],
+          ["Tab", 0xff09],
+        ]);
+        const MODIFIERS = new Map([
+          ["Alt", 0xffe9],
+          ["Control", 0xffe3],
+          ["Meta", 0xffeb],
+          ["Shift", 0xffe1],
+        ]);
+
+        const status = document.getElementById("status");
+        const drive = document.getElementById("drive");
+        const canvas = document.getElementById("screen");
+        const context = canvas.getContext("2d");
+        const seatId = decodeURIComponent(
+          location.pathname.split("/").pop() || ""
+        );
+        const token =
+          new URLSearchParams(location.hash.slice(1)).get("token") || "";
+        // The token stays out of history, and the Referer the page never sends.
+        history.replaceState(null, "", location.pathname);
+        // A token is base64url and a dot; anything else can't be one, and
+        // must not reach the subprotocol list.
+        if (!/^[\w.-]{1,512}$/.test(token)) {
+          status.textContent = "This link has no valid viewer token.";
+          return;
+        }
+
+        const scopeOf = (value) => {
+          try {
+            const part = value
+              .split(".")[0]
+              .replace(/-/g, "+")
+              .replace(/_/g, "/");
+            return JSON.parse(atob(part)).mode;
+          } catch {
+            return "observe";
+          }
+        };
+        const canDrive = scopeOf(token) === "human";
+        let viewport = null;
+        let mode = "observe";
+        let connected = false;
+        let generation = 0;
+        let decoder = null;
+        let codec = "avc1.42001f";
+
+        const show = () => {
+          const who = {
+            agent: "The agent drives",
+            human: "You drive",
+            observe: "Read-only",
+          }[mode];
+          status.textContent = connected
+            ? `${seatId} · ${who}`
+            : `${seatId} · Disconnected`;
+          drive.hidden = !(connected && canDrive);
+          drive.textContent = mode === "human" ? "Hand back" : "Take over";
+        };
+
+        // ---- Reading frames ----
+        const reader = (bytes) => {
+          const view = new DataView(
+            bytes.buffer,
+            bytes.byteOffset,
+            bytes.byteLength
+          );
+          let at = 0;
+          const need = (n) => {
+            if (at + n > bytes.byteLength) throw new Error("truncated");
+          };
+          const r = {
+            u8: () => (need(1), view.getUint8(at++)),
+            u16: () => (need(2), (at += 2), view.getUint16(at - 2)),
+            u32: () => (need(4), (at += 4), view.getUint32(at - 4)),
+            f32: () => (need(4), (at += 4), view.getFloat32(at - 4)),
+            u64: () => (need(8), (at += 8), view.getBigUint64(at - 8)),
+            str: () => {
+              const len = r.u16();
+              need(len);
+              at += len;
+              return new TextDecoder("utf-8", { fatal: true }).decode(
+                bytes.subarray(at - len, at)
+              );
+            },
+            rest: () => {
+              const rest = bytes.subarray(at);
+              at = bytes.byteLength;
+              return rest;
+            },
+          };
+          return r;
+        };
+
+        const decodeFrame = (bytes) => {
+          if (bytes.byteLength < 5) throw new Error("truncated");
+          const view = new DataView(
+            bytes.buffer,
+            bytes.byteOffset,
+            bytes.byteLength
+          );
+          const tag = view.getUint8(0);
+          const len = view.getUint32(1);
+          if (5 + len !== bytes.byteLength) throw new Error("bad length");
+          const r = reader(bytes.subarray(5));
+          switch (tag) {
+            case 0x01: {
+              const width = r.u16();
+              const height = r.u16();
+              const dpr = r.f32();
+              const videoCodec = r.str();
+              r.str();
+              return {
+                type: "config",
+                viewport: { width, height, dpr },
+                videoCodec,
+                mode: MODES[r.u8()],
+              };
+            }
+            case 0x02: {
+              const x = r.u16();
+              const y = r.u16();
+              r.u16();
+              r.u16();
+              return { type: "tile", x, y, webp: r.rest() };
+            }
+            case 0x03: {
+              const ts = r.u64();
+              const keyframe = r.u8() === 1;
+              return { type: "video", ts, keyframe, h264: r.rest() };
+            }
+            case 0x04: {
+              const kind = r.u8();
+              const hotX = r.u16();
+              const hotY = r.u16();
+              if (kind === 0) return { type: "cursor", name: r.str() };
+              const width = r.u16();
+              const height = r.u16();
+              return {
+                type: "cursor",
+                hotX,
+                hotY,
+                width,
+                height,
+                pixels: r.rest(),
+              };
+            }
+            case 0x20:
+              return { type: "mode", mode: MODES[r.u8()] };
+            default:
+              return { type: "other" };
+          }
+        };
+
+        // ---- Writing frames ----
+        const frame = (tag, fill) => {
+          const body = [];
+          const w = {
+            u8: (v) => body.push(v & 0xff),
+            u16: (v) => body.push((v >> 8) & 0xff, v & 0xff),
+            u32: (v) =>
+              body.push(
+                (v >>> 24) & 0xff,
+                (v >>> 16) & 0xff,
+                (v >>> 8) & 0xff,
+                v & 0xff
+              ),
+            str: (s) => {
+              const bytes = new TextEncoder().encode(s);
+              w.u16(bytes.length);
+              body.push(...bytes);
+            },
+          };
+          fill(w);
+          const out = new Uint8Array(5 + body.length);
+          const view = new DataView(out.buffer);
+          view.setUint8(0, tag);
+          view.setUint32(1, body.length);
+          out.set(body, 5);
+          return out;
+        };
+
+        const socket = new WebSocket(
+          `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/v1/seats/${encodeURIComponent(seatId)}/stream`,
+          ["hotseat.v1", `hotseat.token.${token}`]
+        );
+        socket.binaryType = "arraybuffer";
+        const send = (bytes) => {
+          if (socket.readyState === WebSocket.OPEN) socket.send(bytes);
+        };
+        const sendMode = (next) =>
+          send(
+            frame(0x20, (w) => (w.u8(MODES.indexOf(next)), w.str(""), w.u8(0)))
+          );
+        const input = (kind, fill) =>
+          send(frame(0x10, (w) => (w.u8(kind), fill(w))));
+
+        // ---- Video ----
+        const resetDecoder = () => {
+          if (decoder && decoder.state !== "closed") decoder.close();
+          decoder = null;
+        };
+        const startDecoder = () => {
+          if (decoder && decoder.state === "configured") return decoder;
+          resetDecoder();
+          if (typeof VideoDecoder === "undefined") return null;
+          const made = new VideoDecoder({
+            output: (picture) => {
+              if (decoder === made)
+                context.drawImage(picture, 0, 0, canvas.width, canvas.height);
+              picture.close();
+            },
+            error: () => {
+              if (decoder === made) decoder = null;
+            },
+          });
+          try {
+            made.configure({ codec, optimizeForLatency: true });
+          } catch {
+            made.close();
+            return null;
+          }
+          decoder = made;
+          return made;
+        };
+
+        const apply = (f) => {
+          switch (f.type) {
+            case "config": {
+              viewport = f.viewport;
+              canvas.width = Math.min(
+                Math.round(viewport.width * viewport.dpr),
+                16384
+              );
+              canvas.height = Math.min(
+                Math.round(viewport.height * viewport.dpr),
+                16384
+              );
+              generation += 1;
+              codec = /^avc[13]\.[\da-f]{6}$/i.test(f.videoCodec)
+                ? f.videoCodec
+                : "avc1.42001f";
+              resetDecoder();
+              mode = f.mode;
+              show();
+              break;
+            }
+            case "mode":
+              mode = f.mode;
+              show();
+              break;
+            case "tile": {
+              const drawn = generation;
+              createImageBitmap(new Blob([f.webp], { type: "image/webp" }))
+                .then((bitmap) => {
+                  if (drawn === generation) context.drawImage(bitmap, f.x, f.y);
+                  bitmap.close();
+                })
+                .catch(() => {});
+              break;
+            }
+            case "video": {
+              if (decoder && decoder.decodeQueueSize >= 4) resetDecoder();
+              const active = f.keyframe ? startDecoder() : decoder;
+              if (!active || active.state !== "configured") break;
+              try {
+                active.decode(
+                  new EncodedVideoChunk({
+                    type: f.keyframe ? "key" : "delta",
+                    timestamp: Number(f.ts),
+                    data: f.h264,
+                  })
+                );
+              } catch {
+                resetDecoder();
+              }
+              break;
+            }
+            case "cursor":
+              canvas.style.cursor =
+                f.name !== undefined && CURSORS.has(f.name)
+                  ? f.name
+                  : "default";
+              break;
+            default:
+              break;
+          }
+        };
+
+        socket.addEventListener("open", () => {
+          connected = true;
+          show();
+        });
+        socket.addEventListener("close", () => {
+          connected = false;
+          resetDecoder();
+          show();
+        });
+        socket.addEventListener("message", (event) => {
+          if (!(event.data instanceof ArrayBuffer)) return;
+          try {
+            apply(decodeFrame(new Uint8Array(event.data)));
+          } catch {
+            // A frame this page can't read is skipped.
+          }
+        });
+        drive.addEventListener("click", () => {
+          sendMode(mode === "human" ? "agent" : "human");
+          canvas.focus();
+        });
+
+        // ---- Input, while this person drives ----
+        const driving = () =>
+          connected && canDrive && mode === "human" && viewport !== null;
+        // Where on the Seat's screen `event` is; null while the canvas has
+        // no size to map it from.
+        const point = (event) => {
+          const rect = canvas.getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) return null;
+          const x = Math.floor(
+            ((event.clientX - rect.left) / rect.width) * viewport.width
+          );
+          const y = Math.floor(
+            ((event.clientY - rect.top) / rect.height) * viewport.height
+          );
+          return {
+            x: Math.min(Math.max(x, 0), viewport.width - 1),
+            y: Math.min(Math.max(y, 0), viewport.height - 1),
+          };
+        };
+        const keysym = (event) => {
+          if (KEYSYMS.has(event.key)) return KEYSYMS.get(event.key);
+          if (MODIFIERS.has(event.key)) {
+            return (
+              MODIFIERS.get(event.key) + (event.code.endsWith("Right") ? 1 : 0)
+            );
+          }
+          const fn = /^F([1-9]|1[0-2])$/.exec(event.key);
+          if (fn) return 0xffbe + Number(fn[1]) - 1;
+          const chars = [...event.key];
+          if (chars.length !== 1) return null;
+          const cp = chars[0].codePointAt(0);
+          if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return null;
+          return (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)
+            ? cp
+            : 0x01000000 + cp;
+        };
+
+        canvas.addEventListener("pointermove", (event) => {
+          if (!driving()) return;
+          const p = point(event);
+          if (!p) return;
+          input(0x01, (w) => (w.u16(p.x), w.u16(p.y)));
+        });
+        for (const [type, kind] of [
+          ["pointerdown", 0x02],
+          ["pointerup", 0x03],
+        ]) {
+          canvas.addEventListener(type, (event) => {
+            if (!driving() || !BUTTONS[event.button]) return;
+            event.preventDefault();
+            if (type === "pointerdown") canvas.focus();
+            const p = point(event);
+            if (!p) return;
+            const button = [0, 1, 2][event.button];
+            input(kind, (w) => (w.u16(p.x), w.u16(p.y), w.u8(button)));
+          });
+        }
+        canvas.addEventListener("contextmenu", (event) => {
+          if (driving()) event.preventDefault();
+        });
+        canvas.addEventListener(
+          "wheel",
+          (event) => {
+            if (!driving()) return;
+            event.preventDefault();
+            const p = point(event);
+            if (!p) return;
+            const scale = [1, 16, viewport.height][event.deltaMode] || 1;
+            const clamp = (v) =>
+              Math.max(
+                -0x7fffffff,
+                Math.min(0x7fffffff, Math.round(v * scale))
+              );
+            input(
+              0x04,
+              (w) => (
+                w.u16(p.x),
+                w.u16(p.y),
+                w.u32(clamp(event.deltaX)),
+                w.u32(clamp(event.deltaY))
+              )
+            );
+          },
+          { passive: false }
+        );
+        const held = new Map();
+        canvas.addEventListener("keydown", (event) => {
+          const sym = event.isComposing ? null : keysym(event);
+          if (sym === null || !driving()) return;
+          event.preventDefault();
+          if (event.repeat) return;
+          held.set(event.code, sym);
+          input(0x10, (w) => (w.u32(sym), w.str(event.code)));
+        });
+        canvas.addEventListener("keyup", (event) => {
+          const sym = held.get(event.code);
+          if (sym === undefined) return;
+          held.delete(event.code);
+          if (!driving()) return;
+          event.preventDefault();
+          input(0x11, (w) => (w.u32(sym), w.str(event.code)));
+        });
+        canvas.addEventListener("blur", () => {
+          for (const [code, sym] of held) {
+            if (driving()) input(0x11, (w) => (w.u32(sym), w.str(code)));
+          }
+          held.clear();
+        });
+        show();
+      })();
+    </script>
+  </body>
+</html>

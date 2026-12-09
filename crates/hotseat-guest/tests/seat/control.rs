@@ -608,3 +608,31 @@ fn a_host_that_stops_reading_is_disconnected_rather_than_lose_a_result() {
     assert!(matches!(guest.recv(), GuestMessage::Ready { .. }));
     assert_eq!(guest.windows(), []);
 }
+
+#[test]
+fn a_host_asks_for_the_whole_screen_again_for_a_new_viewer() {
+    let mut guest = Guest::start(Viewport::default());
+    // The cursor goes out once a host connects, and again only when it
+    // changes or the host asks for the whole screen.
+    let first_cursor =
+        |message| matches!(message, GuestMessage::Stream(StreamFrame::Cursor { .. }));
+    guest.until(|message| first_cursor(message).then_some(()));
+
+    guest.send(&HostMessage::Refresh);
+    let (mut cursor, mut screen) = (false, false);
+    while !(cursor && screen) {
+        match guest.recv() {
+            GuestMessage::Stream(StreamFrame::Cursor { .. }) => cursor = true,
+            GuestMessage::Stream(StreamFrame::Video { keyframe: true, .. }) => screen = true,
+            GuestMessage::Stream(StreamFrame::Tile {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                ..
+            }) if (width, height) == (1440, 900) => screen = true,
+            _ => {}
+        }
+    }
+    assert!(guest.shut_down().is_ok());
+}

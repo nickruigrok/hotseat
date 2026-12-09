@@ -1,0 +1,1131 @@
+//! The Seat API over HTTP and WebSocket, as `@hotseat/sdk` and
+//! `@hotseat/viewer` speak it.
+//!
+//! Every error answers `{ "error": { "code", "message" } }`.
+//!
+//! Who may call what:
+//!
+//! - With an API key configured, every `/v1` route but `GET /v1/health`
+//!   and the stream needs `Authorization: Bearer <key>`, compared in
+//!   constant time. Keys never travel in URLs.
+//! - The stream, `WS /v1/seats/:id/stream`, needs a viewer token for that
+//!   Seat as the `hotseat.token.<token>` subprotocol, checked before the
+//!   upgrade. The events take the API key or a viewer token.
+//! - A browser page from another origin gets nothing without one of those:
+//!   its requests are refused by their `Origin`. Without an API key the
+//!   host answers only requests addressed to an IP address or `localhost`,
+//!   so a page can't reach it through a DNS name it rebinds to the host.
+
+use std::fmt::Write as _;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use hotseat_proto::{
+    ActionData, ActionOutcome, ControlAction, HostMessage, MAX_PAYLOAD_LEN, SeatId, SeatMode,
+    SeatSpec, StreamFrame, UpdateSeatSpec,
+};
+use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper_util::rt::TokioIo;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::time::Sleep;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
+
+use crate::guest_conn::GuestConn;
+use crate::manager::SeatManager;
+use crate::tokens::{DEFAULT_TTL_SECONDS, ViewerClaims, ViewerScope};
+use crate::{HostError, viewer_page};
+
+/// The WebSocket subprotocol of a Seat's stream and events.
+pub const STREAM_PROTOCOL: &str = "hotseat.v1";
+/// The subprotocol prefix a viewer token travels behind.
+pub const TOKEN_PROTOCOL_PREFIX: &str = "hotseat.token.";
+/// The largest request body: 2 MiB.
+const MAX_BODY_LEN: usize = 2 * 1024 * 1024;
+/// The largest message a driving viewer may send: one stream frame.
+const MAX_VIEWER_MESSAGE_LEN: usize = MAX_PAYLOAD_LEN + 5;
+/// The largest message an `observe` viewer or an events listener may send:
+/// the host reads nothing from them but control frames.
+const MAX_LISTENER_MESSAGE_LEN: usize = 4 * 1024;
+/// How long a viewer has to take one message before it is dropped, so a
+/// stalled one can't hold its session open.
+const VIEWER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a viewer has to take the closing handshake.
+const VIEWER_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bytes in a WebSocket key, once base64-decoded (RFC 6455, 4.1).
+const WEBSOCKET_KEY_LEN: usize = 16;
+/// What a screenshot may be served as; anything else the guest names is
+/// served as bytes.
+const SCREENSHOT_TYPES: [&str; 3] = ["image/webp", "image/png", "image/jpeg"];
+
+/// How the API runs.
+#[derive(Clone)]
+pub struct ApiConfig {
+    /// The key every `/v1` call but health and the stream must bear. An
+    /// empty key matches nothing: every keyed route answers `401`.
+    pub api_key: Option<String>,
+    /// The address the host listens on, for stream URLs when a request
+    /// doesn't name its host.
+    pub listen: SocketAddr,
+}
+
+impl std::fmt::Debug for ApiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("listen", &self.listen)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    manager: Arc<SeatManager>,
+    api_key: Option<Arc<str>>,
+    listen: SocketAddr,
+}
+
+/// The API's routes over `manager`.
+pub fn router(manager: Arc<SeatManager>, config: ApiConfig) -> Router {
+    let state = AppState {
+        manager,
+        api_key: config.api_key.map(Arc::from),
+        listen: config.listen,
+    };
+    let keyed = Router::new()
+        .route("/v1/seats", get(list_seats).post(create_seat))
+        .route(
+            "/v1/seats/{id}",
+            get(get_seat).patch(update_seat).delete(destroy_seat),
+        )
+        .route("/v1/seats/{id}/mode", post(set_mode))
+        .route("/v1/seats/{id}/actions", post(act))
+        .route("/v1/seats/{id}/viewer-tokens", post(create_viewer_token))
+        .route("/v1/seats/{id}/pause", post(pause_seat))
+        .route("/v1/seats/{id}/resume", post(resume_seat))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_api_key,
+        ));
+    Router::new()
+        .merge(keyed)
+        .route("/v1/health", get(health))
+        .route("/v1/seats/{id}/stream", get(stream))
+        .route("/v1/seats/{id}/events", get(events))
+        .route("/viewer/{id}", get(viewer))
+        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such route") })
+        .method_not_allowed_fallback(|| async {
+            ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "the route doesn't take this method",
+            )
+        })
+        .layer(DefaultBodyLimit::max(MAX_BODY_LEN))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_browsers,
+        ))
+        .with_state(state)
+}
+
+/// Serves `router` on `listener` until `shutdown` completes.
+///
+/// # Errors
+///
+/// When the listener fails.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+// ---- Errors -----------------------------------------------------------------
+
+/// An error answer: `{ "error": { "code", "message" } }`.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn unauthorized(message: &str) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(json!({ "error": { "code": self.code, "message": self.message } }));
+        let mut response = (self.status, body).into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
+    }
+}
+
+impl From<HostError> for ApiError {
+    fn from(error: HostError) -> Self {
+        let message = error.to_string();
+        let (status, code) = match error {
+            HostError::SeatNotFound(_) => (StatusCode::NOT_FOUND, "seat_not_found"),
+            HostError::InvalidSpec(_) | HostError::InvalidRequest(_) => {
+                (StatusCode::BAD_REQUEST, "invalid_request")
+            }
+            HostError::SeatPaused(_) => (StatusCode::CONFLICT, "seat_paused"),
+            HostError::SnapshotsUnsupported(_) => {
+                (StatusCode::NOT_IMPLEMENTED, "snapshots_unsupported")
+            }
+            HostError::DriverNotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
+            HostError::GuestDisconnected | HostError::GuestProtocol(_) => {
+                (StatusCode::BAD_GATEWAY, "guest_unavailable")
+            }
+            HostError::GuestTimeout | HostError::Driver(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "seat_unavailable")
+            }
+            HostError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, "shutting_down"),
+            HostError::UnknownDriver(_)
+            | HostError::UnsupportedPlatform(_)
+            | HostError::Random(_)
+            | HostError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        Self::new(status, code, message)
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+// ---- Extractors -------------------------------------------------------------
+
+/// `axum::Json`, answering a body it can't read with the error envelope.
+struct Json<T>(T);
+
+impl<T: Serialize> IntoResponse for Json<T> {
+    fn into_response(self) -> Response {
+        axum::Json(self.0).into_response()
+    }
+}
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> ApiResult<Self> {
+        match axum::Json::<T>::from_request(request, state).await {
+            Ok(axum::Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(json_rejection(&rejection)),
+        }
+    }
+}
+
+fn json_rejection(rejection: &JsonRejection) -> ApiError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            rejection.body_text(),
+        );
+    }
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        rejection.body_text(),
+    )
+}
+
+/// The `:id` of a Seat route.
+struct SeatPath(SeatId);
+
+impl<S: Send + Sync> FromRequestParts<S> for SeatPath {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+        let invalid = || {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_seat_id",
+                "a seat id is 1 to 64 characters of a-z, 0-9, '-' or '_'",
+            )
+        };
+        let Path(id) = Path::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| invalid())?;
+        id.parse().map(Self).map_err(|_| invalid())
+    }
+}
+
+// ---- Who may call -----------------------------------------------------------
+
+/// Whether `headers` bear the API `key`. Always true without one, and
+/// never for an empty one, which would otherwise match an empty bearer.
+fn has_api_key(key: Option<&str>, headers: &HeaderMap) -> bool {
+    let Some(key) = key else {
+        return true;
+    };
+    if key.is_empty() {
+        return false;
+    }
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|given| bool::from(given.as_bytes().ct_eq(key.as_bytes())))
+}
+
+async fn require_api_key(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if has_api_key(state.api_key.as_deref(), request.headers()) {
+        next.run(request).await
+    } else {
+        ApiError::unauthorized("this route needs `Authorization: Bearer <api key>`").into_response()
+    }
+}
+
+/// The request's `Host`, if it is a plain `host[:port]`: an authority with
+/// no user info and, if it names a port, a valid one. Only the characters
+/// of a host and port pass, as it goes into the viewer page's policy and
+/// stream URLs as is.
+fn request_host(headers: &HeaderMap) -> Option<&str> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let plain = host.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+    });
+    let authority = host.parse::<Authority>().ok()?;
+    let has_port = authority.as_str().len() != authority.host().len();
+    let valid =
+        plain && !authority.host().is_empty() && (!has_port || authority.port_u16().is_some());
+    valid.then_some(host)
+}
+
+/// Whether `origin` is the page at `host`, over HTTP or HTTPS.
+fn same_origin(origin: &HeaderValue, host: Option<&str>) -> bool {
+    let origin = origin.to_str().unwrap_or_default();
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    matches!((authority, host), (Some(authority), Some(host)) if authority.eq_ignore_ascii_case(host))
+}
+
+/// Whether `host` is an IP address or `localhost`, with or without a port:
+/// names no other site can point at the host.
+fn is_local_or_ip(host: &str) -> bool {
+    if host.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    let name = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.bytes().all(|byte| byte.is_ascii_digit()) {
+            name
+        } else {
+            host
+        }
+    });
+    let name = name.trim_start_matches('[').trim_end_matches(']');
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Refuses what a browser page from elsewhere sends on its own, and, with
+/// no API key, requests addressed to a name that could be rebound.
+async fn guard_browsers(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let host = request_host(headers);
+    if state.api_key.is_none() && !host.is_some_and(is_local_or_ip) {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "without an API key the host answers only requests to an IP address or localhost; \
+             start it with --api-key to serve other host names",
+        )
+        .into_response();
+    }
+    // Every `Origin`: a request that bears two is cross-origin if either is.
+    let cross_origin = headers
+        .get_all(header::ORIGIN)
+        .iter()
+        .any(|origin| !same_origin(origin, host));
+    // A page can't set `Authorization` across origins without a preflight,
+    // which the host never grants, nor name a token it doesn't hold.
+    let credentialed =
+        headers.contains_key(header::AUTHORIZATION) || offered_token(headers).is_some();
+    if cross_origin && !credentialed {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "requests from another origin need an API key or a viewer token",
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+
+// ---- Seats ------------------------------------------------------------------
+
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "driver": state.manager.driver_name(),
+        "seats": state.manager.seat_count(),
+    }))
+}
+
+async fn create_seat(
+    State(state): State<AppState>,
+    Json(spec): Json<SeatSpec>,
+) -> ApiResult<Response> {
+    let info = state.manager.create_seat(spec).await?;
+    Ok((StatusCode::CREATED, Json(info)).into_response())
+}
+
+async fn list_seats(State(state): State<AppState>) -> Response {
+    Json(state.manager.list_seats()).into_response()
+}
+
+async fn get_seat(State(state): State<AppState>, SeatPath(id): SeatPath) -> ApiResult<Response> {
+    Ok(Json(state.manager.get_seat(&id)?).into_response())
+}
+
+async fn update_seat(
+    State(state): State<AppState>,
+    SeatPath(id): SeatPath,
+    Json(update): Json<UpdateSeatSpec>,
+) -> ApiResult<Response> {
+    Ok(Json(state.manager.update_seat(&id, update).await?).into_response())
+}
+
+async fn destroy_seat(
+    State(state): State<AppState>,
+    SeatPath(id): SeatPath,
+) -> ApiResult<StatusCode> {
+    state.manager.destroy_seat(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The body of `POST /v1/seats/:id/mode`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModeRequest {
+    mode: SeatMode,
+    #[serde(default)]
+    actor_id: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Who switched the mode when the request doesn't say.
+const API_ACTOR: &str = "api";
+
+async fn set_mode(
+    State(state): State<AppState>,
+    SeatPath(id): SeatPath,
+    Json(request): Json<ModeRequest>,
+) -> ApiResult<Response> {
+    let actor_id = request
+        .actor_id
+        .filter(|actor| !actor.is_empty())
+        .unwrap_or_else(|| API_ACTOR.to_owned());
+    let info = state
+        .manager
+        .set_mode(&id, request.mode, actor_id, request.note)
+        .await?;
+    Ok(Json(info).into_response())
+}
+
+async fn act(
+    State(state): State<AppState>,
+    SeatPath(id): SeatPath,
+    Json(action): Json<ControlAction>,
+) -> ApiResult<Response> {
+    match state.manager.act(&id, action).await? {
+        ActionOutcome::Ok { data } => Ok(action_data(data)),
+        ActionOutcome::Err { code, message } => Err(action_error(&code, message)),
+    }
+}
+
+/// An action's result, as the SDK reads it: a screenshot as raw bytes,
+/// everything else as JSON.
+fn action_data(data: ActionData) -> Response {
+    match data {
+        ActionData::Screenshot { mime, data, .. } => {
+            // The guest names the type; only an image type is served as one.
+            let mime = SCREENSHOT_TYPES
+                .into_iter()
+                .find(|known| known.eq_ignore_ascii_case(&mime))
+                .unwrap_or("application/octet-stream");
+            (
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                    (
+                        header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    ),
+                ],
+                data,
+            )
+                .into_response()
+        }
+        ActionData::A11yTree { tree } => Json(tree).into_response(),
+        ActionData::Windows { windows } => Json(json!({ "windows": windows })).into_response(),
+        ActionData::Clipboard { text } => Json(json!({ "text": text })).into_response(),
+        ActionData::Empty => Json(json!({ "ok": true })).into_response(),
+    }
+}
+
+/// An action the guest refused or failed: refusals by mode conflict, what
+/// the guest can't do isn't implemented, bad input is the caller's, and
+/// anything else is the guest's.
+fn action_error(code: &str, message: String) -> ApiError {
+    let (status, code) = match code {
+        "seat_in_human_mode" => (StatusCode::CONFLICT, "seat_in_human_mode"),
+        "seat_in_observe_mode" => (StatusCode::CONFLICT, "seat_in_observe_mode"),
+        "unsupported" => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
+        "invalid_input" => (StatusCode::BAD_REQUEST, "invalid_input"),
+        "window_not_found" => (StatusCode::BAD_REQUEST, "window_not_found"),
+        _ => (StatusCode::BAD_GATEWAY, "action_failed"),
+    };
+    ApiError::new(status, code, message)
+}
+
+/// The body of `POST /v1/seats/:id/viewer-tokens`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct ViewerTokenRequest {
+    ttl_seconds: Option<u64>,
+    mode: Option<ViewerScope>,
+}
+
+/// The answer of `POST /v1/seats/:id/viewer-tokens`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewerTokenResponse {
+    token: String,
+    stream_url: String,
+    expires_at: u64,
+}
+
+async fn create_viewer_token(
+    State(state): State<AppState>,
+    SeatPath(id): SeatPath,
+    headers: HeaderMap,
+    Json(request): Json<ViewerTokenRequest>,
+) -> ApiResult<Response> {
+    let signed = state.manager.create_viewer_token(
+        &id,
+        request.mode.unwrap_or_default(),
+        request.ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS),
+    )?;
+    // A chain of proxies lists one protocol each; the first is the client's.
+    let secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|proto| proto.to_str().ok())
+        .and_then(|proto| proto.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
+    let scheme = if secure { "wss" } else { "ws" };
+    let host = request_host(&headers).map_or_else(|| state.listen.to_string(), str::to_owned);
+    let mut stream_url = format!("{scheme}://{host}/v1/seats/");
+    let _ = write!(stream_url, "{id}/stream");
+    let response = ViewerTokenResponse {
+        token: signed.token,
+        stream_url,
+        expires_at: signed.expires_at,
+    };
+    Ok((StatusCode::CREATED, Json(response)).into_response())
+}
+
+async fn pause_seat(State(state): State<AppState>, SeatPath(id): SeatPath) -> ApiResult<Response> {
+    Ok(Json(state.manager.pause_seat(&id).await?).into_response())
+}
+
+async fn resume_seat(State(state): State<AppState>, SeatPath(id): SeatPath) -> ApiResult<Response> {
+    Ok(Json(state.manager.resume_seat(&id).await?).into_response())
+}
+
+async fn viewer(SeatPath(_id): SeatPath, headers: HeaderMap) -> Response {
+    viewer_page::page(request_host(&headers))
+}
+
+// ---- WebSockets -------------------------------------------------------------
+
+/// Every subprotocol the client offered.
+fn offered_protocols(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+}
+
+/// The viewer token the client offered as a subprotocol.
+fn offered_token(headers: &HeaderMap) -> Option<&str> {
+    offered_protocols(headers).find_map(|protocol| protocol.strip_prefix(TOKEN_PROTOCOL_PREFIX))
+}
+
+/// A WebSocket handshake, checked but not yet answered.
+struct Handshake {
+    on_upgrade: OnUpgrade,
+    accept: HeaderValue,
+    /// Whether the client offered subprotocols, so one must be chosen.
+    offered: bool,
+}
+
+/// Checks that `request` opens a WebSocket, as RFC 6455 has it: an
+/// HTTP/1.1 `GET` with a 16-byte key.
+fn handshake(request: &mut Request) -> ApiResult<Handshake> {
+    let bad = |message: &str| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", message);
+    let headers = request.headers();
+    let upgrade = headers
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let connection = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    let version = headers
+        .get(header::SEC_WEBSOCKET_VERSION)
+        .is_some_and(|value| value == "13");
+    if request.method() != Method::GET
+        || request.version() != Version::HTTP_11
+        || !upgrade
+        || !connection
+        || !version
+    {
+        return Err(bad("this route takes a WebSocket"));
+    }
+    let key = headers
+        .get(header::SEC_WEBSOCKET_KEY)
+        .ok_or_else(|| bad("the WebSocket handshake has no key"))?;
+    if STANDARD
+        .decode(key.as_bytes())
+        .map_or(true, |key| key.len() != WEBSOCKET_KEY_LEN)
+    {
+        return Err(bad("the WebSocket key is malformed"));
+    }
+    let accept = HeaderValue::from_str(&derive_accept_key(key.as_bytes()))
+        .map_err(|_| bad("the WebSocket key is malformed"))?;
+    let offered = offered_protocols(headers).next().is_some();
+    if offered && !offered_protocols(headers).any(|protocol| protocol == STREAM_PROTOCOL) {
+        return Err(bad("offer the hotseat.v1 subprotocol"));
+    }
+    let on_upgrade = request
+        .extensions_mut()
+        .remove::<OnUpgrade>()
+        .ok_or_else(|| bad("the connection can't be upgraded"))?;
+    Ok(Handshake {
+        on_upgrade,
+        accept,
+        offered,
+    })
+}
+
+type Socket = WebSocketStream<TokioIo<Upgraded>>;
+
+/// Answers the handshake and runs `session` on the socket once upgraded,
+/// taking messages of up to `max_message` bytes.
+fn upgrade<F, Fut>(handshake: Handshake, max_message: usize, session: F) -> Response
+where
+    F: FnOnce(Socket) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let Handshake {
+        on_upgrade,
+        accept,
+        offered,
+    } = handshake;
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let config = WebSocketConfig::default()
+                    .max_message_size(Some(max_message))
+                    .max_frame_size(Some(max_message));
+                let socket = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    Role::Server,
+                    Some(config),
+                )
+                .await;
+                session(socket).await;
+            }
+            Err(error) => tracing::debug!(%error, "a WebSocket upgrade failed"),
+        }
+    });
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    if offered {
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(STREAM_PROTOCOL),
+        );
+    }
+    response
+}
+
+/// `WS /v1/seats/:id/stream`: the live stream, for a viewer token.
+async fn stream(
+    State(state): State<AppState>,
+    SeatPath(id): SeatPath,
+    mut request: Request,
+) -> ApiResult<Response> {
+    let token = offered_token(request.headers())
+        .ok_or_else(|| ApiError::unauthorized("offer a viewer token as hotseat.token.<token>"))?;
+    let claims = state
+        .manager
+        .verify_viewer_token(&id, token)
+        .map_err(|error| ApiError::unauthorized(&error.to_string()))?;
+    if !offered_protocols(request.headers()).any(|protocol| protocol == STREAM_PROTOCOL) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "offer the hotseat.v1 subprotocol",
+        ));
+    }
+    let conn = state.manager.guest(&id)?;
+    let handshake = handshake(&mut request)?;
+    // Only a driver's frames reach the guest; an observer's are dropped.
+    let max_message = match claims.mode {
+        ViewerScope::Human => MAX_VIEWER_MESSAGE_LEN,
+        ViewerScope::Observe => MAX_LISTENER_MESSAGE_LEN,
+    };
+    Ok(upgrade(handshake, max_message, move |socket| async move {
+        let mut viewer = Viewer::new(socket, Some(claims.exp));
+        stream_session(&mut viewer, &conn, &claims).await;
+        viewer.close().await;
+    }))
+}
+
+/// One viewer's or listener's socket, until its token expires.
+struct Viewer<S = TokioIo<Upgraded>> {
+    socket: WebSocketStream<S>,
+    /// Fires when the token it came with expires; `None` for the API key,
+    /// which doesn't.
+    expiry: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Viewer<S> {
+    /// A viewer whose token expires at `expires_at`, in seconds since the
+    /// Unix epoch.
+    fn new(socket: WebSocketStream<S>, expires_at: Option<u64>) -> Self {
+        let expiry = expires_at.map(|exp| {
+            // A token is valid until the second `exp` begins.
+            let left = (UNIX_EPOCH + Duration::from_secs(exp))
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            Box::pin(tokio::time::sleep(left))
+        });
+        Self { socket, expiry }
+    }
+
+    /// Sends `message`. False, so the session ends, when the viewer is
+    /// gone, doesn't take it within [`VIEWER_SEND_TIMEOUT`], its token
+    /// expires or `closed` resolves first.
+    async fn send(&mut self, message: Message, closed: impl Future<Output = ()>) -> bool {
+        tokio::select! {
+            sent = tokio::time::timeout(VIEWER_SEND_TIMEOUT, self.socket.send(message)) => {
+                matches!(sent, Ok(Ok(())))
+            }
+            () = expired(&mut self.expiry) => false,
+            () = closed => false,
+        }
+    }
+
+    /// Closes the socket, saying so when the token expired, and waits at
+    /// most [`VIEWER_CLOSE_TIMEOUT`] for the viewer to take it.
+    async fn close(mut self) {
+        let frame = self
+            .expiry
+            .as_ref()
+            .is_some_and(|expiry| expiry.is_elapsed())
+            .then(|| CloseFrame {
+                code: CloseCode::Policy,
+                reason: "the viewer token expired".into(),
+            });
+        let _ = tokio::time::timeout(VIEWER_CLOSE_TIMEOUT, self.socket.close(frame)).await;
+    }
+}
+
+/// Resolves once `expiry` fires, and again each time it is awaited after;
+/// never without one.
+async fn expired(expiry: &mut Option<Pin<Box<Sleep>>>) {
+    match expiry {
+        Some(expiry) => expiry.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerClaims) {
+    let subscription = conn.subscribe_stream();
+    let mut frames = subscription.frames;
+    for frame in subscription.initial {
+        if !viewer.send(Message::Binary(frame), conn.closed()).await {
+            return;
+        }
+    }
+    if conn.refresh().await.is_err() {
+        return;
+    }
+    let actor = format!("viewer_{}", claims.jti);
+    loop {
+        tokio::select! {
+            frame = frames.recv() => match frame {
+                Ok(frame) => {
+                    if !viewer.send(Message::Binary(frame), conn.closed()).await {
+                        return;
+                    }
+                }
+                // Behind: the frames it missed are gone, so it gets the
+                // whole screen again.
+                Err(RecvError::Lagged(_)) => {
+                    if conn.refresh().await.is_err() {
+                        return;
+                    }
+                }
+                Err(RecvError::Closed) => return,
+            },
+            message = viewer.socket.next() => match message {
+                Some(Ok(Message::Binary(data))) => {
+                    if let Some(frame) = viewer_frame(&data, claims.mode, &actor)
+                        && conn.send(&HostMessage::Stream(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+            () = conn.closed() => return,
+            () = expired(&mut viewer.expiry) => return,
+        }
+    }
+}
+
+/// The frame a viewer sent, if its token lets it reach the guest. An
+/// `observe` viewer only watches: its input, resizes, clipboard and mode
+/// requests are dropped, so it can never take over. A `human` viewer's
+/// mode requests carry its token's actor, not one it names.
+fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamFrame> {
+    if scope != ViewerScope::Human {
+        return None;
+    }
+    let (frame, used) = StreamFrame::decode(data).ok()?;
+    if used != data.len() {
+        return None;
+    }
+    match frame {
+        StreamFrame::Input(_) | StreamFrame::Resize(_) | StreamFrame::Clipboard { .. } => {
+            Some(frame)
+        }
+        StreamFrame::Mode { mode, reason, .. } => Some(StreamFrame::Mode {
+            mode,
+            actor_id: actor.to_owned(),
+            reason,
+        }),
+        StreamFrame::Config { .. }
+        | StreamFrame::Tile { .. }
+        | StreamFrame::Video { .. }
+        | StreamFrame::Cursor { .. }
+        | StreamFrame::Audio { .. } => None,
+    }
+}
+
+/// `WS /v1/seats/:id/events`: the Seat's events as JSON text messages, for
+/// the API key or a viewer token.
+async fn events(
+    State(state): State<AppState>,
+    SeatPath(id): SeatPath,
+    mut request: Request,
+) -> ApiResult<Response> {
+    // A token's listener goes when its token expires; the API key's stays.
+    let expires_at = match offered_token(request.headers()) {
+        Some(token) => Some(
+            state
+                .manager
+                .verify_viewer_token(&id, token)
+                .map_err(|error| ApiError::unauthorized(&error.to_string()))?
+                .exp,
+        ),
+        None if has_api_key(state.api_key.as_deref(), request.headers()) => None,
+        None => {
+            return Err(ApiError::unauthorized(
+                "bear the API key or offer a viewer token as hotseat.token.<token>",
+            ));
+        }
+    };
+    let conn = state.manager.guest(&id)?;
+    let handshake = handshake(&mut request)?;
+    Ok(upgrade(
+        handshake,
+        MAX_LISTENER_MESSAGE_LEN,
+        move |socket| async move {
+            let mut viewer = Viewer::new(socket, expires_at);
+            events_session(&mut viewer, &conn).await;
+            viewer.close().await;
+        },
+    ))
+}
+
+/// Sends events until the listener, the guest or the token goes. An event
+/// isn't cut off by the guest going: the last ones, such as the Seat
+/// stopping, still go out.
+async fn events_session(viewer: &mut Viewer, conn: &GuestConn) {
+    let mut events = conn.subscribe_events();
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) => {
+                    let Ok(text) = serde_json::to_string(&event) else { continue };
+                    if !viewer.send(Message::text(text), std::future::pending()).await {
+                        return;
+                    }
+                }
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "an events listener fell behind");
+                }
+                Err(RecvError::Closed) => return,
+            },
+            message = viewer.socket.next() => match message {
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+            () = conn.closed() => {
+                // What was sent before the guest went, such as the Seat
+                // stopping, still goes out.
+                loop {
+                    match events.try_recv() {
+                        Ok(event) => {
+                            let Ok(text) = serde_json::to_string(&event) else { continue };
+                            if !viewer.send(Message::text(text), std::future::pending()).await {
+                                return;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(_) => return,
+                    }
+                }
+            }
+            () = expired(&mut viewer.expiry) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::DuplexStream;
+
+    use super::*;
+    use crate::tokens::unix_now;
+
+    #[test]
+    fn only_ip_addresses_and_localhost_are_local() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:7420",
+            "localhost",
+            "LOCALHOST:7420",
+            "[::1]:7420",
+            "[::1]",
+            "10.0.0.5:80",
+        ] {
+            assert!(is_local_or_ip(host), "{host}");
+        }
+        for host in [
+            "example.com",
+            "example.com:7420",
+            "127.0.0.1.nip.io",
+            "localhost.evil:80",
+        ] {
+            assert!(!is_local_or_ip(host), "{host}");
+        }
+    }
+
+    /// A viewer whose peer never reads, and the peer.
+    async fn stalled(expires_at: Option<u64>) -> (Viewer<DuplexStream>, DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let socket = WebSocketStream::from_raw_socket(ours, Role::Server, None).await;
+        (Viewer::new(socket, expires_at), theirs)
+    }
+
+    fn big() -> Message {
+        Message::Binary(Bytes::from(vec![0; 64 * 1024]))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_viewer_is_dropped_in_bounded_time() {
+        let (mut viewer, _peer) = stalled(None).await;
+        let started = tokio::time::Instant::now();
+        assert!(!viewer.send(big(), std::future::pending()).await);
+        assert!(started.elapsed() >= VIEWER_SEND_TIMEOUT);
+        viewer.close().await;
+        assert!(started.elapsed() <= VIEWER_SEND_TIMEOUT + VIEWER_CLOSE_TIMEOUT * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_send_ends_when_the_token_expires_or_the_guest_goes() {
+        let (mut viewer, _peer) = stalled(Some(unix_now() + 1)).await;
+        let started = tokio::time::Instant::now();
+        assert!(!viewer.send(big(), std::future::pending()).await);
+        assert!(started.elapsed() < VIEWER_SEND_TIMEOUT);
+
+        let (mut viewer, _peer) = stalled(None).await;
+        let started = tokio::time::Instant::now();
+        assert!(!viewer.send(big(), std::future::ready(())).await);
+        assert!(started.elapsed() < VIEWER_SEND_TIMEOUT);
+    }
+
+    fn bearing(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(value).expect("header"),
+        );
+        headers
+    }
+
+    #[test]
+    fn an_empty_api_key_opens_nothing() {
+        for given in ["Bearer ", "Bearer", "Bearer x"] {
+            assert!(!has_api_key(Some(""), &bearing(given)), "{given}");
+        }
+        assert!(!has_api_key(Some(""), &HeaderMap::new()));
+        assert!(has_api_key(Some("k"), &bearing("Bearer k")));
+        assert!(!has_api_key(Some("k"), &bearing("Bearer K")));
+        assert!(has_api_key(None, &HeaderMap::new()));
+    }
+
+    #[test]
+    fn only_plain_authorities_are_hosts() {
+        let host = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_str(value).expect("header"));
+            request_host(&headers).map(str::to_owned)
+        };
+        for good in ["127.0.0.1:7420", "localhost", "[::1]:7420", "seats.example"] {
+            assert_eq!(host(good).as_deref(), Some(good));
+        }
+        for bad in [
+            "",
+            "user@127.0.0.1:7420",
+            "localhost:",
+            "localhost:port",
+            "localhost:70000",
+            ":7420",
+            "a b",
+            "seats.example;script-src",
+        ] {
+            assert_eq!(host(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_origin_must_be_the_hosts() {
+        let host = Some("127.0.0.1:7420");
+        assert!(same_origin(
+            &HeaderValue::from_static("http://127.0.0.1:7420"),
+            host
+        ));
+        assert!(!same_origin(
+            &HeaderValue::from_static("https://evil.example"),
+            host
+        ));
+        assert!(!same_origin(&HeaderValue::from_static("null"), host));
+    }
+
+    #[test]
+    fn only_image_types_are_served_as_screenshots() {
+        let served = |mime: &str| {
+            action_data(ActionData::Screenshot {
+                mime: mime.to_owned(),
+                width: 1,
+                height: 1,
+                data: b"x".to_vec(),
+            })
+        };
+        let png = served("image/png");
+        assert_eq!(png.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(png.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            served("text/html").headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn an_observer_reaches_the_guest_with_nothing() {
+        let frames = [
+            StreamFrame::Input(hotseat_proto::InputEvent::PointerMove { x: 1, y: 2 }),
+            StreamFrame::Resize(hotseat_proto::Viewport::default()),
+            StreamFrame::Mode {
+                mode: SeatMode::Human,
+                actor_id: String::new(),
+                reason: None,
+            },
+        ];
+        for frame in frames {
+            let data = Bytes::from(frame.encode().expect("encodes"));
+            assert_eq!(viewer_frame(&data, ViewerScope::Observe, "viewer_x"), None);
+            assert!(viewer_frame(&data, ViewerScope::Human, "viewer_x").is_some());
+        }
+    }
+
+    #[test]
+    fn a_drivers_mode_request_carries_its_tokens_actor() {
+        let frame = StreamFrame::Mode {
+            mode: SeatMode::Human,
+            actor_id: "someone-else".to_owned(),
+            reason: Some("MFA".to_owned()),
+        };
+        let data = Bytes::from(frame.encode().expect("encodes"));
+        assert_eq!(
+            viewer_frame(&data, ViewerScope::Human, "viewer_1"),
+            Some(StreamFrame::Mode {
+                mode: SeatMode::Human,
+                actor_id: "viewer_1".to_owned(),
+                reason: Some("MFA".to_owned()),
+            })
+        );
+    }
+}

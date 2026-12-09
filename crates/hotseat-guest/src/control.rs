@@ -647,6 +647,7 @@ impl Session {
                     });
                 }
             }
+            HostMessage::Refresh => compositor.refresh(),
             HostMessage::Shutdown => return ControlFlow::Break(()),
         }
         ControlFlow::Continue(())

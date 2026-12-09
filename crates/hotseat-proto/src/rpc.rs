@@ -95,6 +95,9 @@ pub enum HostMessage {
         /// What to do.
         action: ControlAction,
     },
+    /// Send the whole screen and the cursor again, for a viewer that joined
+    /// the stream, or fell behind it, after the guest's first frames.
+    Refresh,
     /// Stop the Seat.
     Shutdown,
 }
@@ -388,6 +391,7 @@ mod tests {
                 id: 7,
                 action: ControlAction::Windows,
             },
+            HostMessage::Refresh,
             HostMessage::Shutdown,
         ];
         let mut stream = Vec::new();

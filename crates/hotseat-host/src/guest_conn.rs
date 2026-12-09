@@ -1,0 +1,535 @@
+//! The host's one connection to the guest inside a Seat.
+//!
+//! [`GuestConn::connect`] dials the guest until it answers with `Ready`.
+//! After that a reader task dispatches what the guest sends: action results
+//! to the callers waiting for them, stream frames to every viewer, events to
+//! every listener; a writer task sends what the host has to say. Either
+//! failing closes the connection: callers still waiting hear
+//! [`HostError::GuestDisconnected`], and viewers and listeners are told.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use hotseat_proto::{
+    ActionOutcome, ControlAction, GuestMessage, HostMessage, RpcError, SeatEvent, SeatMode,
+    StreamFrame, Viewport, decode_guest_message, encode_host_message,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::driver::GuestTransport;
+use crate::{HostError, Result};
+
+/// The header before every message's payload, `[u8 channel][u32 length]`.
+/// A stream message's payload is the frame byte for byte, header included,
+/// so viewers get it without re-encoding.
+const MESSAGE_HEADER_LEN: usize = 5;
+/// How long to wait between attempts to reach a guest still booting.
+const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// Bytes read from the guest at a time, at least.
+const READ_CHUNK: usize = 64 * 1024;
+/// Messages waiting for the writer; past this, senders wait.
+const OUTGOING_QUEUE: usize = 256;
+/// Stream frames a viewer may fall behind by before it skips ahead.
+const FRAME_BUFFER: usize = 256;
+/// Events a listener may fall behind by before it misses some.
+const EVENT_BUFFER: usize = 256;
+/// How long an agent action may take.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What the guest said when it came up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GuestReady {
+    /// Its virtual screen.
+    pub viewport: Viewport,
+    /// Who drives it.
+    pub mode: SeatMode,
+}
+
+/// What a viewer gets on joining the stream.
+#[derive(Debug)]
+pub struct StreamSubscription {
+    /// The latest `Config`, `Mode` and `Cursor` frames, in that order, to
+    /// send before anything else.
+    pub initial: Vec<Bytes>,
+    /// Every frame after them, encoded.
+    pub frames: broadcast::Receiver<Bytes>,
+}
+
+/// The frames a viewer joining now needs before the live ones.
+#[derive(Debug, Default)]
+struct LatestFrames {
+    config: Option<Bytes>,
+    /// A `Mode` frame after the latest `Config`, which carries the mode
+    /// itself.
+    mode: Option<Bytes>,
+    cursor: Option<Bytes>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    outgoing: mpsc::Sender<Vec<u8>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<ActionOutcome>>>,
+    next_id: AtomicU64,
+    latest: Mutex<LatestFrames>,
+    frames: broadcast::Sender<Bytes>,
+    events: broadcast::Sender<SeatEvent>,
+    mode: watch::Sender<SeatMode>,
+    viewport: watch::Sender<Viewport>,
+    closed: watch::Sender<bool>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    /// Marks the connection closed and fails every action still waiting.
+    fn close(&self) {
+        let waiting = {
+            let mut pending = lock(&self.pending);
+            self.closed.send_replace(true);
+            std::mem::take(&mut *pending)
+        };
+        // Dropping the senders wakes each caller with an error.
+        drop(waiting);
+    }
+
+    fn dispatch(&self, message: GuestMessage, raw: &Bytes) {
+        match message {
+            GuestMessage::Stream(frame) => self.stream(&frame, raw.slice(MESSAGE_HEADER_LEN..)),
+            GuestMessage::ActionResult { id, result } => {
+                if let Some(caller) = lock(&self.pending).remove(&id) {
+                    let _ = caller.send(result);
+                }
+            }
+            GuestMessage::Event { event } => {
+                if let SeatEvent::ModeChanged { to, .. } = &event {
+                    self.mode.send_replace(*to);
+                }
+                let _ = self.events.send(event);
+            }
+            GuestMessage::Ready { viewport, mode } => {
+                self.viewport.send_replace(viewport);
+                self.mode.send_replace(mode);
+            }
+        }
+    }
+
+    /// Remembers what a joining viewer needs and passes the frame on. Both
+    /// under one lock, so a viewer joining sees each frame exactly once:
+    /// in its initial frames or live.
+    fn stream(&self, frame: &StreamFrame, raw: Bytes) {
+        let mut latest = lock(&self.latest);
+        match frame {
+            StreamFrame::Config { viewport, mode, .. } => {
+                latest.config = Some(raw.clone());
+                latest.mode = None;
+                self.viewport.send_replace(*viewport);
+                self.mode.send_replace(*mode);
+            }
+            StreamFrame::Mode { mode, .. } => {
+                latest.mode = Some(raw.clone());
+                self.mode.send_replace(*mode);
+            }
+            StreamFrame::Cursor { .. } => latest.cursor = Some(raw.clone()),
+            _ => {}
+        }
+        // No viewer is no error.
+        let _ = self.frames.send(raw);
+    }
+}
+
+/// A live connection to one guest.
+#[derive(Debug)]
+pub struct GuestConn {
+    shared: Arc<Shared>,
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
+impl Drop for GuestConn {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+        self.shared.close();
+    }
+}
+
+impl GuestConn {
+    /// Dials the guest until it answers with `Ready`, for up to `timeout`:
+    /// a Seat still booting refuses or drops the connection.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::GuestTimeout`] when the guest isn't ready in time, and
+    /// [`HostError::GuestProtocol`] when it answers with something else.
+    pub async fn connect(
+        transport: &GuestTransport,
+        timeout: Duration,
+    ) -> Result<(Self, GuestReady)> {
+        let (stream, ready, leftover) = tokio::time::timeout(timeout, dial_until_ready(transport))
+            .await
+            .map_err(|_| HostError::GuestTimeout)??;
+        let (read, write) = stream.into_split();
+        let (outgoing, queue) = mpsc::channel(OUTGOING_QUEUE);
+        let shared = Arc::new(Shared {
+            outgoing,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            latest: Mutex::new(LatestFrames::default()),
+            frames: broadcast::channel(FRAME_BUFFER).0,
+            events: broadcast::channel(EVENT_BUFFER).0,
+            mode: watch::channel(ready.mode).0,
+            viewport: watch::channel(ready.viewport).0,
+            closed: watch::channel(false).0,
+        });
+        let reader = tokio::spawn(read_guest(read, leftover, Arc::clone(&shared)));
+        let writer = tokio::spawn(write_host(write, queue, Arc::clone(&shared)));
+        Ok((
+            Self {
+                shared,
+                reader,
+                writer,
+            },
+            ready,
+        ))
+    }
+
+    /// Sends one message to the guest.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::GuestDisconnected`] once the connection closed, and
+    /// [`HostError::GuestProtocol`] for a message that can't be encoded.
+    pub async fn send(&self, message: &HostMessage) -> Result<()> {
+        if self.is_closed() {
+            return Err(HostError::GuestDisconnected);
+        }
+        let bytes = encode_host_message(message)
+            .map_err(|error| HostError::GuestProtocol(error.to_string()))?;
+        self.shared
+            .outgoing
+            .send(bytes)
+            .await
+            .map_err(|_| HostError::GuestDisconnected)
+    }
+
+    /// Runs an agent action and waits for its outcome.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::GuestDisconnected`] when the connection closes first,
+    /// and [`HostError::GuestTimeout`] when the guest takes too long.
+    pub async fn act(&self, action: ControlAction) -> Result<ActionOutcome> {
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let (caller, outcome) = oneshot::channel();
+        {
+            let mut pending = lock(&self.shared.pending);
+            // Checked under the lock `Shared::close` takes, so an action is
+            // either failed by it or never registered.
+            if self.is_closed() {
+                return Err(HostError::GuestDisconnected);
+            }
+            pending.insert(id, caller);
+        }
+        // However this ends, answered, failed or cancelled with the caller,
+        // the action stops waiting.
+        let _waiting = Waiting {
+            shared: &self.shared,
+            id,
+        };
+        // The deadline covers the send too: a guest that stopped reading
+        // fills the queue.
+        let answered = tokio::time::timeout(ACTION_TIMEOUT, async {
+            self.send(&HostMessage::Action { id, action }).await?;
+            outcome.await.map_err(|_| HostError::GuestDisconnected)
+        })
+        .await;
+        answered.unwrap_or(Err(HostError::GuestTimeout))
+    }
+
+    /// Joins the live stream: the frames to start with, then every frame.
+    /// The caller asks the guest for the whole screen with
+    /// [`GuestConn::refresh`] once it is ready to send.
+    #[must_use]
+    pub fn subscribe_stream(&self) -> StreamSubscription {
+        let latest = lock(&self.shared.latest);
+        let initial = [&latest.config, &latest.mode, &latest.cursor]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        StreamSubscription {
+            initial,
+            frames: self.shared.frames.subscribe(),
+        }
+    }
+
+    /// Asks the guest to send the whole screen and the cursor again.
+    ///
+    /// # Errors
+    ///
+    /// As [`GuestConn::send`].
+    pub async fn refresh(&self) -> Result<()> {
+        self.send(&HostMessage::Refresh).await
+    }
+
+    /// Every event from now on.
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SeatEvent> {
+        self.shared.events.subscribe()
+    }
+
+    /// Tells listeners about something the host did, such as stopping the
+    /// Seat.
+    pub fn publish_event(&self, event: SeatEvent) {
+        let _ = self.shared.events.send(event);
+    }
+
+    /// Who drives the Seat, as the guest last said.
+    #[must_use]
+    pub fn mode(&self) -> SeatMode {
+        *self.shared.mode.borrow()
+    }
+
+    /// The Seat's screen, as the guest last said.
+    #[must_use]
+    pub fn viewport(&self) -> Viewport {
+        *self.shared.viewport.borrow()
+    }
+
+    /// Waits up to `timeout` for the guest to say `mode` drives.
+    pub async fn wait_for_mode(&self, mode: SeatMode, timeout: Duration) {
+        let mut modes = self.shared.mode.subscribe();
+        let _ = tokio::time::timeout(timeout, modes.wait_for(|current| *current == mode)).await;
+    }
+
+    /// Whether the connection closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        *self.shared.closed.borrow()
+    }
+
+    /// Resolves once the connection closes.
+    pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
+        until_closed(self.shared.closed.subscribe())
+    }
+
+    /// Closes the connection: waiting callers, viewers and listeners are
+    /// told at once.
+    pub fn close(&self) {
+        self.reader.abort();
+        self.shared.close();
+    }
+
+    /// Asks the guest to stop and waits up to `timeout` for it to hang up.
+    pub async fn shut_down(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            if self.send(&HostMessage::Shutdown).await.is_ok() {
+                self.closed().await;
+            }
+        })
+        .await;
+    }
+}
+
+/// An action waiting for its outcome; dropping it forgets the action.
+struct Waiting<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        lock(&self.shared.pending).remove(&self.id);
+    }
+}
+
+/// Resolves once `closed` is `true`.
+async fn until_closed(mut closed: watch::Receiver<bool>) {
+    // The guard `wait_for` returns isn't `Send`: it is dropped here, inside.
+    let _ = closed.wait_for(|closed| *closed).await;
+}
+
+/// Connects and reads `Ready`, again and again until the guest is up.
+async fn dial_until_ready(
+    transport: &GuestTransport,
+) -> Result<(UnixStream, GuestReady, BytesMut)> {
+    loop {
+        match open(transport).await {
+            Ok(mut stream) => {
+                if let Some((ready, leftover)) = read_ready(&mut stream).await? {
+                    return Ok((stream, ready, leftover));
+                }
+                tracing::debug!("the guest hung up before it was ready; dialing again");
+            }
+            Err(error) => tracing::trace!(%error, "the guest isn't listening yet"),
+        }
+        tokio::time::sleep(RETRY_INTERVAL).await;
+    }
+}
+
+/// Reads the guest's first message, which must be `Ready`. `None` when the
+/// connection closes first, as a bridge to a guest still booting does.
+async fn read_ready(stream: &mut UnixStream) -> Result<Option<(GuestReady, BytesMut)>> {
+    let mut buffer = BytesMut::new();
+    loop {
+        match decode_guest_message(&buffer) {
+            Ok((GuestMessage::Ready { viewport, mode }, used)) => {
+                let _ = buffer.split_to(used);
+                return Ok(Some((GuestReady { viewport, mode }, buffer)));
+            }
+            Ok(_) => {
+                return Err(HostError::GuestProtocol(
+                    "the guest spoke before it was ready".to_owned(),
+                ));
+            }
+            Err(RpcError::Incomplete { .. }) => {}
+            Err(error) => return Err(HostError::GuestProtocol(error.to_string())),
+        }
+        buffer.reserve(READ_CHUNK);
+        match stream.read_buf(&mut buffer).await {
+            Ok(0) | Err(_) => return Ok(None),
+            Ok(_) => {}
+        }
+    }
+}
+
+async fn read_guest(mut read: OwnedReadHalf, mut buffer: BytesMut, shared: Arc<Shared>) {
+    loop {
+        loop {
+            match decode_guest_message(&buffer) {
+                Ok((message, used)) => {
+                    let raw = buffer.split_to(used).freeze();
+                    shared.dispatch(message, &raw);
+                }
+                Err(RpcError::Incomplete { .. }) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "the guest sent a bad message; closing its connection");
+                    shared.close();
+                    return;
+                }
+            }
+        }
+        buffer.reserve(READ_CHUNK);
+        match read.read_buf(&mut buffer).await {
+            Ok(0) => {
+                tracing::debug!("the guest hung up");
+                break;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading from the guest failed");
+                break;
+            }
+        }
+    }
+    shared.close();
+}
+
+async fn write_host(
+    mut write: OwnedWriteHalf,
+    mut queue: mpsc::Receiver<Vec<u8>>,
+    shared: Arc<Shared>,
+) {
+    loop {
+        tokio::select! {
+            message = queue.recv() => {
+                let Some(message) = message else { break };
+                if let Err(error) = write.write_all(&message).await {
+                    tracing::warn!(%error, "writing to the guest failed");
+                    shared.close();
+                    break;
+                }
+            }
+            () = until_closed(shared.closed.subscribe()) => break,
+        }
+    }
+    let _ = write.shutdown().await;
+}
+
+/// Opens one connection to the guest.
+async fn open(transport: &GuestTransport) -> io::Result<UnixStream> {
+    match transport {
+        GuestTransport::Unix(path) => open_unix(path).await,
+        GuestTransport::Vsock { cid, port } => open_vsock(*cid, *port).await,
+    }
+}
+
+async fn open_unix(path: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(path).await
+}
+
+#[cfg(target_os = "linux")]
+async fn open_vsock(cid: u32, port: u32) -> io::Result<UnixStream> {
+    let stream = tokio::task::spawn_blocking(move || vsock::connect(cid, port))
+        .await
+        .map_err(io::Error::other)??;
+    UnixStream::from_std(stream)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_vsock(_cid: u32, _port: u32) -> impl Future<Output = io::Result<UnixStream>> {
+    std::future::ready(Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "vsock needs Linux; libkrun bridges it to a Unix socket",
+    )))
+}
+
+#[cfg(target_os = "linux")]
+mod vsock {
+    //! Connecting an `AF_VSOCK` socket: the one call `rustix` has no safe
+    //! vsock address for.
+    #![allow(unsafe_code)]
+
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with};
+
+    /// A connected, non-blocking stream to vsock `port` on `cid`.
+    ///
+    /// The descriptor is carried as a `UnixStream`: both are stream sockets
+    /// read and written with the same calls, and only those are used.
+    pub(super) fn connect(cid: u32, port: u32) -> io::Result<UnixStream> {
+        let socket = socket_with(
+            AddressFamily::VSOCK,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        let address = libc::sockaddr_vm {
+            svm_family: libc::sa_family_t::try_from(libc::AF_VSOCK)
+                .map_err(|_| io::ErrorKind::InvalidInput)?,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: cid,
+            svm_zero: [0; 4],
+        };
+        let len = libc::socklen_t::try_from(size_of::<libc::sockaddr_vm>())
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: `socket` is an open socket this function owns; `address`
+        // is a fully initialized `sockaddr_vm` that lives across the call,
+        // and `len` is exactly its size, so the kernel reads only that
+        // struct.
+        let connected =
+            unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), len) };
+        if connected != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stream = UnixStream::from(socket);
+        stream.set_nonblocking(true)?;
+        Ok(stream)
+    }
+}

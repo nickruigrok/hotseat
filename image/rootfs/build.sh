@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Builds a Seat's root file system: a stripped Debian 13 (trixie) with
+# Chromium, its fonts and audio, an unprivileged `seat` user (UID 1000) and
+# hotseat-guest at /sbin/hotseat-guest.
+#
+#   sudo image/rootfs/build.sh --guest target/release/hotseat-guest \
+#     [--arch arm64|amd64] [--format squashfs|dir] [--out dist] [--mirror URL]
+#
+# --format squashfs (the default) writes rootfs.squashfs and its .sha256;
+# --format dir writes the tree as rootfs/, which libkrun boots as is.
+# Runs as root on a Debian or Ubuntu host of the same architecture, with
+# debootstrap, debian-archive-keyring and, for squashfs, squashfs-tools.
+# SOURCE_DATE_EPOCH (the last commit's time by default) pins every
+# timestamp in the image.
+set -euo pipefail
+
+SUITE=trixie
+PACKAGES=(
+  chromium
+  dbus
+  at-spi2-core
+  xwayland
+  pulseaudio
+  pulseaudio-utils
+  ca-certificates
+  fonts-inter
+  fonts-noto-core
+  fonts-noto-color-emoji
+)
+SEAT_UID=1000
+
+die() {
+  echo "build.sh: $*" >&2
+  exit 1
+}
+
+arch=$(dpkg --print-architecture 2>/dev/null || true)
+format=squashfs
+out=dist
+mirror=http://deb.debian.org/debian
+guest=
+
+while (($# > 0)); do
+  case $1 in
+    --arch) arch=${2:?}; shift 2 ;;
+    --arch=*) arch=${1#*=}; shift ;;
+    --format) format=${2:?}; shift 2 ;;
+    --format=*) format=${1#*=}; shift ;;
+    --out) out=${2:?}; shift 2 ;;
+    --out=*) out=${1#*=}; shift ;;
+    --mirror) mirror=${2:?}; shift 2 ;;
+    --mirror=*) mirror=${1#*=}; shift ;;
+    --guest) guest=${2:?}; shift 2 ;;
+    --guest=*) guest=${1#*=}; shift ;;
+    -h | --help) sed -n '2,15p' "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+done
+
+case $arch in
+  arm64 | amd64) ;;
+  *) die "--arch must be arm64 or amd64, not '$arch'" ;;
+esac
+case $format in
+  squashfs | dir) ;;
+  *) die "--format must be squashfs or dir, not '$format'" ;;
+esac
+[[ -n $guest && -f $guest ]] || die "--guest must name the hotseat-guest binary"
+# An empty --out would put the image, and its `rm -rf`, at the root.
+[[ -n $out ]] || die "--out must not be empty"
+((EUID == 0)) || die "run as root: debootstrap and chroot need it"
+[[ $(dpkg --print-architecture) == "$arch" ]] ||
+  die "build $arch on a $arch host; this one is $(dpkg --print-architecture)"
+command -v debootstrap >/dev/null || die "install debootstrap"
+if [[ $format == squashfs ]]; then
+  command -v mksquashfs >/dev/null || die "install squashfs-tools"
+fi
+
+: "${SOURCE_DATE_EPOCH:=$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
+export SOURCE_DATE_EPOCH
+
+work=$(mktemp -d)
+root=$work/rootfs
+cleanup() {
+  if mountpoint -q "$root/proc"; then
+    umount "$root/proc" || true
+  fi
+  # Never delete through a /proc still mounted: leave the tree instead.
+  if mountpoint -q "$root/proc"; then
+    echo "build.sh: $root/proc is still mounted; leaving $work" >&2
+    return
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+keyring=/usr/share/keyrings/debian-archive-keyring.gpg
+[[ -f $keyring ]] || die "install debian-archive-keyring"
+script=/usr/share/debootstrap/scripts/$SUITE
+[[ -e $script ]] || script=/usr/share/debootstrap/scripts/sid
+
+debootstrap --variant=minbase --arch="$arch" --keyring="$keyring" \
+  "$SUITE" "$root" "$mirror" "$script"
+
+# Nothing starts services while packages install.
+printf '#!/bin/sh\nexit 101\n' >"$root/usr/sbin/policy-rc.d"
+chmod 0755 "$root/usr/sbin/policy-rc.d"
+mount -t proc proc "$root/proc"
+
+in_root() {
+  chroot "$root" env DEBIAN_FRONTEND=noninteractive LC_ALL=C "$@"
+}
+in_root apt-get update
+in_root apt-get install --yes --no-install-recommends "${PACKAGES[@]}"
+in_root useradd --uid "$SEAT_UID" --user-group --create-home \
+  --home-dir /home/seat --shell /usr/sbin/nologin seat
+
+install -m 0755 "$guest" "$root/sbin/hotseat-guest"
+
+umount "$root/proc"
+in_root apt-get clean
+rm -f "$root/usr/sbin/policy-rc.d"
+rm -rf "$root"/var/lib/apt/lists/* "$root"/var/cache/apt/* \
+  "$root"/var/cache/debconf/*-old "$root"/var/lib/dpkg/*-old \
+  "$root"/var/log/* "$root"/tmp/* "$root"/var/tmp/* \
+  "$root"/usr/share/doc/* "$root"/usr/share/man/* "$root"/usr/share/info/* \
+  "$root"/usr/share/lintian "$root"/usr/share/locale/*
+# PID 1 mounts devtmpfs on /dev; drop static device nodes so non-root copies work.
+rm -rf "$root"/dev/*
+# Every boot gets its own machine id.
+: >"$root/etc/machine-id"
+find "$root" -newermt "@$SOURCE_DATE_EPOCH" -print0 |
+  xargs -0r touch --no-dereference --date="@$SOURCE_DATE_EPOCH"
+
+mkdir -p "$out"
+if [[ $format == squashfs ]]; then
+  image=$out/rootfs.squashfs
+  mksquashfs "$root" "$image" -noappend -comp zstd -no-xattrs \
+    -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH"
+  (cd "$out" && sha256sum rootfs.squashfs >rootfs.squashfs.sha256)
+  echo "Built $image"
+else
+  rm -rf "$out/rootfs"
+  mv "$root" "$out/rootfs"
+  echo "Built $out/rootfs"
+fi

@@ -14,10 +14,18 @@ name = "hotseat"
 path = "src/main.rs"
 
 [dependencies]
+bytes.workspace = true
 clap.workspace = true
 hotseat-host.workspace = true
 hotseat-proto.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [lints]
 workspace = true
