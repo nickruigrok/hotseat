@@ -9,11 +9,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
+use hotseat_guest::egress::Upstream;
 use hotseat_guest::shell::wm::TITLEBAR_HEIGHT;
 use hotseat_proto::{
     ActionData, ActionOutcome, ClickAction, ClickTarget, ControlAction, GuestMessage, HostMessage,
-    InputEvent, MouseButton, Point, RpcError, SeatEvent, SeatMode, SeatSpec, StreamFrame, Viewport,
-    WindowInfo, decode_guest_message, encode_host_message,
+    InputEvent, Launch, MouseButton, Point, RpcError, SeatEvent, SeatMode, SeatSpec, StreamFrame,
+    Viewport, WindowInfo, decode_guest_message, encode_host_message,
 };
 
 use crate::app::{Client, PointerEvent, decode_webp, open_red_window, pixel};
@@ -31,29 +32,44 @@ struct Guest {
     next_id: u64,
 }
 
+/// A fresh directory for one guest's sockets and files.
+fn test_dir() -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    std::env::temp_dir().join(format!(
+        "hotseat-control-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 impl Guest {
     fn start(viewport: Viewport) -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hotseat-control-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        Self::start_in(test_dir(), viewport, |_| {})
+    }
+
+    /// Starts the guest in `dir`, with whatever `configure` changes.
+    fn start_in(
+        dir: PathBuf,
+        viewport: Viewport,
+        configure: impl FnOnce(&mut GuestConfig),
+    ) -> Self {
         let socket = dir.join("host.sock");
         let runtime_dir = dir.join("run");
         // A crashed run's sockets would pass for this guest's.
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("test dir");
         let wayland = control::wayland_socket(&runtime_dir);
-        let config = GuestConfig {
+        let mut config = GuestConfig {
             endpoint: Endpoint::Unix(socket.clone()),
             runtime_dir,
             viewport,
             browser: "true".into(),
             browser_args: Vec::new(),
+            egress: None,
             user: None,
             reap_children: false,
         };
+        configure(&mut config);
         let thread = thread::spawn(move || control::run(&config));
         let deadline = Instant::now() + TIMEOUT;
         // The compositor's socket is bound after the host's: once it is,
@@ -656,4 +672,86 @@ fn a_host_asks_for_the_whole_screen_again_for_a_new_viewer() {
         }
     }
     assert!(guest.shut_down().is_ok());
+}
+
+#[test]
+fn apps_reach_the_hosts_egress_proxy_through_the_seats_loopback() {
+    // The host's side, apart from the guest's own directory.
+    let host_dir = test_dir();
+    let _ = std::fs::remove_dir_all(&host_dir);
+    std::fs::create_dir_all(&host_dir).expect("test dir");
+    // The host's proxy, as gVisor bind-mounts it.
+    let egress = host_dir.join("egress.sock");
+    let host_proxy = std::os::unix::net::UnixListener::bind(&egress).expect("binds");
+    // The browser, which writes down how it was started.
+    let started = host_dir.join("browser.txt");
+    let script = format!(
+        "{{ printf '%s\\n' \"$@\"; env; }} > {0}.tmp && mv {0}.tmp {0}",
+        started.display()
+    );
+    let mut guest = Guest::start_in(test_dir(), Viewport::default(), |config| {
+        config.browser = "/bin/sh".into();
+        config.browser_args = vec!["-c".into(), script.into(), "sh".into()];
+        config.egress = Some(Upstream::Unix(egress));
+    });
+    guest.ok(ControlAction::Launch(Launch {
+        url: "https://example.test/".to_owned(),
+    }));
+    let deadline = Instant::now() + TIMEOUT;
+    let started = loop {
+        if let Ok(started) = std::fs::read_to_string(&started) {
+            break started;
+        }
+        assert!(Instant::now() < deadline, "the browser never started");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let lines: Vec<&str> = started.lines().collect();
+    let proxy = lines
+        .first()
+        .and_then(|flag| flag.strip_prefix("--proxy-server="))
+        .expect("the browser is told of the proxy")
+        .to_owned();
+    assert_eq!(lines.get(1..3), Some(&["--", "https://example.test/"][..]));
+    let address = proxy
+        .strip_prefix("http://127.0.0.1:")
+        .expect("on loopback");
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        assert!(
+            lines.contains(&format!("{name}={proxy}").as_str()),
+            "{name}: {started}"
+        );
+    }
+    for name in ["NO_PROXY", "no_proxy"] {
+        assert!(
+            lines.contains(&format!("{name}=localhost,127.0.0.1,::1").as_str()),
+            "{name}: {started}"
+        );
+    }
+
+    // What an app sends there reaches the host's proxy, and back.
+    let mut app = std::net::TcpStream::connect(format!("127.0.0.1:{address}")).expect("connects");
+    app.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let request = b"CONNECT example.test:443 HTTP/1.1\r\n\r\n";
+    app.write_all(request).expect("writes");
+    let (mut host, _) = host_proxy
+        .accept()
+        .expect("the guest dials the host's proxy");
+    host.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut received = vec![0; request.len()];
+    host.read_exact(&mut received).expect("reads");
+    assert_eq!(received, request);
+    let answer = b"HTTP/1.1 200 OK\r\n\r\n";
+    host.write_all(answer).expect("answers");
+    let mut answered = vec![0; answer.len()];
+    app.read_exact(&mut answered).expect("reads");
+    assert_eq!(answered, answer);
+    assert!(guest.shut_down().is_ok());
+    let _ = std::fs::remove_dir_all(&host_dir);
 }

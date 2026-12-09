@@ -80,12 +80,14 @@ const API_POLL: Duration = Duration::from_millis(10);
 /// The largest answer read from the API.
 const MAX_API_RESPONSE: usize = 64 * 1024;
 
-/// The kernel command line: the guest is PID 1, listening on vsock.
-/// Firecracker adds `root=/dev/vda ro` for the read-only root drive.
+/// The kernel command line: the guest is PID 1, listening on vsock, and
+/// sends its apps' traffic to the egress proxy at host port
+/// [`EGRESS_VSOCK_PORT`]. Firecracker adds `root=/dev/vda ro` for the
+/// read-only root drive.
 fn boot_args() -> String {
     format!(
         "console=ttyS0 reboot=k panic=1 pci=off init={GUEST_PATH} -- --vsock-port \
-         {GUEST_VSOCK_PORT}"
+         {GUEST_VSOCK_PORT} --egress-vsock-port {EGRESS_VSOCK_PORT}"
     )
 }
 
@@ -157,19 +159,34 @@ impl FirecrackerDriver {
         Ok(Self { config, profiles })
     }
 
-    /// The Seat's `/home/seat` disk: its profile's, leased, or its own
-    /// scratch disk, new or copied from the snapshot it resumes from.
-    async fn home(&self, spec: &SeatSpec, dir: &SeatDir, snapshot: Option<&Path>) -> Result<Home> {
+    /// The Seat's `/home/seat` disk: its profile's, or its own scratch
+    /// disk, new or copied from the snapshot it resumes from. The profile is
+    /// the one `held` already leases, when it is that profile, and is
+    /// leased anew otherwise; `held` stays as it is either way.
+    async fn home(
+        &self,
+        spec: &SeatSpec,
+        dir: &SeatDir,
+        snapshot: Option<&Path>,
+        held: Option<&ProfileLease>,
+    ) -> Result<Home> {
         if let Some(profile) = &spec.profile {
-            let lease = self.profiles.acquire(profile.as_str())?;
-            let disk = lease.home_disk();
+            let (disk, lease) = match held {
+                Some(held) if held.name() == profile.as_str() => {
+                    (held.home_disk(), HomeLease::Held)
+                }
+                _ => {
+                    let lease = self.profiles.acquire(profile.as_str())?;
+                    (lease.home_disk(), HomeLease::New(lease))
+                }
+            };
             if !disk.exists() {
                 self.format(&disk).await?;
             }
             return Ok(Home {
                 drive: disk,
                 scratch: None,
-                lease: Some(lease),
+                lease,
             });
         }
         let scratch = dir.path().join(SCRATCH_DISK);
@@ -180,7 +197,7 @@ impl FirecrackerDriver {
         Ok(Home {
             drive: PathBuf::from(SCRATCH_DISK),
             scratch: Some(scratch),
-            lease: None,
+            lease: HomeLease::None,
         })
     }
 
@@ -281,7 +298,19 @@ struct Home {
     /// The Seat's own disk, when it has no profile.
     scratch: Option<PathBuf>,
     /// The profile's lease, when it has one.
-    lease: Option<ProfileLease>,
+    lease: HomeLease,
+}
+
+/// Where a Seat's profile lease comes from.
+#[derive(Debug)]
+enum HomeLease {
+    /// The Seat has no profile.
+    None,
+    /// Leased for this Seat.
+    New(ProfileLease),
+    /// The lease the paused Seat held, which the restored one takes over
+    /// only once it runs.
+    Held,
 }
 
 /// A started `firecracker` and its API.
@@ -292,7 +321,19 @@ struct Vmm {
 }
 
 impl Vmm {
-    fn into_seat(self, home: Home, proxy: EgressProxy, dir: SeatDir) -> FirecrackerSeat {
+    /// The started Seat, holding `held` when its home says so.
+    fn into_seat(
+        self,
+        home: Home,
+        held: &mut Option<ProfileLease>,
+        proxy: EgressProxy,
+        dir: SeatDir,
+    ) -> FirecrackerSeat {
+        let lease = match home.lease {
+            HomeLease::None => None,
+            HomeLease::New(lease) => Some(lease),
+            HomeLease::Held => held.take(),
+        };
         FirecrackerSeat {
             api: self.api,
             child: tokio::sync::Mutex::new(self.child),
@@ -301,8 +342,8 @@ impl Vmm {
                 port: GUEST_VSOCK_PORT,
             },
             scratch: home.scratch,
-            lease: Mutex::new(home.lease),
-            _proxy: proxy,
+            lease: Mutex::new(lease),
+            proxy: Mutex::new(Some(proxy)),
             dir,
         }
     }
@@ -330,7 +371,7 @@ impl SeatDriver for FirecrackerDriver {
         // Deleted with everything in it, and the VM killed, if the Seat
         // doesn't start.
         let dir = SeatDir::create()?;
-        let home = self.home(spec, &dir, None).await?;
+        let home = self.home(spec, &dir, None, None).await?;
         let proxy = Self::proxy(&dir, egress)?;
         let vmm = self.start_vmm(&dir).await?;
         let api = &vmm.api;
@@ -379,7 +420,7 @@ impl SeatDriver for FirecrackerDriver {
         .await?;
         api.put("/actions", &json!({ "action_type": "InstanceStart" }))
             .await?;
-        Ok(Box::new(vmm.into_seat(home, proxy, dir)))
+        Ok(Box::new(vmm.into_seat(home, &mut None, proxy, dir)))
     }
 
     async fn restore(
@@ -387,6 +428,7 @@ impl SeatDriver for FirecrackerDriver {
         snapshot: &Path,
         spec: &SeatSpec,
         egress: &Arc<EgressGuard>,
+        lease: &mut Option<ProfileLease>,
     ) -> Result<Box<dyn RunningSeat>> {
         let no_snapshot = || {
             HostError::Driver(format!(
@@ -420,11 +462,19 @@ impl SeatDriver for FirecrackerDriver {
             _ => {}
         }
         let dir = SeatDir::create()?;
-        let home = self.home(spec, &dir, Some(snapshot)).await?;
+        let home = self
+            .home(spec, &dir, Some(snapshot), lease.as_ref())
+            .await?;
         let proxy = Self::proxy(&dir, egress)?;
         let vmm = self.start_vmm(&dir).await?;
-        // The memory file is mapped private, copy-on-write: every clone
-        // reads the snapshot's pages and writes only its own.
+        // A profile snapshot mounts `home.ext4` in place, so once vCPUs
+        // resume it may only ever be loaded once: load paused, unlink the
+        // snapshot files while Firecracker still holds `vm.mem` mapped
+        // `MAP_PRIVATE`, and then resume vCPUs. That way a failed or
+        // cancelled boot can never replay stale memory over a disk the VM
+        // already modified. Scratch-disk snapshots keep their files so
+        // golden snapshots can be restored repeatedly.
+        let has_profile = spec.profile.is_some();
         vmm.api
             .put(
                 "/snapshot/load",
@@ -435,11 +485,15 @@ impl SeatDriver for FirecrackerDriver {
                         "backend_type": "File",
                     },
                     "enable_diff_snapshots": true,
-                    "resume_vm": true,
+                    "resume_vm": !has_profile,
                 }),
             )
             .await?;
-        Ok(Box::new(vmm.into_seat(home, proxy, dir)))
+        if has_profile {
+            remove_snapshot_files(snapshot)?;
+            vmm.api.patch("/vm", &json!({ "state": "Resumed" })).await?;
+        }
+        Ok(Box::new(vmm.into_seat(home, lease, proxy, dir)))
     }
 }
 
@@ -451,9 +505,11 @@ struct FirecrackerSeat {
     transport: GuestTransport,
     /// The Seat's own home disk, which goes into its snapshot on pause.
     scratch: Option<PathBuf>,
-    /// The profile the Seat holds, until it pauses or goes.
+    /// The profile the Seat holds, paused too, until it goes or hands it to
+    /// the Seat restored from its snapshot.
     lease: Mutex<Option<ProfileLease>>,
-    _proxy: EgressProxy,
+    /// The Seat's egress proxy, while its VM runs.
+    proxy: Mutex<Option<EgressProxy>>,
     dir: SeatDir,
 }
 
@@ -462,8 +518,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A Seat dropped without being destroyed, such as one whose start was
-/// cancelled, still goes: its VM is killed, then its proxy stopped, its
-/// profile released and its directory deleted, as the fields drop.
+/// cancelled, still goes: its VM is killed, then its profile released, its
+/// proxy stopped and its directory deleted, as the fields drop.
 impl Drop for FirecrackerSeat {
     fn drop(&mut self) {
         // A VM already stopped has nothing to kill.
@@ -481,11 +537,59 @@ impl RunningSeat for FirecrackerSeat {
         let mut child = self.child.lock().await;
         prepare_snapshot_dir(target)?;
         let target = &target.canonicalize()?;
+        self.api.patch("/vm", &json!({ "state": "Paused" })).await?;
+        if let Err(error) = self.snapshot(target).await {
+            // Nothing half-written stays, and the Seat runs on as it was.
+            if let Err(cleanup) = remove_snapshot_files(target) {
+                tracing::warn!(%cleanup, "deleting a failed snapshot failed");
+            }
+            if let Err(resume) = self.api.patch("/vm", &json!({ "state": "Resumed" })).await {
+                tracing::warn!(%resume, "resuming a Seat whose snapshot failed failed");
+            }
+            return Err(error);
+        }
+        // The snapshot holds the Seat now: its VM goes, its memory and its
+        // proxy. Its profile stays its own until it resumes or goes.
+        stop_child(&mut child).await?;
+        drop(lock(&self.proxy).take());
+        if let Some(scratch) = &self.scratch {
+            match std::fs::remove_file(scratch) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(%error, "deleting a paused Seat's disk failed");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn take_profile_lease(&self) -> Option<ProfileLease> {
+        lock(&self.lease).take()
+    }
+
+    fn put_profile_lease(&self, lease: ProfileLease) {
+        *lock(&self.lease) = Some(lease);
+    }
+
+    async fn destroy(mut self: Box<Self>) -> Result<()> {
+        let stopped = stop_child(self.child.get_mut()).await;
+        drop(lock(&self.proxy).take());
+        drop(lock(&self.lease).take());
+        // Deleted off the async worker even when the VM couldn't be stopped.
+        let removed = remove_all_blocking(self.dir.path().to_path_buf()).await;
+        stopped?;
+        removed?;
+        Ok(())
+    }
+}
+
+impl FirecrackerSeat {
+    /// Writes the paused VM's snapshot into `target`, with its own home
+    /// disk, if it has one. The VM must be paused, and is left so.
+    async fn snapshot(&self, target: &Path) -> Result<()> {
         let state = target.join(SNAPSHOT_STATE);
         let memory = target.join(SNAPSHOT_MEMORY);
-        self.api.patch("/vm", &json!({ "state": "Paused" })).await?;
-        let snapshot = self
-            .api
+        self.api
             .put(
                 "/snapshot/create",
                 &json!({
@@ -494,39 +598,16 @@ impl RunningSeat for FirecrackerSeat {
                     "mem_file_path": utf8(&memory)?,
                 }),
             )
-            .await;
-        let written = match snapshot {
-            Ok(()) if state.is_file() && memory.is_file() => Ok(()),
-            Ok(()) => Err(HostError::Driver(format!(
+            .await?;
+        if !state.is_file() || !memory.is_file() {
+            return Err(HostError::Driver(format!(
                 "firecracker wrote no snapshot to {}",
                 target.display()
-            ))),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = written {
-            // The Seat runs on as it was.
-            if let Err(resume) = self.api.patch("/vm", &json!({ "state": "Resumed" })).await {
-                tracing::warn!(%resume, "resuming a Seat whose snapshot failed failed");
-            }
-            return Err(error);
+            )));
         }
-        // The snapshot holds the Seat now: its VM goes, and its memory.
-        stop_child(&mut child).await?;
         if let Some(scratch) = &self.scratch {
-            move_disk(scratch, &target.join(SCRATCH_DISK)).await?;
+            save_disk(scratch, &target.join(SCRATCH_DISK)).await?;
         }
-        // Free while the Seat sleeps; resuming takes it again.
-        drop(lock(&self.lease).take());
-        Ok(())
-    }
-
-    async fn destroy(mut self: Box<Self>) -> Result<()> {
-        let stopped = stop_child(self.child.get_mut()).await;
-        drop(lock(&self.lease).take());
-        // Deleted off the async worker even when the VM couldn't be stopped.
-        let removed = remove_all_blocking(self.dir.path().to_path_buf()).await;
-        stopped?;
-        removed?;
         Ok(())
     }
 }
@@ -540,24 +621,29 @@ fn prepare_snapshot_dir(target: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(target)?;
+    remove_snapshot_files(target)?;
+    Ok(())
+}
+
+/// Unlinks a snapshot's files from `target`; files not there are no error.
+fn remove_snapshot_files(target: &Path) -> std::io::Result<()> {
     for name in [SNAPSHOT_STATE, SNAPSHOT_MEMORY, SCRATCH_DISK] {
         match std::fs::remove_file(target.join(name)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
     }
     Ok(())
 }
 
-/// Moves the disk `from` to `to`: renamed where both are on one file
-/// system, copied otherwise.
-async fn move_disk(from: &Path, to: &Path) -> Result<()> {
-    if std::fs::rename(from, to).is_ok() {
+/// Saves the paused VM's disk `from` as `to`, leaving `from` in place for
+/// the VM should the pause fail: linked where both are on one file system,
+/// which is instant and takes no space, copied otherwise.
+async fn save_disk(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::hard_link(from, to).is_ok() {
         return Ok(());
     }
-    clone_path(from, to).await?;
-    std::fs::remove_file(from)?;
-    Ok(())
+    clone_path(from, to).await
 }
 
 /// Firecracker's REST API on its Unix socket.
@@ -709,8 +795,8 @@ mod tests {
             let firecracker = script(
                 &dir.join("firecracker"),
                 &format!(
-                    "[ \"$1\" = --api-sock ] || exit 2\nprintf '%s\\n' \"$2\" >> '{}'\nexec \
-                     sleep 60\n",
+                    "[ \"$1\" = --api-sock ] || exit 2\nprintf '%s' $$ > firecracker.pid\n\
+                     printf '%s\\n' \"$2\" >> '{}'\nexec sleep 60\n",
                     log.display()
                 ),
             );
@@ -768,7 +854,8 @@ mod tests {
                     json!({
                         "kernel_image_path": kernel.to_str(),
                         "boot_args": "console=ttyS0 reboot=k panic=1 pci=off \
-                                      init=/sbin/hotseat-guest -- --vsock-port 1024",
+                                      init=/sbin/hotseat-guest -- --vsock-port 1024 \
+                                      --egress-vsock-port 1080",
                     }),
                 ),
                 call(
@@ -974,9 +1061,14 @@ mod tests {
             "the disk goes with it"
         );
         assert!(!dir.join("overlay.ext4").exists());
+        assert!(!vm_alive(&dir), "the VM is gone");
+        assert!(
+            !dir.join("vsock.sock_1080").exists(),
+            "the egress proxy stops"
+        );
 
         let restored = driver
-            .restore(&snapshot, &SeatSpec::default(), &deny())
+            .restore(&snapshot, &SeatSpec::default(), &deny(), &mut None)
             .await
             .expect("restores");
         let [_, restored_dir] = mock.seat_dirs().try_into().expect("two VMs");
@@ -1055,7 +1147,7 @@ mod tests {
             let snapshot = relative(&mock.dir.join("relative-snapshot"));
             seat.pause(&snapshot).await.expect("pauses");
             let restored = driver
-                .restore(&snapshot, &spec, &deny())
+                .restore(&snapshot, &spec, &deny(), &mut seat.take_profile_lease())
                 .await
                 .expect("restores");
             let calls = mock.take_calls();
@@ -1092,7 +1184,9 @@ mod tests {
             let snapshot = mock.dir.join("snapshot");
             seat.pause(&snapshot).await.expect("pauses");
             let before = mock.seat_dirs().len();
-            let refused = driver.restore(&snapshot, restored, &deny()).await;
+            let refused = driver
+                .restore(&snapshot, restored, &deny(), &mut None)
+                .await;
             assert!(
                 matches!(&refused, Err(HostError::Driver(message)) if message.contains("profile")),
                 "{:?}",
@@ -1117,8 +1211,28 @@ mod tests {
         assert_eq!(mock.take_calls(), vec![version_call()]);
     }
 
+    /// Whether the profile `name` in `mock`'s data directory is free.
+    fn profile_free(mock: &MockFirecracker, name: &str) -> bool {
+        match Profiles::new(&mock.config.data_dir).acquire(name) {
+            Ok(_) => true,
+            Err(HostError::ProfileInUse(_)) => false,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Whether the stand-in `firecracker` that ran in `dir` still runs.
+    fn vm_alive(dir: &Path) -> bool {
+        let pid = std::fs::read_to_string(dir.join("firecracker.pid")).expect("a pid");
+        std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill runs")
+            .success()
+    }
+
     #[tokio::test]
-    async fn a_profile_is_one_seats_until_it_pauses() {
+    async fn a_paused_seat_keeps_its_profile_until_it_resumes_or_goes() {
         let mock = MockFirecracker::start("v1.10.0");
         let driver = mock.driver();
         let spec = SeatSpec {
@@ -1134,39 +1248,67 @@ mod tests {
             .find(|call| call.path == "/drives/home")
             .expect("a home drive");
         assert_eq!(home.body["path_on_host"], json!(disk.to_str()));
-
         assert!(matches!(
             driver.create(&spec, &deny()).await.err(),
             Some(HostError::ProfileInUse(name)) if name == "work"
         ));
 
+        // The snapshot holds the disk mounted: no other Seat may change it
+        // while the Seat sleeps.
         let snapshot = mock.dir.join("snapshot");
         seat.pause(&snapshot).await.expect("pauses");
         assert!(
             !snapshot.join("overlay.ext4").exists(),
             "the profile stays put"
         );
-        drop(
-            Profiles::new(&mock.config.data_dir)
-                .acquire("work")
-                .expect("released"),
-        );
+        assert!(!profile_free(&mock, "work"));
+        assert!(matches!(
+            driver.create(&spec, &deny()).await.err(),
+            Some(HostError::ProfileInUse(_))
+        ));
 
+        // The restored Seat takes over the very lease the paused one held.
+        // Because the profile disk is mounted in place, restoring consumes
+        // the snapshot files before vCPUs resume, so stale memory can never
+        // be replayed over a modified disk.
+        let mut lease = seat.take_profile_lease();
+        assert!(lease.is_some());
+        assert!(!profile_free(&mock, "work"));
+        mock.take_calls();
         let restored = driver
-            .restore(&snapshot, &spec, &deny())
+            .restore(&snapshot, &spec, &deny(), &mut lease)
             .await
             .expect("restores");
-        assert!(matches!(
-            Profiles::new(&mock.config.data_dir).acquire("work"),
-            Err(HostError::ProfileInUse(_))
-        ));
-        restored.destroy().await.expect("destroys");
-        seat.destroy().await.expect("destroys");
-        drop(
-            Profiles::new(&mock.config.data_dir)
-                .acquire("work")
-                .expect("released"),
+        assert!(lease.is_none(), "the restored Seat holds it");
+        assert!(!profile_free(&mock, "work"));
+        assert!(!snapshot.join(SNAPSHOT_STATE).exists());
+        assert!(!snapshot.join(SNAPSHOT_MEMORY).exists());
+        let calls = mock.take_calls();
+        let load = calls
+            .iter()
+            .find(|call| call.path == "/snapshot/load")
+            .expect("snapshot load");
+        assert_eq!(load.body["resume_vm"], json!(false));
+        assert_eq!(
+            calls.last(),
+            Some(&call(Method::PATCH, "/vm", json!({ "state": "Resumed" })))
         );
+        // A second restore of the consumed snapshot is refused even if the
+        // lease is returned after a failed boot.
+        let mut replay_lease = restored.take_profile_lease();
+        let replay = driver
+            .restore(&snapshot, &spec, &deny(), &mut replay_lease)
+            .await;
+        assert!(
+            matches!(&replay, Err(HostError::Driver(message)) if message.contains("no Firecracker snapshot")),
+            "{:?}",
+            replay.err()
+        );
+        restored.put_profile_lease(replay_lease.expect("lease returned"));
+        seat.destroy().await.expect("destroys the paused Seat");
+        assert!(!profile_free(&mock, "work"), "still the restored Seat's");
+        restored.destroy().await.expect("destroys");
+        assert!(profile_free(&mock, "work"));
         assert_eq!(
             std::fs::read_to_string(mock.dir.join("mkfs.log"))
                 .expect("formatted")
@@ -1175,6 +1317,110 @@ mod tests {
             1,
             "a profile's disk is formatted once"
         );
+
+        // A paused Seat that goes releases it.
+        let seat = driver.create(&spec, &deny()).await.expect("boots");
+        seat.pause(&snapshot).await.expect("pauses");
+        assert!(!profile_free(&mock, "work"));
+        seat.destroy().await.expect("destroys the paused Seat");
+        assert!(profile_free(&mock, "work"));
+    }
+
+    #[tokio::test]
+    async fn a_scratch_snapshot_can_be_restored_more_than_once() {
+        let mock = MockFirecracker::start("1.12.0");
+        let driver = mock.driver();
+        let spec = SeatSpec::default();
+        let seat = driver.create(&spec, &deny()).await.expect("boots");
+        let snapshot = mock.dir.join("snapshot");
+        seat.pause(&snapshot).await.expect("pauses");
+        seat.destroy().await.expect("destroys");
+
+        let first = driver
+            .restore(&snapshot, &spec, &deny(), &mut None)
+            .await
+            .expect("first restore");
+        assert!(snapshot.join(SNAPSHOT_STATE).is_file());
+        assert!(snapshot.join(SNAPSHOT_MEMORY).is_file());
+        assert!(snapshot.join(SCRATCH_DISK).is_file());
+        let second = driver
+            .restore(&snapshot, &spec, &deny(), &mut None)
+            .await
+            .expect("second restore");
+        first.destroy().await.expect("destroys first");
+        second.destroy().await.expect("destroys second");
+    }
+
+    #[tokio::test]
+    async fn a_failed_restore_hands_the_profile_back() {
+        let mut mock = MockFirecracker::start("1.12.0");
+        let driver = mock.driver();
+        let spec = SeatSpec {
+            profile: Some("work".parse().expect("a name")),
+            ..SeatSpec::default()
+        };
+        let seat = driver.create(&spec, &deny()).await.expect("boots");
+        let snapshot = mock.dir.join("snapshot");
+        seat.pause(&snapshot).await.expect("pauses");
+
+        // Firecracker fails to start, after the home disk is chosen.
+        mock.config.firecracker_bin = mock.dir.join("missing-firecracker");
+        let broken = mock.driver();
+        let mut lease = seat.take_profile_lease();
+        let refused = broken.restore(&snapshot, &spec, &deny(), &mut lease).await;
+        assert!(
+            matches!(refused, Err(HostError::Driver(_))),
+            "{:?}",
+            refused.err()
+        );
+        assert!(lease.is_some(), "the lease comes back");
+        assert!(
+            snapshot.join(SNAPSHOT_STATE).is_file() && snapshot.join(SNAPSHOT_MEMORY).is_file(),
+            "the snapshot stays intact when vCPUs never ran"
+        );
+        assert!(!profile_free(&mock, "work"));
+        seat.put_profile_lease(lease.take().expect("a lease"));
+        assert!(!profile_free(&mock, "work"));
+        seat.destroy().await.expect("destroys");
+        assert!(profile_free(&mock, "work"));
+    }
+
+    #[tokio::test]
+    async fn a_pause_that_cant_save_the_disk_leaves_the_seat_running() {
+        let mock = MockFirecracker::start("1.12.0");
+        let driver = mock.driver();
+        let seat = driver
+            .create(&SeatSpec::default(), &deny())
+            .await
+            .expect("boots");
+        let [dir] = mock.seat_dirs().try_into().expect("one VM");
+        mock.take_calls();
+        // The disk can be neither linked nor copied into the snapshot.
+        std::fs::remove_file(dir.join("overlay.ext4")).expect("removes the disk");
+
+        let snapshot = mock.dir.join("snapshot");
+        assert!(seat.pause(&snapshot).await.is_err());
+        let calls = mock.take_calls();
+        assert_eq!(
+            calls.first(),
+            Some(&call(Method::PATCH, "/vm", json!({ "state": "Paused" })))
+        );
+        assert_eq!(
+            calls.last(),
+            Some(&call(Method::PATCH, "/vm", json!({ "state": "Resumed" })))
+        );
+        assert!(vm_alive(&dir), "the VM runs on");
+        assert!(dir.join("vsock.sock_1080").exists(), "and its egress proxy");
+        let left: Vec<_> = std::fs::read_dir(&snapshot)
+            .expect("the snapshot directory")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(
+            left,
+            Vec::<std::ffi::OsString>::new(),
+            "nothing half-written"
+        );
+        seat.destroy().await.expect("destroys");
     }
 
     #[tokio::test]
@@ -1184,7 +1430,7 @@ mod tests {
         std::fs::create_dir_all(&empty).expect("mkdir");
         assert!(matches!(
             mock.driver()
-                .restore(&empty, &SeatSpec::default(), &deny())
+                .restore(&empty, &SeatSpec::default(), &deny(), &mut None)
                 .await
                 .err(),
             Some(HostError::Driver(_))

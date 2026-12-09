@@ -8,6 +8,7 @@
 //! - [`wayland`]: the compositor apps draw into.
 //! - [`audio`]: the speaker, into the encoder.
 //! - [`control`]: the link to the host, and the session behind it.
+//! - [`egress`]: the apps' way out, through the host's egress proxy.
 //! - [`init`]: PID 1's duties and starting apps.
 
 pub mod arbiter;
@@ -16,9 +17,13 @@ pub mod audio;
 #[cfg(unix)]
 pub mod control;
 pub mod damage;
+#[cfg(unix)]
+pub mod egress;
 pub mod encoder;
 #[cfg(unix)]
 pub mod init;
+#[cfg(target_os = "linux")]
+mod netdev;
 pub mod shell;
 #[cfg(target_os = "linux")]
 mod vsock;

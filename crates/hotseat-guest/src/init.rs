@@ -120,6 +120,28 @@ impl AppLauncher {
         }
     }
 
+    /// Sends the apps' traffic through the HTTP proxy at `url`, by the
+    /// variables command-line tools and libraries read, in both cases,
+    /// except to the Seat itself ([`crate::egress::NO_PROXY`]).
+    #[must_use]
+    pub fn with_proxy(mut self, url: &str) -> Self {
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            self.env.push((name, OsString::from(url)));
+        }
+        for name in ["NO_PROXY", "no_proxy"] {
+            self.env
+                .push((name, OsString::from(crate::egress::NO_PROXY)));
+        }
+        self
+    }
+
     /// Starts the app, at `url` when given. The app runs on its own; as PID
     /// 1 the guest reaps it when it exits.
     ///
@@ -258,7 +280,10 @@ fn reap_exited() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub use pid1::{is_pid1, mount_home_disk, mount_pseudo_filesystems, power_off, stop_all_processes};
+pub use pid1::{
+    bring_up_loopback, is_pid1, mount_home_disk, mount_pseudo_filesystems, power_off,
+    stop_all_processes,
+};
 
 #[cfg(target_os = "linux")]
 mod pid1 {
@@ -365,6 +390,15 @@ mod pid1 {
         });
         if let Err(error) = mounted {
             tracing::error!(%error, "mounting the home disk failed");
+        }
+    }
+
+    /// Brings up the loopback interface, which a microVM's kernel leaves
+    /// down: the apps' proxy listens on it. A failure is logged; the Seat
+    /// still draws, without a way out.
+    pub fn bring_up_loopback() {
+        if let Err(error) = crate::netdev::bring_up_loopback() {
+            tracing::error!(%error, "bringing up the loopback interface failed");
         }
     }
 

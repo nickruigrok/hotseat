@@ -35,6 +35,7 @@ use crate::driver::{
     clone_path, remove_all_blocking, stop_child,
 };
 use crate::network::EgressGuard;
+use crate::profiles::ProfileLease;
 use crate::{HostError, Result};
 
 /// Overrides where `libkrun` is loaded from.
@@ -187,6 +188,7 @@ impl SeatDriver for LibkrunDriver {
         _snapshot: &Path,
         _spec: &SeatSpec,
         _egress: &Arc<EgressGuard>,
+        _lease: &mut Option<ProfileLease>,
     ) -> Result<Box<dyn RunningSeat>> {
         Err(HostError::SnapshotsUnsupported(DriverKind::Libkrun))
     }

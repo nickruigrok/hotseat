@@ -23,7 +23,7 @@ use hotseat_proto::{
 use crate::driver::{RunningSeat, SeatDir, SeatDriver, check_egress, remove_all_blocking};
 use crate::guest_conn::GuestConn;
 use crate::network::{EgressGuard, EgressRules};
-use crate::profiles;
+use crate::profiles::{self, ProfileLease};
 use crate::tokens::{
     SignedToken, TokenError, TokenSigner, ViewerClaims, ViewerScope, hex, unix_now,
 };
@@ -464,7 +464,9 @@ impl SeatManager {
 
     /// Wakes a paused Seat from its snapshot. The restored Seat replaces the
     /// paused one, whose handle is destroyed: a driver's restore must not
-    /// depend on it.
+    /// depend on it. The paused Seat's profile passes to the restored one
+    /// without ever being free, and goes back to the paused Seat, which
+    /// stays paused, when the restored one doesn't start.
     ///
     /// # Errors
     ///
@@ -477,17 +479,26 @@ impl SeatManager {
         }
         let mut running = seat.running.lock().await;
         // Destroyed while this waited for the lock.
-        if running.is_none() {
+        let Some(paused) = running.as_deref() else {
             return Err(HostError::SeatNotFound(id.clone()));
-        }
+        };
         if lock(&seat.live).status != SeatStatus::Paused {
             return Ok(seat.info());
         }
         let spec = lock(&seat.spec).clone();
+        let mut handover = LeaseHandover {
+            lease: paused.take_profile_lease(),
+            paused,
+        };
         let restored = self
             .driver
-            .restore(&seat.snapshot, &spec, &seat.egress)
+            .restore(&seat.snapshot, &spec, &seat.egress, &mut handover.lease)
             .await?;
+        // Kept here until the restored Seat runs, so it goes back to the
+        // paused Seat however this ends before then.
+        if let Some(lease) = restored.take_profile_lease() {
+            handover.lease = Some(lease);
+        }
         let conn = match boot(restored.as_ref(), &spec).await {
             Ok(conn) => conn,
             Err(error) => {
@@ -497,6 +508,10 @@ impl SeatManager {
                 return Err(error);
             }
         };
+        if let Some(lease) = handover.lease.take() {
+            restored.put_profile_lease(lease);
+        }
+        drop(handover);
         if let Some(paused) = running.replace(restored)
             && let Err(error) = paused.destroy().await
         {
@@ -521,6 +536,23 @@ impl SeatManager {
             if let Err(error) = self.destroy_seat(&id).await {
                 tracing::warn!(%error, seat = %id, "destroying a Seat on shutdown failed");
             }
+        }
+    }
+}
+
+/// A paused Seat's profile on its way to the Seat restored from its
+/// snapshot. Whatever hasn't reached a restored Seat that runs, when the
+/// restore or boot fails or the resume is cancelled midway, goes back to
+/// the paused Seat as this drops: the profile is never free in between.
+struct LeaseHandover<'a> {
+    paused: &'a dyn RunningSeat,
+    lease: Option<ProfileLease>,
+}
+
+impl Drop for LeaseHandover<'_> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            self.paused.put_profile_lease(lease);
         }
     }
 }

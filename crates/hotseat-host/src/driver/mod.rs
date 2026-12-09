@@ -30,6 +30,7 @@ use hotseat_proto::{EgressPolicy, SeatSpec};
 use tokio::process::{Child, Command};
 
 use crate::network::EgressGuard;
+use crate::profiles::ProfileLease;
 use crate::tokens::hex;
 use crate::{HostError, Result};
 
@@ -103,11 +104,19 @@ pub trait SeatDriver: Send + Sync {
 
     /// Starts a Seat from the snapshot in `snapshot`, a directory a pause or
     /// a golden snapshot build wrote.
+    ///
+    /// `lease` is the profile the paused Seat held, if any
+    /// ([`RunningSeat::take_profile_lease`]). A driver that restores a Seat
+    /// with that profile takes it from `lease` only once the restored Seat
+    /// holds it, so the profile is never free in between, and leaves it in
+    /// `lease` when the restore fails. Without one, the restored Seat takes
+    /// its profile anew.
     async fn restore(
         &self,
         snapshot: &Path,
         spec: &SeatSpec,
         egress: &Arc<EgressGuard>,
+        lease: &mut Option<ProfileLease>,
     ) -> Result<Box<dyn RunningSeat>>;
 }
 
@@ -117,9 +126,24 @@ pub trait RunningSeat: Send + Sync {
     /// Where the guest inside the Seat listens for the host.
     fn transport(&self) -> &GuestTransport;
 
-    /// Hibernates the Seat into the `target` directory and frees its memory
-    /// and its profile, if it has one.
+    /// Hibernates the Seat into the `target` directory and frees its
+    /// memory. A paused Seat keeps its profile, if it has one, until it is
+    /// resumed or destroyed: its snapshot holds the profile's disk mounted,
+    /// so no other Seat may change it meanwhile.
     async fn pause(&self, target: &Path) -> Result<()>;
+
+    /// Gives up the profile the Seat holds, if any, for the Seat restored
+    /// from its snapshot to hold on.
+    fn take_profile_lease(&self) -> Option<ProfileLease> {
+        None
+    }
+
+    /// Hands back a profile [`RunningSeat::take_profile_lease`] gave up,
+    /// when the Seat it went to never started. A Seat that holds no
+    /// profile drops it, releasing it.
+    fn put_profile_lease(&self, lease: ProfileLease) {
+        drop(lease);
+    }
 
     /// Stops the Seat and deletes its ephemeral disk.
     async fn destroy(self: Box<Self>) -> Result<()>;

@@ -220,6 +220,7 @@ impl SeatDriver for GvisorDriver {
         _snapshot: &Path,
         _spec: &SeatSpec,
         _egress: &Arc<EgressGuard>,
+        _lease: &mut Option<ProfileLease>,
     ) -> Result<Box<dyn RunningSeat>> {
         Err(HostError::SnapshotsUnsupported(DriverKind::Gvisor))
     }
@@ -312,7 +313,14 @@ fn build_oci_spec(
         "process": {
             "terminal": false,
             "user": { "uid": 0, "gid": 0 },
-            "args": [GUEST_PATH, "--socket", format!("{GUEST_CONTROL_DIR}/{GUEST_SOCKET}")],
+            "args": [
+                GUEST_PATH,
+                "--socket",
+                format!("{GUEST_CONTROL_DIR}/{GUEST_SOCKET}"),
+                // The guest's apps reach the host's egress proxy through it.
+                "--egress-socket",
+                format!("{GUEST_EGRESS_DIR}/{EGRESS_SOCKET}"),
+            ],
             "env": ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", SANDBOX_ENV],
             "cwd": "/",
             "capabilities": {
@@ -514,7 +522,9 @@ mod tests {
             json!([
                 "/sbin/hotseat-guest",
                 "--socket",
-                "/run/hotseat-host/guest.sock"
+                "/run/hotseat-host/guest.sock",
+                "--egress-socket",
+                "/run/hotseat-egress/egress.sock"
             ])
         );
         assert!(
