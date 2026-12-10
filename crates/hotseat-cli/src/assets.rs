@@ -11,9 +11,10 @@
 //! which goes again on any failure, as does a half-unpacked root file
 //! system.
 
-use std::fs::{self, File, Permissions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -41,6 +42,11 @@ const LOOPBACK_ORIGINS: [&str; 3] = ["http://127.0.0.1", "http://localhost", "ht
 const DEV_VERSION: &str = "0.0.0";
 /// Where, in the data directory, each release's images go.
 const RELEASES_DIR: &str = "releases";
+/// Suffix of the sibling lock file beside each versioned release directory.
+const RELEASE_LOCK_SUFFIX: &str = ".lock";
+/// How many times acquiring a release lease retries if a concurrent pruner
+/// unlinks the lock file right before we lock it.
+const MAX_LOCK_ATTEMPTS: usize = 16;
 /// The file of SHA-256s a release publishes for its assets.
 const CHECKSUMS: &str = "SHA256SUMS.txt";
 /// The largest `SHA256SUMS.txt` read: 64 KiB.
@@ -123,8 +129,92 @@ async fn or_cancel<T>(
     }
 }
 
+/// A shared hold on one version's managed release directory, keeping
+/// concurrent hosts of newer versions from pruning its images while this
+/// process downloads into it or boots Seats from it.
+///
+/// The lock is an advisory `flock` on `<data_dir>/releases/v<version>.lock`,
+/// held shared by every download and running host of that version and taken
+/// exclusively by [`prune_releases`] before removing an older version's
+/// directory. Releasing it on drop (or process exit) leaves no stale lock.
+#[derive(Debug)]
+pub(crate) struct ReleaseLease {
+    lock: File,
+}
+
+impl Drop for ReleaseLease {
+    /// Unlocks explicitly rather than relying solely on closing: a child
+    /// process forked meanwhile, before `exec`, holds a copy of the lock.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
+}
+
+/// Whether `config` uses the managed `<data_dir>/releases/v<version>`
+/// directory for at least one asset of `kind`.
+fn uses_default_release(kind: DriverKind, sandbox: &SandboxArgs, version: &str) -> bool {
+    if version == DEV_VERSION {
+        return false;
+    }
+    match kind {
+        DriverKind::Libkrun | DriverKind::Gvisor => sandbox.rootfs.is_none(),
+        DriverKind::Firecracker => sandbox.rootfs.is_none() || sandbox.kernel.is_none(),
+    }
+}
+
+/// Sibling lock file path for a release directory entry named `name` inside
+/// `releases`.
+fn release_lock_path(releases: &Path, name: &OsStr) -> PathBuf {
+    let mut lock_name = OsString::from(name);
+    lock_name.push(RELEASE_LOCK_SUFFIX);
+    releases.join(lock_name)
+}
+
+/// Whether `file` still refers to the non-symlink path on disk at `path`.
+fn same_file(file: &File, path: &Path) -> bool {
+    let (Ok(open), Ok(on_disk)) = (file.metadata(), fs::symlink_metadata(path)) else {
+        return false;
+    };
+    !on_disk.file_type().is_symlink() && open.dev() == on_disk.dev() && open.ino() == on_disk.ino()
+}
+
+/// Takes a shared [`ReleaseLease`] on `version`'s directory under
+/// `<data_dir>/releases`.
+fn acquire_release_lease(data_dir: &Path, version: &str) -> io::Result<ReleaseLease> {
+    let releases = data_dir.join(RELEASES_DIR);
+    fs::create_dir_all(&releases)?;
+    let name = format!("v{version}");
+    let lock_path = release_lock_path(&releases, OsStr::new(&name));
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is a symbolic link", lock_path.display()),
+            ));
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.lock_shared()?;
+        if same_file(&lock, &lock_path) {
+            return Ok(ReleaseLease { lock });
+        }
+        let _ = lock.unlock();
+    }
+    Err(io::Error::other(format!(
+        "couldn't acquire release lock {}",
+        lock_path.display()
+    )))
+}
+
 /// Downloads what the `kind` driver boots from and `config` doesn't have
 /// yet, unless `sandbox` named it or the driver can't run here anyway.
+/// Returns a [`ReleaseLease`] whenever `config` uses this version's managed
+/// release directory; the caller keeps it alive until no Seat can boot from
+/// those images anymore.
 ///
 /// # Errors
 ///
@@ -135,25 +225,55 @@ pub(crate) async fn ensure_assets(
     kind: DriverKind,
     sandbox: &SandboxArgs,
     config: &DriverConfig,
-) -> Result<(), CliError> {
-    if !prerequisites_met(kind, config) || missing(kind, sandbox, config).is_empty() {
-        return Ok(());
+) -> Result<Option<ReleaseLease>, CliError> {
+    if !prerequisites_met(kind, config) && !missing(kind, sandbox, config).is_empty() {
+        return Ok(None);
     }
-    let base = release_base_url(std::env::var_os(BASE_URL_ENV).as_deref())?;
+    let version = env!("CARGO_PKG_VERSION");
     let (cancel, trigger) = Cancel::channel();
     let mut watcher = AbortOnDrop(tokio::spawn(async move {
         let signal = crate::shutdown_signal().await;
         trigger.trigger();
         signal
     }));
-    let result = download_missing(
-        &base,
-        kind,
-        sandbox,
-        config,
-        &mut Progress::stderr(),
-        &cancel,
-    )
+    let result: Result<Option<ReleaseLease>, CliError> = async {
+        let lease = if uses_default_release(kind, sandbox, version) {
+            let data_dir = config.data_dir.clone();
+            let acquired = or_cancel(
+                async move {
+                    tokio::task::spawn_blocking(move || acquire_release_lease(&data_dir, version))
+                        .await
+                        .map_err(|error| CliError::Io(io::Error::other(error)))?
+                        .map_err(CliError::from)
+                },
+                &cancel,
+            )
+            .await?;
+            Some(acquired)
+        } else {
+            None
+        };
+        if missing(kind, sandbox, config).is_empty() {
+            if lease.is_some() {
+                prune_releases(&config.data_dir, version);
+            }
+            return Ok(lease);
+        }
+        if !prerequisites_met(kind, config) {
+            return Ok(None);
+        }
+        let base = release_base_url(std::env::var_os(BASE_URL_ENV).as_deref())?;
+        download_missing(
+            &base,
+            kind,
+            sandbox,
+            config,
+            &mut Progress::stderr(),
+            &cancel,
+        )
+        .await?;
+        Ok(lease)
+    }
     .await;
     if watcher.0.is_finished() {
         return match (&mut watcher.0).await {
@@ -258,7 +378,7 @@ pub(crate) fn default_images_dir(data_dir: &Path, version: &str) -> PathBuf {
 }
 
 /// Downloads, from the release at `base`, what [`missing`] names, then
-/// deletes what earlier releases downloaded.
+/// deletes unused directories that earlier releases downloaded.
 async fn download_missing<W: Write>(
     base: &str,
     kind: DriverKind,
@@ -300,25 +420,78 @@ async fn download_missing<W: Write>(
     Ok(())
 }
 
-/// Deletes the directories earlier releases' images went to, all in
-/// `<data_dir>/releases` but `version`'s. Profiles, snapshots and libkrun
-/// stay where they are, in the data directory itself. Best effort: an
-/// older `hotseat` still running, or a directory this user can't change,
-/// fails nothing.
+/// Deletes unused directories earlier releases' images went to, all in
+/// `<data_dir>/releases` but `version`'s. A directory whose sibling `.lock`
+/// is held by a running host or in-flight download is skipped, and removed on
+/// a later run once unused. Profiles, snapshots and libkrun stay where they
+/// are, in the data directory itself. Best effort: a directory this user
+/// can't change fails nothing.
 fn prune_releases(data_dir: &Path, version: &str) {
     if version == DEV_VERSION {
         return;
     }
     let keep = format!("v{version}");
-    let Ok(entries) = fs::read_dir(data_dir.join(RELEASES_DIR)) else {
+    let keep_lock = format!("v{version}{RELEASE_LOCK_SUFFIX}");
+    let releases = data_dir.join(RELEASES_DIR);
+    let Ok(entries) = fs::read_dir(&releases) else {
         return;
     };
+    let mut orphan_locks = Vec::new();
     for entry in entries.flatten() {
-        let stale =
-            entry.file_name() != keep.as_str() && entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if stale {
-            let _ = fs::remove_dir_all(entry.path());
+        let name = entry.file_name();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() && name != keep.as_str() {
+            prune_release_dir(&releases, &name, &entry.path());
+        } else if kind.is_file()
+            && name != keep_lock.as_str()
+            && entry.path().extension() == Some(OsStr::new("lock"))
+        {
+            orphan_locks.push(entry.path());
         }
+    }
+    for lock_path in orphan_locks {
+        let Some(stem) = lock_path.file_stem() else {
+            continue;
+        };
+        let dir = releases.join(stem);
+        if fs::symlink_metadata(&dir).is_ok() {
+            continue;
+        }
+        let Ok(lock) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            if same_file(&lock, &lock_path) && fs::symlink_metadata(&dir).is_err() {
+                let _ = fs::remove_file(&lock_path);
+            }
+            let _ = lock.unlock();
+        }
+    }
+}
+
+/// Removes one stale release directory `dir` if no host or download holds a
+/// shared lease on its sibling lock file.
+fn prune_release_dir(releases: &Path, name: &OsStr, dir: &Path) {
+    let lock_path = release_lock_path(releases, name);
+    if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return;
+    }
+    let Ok(lock) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    else {
+        return;
+    };
+    if lock.try_lock().is_ok() {
+        if same_file(&lock, &lock_path) && fs::remove_dir_all(dir).is_ok() {
+            let _ = fs::remove_file(&lock_path);
+        }
+        let _ = lock.unlock();
     }
 }
 
@@ -447,7 +620,7 @@ fn is_rootfs(dir: &Path) -> bool {
 /// The release to download from: `var`, the value of
 /// `HOTSEAT_RELEASE_BASE_URL`, when set, else this version's release, or
 /// the latest for a build that has none.
-fn release_base_url(var: Option<&std::ffi::OsStr>) -> Result<String, CliError> {
+fn release_base_url(var: Option<&OsStr>) -> Result<String, CliError> {
     let Some(value) = var.filter(|value| !value.is_empty()) else {
         return Ok(default_base_url(env!("CARGO_PKG_VERSION")));
     };
@@ -847,7 +1020,7 @@ fn unpack_entry<R: Read>(entry: &mut tar::Entry<'_, R>, dest: &Path) -> io::Resu
         }
         EntryType::Regular | EntryType::Continuous => {
             replace_file(existing.as_ref(), &target, &path)?;
-            let mut file = fs::OpenOptions::new()
+            let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
@@ -957,7 +1130,7 @@ impl Scratch {
     /// A new, empty file in `dir`, for downloading `name` into.
     fn file(dir: &Path, name: &str) -> io::Result<(Self, File)> {
         let path = Self::name(dir, name, "part");
-        let file = fs::OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o644)
@@ -1560,6 +1733,80 @@ mod tests {
         assert_eq!(names(&data.path().join("snapshots")), ["base"]);
     }
 
+    #[test]
+    fn pruning_keeps_releases_held_by_a_running_host_until_released() {
+        let data = TempDir::new();
+        let older = data.path().join("releases/v0.0.1");
+        fs::create_dir_all(older.join("rootfs/sbin")).expect("mkdir");
+        fs::write(older.join("rootfs/sbin/hotseat-guest"), "old").expect("writes");
+        let newer = data.path().join("releases/v0.1.0");
+        fs::create_dir_all(&newer).expect("mkdir");
+
+        // Two concurrent hosts of the same version both acquire shared leases.
+        let lease_a = acquire_release_lease(data.path(), "0.0.1").expect("first lease");
+        let lease_b = acquire_release_lease(data.path(), "0.0.1").expect("second lease");
+
+        // Pruning for a newer version skips the in-use directory and its lock.
+        prune_releases(data.path(), "0.1.0");
+        assert_eq!(
+            fs::read(older.join("rootfs/sbin/hotseat-guest")).expect("still present"),
+            b"old"
+        );
+
+        // Dropping only one of two hosts still keeps the directory protected.
+        drop(lease_a);
+        prune_releases(data.path(), "0.1.0");
+        assert!(older.is_dir());
+
+        // Once every host of v0.0.1 exits, pruning removes both the directory
+        // and its lock file, while keeping v0.1.0 intact.
+        drop(lease_b);
+        prune_releases(data.path(), "0.1.0");
+        assert!(!older.exists());
+        assert!(!data.path().join("releases/v0.0.1.lock").exists());
+        assert!(newer.is_dir());
+
+        // An orphan lock file with no directory is removed only when unlocked.
+        let orphan_lease = acquire_release_lease(data.path(), "0.0.2").expect("orphan lease");
+        prune_releases(data.path(), "0.1.0");
+        assert!(data.path().join("releases/v0.0.2.lock").is_file());
+        drop(orphan_lease);
+        prune_releases(data.path(), "0.1.0");
+        assert!(!data.path().join("releases/v0.0.2.lock").exists());
+
+        // A symlink in place of a lock file is refused and left untouched.
+        let target = data.path().join("outside");
+        fs::write(&target, "keep").expect("writes");
+        let bad_dir = data.path().join("releases/v0.0.3");
+        fs::create_dir_all(&bad_dir).expect("mkdir");
+        let bad_lock = data.path().join("releases/v0.0.3.lock");
+        std::os::unix::fs::symlink(&target, &bad_lock).expect("symlink");
+        assert!(acquire_release_lease(data.path(), "0.0.3").is_err());
+        prune_releases(data.path(), "0.1.0");
+        assert!(bad_dir.is_dir());
+        assert_eq!(fs::read(&target).expect("outside untouched"), b"keep");
+
+        // A waiter blocked on a lock that a pruner unlinks before releasing
+        // retries cleanly onto a fresh lock file.
+        let raced_lock = data.path().join("releases/v0.0.4.lock");
+        let pruner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&raced_lock)
+            .expect("opens lock");
+        pruner.lock().expect("exclusive lock");
+        let data_dir = data.path().to_path_buf();
+        let waiter = std::thread::spawn(move || acquire_release_lease(&data_dir, "0.0.4"));
+        // Give the waiter a moment to open and block on the old lock inode.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::remove_file(&raced_lock).expect("unlinks while locked");
+        pruner.unlock().expect("unlocks");
+        let lease = waiter.join().expect("joins").expect("retried lease");
+        assert!(same_file(&lease.lock, &raced_lock));
+    }
+
     #[tokio::test]
     async fn a_download_that_doesnt_match_its_sha256_leaves_nothing() {
         let data = TempDir::new();
@@ -1731,7 +1978,7 @@ mod tests {
 
     #[test]
     fn release_addresses_are_https_or_this_machine() {
-        let ok = |url: &str| release_base_url(Some(std::ffi::OsStr::new(url))).ok();
+        let ok = |url: &str| release_base_url(Some(OsStr::new(url))).ok();
         assert_eq!(
             ok("https://mirror.example/hotseat/").as_deref(),
             Some("https://mirror.example/hotseat")

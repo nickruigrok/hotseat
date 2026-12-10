@@ -444,6 +444,9 @@ struct LocalHost {
     addr: SocketAddr,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     stop_server: tokio::sync::oneshot::Sender<()>,
+    /// Shared hold on this version's managed release images, kept alive
+    /// until every Seat has stopped so newer versions don't prune them.
+    release_lease: Option<assets::ReleaseLease>,
 }
 
 async fn start_host(
@@ -455,7 +458,7 @@ async fn start_host(
     let api_key = checked_api_key(api_key)?;
     let kind = resolve_driver(driver)?;
     let config = sandbox.config(kind);
-    assets::ensure_assets(kind, sandbox, &config).await?;
+    let release_lease = assets::ensure_assets(kind, sandbox, &config).await?;
     let driver = open_driver(kind, &config)?;
     let manager = Arc::new(SeatManager::new_with_snapshots_dir(
         driver,
@@ -485,6 +488,7 @@ async fn start_host(
         addr,
         server,
         stop_server,
+        release_lease,
     })
 }
 
@@ -506,6 +510,7 @@ impl LocalHost {
         self.server
             .await
             .map_err(|error| CliError::Io(std::io::Error::other(error)))??;
+        drop(self.release_lease);
         Ok(())
     }
 }
@@ -712,7 +717,7 @@ async fn open_seat(host: &LocalHost, no_open: bool) -> Result<(), CliError> {
 async fn build_snapshot(out: &Path, sandbox: &SandboxArgs) -> Result<(), CliError> {
     init_logging();
     let config = sandbox.config(DriverKind::Firecracker);
-    assets::ensure_assets(DriverKind::Firecracker, sandbox, &config).await?;
+    let _release_lease = assets::ensure_assets(DriverKind::Firecracker, sandbox, &config).await?;
     let driver = open_driver(DriverKind::Firecracker, &config)?;
     let egress = Arc::new(EgressGuard::new(EgressRules::deny()));
     let spec = SeatSpec::default();
