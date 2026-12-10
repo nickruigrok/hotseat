@@ -263,6 +263,8 @@ enum Command {
         vcpus: u8,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         memory_mb: u32,
+        #[arg(long)]
+        disk: Option<PathBuf>,
     },
 }
 
@@ -349,12 +351,14 @@ fn main() -> ExitCode {
             egress_socket,
             vcpus,
             memory_mb,
+            disk,
         } => libkrun::enter_vm(&KrunVm {
             root,
             socket,
             egress_socket,
             vcpus,
             memory_mb,
+            disk,
         })
         .map(|_| ())
         .map_err(CliError::from),
@@ -1609,8 +1613,29 @@ mod tests {
         let parsed = vm("1", "256").expect("parses");
         assert!(matches!(
             parsed.command,
-            Command::KrunVm { ref socket, ref egress_socket, vcpus: 1, memory_mb: 256, .. }
+            Command::KrunVm { ref socket, ref egress_socket, vcpus: 1, memory_mb: 256, disk: None, .. }
                 if socket == Path::new("/s") && egress_socket == Path::new("/e")
+        ));
+        let with_disk = Cli::try_parse_from([
+            "hotseat",
+            "_krun-vm",
+            "--root",
+            "/r",
+            "--socket",
+            "/s",
+            "--egress-socket",
+            "/e",
+            "--vcpus",
+            "1",
+            "--memory-mb",
+            "256",
+            "--disk",
+            "/path/to/data.ext4",
+        ])
+        .expect("parses");
+        assert!(matches!(
+            with_disk.command,
+            Command::KrunVm { disk: Some(ref disk), .. } if disk == Path::new("/path/to/data.ext4")
         ));
         assert!(vm("0", "256").is_err());
         assert!(vm("1", "0").is_err());

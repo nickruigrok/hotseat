@@ -145,7 +145,8 @@ jobs:
       # libkrun at its pinned tag and commit; prepare the Debian sysroot via
       # its Makefile, then build only the `libkrun` package directly (skipping
       # unused workspace members like krun-input and keeping DYLD_LIBRARY_PATH
-      # intact past SIP-protected /usr/bin/make).
+      # intact past SIP-protected /usr/bin/make), with `blk` for each Seat's
+      # data disk (`krun_add_disk`).
       - name: Build libkrun
         run: |
           brew install lld xz
@@ -161,7 +162,7 @@ jobs:
           export CC_LINUX="/usr/bin/clang -target aarch64-linux-gnu -fuse-ld=lld -Wl,-strip-debug --sysroot $sysroot -B$gcc_lib -L$gcc_lib -Wno-c23-extensions"
           export LIBRARY_PATH="$GITHUB_WORKSPACE/stage/lib"
           export DYLD_LIBRARY_PATH="/Library/Developer/CommandLineTools/usr/lib:$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
-          cargo build --manifest-path "$RUNNER_TEMP/libkrun/Cargo.toml" --release --locked -p libkrun
+          cargo build --manifest-path "$RUNNER_TEMP/libkrun/Cargo.toml" --release --locked -p libkrun --features blk
           cp "$RUNNER_TEMP/libkrun/target/release/libkrun.dylib" stage/lib/libkrun.dylib
           install_name_tool -id @rpath/libkrun.dylib stage/lib/libkrun.dylib
           install_name_tool -add_rpath @loader_path stage/lib/libkrun.dylib

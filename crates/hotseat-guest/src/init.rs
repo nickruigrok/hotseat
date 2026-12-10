@@ -11,11 +11,11 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::fchown;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -111,9 +111,9 @@ pub fn seat_home(user: Option<SeatUser>) -> PathBuf {
 /// that; the browser, which keeps its profile there, then can't start. A
 /// home that stays someone else's is replaced by an empty one in memory,
 /// for the life of the Seat, unless the home is a mount point of its own,
-/// such as Firecracker's home disk: an empty home in memory would hide what
-/// the person kept there. Run it after the home disk is mounted. A failure
-/// is logged: the Seat still draws.
+/// such as the data disk's home ([`DATA_DIR`]): an empty home in memory
+/// would hide what the person kept there. Run it after the data disk is
+/// mounted. A failure is logged: the Seat still draws.
 pub fn ensure_seat_home(user: Option<SeatUser>) {
     let Some(user) = user else {
         return;
@@ -680,11 +680,190 @@ fn reap_exited() -> bool {
 
 #[cfg(target_os = "linux")]
 pub use pid1::{
-    bring_up_loopback, is_pid1, mount_home_disk, mount_pseudo_filesystems, power_off,
+    bring_up_loopback, is_pid1, mount_data_disk, mount_pseudo_filesystems, power_off,
     stop_all_processes,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use pid1::{is_mounted, mount_system_layers};
+
+/// Where a microVM Seat's data disk is mounted: root's alone, never seen in
+/// the app container. It holds the Seat's home, bound to [`SEAT_HOME`], and
+/// the system directories' writable layers, so what apps install takes no
+/// memory and lasts as long as the disk, a profile's across restarts.
+pub const DATA_DIR: &str = "/run/hotseat-data";
+
+/// The Seat's data disk, by the kernel's mount table (`/proc/self/mounts`)
+/// and which of the first two virtio disks exist: the second one under
+/// Firecracker, whose first is the root file system; the first one under
+/// libkrun, whose root file system is shared over `virtiofs` and which has
+/// no other disk. A first disk under any other root is never taken for
+/// data.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn find_data_disk_from(mounts: &str, first_disk: bool, second_disk: bool) -> Option<&'static str> {
+    if second_disk {
+        return Some("/dev/vdb");
+    }
+    // The last entry for `/` is the one on top.
+    let root_type = mounts.lines().rev().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let _source = fields.next()?;
+        (fields.next()? == "/").then(|| fields.next()).flatten()
+    });
+    (first_disk && root_type == Some("virtiofs")).then_some("/dev/vda")
+}
+
+/// How much of a disk's start [`is_blank_header`] reads: past ext4's
+/// superblock, at 1024, and any other format's signature.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DISK_HEADER_LEN: usize = 4096;
+
+/// Whether a disk starting with `header` is blank, as the host makes a new
+/// data disk: every byte zero. Anything else, a file system or not, is
+/// never formatted.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_blank_header(header: &[u8]) -> bool {
+    !header.is_empty() && header.iter().all(|&byte| byte == 0)
+}
+
+/// The flags every directory on a no-follow walk is opened with.
+const WALK_DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// The names along `path`, which must name something below where it
+/// starts: a `..` is refused.
+fn walk_names(path: &Path) -> io::Result<Vec<&OsStr>> {
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => names.push(name),
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} leaves where it starts", path.display()),
+                ));
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Opens `name` in `dir` with `flags`, never following a symbolic link;
+/// `None` when it is missing, a link, or under something that is no
+/// directory.
+fn open_child_nofollow(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    flags: OFlags,
+) -> io::Result<Option<OwnedFd>> {
+    match openat(
+        dir,
+        name,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => Ok(None),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+/// Opens `path` below `base` with `final_flags`, one name at a time, never
+/// following a symbolic link anywhere along it: what root opens in a
+/// directory someone else wrote, such as a persistent writable layer
+/// container root changed, can never lead it elsewhere. `None` when
+/// anything along it is missing, a link, or no directory. A FIFO in its
+/// place doesn't block the open.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn open_nofollow_in(
+    base: BorrowedFd<'_>,
+    path: &Path,
+    final_flags: OFlags,
+) -> io::Result<Option<OwnedFd>> {
+    let names = walk_names(path)?;
+    let Some((last, dirs)) = names.split_last() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "an empty path"));
+    };
+    let mut current: Option<OwnedFd> = None;
+    for name in dirs {
+        let dir = current.as_ref().map_or(base, AsFd::as_fd);
+        match open_child_nofollow(dir, name, WALK_DIR_FLAGS)? {
+            Some(fd) => current = Some(fd),
+            None => return Ok(None),
+        }
+    }
+    let dir = current.as_ref().map_or(base, AsFd::as_fd);
+    open_child_nofollow(dir, last, final_flags | OFlags::NONBLOCK)
+}
+
+/// [`open_nofollow_in`] from `/`, for the absolute `path`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn open_nofollow_from_root(path: &str, final_flags: OFlags) -> io::Result<Option<OwnedFd>> {
+    let root = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    open_nofollow_in(root.as_fd(), Path::new(path), final_flags)
+}
+
+/// Makes the directory `path` below `base` and any missing directory along
+/// it, the last with `leaf_mode` and the others with `parent_mode`, one
+/// name at a time, never following a symbolic link: a link along it is
+/// refused, and nothing is made where it points. Returns the last one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn ensure_dir_nofollow_in(
+    base: BorrowedFd<'_>,
+    path: &Path,
+    parent_mode: RawMode,
+    leaf_mode: RawMode,
+) -> io::Result<OwnedFd> {
+    let names = walk_names(path)?;
+    let mut current: Option<OwnedFd> = None;
+    for (index, name) in names.iter().enumerate() {
+        let mode = if index + 1 == names.len() {
+            leaf_mode
+        } else {
+            parent_mode
+        };
+        let dir = current.as_ref().map_or(base, AsFd::as_fd);
+        // Open before `mkdirat`: creating an existing entry under a
+        // read-only parent (such as squashfs `/` or the container's
+        // remounted read-only `/`) returns `EROFS` rather than `EEXIST`.
+        let next = match open_dir_nofollow(dir, *name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                match mkdirat(dir, *name, Mode::from_raw_mode(mode)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(errno) => return Err(errno.into()),
+                }
+                open_dir_nofollow(dir, *name)?
+            }
+            Err(errno) => return Err(errno.into()),
+        };
+        current = Some(next);
+    }
+    current.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty path"))
+}
+
+/// [`ensure_dir_nofollow_in`] from `/`, for the absolute `path`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn ensure_dir_nofollow(
+    path: &Path,
+    parent_mode: RawMode,
+    leaf_mode: RawMode,
+) -> io::Result<OwnedFd> {
+    let root = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    ensure_dir_nofollow_in(root.as_fd(), path, parent_mode, leaf_mode)
+}
 
 /// The options of an `overlay` mount that puts the writable `upper` over
 /// `lower`, with `work` its scratch directory. The index and metadata-only
@@ -703,21 +882,27 @@ fn overlay_options(lower: &Path, upper: &Path, work: &Path) -> String {
 #[cfg(target_os = "linux")]
 mod pid1 {
     use std::ffi::{CStr, CString};
-    use std::fs::{self, DirBuilder, Permissions};
-    use std::io;
-    use std::os::fd::AsFd;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, chown, fchown};
+    use std::fs::{self, Permissions};
+    use std::io::{self, Read as _};
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, fchown};
     use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, RawMode, fchmod, fstat, openat};
+    use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, RawMode, fchmod, fstat};
     use rustix::io::Errno;
-    use rustix::mount::{MountFlags, mount};
+    use rustix::mount::{MountFlags, UnmountFlags, mount, mount_bind, mount_remount, unmount};
     use rustix::process::{Pid, Signal, kill_process};
     use rustix::system::{RebootCommand, reboot};
 
-    use super::{overlay_options, reap_exited};
+    use super::{
+        DATA_DIR, DISK_HEADER_LEN, SEAT_HOME, ensure_dir_nofollow, ensure_dir_nofollow_in,
+        find_data_disk_from, is_blank_header, open_child_nofollow, open_dir_nofollow,
+        open_nofollow_from_root, overlay_options, reap_exited,
+    };
     use crate::contain::PRIVATE_DIR;
 
     /// What PID 1 mounts: target, filesystem, flags and options.
@@ -789,28 +974,150 @@ mod pid1 {
         }
     }
 
-    /// The disk a microVM gives the Seat for `/home/seat`, its second drive.
-    const HOME_DISK: &str = "/dev/vdb";
+    /// The data disk's home, bound to [`SEAT_HOME`].
+    const DATA_HOME: &str = "home";
+    /// The data disk's directory of the system directories' writable
+    /// layers.
+    const DATA_LAYERS: &str = "overlay";
+    /// Where the image installs `mke2fs` (`e2fsprogs`); else it is looked
+    /// for on `PATH`.
+    const MKE2FS: &str = "/sbin/mke2fs";
+    /// How a blank data disk is formatted. The host made it sparse and all
+    /// zeros, so neither the journal nor the inode tables need zeroing,
+    /// which would take up the whole of them on the host.
+    const MKE2FS_ARGS: &[&str] = &[
+        "-t",
+        "ext4",
+        "-q",
+        "-F",
+        "-m",
+        "0",
+        "-E",
+        "lazy_itable_init=1,lazy_journal_init=1",
+    ];
+    /// How the data disk is mounted: `noinit_itable`, as its inode tables
+    /// started as zeros on the host. No `nosuid`: `/usr`'s writable layer,
+    /// on it, keeps `sudo` setuid.
+    const DATA_MOUNT_OPTIONS: &CStr = c"noinit_itable";
 
-    /// Mounts the Seat's home disk at `/home/seat` when the VM has one, as
-    /// Firecracker's Seats do: their root file system is read-only.
-    pub fn mount_home_disk() {
-        if !Path::new(HOME_DISK).exists() || is_mounted(super::SEAT_HOME) {
+    /// Mounts the Seat's data disk at [`DATA_DIR`] when the VM has one,
+    /// formatting it first if it is blank, and binds its home to
+    /// [`SEAT_HOME`]: a Firecracker Seat always has one, as its root file
+    /// system is read-only, and a libkrun Seat when `libkrun` attaches
+    /// disks. A failure is logged: the Seat still draws, with its home and
+    /// installed packages in memory.
+    pub fn mount_data_disk() {
+        if is_mounted(DATA_DIR) {
             return;
         }
-        let mounted = fs::create_dir_all(super::SEAT_HOME).and_then(|()| {
-            mount(
-                HOME_DISK,
-                super::SEAT_HOME,
-                "ext4",
-                MountFlags::NOSUID.union(MountFlags::NODEV),
-                c"",
-            )
-            .map_err(io::Error::from)
-        });
-        if let Err(error) = mounted {
-            tracing::error!(%error, "mounting the home disk failed");
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let Some(device) = find_data_disk_from(
+            &mounts,
+            Path::new("/dev/vda").exists(),
+            Path::new("/dev/vdb").exists(),
+        ) else {
+            return;
+        };
+        if let Err(error) = mount_data(device) {
+            tracing::error!(%error, device, "mounting the data disk failed");
         }
+    }
+
+    /// Formats `device` if it is blank, mounts it at [`DATA_DIR`], root's
+    /// alone, makes its home and layers' directories, never through a
+    /// link, and binds the home to [`SEAT_HOME`] by its descriptor, so
+    /// `ensure_seat_home` gives the `seat` user that very directory. Any
+    /// failure after mounting tears down the partial mounts so neither
+    /// a broken [`DATA_DIR`] nor a SUID-enabled [`SEAT_HOME`] is left behind.
+    fn mount_data(device: &str) -> io::Result<()> {
+        if is_blank_disk(device)? {
+            format_disk(device)?;
+        }
+        fs::create_dir_all(DATA_DIR)?;
+        fs::set_permissions(DATA_DIR, Permissions::from_mode(0o700))?;
+        mount(
+            device,
+            DATA_DIR,
+            "ext4",
+            MountFlags::NODEV,
+            DATA_MOUNT_OPTIONS,
+        )?;
+        if let Err(error) = prepare_data_mounts() {
+            if unmount(DATA_DIR, UnmountFlags::empty()).is_err() {
+                let _ = unmount(DATA_DIR, UnmountFlags::DETACH);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn prepare_data_mounts() -> io::Result<()> {
+        let root = open_dir_nofollow(CWD, DATA_DIR)?;
+        own_dir_by_root(&root, 0o700)?;
+        let home = ensure_dir_nofollow_in(root.as_fd(), Path::new(DATA_HOME), 0o755, 0o755)?;
+        let layers = ensure_dir_nofollow_in(root.as_fd(), Path::new(DATA_LAYERS), 0o700, 0o700)?;
+        own_dir_by_root(&layers, 0o700)?;
+        if is_mounted(SEAT_HOME) {
+            return Ok(());
+        }
+        if !Path::new(SEAT_HOME).is_dir() {
+            fs::create_dir_all(SEAT_HOME)?;
+        }
+        mount_bind(format!("/proc/self/fd/{}", home.as_raw_fd()), SEAT_HOME)?;
+        if let Err(errno) = mount_remount(
+            SEAT_HOME,
+            MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
+            "",
+        ) {
+            drop(home);
+            if unmount(SEAT_HOME, UnmountFlags::empty()).is_err() {
+                let _ = unmount(SEAT_HOME, UnmountFlags::DETACH);
+            }
+            return Err(errno.into());
+        }
+        Ok(())
+    }
+
+    /// Whether `device` starts with only zeros ([`is_blank_header`]); a
+    /// disk too short to tell is not.
+    fn is_blank_disk(device: &str) -> io::Result<bool> {
+        let mut header = [0; DISK_HEADER_LEN];
+        match fs::File::open(device)?.read_exact(&mut header) {
+            Ok(()) => Ok(is_blank_header(&header)),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Formats the blank `device` as ext4 with the image's `mke2fs`.
+    fn format_disk(device: &str) -> io::Result<()> {
+        let program = if Path::new(MKE2FS).exists() {
+            MKE2FS
+        } else {
+            "mke2fs"
+        };
+        let output = Command::new(program)
+            .args(MKE2FS_ARGS)
+            .arg(device)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()?;
+        if output.status.success() {
+            tracing::info!(device, "formatted a new data disk");
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "{program} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
+    }
+
+    /// Makes the open directory `dir` root's, with `mode`.
+    fn own_dir_by_root(dir: &OwnedFd, mode: RawMode) -> io::Result<()> {
+        fchown(dir, Some(0), Some(0))?;
+        fchmod(dir, Mode::from_raw_mode(mode))?;
+        Ok(())
     }
 
     /// The system directories installing packages writes to, with their
@@ -818,7 +1125,7 @@ mod pid1 {
     /// programs, as `sudo`, and explicit `0:0` modes prevent an
     /// unprivileged host virtiofs share from making `/usr` or `/etc`
     /// non-root or group-writable (which `sudo` refuses to trust).
-    const SYSTEM_LAYERS: &[(&str, MountFlags, u32)] = &[
+    const SYSTEM_LAYERS: &[(&str, MountFlags, RawMode)] = &[
         ("/usr", MountFlags::NODEV, 0o755),
         ("/etc", MountFlags::NOSUID.union(MountFlags::NODEV), 0o755),
         ("/var", MountFlags::NOSUID.union(MountFlags::NODEV), 0o755),
@@ -849,16 +1156,29 @@ mod pid1 {
         "/var/lib/apt/lists/partial",
         "/var/cache/apt/archives/partial",
     ];
+    /// How many times a layer's mount is tried again while an earlier
+    /// container's mount of it is still going away, and how long apart:
+    /// half a second in all.
+    const LAYER_BUSY_RETRIES: u32 = 25;
+    const LAYER_BUSY_WAIT: Duration = Duration::from_millis(20);
 
     /// Mounts a fresh container-private `tmpfs` (without `nosuid`, so
     /// `/usr/bin/sudo` stays setuid) at [`PRIVATE_DIR`] inside the
-    /// container's private mount namespace, puts a writable `overlay` in it
-    /// over each system directory installing packages writes to, restores
+    /// container's private mount namespace, puts a writable `overlay` over
+    /// each system directory installing packages writes to, restores
     /// `sudo`'s ownership and modes through file descriptors, and ensures
-    /// `apt`'s `partial` directories exist. Because the `tmpfs` belongs
-    /// solely to this mount namespace, a restarted container always starts
-    /// from clean layers with no `EBUSY` race and no state from an earlier
-    /// instance, and the kernel reclaims its memory when the namespace ends.
+    /// `apt`'s `partial` directories exist.
+    ///
+    /// The layers are on the data disk when the Seat has one
+    /// ([`DATA_DIR`]): they take no memory and last as long as the disk,
+    /// across container restarts and, with a profile, Seat restarts. Root
+    /// in an earlier container wrote them, so everything here walks them
+    /// one name at a time and never follows a symbolic link: a directory
+    /// such as `/usr/libexec` replaced by a link can't lead root elsewhere.
+    /// Without a data disk the layers are in the `tmpfs`, which belongs
+    /// solely to this mount namespace: a restarted container starts from
+    /// clean layers, and the kernel reclaims their memory when it ends.
+    /// The `tmpfs` stages the container's `/dev` either way.
     pub(crate) fn mount_system_layers() {
         let mounted = fs::create_dir_all(PRIVATE_DIR).and_then(|()| {
             mount(
@@ -874,13 +1194,28 @@ mod pid1 {
             tracing::error!(%error, "the app container's private tmpfs couldn't be mounted");
             return;
         }
-        for &(dir, flags, mode) in SYSTEM_LAYERS {
-            if let Err(error) = mount_layer(Path::new(PRIVATE_DIR), dir, flags, mode) {
-                tracing::warn!(%error, dir, "a system directory stays read-only");
+        let backing = if is_mounted(DATA_DIR) {
+            DATA_DIR
+        } else {
+            PRIVATE_DIR
+        };
+        let layers = Path::new(backing).join(DATA_LAYERS);
+        match ensure_dir_nofollow(&layers, 0o700, 0o700) {
+            Ok(layers_fd) => {
+                for &(dir, flags, mode) in SYSTEM_LAYERS {
+                    if let Err(error) = mount_layer(&layers, &layers_fd, dir, flags, mode) {
+                        tracing::warn!(%error, dir, "a system directory stays read-only");
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "the system directories' writable layers couldn't be made");
             }
         }
         for &(path, mode) in SUDO_FILES {
-            if let Err(error) = own_by_root(CWD, path, mode, false) {
+            let owned = open_nofollow_from_root(path, OFlags::RDONLY)
+                .and_then(|fd| fd.map_or(Ok(()), |fd| own_by_root(&fd, mode, false)));
+            if let Err(error) = owned {
                 tracing::warn!(%error, path, "sudo may not trust a file it needs");
             }
         }
@@ -888,22 +1223,24 @@ mod pid1 {
             tracing::warn!(%error, "sudo may not trust its rules");
         }
         for dir in APT_PARTIAL_DIRS {
-            let made = Path::new(dir)
-                .parent()
-                .map_or(Ok(()), |parent| {
-                    DirBuilder::new().recursive(true).mode(0o755).create(parent)
-                })
-                .and_then(|()| DirBuilder::new().recursive(true).mode(0o700).create(dir));
-            if let Err(error) = made {
+            if let Err(error) = ensure_dir_nofollow(Path::new(dir), 0o755, 0o700) {
                 tracing::debug!(%error, dir, "apt's download directory couldn't be made");
             }
         }
     }
 
-    /// Mounts an `overlay` over `dir` whose writable layer is in `private`,
-    /// owned by `0:0` with `mode`. A missing `dir` is made, unless the
-    /// root file system is read-only, when it is skipped.
-    fn mount_layer(private: &Path, dir: &str, flags: MountFlags, mode: u32) -> io::Result<()> {
+    /// Mounts an `overlay` over `dir` whose writable layer is in `layers`
+    /// (open as `layers_fd`), its upper directory always owned by `0:0`
+    /// with `mode`, which the merged directory shows. A missing `dir` is
+    /// made, unless the root file system is read-only, when it is skipped.
+    /// A mount an earlier container still holds is waited for.
+    fn mount_layer(
+        layers: &Path,
+        layers_fd: &OwnedFd,
+        dir: &str,
+        flags: MountFlags,
+        mode: RawMode,
+    ) -> io::Result<()> {
         if is_mounted(dir) {
             return Ok(());
         }
@@ -915,38 +1252,35 @@ mod pid1 {
                 Err(error) => return Err(error),
             }
         }
-        let layer = private.join("overlay").join(dir.trim_start_matches('/'));
-        let (upper, work) = (layer.join("upper"), layer.join("work"));
-        fs::create_dir_all(&upper)?;
-        fs::create_dir_all(&work)?;
-        // The merged directory shows the upper one's owner and mode.
-        chown(&upper, Some(0), Some(0))?;
-        fs::set_permissions(&upper, Permissions::from_mode(mode))?;
-        let options = CString::new(overlay_options(target, &upper, &work))?;
-        mount("overlay", target, "overlay", flags, options.as_c_str()).map_err(io::Error::from)
+        let name = Path::new(dir.trim_start_matches('/'));
+        let layer = ensure_dir_nofollow_in(layers_fd.as_fd(), name, 0o700, 0o700)?;
+        let upper = ensure_dir_nofollow_in(layer.as_fd(), Path::new("upper"), 0o700, 0o700)?;
+        ensure_dir_nofollow_in(layer.as_fd(), Path::new("work"), 0o700, 0o700)?;
+        own_dir_by_root(&upper, mode)?;
+        let layer = layers.join(name);
+        let options = CString::new(overlay_options(
+            target,
+            &layer.join("upper"),
+            &layer.join("work"),
+        ))?;
+        let mut retries = 0;
+        loop {
+            match mount("overlay", target, "overlay", flags, options.as_c_str()) {
+                Err(Errno::BUSY) if retries < LAYER_BUSY_RETRIES => {
+                    retries += 1;
+                    thread::sleep(LAYER_BUSY_WAIT);
+                }
+                result => return result.map_err(io::Error::from),
+            }
+        }
     }
 
-    /// Makes `path` in `dir` root's, with `mode`, if it exists as a regular
-    /// file (or directory, unless `regular_only`) and isn't so already,
-    /// through its descriptor and never through a symbolic link. The owner
-    /// changes first, which clears a setuid bit, then the mode.
-    fn own_by_root(
-        dir: impl AsFd,
-        path: impl rustix::path::Arg,
-        mode: RawMode,
-        regular_only: bool,
-    ) -> io::Result<()> {
-        let fd = match openat(
-            dir,
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT | Errno::LOOP) => return Ok(()),
-            Err(errno) => return Err(errno.into()),
-        };
-        let stat = fstat(&fd)?;
+    /// Makes the open `fd` root's, with `mode`, if it is a regular file (or
+    /// directory, unless `regular_only`) and isn't so already, through the
+    /// descriptor. The owner changes first, which clears a setuid bit,
+    /// then the mode.
+    fn own_by_root(fd: &OwnedFd, mode: RawMode, regular_only: bool) -> io::Result<()> {
+        let stat = fstat(fd)?;
         let kind = FileType::from_raw_mode(stat.st_mode);
         let allowed = match kind {
             FileType::RegularFile => true,
@@ -958,27 +1292,22 @@ mod pid1 {
         }
         let owned = stat.st_uid == 0 && stat.st_gid == 0;
         if !owned {
-            fchown(&fd, Some(0), Some(0))?;
+            fchown(fd, Some(0), Some(0))?;
         }
         if !owned || stat.st_mode & 0o7777 != mode {
-            fchmod(&fd, Mode::from_raw_mode(mode))?;
+            fchmod(fd, Mode::from_raw_mode(mode))?;
         }
         Ok(())
     }
 
     /// Makes every regular file in [`SUDOERS_DIR`] root's, mode `0440`,
-    /// iterating directly through the opened directory descriptor so a
-    /// symlink planted in place of the directory can never be followed.
+    /// iterating directly through the directory's descriptor, reached
+    /// without following a symbolic link anywhere along its path, and
+    /// opening each file in it without following one either.
     fn own_sudoers_rules() -> io::Result<()> {
-        let fd = match openat(
-            CWD,
-            SUDOERS_DIR,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(()),
-            Err(errno) => return Err(errno.into()),
+        let Some(fd) = open_nofollow_from_root(SUDOERS_DIR, OFlags::RDONLY | OFlags::DIRECTORY)?
+        else {
+            return Ok(());
         };
         for entry in Dir::read_from(&fd)? {
             let entry = entry?;
@@ -986,8 +1315,14 @@ mod pid1 {
             if name.to_bytes() == b"." || name.to_bytes() == b".." {
                 continue;
             }
-            if matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown) {
-                own_by_root(&fd, name, 0o440, true)?;
+            if !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown) {
+                continue;
+            }
+            let name = std::ffi::OsStr::from_bytes(name.to_bytes());
+            if let Some(file) =
+                open_child_nofollow(fd.as_fd(), name, OFlags::RDONLY | OFlags::NONBLOCK)?
+            {
+                own_by_root(&file, 0o440, true)?;
             }
         }
         Ok(())
@@ -1166,6 +1501,161 @@ mod tests {
             "lowerdir=/usr,upperdir=/run/hotseat-private/overlay/usr/upper,\
              workdir=/run/hotseat-private/overlay/usr/work,index=off,metacopy=off"
         );
+    }
+
+    #[test]
+    fn the_data_disk_is_the_disk_that_isnt_the_root() {
+        let firecracker = "/dev/root / squashfs ro,relatime 0 0\nproc /proc proc rw 0 0\n";
+        let libkrun = "/dev/root / virtiofs rw,relatime 0 0\ntmpfs /run tmpfs rw 0 0\n";
+        // Firecracker: the first disk is the root, the second the data.
+        assert_eq!(
+            find_data_disk_from(firecracker, true, true),
+            Some("/dev/vdb")
+        );
+        // libkrun: the root is shared over virtiofs, the one disk is data.
+        assert_eq!(find_data_disk_from(libkrun, true, false), Some("/dev/vda"));
+        // No disk, as with a libkrun without block devices, or gVisor.
+        assert_eq!(find_data_disk_from(libkrun, false, false), None);
+        // A first disk that is the root is never data, nor one under an
+        // unknown root.
+        assert_eq!(find_data_disk_from(firecracker, true, false), None);
+        assert_eq!(
+            find_data_disk_from("/dev/vda / ext4 rw 0 0\n", true, false),
+            None
+        );
+        assert_eq!(find_data_disk_from("", true, false), None);
+        // The entry on top counts.
+        assert_eq!(
+            find_data_disk_from(
+                "rootfs / rootfs rw 0 0\n/dev/root / virtiofs rw 0 0\n",
+                true,
+                false
+            ),
+            Some("/dev/vda")
+        );
+    }
+
+    #[test]
+    fn only_an_all_zero_disk_is_blank() {
+        let mut header = [0_u8; DISK_HEADER_LEN];
+        assert!(is_blank_header(&header));
+        // ext4's magic, in its superblock at 1024.
+        header[1024 + 0x38] = 0x53;
+        header[1024 + 0x39] = 0xef;
+        assert!(!is_blank_header(&header));
+        let mut header = [0_u8; DISK_HEADER_LEN];
+        header[DISK_HEADER_LEN - 1] = 1;
+        assert!(!is_blank_header(&header));
+        assert!(!is_blank_header(&[]));
+    }
+
+    /// `dir`, opened.
+    fn open_dir(dir: &Path) -> OwnedFd {
+        openat(CWD, dir, WALK_DIR_FLAGS, Mode::empty()).expect("opens")
+    }
+
+    #[test]
+    fn a_no_follow_open_walks_real_directories_only() {
+        let dir = scratch("nofollow-open");
+        fs::create_dir_all(dir.join("usr/lib/sudo")).expect("mkdir");
+        fs::write(dir.join("usr/lib/sudo/sudoers.so"), "plugin").expect("writes");
+        let outside = dir.join("outside");
+        fs::create_dir_all(outside.join("sudo")).expect("mkdir");
+        fs::write(outside.join("sudo/sudoers.so"), "outside").expect("writes");
+        set_mode(&outside.join("sudo/sudoers.so"), 0o600);
+        let base = open_dir(&dir);
+
+        let found = open_nofollow_in(
+            base.as_fd(),
+            Path::new("usr/lib/sudo/sudoers.so"),
+            OFlags::RDONLY,
+        )
+        .expect("walks")
+        .expect("found");
+        let mut text = String::new();
+        io::Read::read_to_string(&mut fs::File::from(found), &mut text).expect("reads");
+        assert_eq!(text, "plugin");
+        assert!(
+            open_nofollow_in(base.as_fd(), Path::new("usr/missing/x"), OFlags::RDONLY)
+                .expect("walks")
+                .is_none()
+        );
+
+        // A link as the last name is refused.
+        std::os::unix::fs::symlink(outside.join("sudo/sudoers.so"), dir.join("usr/link.so"))
+            .expect("symlink");
+        assert!(
+            open_nofollow_in(base.as_fd(), Path::new("usr/link.so"), OFlags::RDONLY)
+                .expect("walks")
+                .is_none()
+        );
+
+        // A link in place of a directory along the way is refused too.
+        fs::remove_dir_all(dir.join("usr/lib")).expect("removes");
+        std::os::unix::fs::symlink(&outside, dir.join("usr/lib")).expect("symlink");
+        assert!(
+            open_nofollow_in(
+                base.as_fd(),
+                Path::new("usr/lib/sudo/sudoers.so"),
+                OFlags::RDONLY
+            )
+            .expect("walks")
+            .is_none()
+        );
+        assert_eq!(owner_and_mode(&outside.join("sudo/sudoers.so")).1, 0o600);
+        assert_eq!(
+            fs::read_to_string(outside.join("sudo/sudoers.so")).expect("reads"),
+            "outside"
+        );
+
+        // A path that climbs out is refused outright.
+        assert!(
+            open_nofollow_in(base.as_fd(), Path::new("usr/../outside"), OFlags::RDONLY).is_err()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_no_follow_mkdir_makes_nothing_through_a_link() {
+        let dir = scratch("nofollow-mkdir");
+        let base = open_dir(&dir);
+        ensure_dir_nofollow_in(
+            base.as_fd(),
+            Path::new("var/lib/apt/lists/partial"),
+            0o755,
+            0o700,
+        )
+        .expect("makes");
+        assert_eq!(owner_and_mode(&dir.join("var/lib/apt")).1, 0o755);
+        assert_eq!(
+            owner_and_mode(&dir.join("var/lib/apt/lists/partial")).1,
+            0o700
+        );
+        // Again, with everything there already.
+        ensure_dir_nofollow_in(
+            base.as_fd(),
+            Path::new("var/lib/apt/lists/partial"),
+            0o755,
+            0o700,
+        )
+        .expect("keeps");
+
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).expect("mkdir");
+        fs::remove_dir_all(dir.join("var/lib/apt")).expect("removes");
+        std::os::unix::fs::symlink(&outside, dir.join("var/lib/apt")).expect("symlink");
+        ensure_dir_nofollow_in(
+            base.as_fd(),
+            Path::new("var/lib/apt/lists/partial"),
+            0o755,
+            0o700,
+        )
+        .expect_err("a link along the way is refused");
+        assert!(
+            fs::read_dir(&outside).expect("lists").next().is_none(),
+            "nothing is made where the link points"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1490,5 +1980,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         child.stop().expect("nothing left to stop");
+    }
+
+    #[test]
+    fn a_no_follow_mkdir_opens_existing_dirs_under_a_read_only_parent() {
+        let dir = scratch("ro-nofollow-mkdir");
+        let existing = dir.join("var");
+        fs::create_dir_all(&existing).expect("mkdir");
+        set_mode(&dir, 0o555);
+        let base = open_dir_nofollow(CWD, &dir).expect("opens read-only base");
+
+        let leaf =
+            ensure_dir_nofollow_in(base.as_fd(), Path::new("var/lib/apt/partial"), 0o755, 0o700)
+                .expect("walks existing dir under read-only parent and creates children");
+        assert!(fstat(&leaf).is_ok());
+        assert!(existing.join("lib/apt/partial").is_dir());
+
+        set_mode(&dir, 0o755);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

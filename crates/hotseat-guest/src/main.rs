@@ -220,6 +220,9 @@ mod guest {
             // PID 1 must never exit: the kernel would panic. Under libkrun
             // the guest just exits, and its init stops the VM.
             shut_down();
+        } else if sets_up_vm(pid1, sandbox.as_deref()) {
+            // What was written to the data disk reaches it before then.
+            flush_disks();
         }
         code
     }
@@ -304,7 +307,7 @@ mod guest {
     #[cfg(target_os = "linux")]
     fn boot() {
         hotseat_guest::init::mount_pseudo_filesystems();
-        hotseat_guest::init::mount_home_disk();
+        hotseat_guest::init::mount_data_disk();
         hotseat_guest::init::bring_up_loopback();
     }
 
@@ -345,6 +348,14 @@ mod guest {
 
     #[cfg(not(target_os = "linux"))]
     fn shut_down() {}
+
+    #[cfg(target_os = "linux")]
+    fn flush_disks() {
+        rustix::fs::sync();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn flush_disks() {}
 
     #[cfg(test)]
     mod tests {

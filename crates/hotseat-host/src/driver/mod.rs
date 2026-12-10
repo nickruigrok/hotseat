@@ -19,7 +19,7 @@ pub mod libkrun;
 
 use std::fmt;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
@@ -41,6 +41,10 @@ pub const GUEST_VSOCK_PORT: u32 = 1024;
 /// The host vsock port a microVM's guest sends its apps' traffic to, which
 /// the driver joins to the Seat's egress proxy.
 pub const EGRESS_VSOCK_PORT: u32 = 1080;
+/// The size of a microVM Seat's data disk, which holds its `/home/seat` and
+/// the writable layers of the system directories installing packages
+/// writes to. Sparse: it takes only what is written.
+pub(crate) const DISK_BYTES: u64 = 16 << 30;
 
 /// How `cp` copies a root file system or disk, tried in order: cloned file
 /// by file with `clonefile` on APFS, else copied.
@@ -256,6 +260,69 @@ pub(crate) async fn clone_path(template: &Path, target: &Path) -> Result<()> {
         template.display(),
         String::from_utf8_lossy(&failure).trim()
     )))
+}
+
+/// Makes a new sparse file of [`DISK_BYTES`] beside `disk`, at
+/// `<disk>.new`, readable only by this user, for the caller to fill and
+/// move into place, so a disk that is there is always whole. A file a crash
+/// left there goes first; a link there is removed, never followed.
+pub(crate) fn new_sparse_disk(disk: &Path) -> Result<PathBuf> {
+    let mut partial = disk.as_os_str().to_owned();
+    partial.push(".new");
+    let partial = PathBuf::from(partial);
+    remove_if_exists(&partial)?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)?;
+    if let Err(error) = file.set_len(DISK_BYTES) {
+        drop(file);
+        let _ = std::fs::remove_file(&partial);
+        return Err(error.into());
+    }
+    Ok(partial)
+}
+
+/// Makes a blank sparse data disk at `disk` unless one is there: a microVM
+/// guest formats a disk that is all zeros on its first boot, so the host
+/// needs no `mkfs.ext4`.
+///
+/// # Errors
+///
+/// [`HostError::Driver`] when something other than a regular file, such as
+/// a link, is at `disk`, and [`HostError::Io`] when it can't be made.
+pub(crate) fn ensure_blank_disk(disk: &Path) -> Result<()> {
+    if ensure_regular_file_if_exists(disk)? {
+        return Ok(());
+    }
+    let partial = new_sparse_disk(disk)?;
+    std::fs::rename(&partial, disk).map_err(|error| {
+        let _ = std::fs::remove_file(&partial);
+        HostError::from(error)
+    })
+}
+
+/// Checks that `path`, if it exists, is a regular file (never a symlink or
+/// directory), returning whether it exists.
+pub(crate) fn ensure_regular_file_if_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(HostError::Driver(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Deletes the file (or link) at `path`; nothing there is no error.
+pub(crate) fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Deletes the directory `path` and everything in it; nothing there is no

@@ -12,9 +12,11 @@
 //!    through it), remounts `/` read-only so top-level symlinks such as
 //!    `/lib` stay untouched on writable rootfs drivers, mounts the
 //!    container's own writable overlays on `/usr`, `/etc`, `/var`, `/opt`
-//!    and `/root`, replaces `/dev` with a minimal read-only one without
-//!    disks or vsock, mounts an empty read-only directory over
-//!    [`PRIVATE_DIR`], and remounts `/sys` and its submounts read-only;
+//!    and `/root` (on the Seat's data disk when it has one, so what apps
+//!    install takes no memory), replaces `/dev` with a minimal read-only one
+//!    without disks or vsock, mounts an empty read-only directory over
+//!    [`PRIVATE_DIR`] and the data disk ([`crate::init::DATA_DIR`]), and
+//!    remounts `/sys` and its submounts read-only;
 //! 2. installs a seccomp filter ([`filter`]) that refuses vsock sockets,
 //!    mounts, `setns`, kernel and clock control, `ptrace` and `io_uring`,
 //!    for itself and every process after it (leaving `unshare` allowed so
@@ -499,7 +501,8 @@ mod sys {
         SockFilter, SpawnRequest, decode, encode, filter,
     };
     use crate::init::{
-        OwnedChild, SEAT_HOME, is_mounted, mount_system_layers, reap_zombies, stop_all_processes,
+        DATA_DIR, OwnedChild, SEAT_HOME, is_mounted, mount_system_layers, reap_zombies,
+        stop_all_processes,
     };
 
     // The filter is handed to the kernel as its own `sock_filter`s.
@@ -539,9 +542,10 @@ mod sys {
         ("stdout", "/proc/self/fd/1"),
         ("stderr", "/proc/self/fd/2"),
     ];
-    /// What apps must never see: the guest's private state, and the
-    /// host's socket directory in a sandbox that has one.
-    const HIDDEN: &[&str] = &[PRIVATE_DIR, "/run/hotseat-host"];
+    /// What apps must never see: the guest's private state, the data disk
+    /// (apps reach its home and their writable layers only through their
+    /// mounts), and the host's socket directory in a sandbox that has one.
+    const HIDDEN: &[&str] = &[PRIVATE_DIR, DATA_DIR, "/run/hotseat-host"];
 
     /// The running app container: the guest's end of the socket to its
     /// init, started again if it ever stops.
@@ -865,12 +869,12 @@ mod sys {
         )?;
         // Mount a fresh container-private `tmpfs` and writable system
         // overlays inside this mount namespace so the root mount
-        // namespace's `/usr` and `/etc` stay untouched and each container
-        // instance starts cleanly.
+        // namespace's `/usr` and `/etc` stay untouched: their layers are on
+        // the data disk when there is one, else in the `tmpfs`.
         mount_system_layers();
         minimal_dev()?;
         for dir in HIDDEN {
-            if Path::new(dir).is_dir() {
+            if fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
                 step(
                     dir,
                     mount(

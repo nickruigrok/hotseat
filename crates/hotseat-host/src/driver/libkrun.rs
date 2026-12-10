@@ -11,6 +11,15 @@
 //! copy-on-write where the file system can: what one Seat writes no other
 //! sees, and it goes with the Seat.
 //!
+//! A `libkrun` built with block devices (`blk`) gives each Seat a sparse
+//! data disk too, for `/home/seat` and the writable layers of the system
+//! directories installing packages writes to, so installed packages take no
+//! memory: its persistent profile's `home.ext4`, or its own in its
+//! directory. The host only makes a blank sparse file; the guest formats a
+//! disk that is all zeros on its first boot, so macOS needs no
+//! `mkfs.ext4`. A `libkrun` without block devices runs Seats without a
+//! data disk, and refuses a Seat with a profile.
+//!
 //! The guest listens on vsock; libkrun bridges that port to a Unix socket in
 //! the Seat's directory, which the host dials. The VM gets no network
 //! device and no socket impersonation: its only way out is the host vsock
@@ -43,10 +52,11 @@ use tokio::sync::Mutex;
 
 use crate::driver::{
     DriverKind, EGRESS_VSOCK_PORT, GUEST_PATH, GUEST_VSOCK_PORT, GuestTransport, RunningSeat,
-    SeatDir, SeatDriver, clone_path, default_data_dir, remove_all_blocking, stop_child,
+    SeatDir, SeatDriver, clone_path, default_data_dir, ensure_blank_disk, remove_all_blocking,
+    stop_child,
 };
 use crate::network::{EgressGuard, EgressProxy, SystemUpstream};
-use crate::profiles::ProfileLease;
+use crate::profiles::{ProfileLease, Profiles};
 use crate::{HostError, Result};
 
 /// Overrides where `libkrun` is loaded from.
@@ -60,6 +70,8 @@ const SOCKET_NAME: &str = "guest.sock";
 const EGRESS_SOCKET_NAME: &str = "egress.sock";
 /// The Seat's own root file system, in its directory.
 const ROOTFS_NAME: &str = "rootfs";
+/// The Seat's own data disk, in its directory, when it has no profile.
+const DATA_DISK_NAME: &str = "data.ext4";
 /// The longest line of the VM process's output logged as one event; a
 /// longer one is logged in pieces.
 const MAX_LOG_LINE: u64 = 4096;
@@ -211,6 +223,9 @@ pub struct LibkrunDriver {
     helper: PathBuf,
     /// The `libkrun` that loaded, which each VM process loads too.
     library: PathBuf,
+    /// Whether that `libkrun` attaches disks (`krun_add_disk`).
+    supports_disk: bool,
+    profiles: Profiles,
 }
 
 impl LibkrunDriver {
@@ -227,11 +242,13 @@ impl LibkrunDriver {
     }
 
     /// [`LibkrunDriver::new`], loading the installer's `libkrun` from
-    /// `data_dir` (the default data directory when `None`) too.
+    /// `data_dir` (the default data directory when `None`) too, and keeping
+    /// persistent profiles there.
     ///
     /// # Errors
     ///
-    /// As [`LibkrunDriver::new`].
+    /// As [`LibkrunDriver::new`], or [`HostError::Io`] when the data
+    /// directory has no absolute path.
     pub fn new_in(rootfs: &Path, data_dir: Option<&Path>) -> Result<Self> {
         let LibkrunStatus::Available(library) = probe_in(data_dir) else {
             return Err(HostError::Driver(format!(
@@ -248,11 +265,35 @@ impl LibkrunDriver {
         }
         let rootfs = rootfs.canonicalize()?;
         let helper = std::env::current_exe()?;
+        let supports_disk = ffi::Krun::load(&library).is_ok_and(|krun| krun.has_disk());
+        let data_dir = std::path::absolute(data_dir.map_or_else(default_data_dir, Path::to_owned))?;
         Ok(Self {
             rootfs,
             helper,
             library,
+            supports_disk,
+            profiles: Profiles::new(&data_dir),
         })
+    }
+
+    /// The Seat's data disk, made blank the first time: its profile's,
+    /// when `lease` holds one, else its own in `dir`. `None` when this
+    /// `libkrun` attaches no disks, which a Seat with a profile can't do
+    /// without.
+    fn data_disk(&self, lease: Option<&ProfileLease>, dir: &SeatDir) -> Result<Option<PathBuf>> {
+        if !self.supports_disk {
+            return match lease {
+                Some(_) => Err(HostError::Driver(
+                    "this libkrun lacks block device support (blk); update Hotseat to use \
+                     persistent profiles on libkrun"
+                        .to_owned(),
+                )),
+                None => Ok(None),
+            };
+        }
+        let disk = lease.map_or_else(|| dir.path().join(DATA_DISK_NAME), ProfileLease::home_disk);
+        ensure_blank_disk(&disk)?;
+        Ok(Some(disk))
     }
 }
 
@@ -277,8 +318,15 @@ impl SeatDriver for LibkrunDriver {
         spec: &SeatSpec,
         egress: &Arc<EgressGuard>,
     ) -> Result<Box<dyn RunningSeat>> {
+        // Held for the life of the Seat, and released if it doesn't start.
+        let lease = spec
+            .profile
+            .as_ref()
+            .map(|profile| self.profiles.acquire(profile.as_str()))
+            .transpose()?;
         // Deleted with everything in it if the Seat doesn't start.
         let dir = SeatDir::create()?;
+        let disk = self.data_disk(lease.as_ref(), &dir)?;
         let root = dir.path().join(ROOTFS_NAME);
         clone_path(&self.rootfs, &root).await?;
         let socket = dir.path().join(SOCKET_NAME);
@@ -308,6 +356,9 @@ impl SeatDriver for LibkrunDriver {
             // `hotseat`, which stops the VM.
             .process_group(0)
             .kill_on_drop(true);
+        if let Some(disk) = &disk {
+            command.arg("--disk").arg(disk);
+        }
         let current = std::env::var_os(LIBRARY_SEARCH_VAR);
         if let Some(search) = library_search_env(&self.library, current.as_deref()) {
             command.env(LIBRARY_SEARCH_VAR, search);
@@ -324,6 +375,7 @@ impl SeatDriver for LibkrunDriver {
             transport: GuestTransport::Unix(socket),
             proxy: Some(proxy),
             dir,
+            _lease: lease,
         }))
     }
 
@@ -372,11 +424,14 @@ struct KrunSeat {
     /// The Seat's egress proxy, until it is destroyed.
     proxy: Option<EgressProxy>,
     dir: SeatDir,
+    /// The profile whose disk the VM writes, held until the Seat goes;
+    /// last, so it is released after everything else.
+    _lease: Option<ProfileLease>,
 }
 
 /// A Seat dropped without being destroyed, such as one whose start was
-/// cancelled, still goes: its VM is killed, then its proxy stopped and its
-/// directory deleted, as the fields drop.
+/// cancelled, still goes: its VM is killed, then its proxy stopped, its
+/// directory deleted and its profile released, as the fields drop.
 impl Drop for KrunSeat {
     fn drop(&mut self) {
         // Its result needs no check: a VM already stopped has nothing to
@@ -422,6 +477,8 @@ pub struct KrunVm {
     pub vcpus: u8,
     /// Memory in MiB.
     pub memory_mb: u32,
+    /// The raw disk image attached as the guest's data disk, if any.
+    pub disk: Option<PathBuf>,
 }
 
 /// Turns this process into the VM `vm` describes. Returns only on failure;
@@ -441,6 +498,7 @@ pub fn enter_vm(vm: &KrunVm) -> Result<Infallible> {
     let root = c_path(&vm.root)?;
     let socket = c_path(&vm.socket)?;
     let egress_socket = c_path(&vm.egress_socket)?;
+    let disk = vm.disk.as_deref().map(c_path).transpose()?;
     let exec = c_string(GUEST_PATH)?;
     let args = [
         c_string("--vsock-port")?,
@@ -457,6 +515,7 @@ pub fn enter_vm(vm: &KrunVm) -> Result<Infallible> {
         vcpus: vm.vcpus,
         memory_mb: vm.memory_mb,
         root: &root,
+        disk: disk.as_deref(),
         socket: &socket,
         port: GUEST_VSOCK_PORT,
         egress_socket: &egress_socket,
@@ -506,6 +565,7 @@ mod ffi {
     type CreateCtx = unsafe extern "C" fn() -> i32;
     type SetVmConfig = unsafe extern "C" fn(u32, u8, u32) -> i32;
     type SetRoot = unsafe extern "C" fn(u32, *const c_char) -> i32;
+    type AddDisk = unsafe extern "C" fn(u32, *const c_char, *const c_char, bool) -> i32;
     type DisableImplicitVsock = unsafe extern "C" fn(u32) -> i32;
     type AddVsock = unsafe extern "C" fn(u32, u32) -> i32;
     type AddVsockPort2 = unsafe extern "C" fn(u32, u32, *const c_char, bool) -> i32;
@@ -516,12 +576,15 @@ mod ffi {
     /// No transparent socket impersonation: the VM gets no network, and
     /// reaches out only through the egress proxy's vsock port.
     const NO_TSI_FEATURES: u32 = 0;
+    /// The data disk's id in the VM.
+    const DATA_DISK_ID: &CStr = c"data";
 
     /// What [`Krun::enter`] boots.
     pub(super) struct VmConfig<'a> {
         pub(super) vcpus: u8,
         pub(super) memory_mb: u32,
         pub(super) root: &'a CStr,
+        pub(super) disk: Option<&'a CStr>,
         pub(super) socket: &'a CStr,
         pub(super) port: u32,
         pub(super) egress_socket: &'a CStr,
@@ -546,6 +609,14 @@ mod ffi {
             // the executable), or the system's library directories.
             let library = unsafe { Library::new(path.as_os_str()) }?;
             Ok(Self { library })
+        }
+
+        /// Whether this `libkrun` attaches disks: built with `blk`, it has
+        /// `krun_add_disk`.
+        pub(super) fn has_disk(&self) -> bool {
+            // SAFETY: only looks the symbol up, by the exact C signature
+            // `libkrun.h` declares for it; nothing is called.
+            unsafe { self.library.get::<AddDisk>("krun_add_disk") }.is_ok()
         }
 
         /// Calls `name`, a `libkrun` function of type `F`, through `call`,
@@ -583,6 +654,14 @@ mod ffi {
                 // the call.
                 unsafe { f(ctx, vm.root.as_ptr()) }
             })?;
+            // A raw image, never probed for another format, written to.
+            if let Some(disk) = vm.disk {
+                self.call::<AddDisk>("krun_add_disk", |f| {
+                    // SAFETY: `DATA_DISK_ID` and `disk` are NUL-terminated
+                    // strings that outlive the call.
+                    unsafe { f(ctx, DATA_DISK_ID.as_ptr(), disk.as_ptr(), false) }
+                })?;
+            }
             // Replaces the default vsock device, which impersonates the
             // guest's sockets on the host's network, with one that doesn't.
             self.call::<DisableImplicitVsock>("krun_disable_implicit_vsock", |f| {
@@ -637,6 +716,11 @@ mod tests {
     /// A Seat on `dir` whose VM is a process that waits, with its egress
     /// proxy running.
     fn seat(dir: SeatDir) -> KrunSeat {
+        seat_holding(dir, None)
+    }
+
+    /// [`seat`], holding `lease`.
+    fn seat_holding(dir: SeatDir, lease: Option<ProfileLease>) -> KrunSeat {
         let child = Command::new("sleep")
             .arg("60")
             .kill_on_drop(true)
@@ -653,6 +737,7 @@ mod tests {
             transport: GuestTransport::Unix(dir.path().join(SOCKET_NAME)),
             proxy: Some(proxy),
             dir,
+            _lease: lease,
         }
     }
 
@@ -829,6 +914,133 @@ mod tests {
         assert!(!path.join(ROOTFS_NAME).exists());
         drop(dir);
         assert!(!path.exists());
+    }
+
+    /// A driver keeping profiles in `data`, with or without disks, that
+    /// never gets as far as starting a VM in these tests.
+    fn driver(data: &Path, supports_disk: bool) -> LibkrunDriver {
+        LibkrunDriver {
+            rootfs: PathBuf::from("/nonexistent-rootfs"),
+            helper: PathBuf::from("/nonexistent-helper"),
+            library: PathBuf::from("/nonexistent-libkrun"),
+            supports_disk,
+            profiles: Profiles::new(data),
+        }
+    }
+
+    fn profile_spec(name: &str) -> SeatSpec {
+        SeatSpec {
+            profile: Some(name.parse().expect("a name")),
+            ..SeatSpec::default()
+        }
+    }
+
+    #[test]
+    fn a_new_data_disk_is_blank_sparse_and_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = SeatDir::create().expect("creates");
+        let disk = dir.path().join(DATA_DISK_NAME);
+        ensure_blank_disk(&disk).expect("makes");
+        let meta = fs::symlink_metadata(&disk).expect("stat");
+        assert!(meta.is_file());
+        assert_eq!(meta.len(), crate::driver::DISK_BYTES);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(
+            meta.blocks() * 512 < 1 << 20,
+            "sparse: {} blocks",
+            meta.blocks()
+        );
+        assert!(!dir.path().join("data.ext4.new").exists());
+
+        // A disk that is there is kept as it is.
+        fs::write(&disk, b"formatted").expect("writes");
+        ensure_blank_disk(&disk).expect("keeps");
+        assert_eq!(fs::read(&disk).expect("reads"), b"formatted");
+    }
+
+    #[test]
+    fn a_data_disk_is_never_made_through_a_link() {
+        let dir = SeatDir::create().expect("creates");
+        let target = dir.path().join("target");
+        fs::write(&target, b"elsewhere").expect("writes");
+
+        let disk = dir.path().join(DATA_DISK_NAME);
+        std::os::unix::fs::symlink(&target, &disk).expect("links");
+        assert!(matches!(
+            ensure_blank_disk(&disk),
+            Err(HostError::Driver(_))
+        ));
+        assert_eq!(fs::read(&target).expect("reads"), b"elsewhere");
+
+        // A link a crash or someone left in place of the partial disk is
+        // removed, never written through.
+        let other = dir.path().join("other.ext4");
+        std::os::unix::fs::symlink(&target, dir.path().join("other.ext4.new")).expect("links");
+        ensure_blank_disk(&other).expect("makes");
+        assert_eq!(fs::read(&target).expect("reads"), b"elsewhere");
+        assert_eq!(
+            fs::metadata(&other).expect("stat").len(),
+            crate::driver::DISK_BYTES
+        );
+    }
+
+    #[test]
+    fn a_seat_gets_its_profiles_disk_or_its_own() {
+        let data = SeatDir::create().expect("creates");
+        let driver = driver(data.path(), true);
+        let lease = driver.profiles.acquire("work").expect("acquires");
+        let dir = SeatDir::create().expect("creates");
+        let disk = driver.data_disk(Some(&lease), &dir).expect("a disk");
+        assert_eq!(disk, Some(lease.home_disk()));
+        assert!(lease.home_disk().is_file());
+        assert_eq!(
+            driver.data_disk(None, &dir).expect("a disk"),
+            Some(dir.path().join(DATA_DISK_NAME))
+        );
+
+        // Without block devices a Seat has no disk, and a profile can't be
+        // kept.
+        let old = self::driver(data.path(), false);
+        assert_eq!(old.data_disk(None, &dir).expect("none"), None);
+        assert!(matches!(
+            old.data_disk(Some(&lease), &dir),
+            Err(HostError::Driver(message)) if message.contains("blk")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_seat_holds_its_profile_and_a_failed_start_releases_it() {
+        let data = SeatDir::create().expect("creates");
+        let egress = Arc::new(EgressGuard::new(EgressRules::deny()));
+        let driver = driver(data.path(), false);
+
+        // A libkrun without disks refuses the profile, and lets it go.
+        assert!(matches!(
+            driver.create(&profile_spec("work"), &egress).await,
+            Err(HostError::Driver(message)) if message.contains("blk")
+        ));
+        let held = driver.profiles.acquire("work").expect("released");
+
+        // A profile another Seat holds is refused before anything starts.
+        assert!(matches!(
+            driver.create(&profile_spec("work"), &egress).await,
+            Err(HostError::ProfileInUse(name)) if name == "work"
+        ));
+
+        // A Seat holds its profile until it goes.
+        let seat = seat_holding(SeatDir::create().expect("creates"), Some(held));
+        assert!(matches!(
+            driver.profiles.acquire("work"),
+            Err(HostError::ProfileInUse(_))
+        ));
+        Box::new(seat).destroy().await.expect("destroys");
+        drop(
+            driver
+                .profiles
+                .acquire("work")
+                .expect("released on destroy"),
+        );
     }
 
     #[tokio::test]

@@ -103,7 +103,7 @@ const seat = await hotseat.seats.create({
     dark: { wallpaper: "dunes", surface: "#131929", accent: "#818CF8" }, // or a WebP data URL
   },
   egress: { policy: "allowlist", hosts: ["app.example.com"] },
-  profile: "billing", // optional persistent /home/seat volume
+  profile: "billing", // optional persistent /home/seat and installed packages
   audio: true,
 });
 
