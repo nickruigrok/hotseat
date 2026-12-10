@@ -1959,6 +1959,10 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let (commands, commands_in) = unbounded();
     let (wake, wake_in) = UnixStream::pair()?;
     let (messages_out, messages) = channel(MAX_QUEUED_MESSAGES);
+    // Kept alive across `drop(compositor)` and `flush_before_disconnect` so
+    // the I/O thread doesn't close the host socket before the container
+    // stops its apps and dirty disk pages finish syncing.
+    let keep_messages = messages_out.clone();
     let link = Link {
         commands,
         wake,
@@ -1999,18 +2003,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
             mode: SeatMode::default(),
         },
         Arc::clone(&encoder),
-        Box::new(move |message| {
-            if let Err(TrySendError::Full(message)) = messages_out.try_send(message) {
-                if awaited(&message) {
-                    tracing::warn!(
-                        "the host isn't reading; its connection closes rather than lose an action's result"
-                    );
-                    dropped_reply.send_replace(true);
-                } else {
-                    tracing::warn!("the host isn't reading; a message for it was dropped");
-                }
-            }
-        }),
+        Box::new(message_sink(messages_out, dropped_reply)),
         Box::new(move |request| start_app(&launcher, request)),
     )?;
     show_apps(&mut compositor, config);
@@ -2036,15 +2029,48 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command)
     });
-    // Dropping the session drops the saves' sender, so the I/O thread saves
-    // the person's last choices before it stops. Stopping the compositor
-    // closes its channels, and the shutdown signal stops it even mid-write
-    // to a host that isn't reading.
+    // Dropping the session drops the saves' sender so the I/O thread saves
+    // the person's last choices; `keep_messages` holds the host connection
+    // open while the compositor stops the app container and disks sync,
+    // then dropping `(keep_messages, stop_io)` closes it cleanly.
     drop(session);
     drop(compositor);
-    drop(stop_io);
+    flush_before_disconnect(config.reap_children);
+    drop((keep_messages, stop_io));
     finish_io(io);
     result.map_err(GuestError::from)
+}
+
+/// Flushes dirty disk pages after apps and the container have stopped,
+/// before closing the host control socket so `hotseat rm` or Ctrl+C
+/// doesn't kill the VM ahead of `sync()`.
+fn flush_before_disconnect(reap_children: bool) {
+    #[cfg(target_os = "linux")]
+    if reap_children {
+        rustix::fs::sync();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reap_children;
+}
+
+/// Hands compositor messages to the I/O thread, closing a stalled host's
+/// connection rather than silently dropping an awaited action result.
+fn message_sink(
+    messages_out: MessageSender<GuestMessage>,
+    dropped_reply: Arc<watch::Sender<bool>>,
+) -> impl FnMut(GuestMessage) + 'static {
+    move |message| {
+        if let Err(TrySendError::Full(message)) = messages_out.try_send(message) {
+            if awaited(&message) {
+                tracing::warn!(
+                    "the host isn't reading; its connection closes rather than lose an action's result"
+                );
+                dropped_reply.send_replace(true);
+            } else {
+                tracing::warn!("the host isn't reading; a message for it was dropped");
+            }
+        }
+    }
 }
 
 fn finish_io(io: thread::JoinHandle<io::Result<()>>) {

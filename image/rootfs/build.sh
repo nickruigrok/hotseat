@@ -30,6 +30,7 @@ PACKAGES=(
   pulseaudio-utils
   ca-certificates
   sudo
+  e2fsprogs
   fonts-inter
   fonts-noto-core
   fonts-noto-mono

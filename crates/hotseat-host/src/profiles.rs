@@ -3,7 +3,8 @@
 //!
 //! A profile is a directory: the sandbox's own form of the home inside it
 //! (a `home/` directory gVisor bind-mounts, or a `home.ext4` disk
-//! Firecracker attaches), and the `lock` file that keeps it to one Seat at
+//! Firecracker or libkrun attaches, which holds the system directories'
+//! writable layers, and so installed packages, too), and the `lock` file that keeps it to one Seat at
 //! a time. The lock is an advisory `flock` on that file, held by the
 //! [`ProfileLease`]: it holds across processes and is released when the
 //! lease drops, or when the host dies, so a crash leaves no stale lock.
@@ -23,10 +24,11 @@ pub const MAX_NAME_LEN: usize = 64;
 const LOCK_NAME: &str = "lock";
 /// The home a sandbox bind-mounts, in a profile.
 const HOME_DIR: &str = "home";
-/// The home a microVM attaches as a disk, in a profile.
+/// The disk a microVM attaches for the home and the system directories'
+/// writable layers, in a profile.
 const HOME_DISK: &str = "home.ext4";
 /// The `seat` user's id in every Seat image (`image/rootfs/build.sh`).
-pub(crate) const SEAT_UID: u32 = 1000;
+const SEAT_UID: u32 = 1000;
 
 /// Checks a profile name: 1 to [`MAX_NAME_LEN`] ASCII letters, digits,
 /// `.`, `_` or `-`, starting with a letter or digit, so it is one path
@@ -158,7 +160,8 @@ impl ProfileLease {
         Ok(home)
     }
 
-    /// The disk image a microVM attaches as `/home/seat`.
+    /// The disk image a microVM attaches for `/home/seat` and the system
+    /// directories' writable layers.
     #[must_use]
     pub fn home_disk(&self) -> PathBuf {
         self.dir.join(HOME_DISK)

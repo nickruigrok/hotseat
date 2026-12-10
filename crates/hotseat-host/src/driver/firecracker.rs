@@ -5,8 +5,9 @@
 //! directory, so every path the VM keeps in a snapshot (its vsock socket,
 //! its scratch disk) is relative to it and a restore in a fresh directory
 //! finds its own. The VM boots the shared root file system read-only, with
-//! `/home/seat` on a second disk: the Seat's own sparse scratch disk, or
-//! its persistent profile's.
+//! a second disk for `/home/seat` and the writable layers of the system
+//! directories installing packages writes to: the Seat's own sparse scratch
+//! disk, or its persistent profile's.
 //!
 //! The VM has no network device. The host reaches the guest through the
 //! vsock socket Firecracker bridges ([`GuestTransport::VsockUds`]); the
@@ -24,7 +25,7 @@
 //! Every path the driver hands Firecracker outside the Seat's directory is
 //! absolute, as Firecracker runs in that directory.
 
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -43,10 +44,11 @@ use tokio::time::Instant;
 
 use crate::driver::{
     DriverConfig, DriverKind, EGRESS_VSOCK_PORT, GUEST_PATH, GUEST_VSOCK_PORT, GuestTransport,
-    RunningSeat, SeatDir, SeatDriver, clone_path, remove_all_blocking, stop_child, utf8,
+    RunningSeat, SeatDir, SeatDriver, clone_path, ensure_regular_file_if_exists, new_sparse_disk,
+    remove_all_blocking, remove_if_exists, stop_child, utf8,
 };
 use crate::network::{EgressGuard, EgressProxy, SystemUpstream};
-use crate::profiles::{ProfileLease, Profiles, SEAT_UID};
+use crate::profiles::{ProfileLease, Profiles};
 use crate::{HostError, Result};
 
 /// The `firecracker` binary, found on `PATH`, unless configured.
@@ -66,8 +68,6 @@ const SNAPSHOT_MEMORY: &str = "vm.mem";
 /// The guest's vsock context id. Each VM has its own vsock device and
 /// socket, so every VM can use the first id a guest may have.
 const GUEST_CID: u32 = 3;
-/// The size of a new home disk. Sparse: it takes only what is written.
-const DISK_BYTES: u64 = 4 << 30;
 /// How long Firecracker may take to open its API.
 const API_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one API call may take; a snapshot of a large VM takes a while.
@@ -202,26 +202,14 @@ impl FirecrackerDriver {
         })
     }
 
-    /// Makes a new, empty ext4 disk at `disk`, owned inside by the `seat`
-    /// user and readable only by this user. Formatted beside it and moved
-    /// in place, so a disk that is there is always whole.
+    /// Makes a new, empty ext4 data disk at `disk`, readable only by this
+    /// user, whose root is root's: the guest keeps the Seat's home and the
+    /// system directories' writable layers in it. Formatted beside it and
+    /// moved in place, so a disk that is there is always whole.
     async fn format(&self, disk: &Path) -> Result<()> {
-        let mut partial = disk.as_os_str().to_owned();
-        partial.push(".new");
-        let partial = PathBuf::from(partial);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&partial)?;
-        // Narrowed too when a crash left one behind.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        file.set_len(DISK_BYTES)?;
-        drop(file);
+        let partial = new_sparse_disk(disk)?;
         let formatted = Command::new(&self.config.mkfs_bin)
-            .args(["-q", "-F", "-E"])
-            .arg(format!("root_owner={SEAT_UID}:{SEAT_UID}"))
+            .args(["-q", "-F", "-E", "root_owner=0:0"])
             .arg(&partial)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -230,7 +218,10 @@ impl FirecrackerDriver {
             .await;
         let failure = match formatted {
             Ok(output) if output.status.success() => {
-                std::fs::rename(&partial, disk)?;
+                std::fs::rename(&partial, disk).map_err(|error| {
+                    let _ = std::fs::remove_file(&partial);
+                    HostError::from(error)
+                })?;
                 return Ok(());
             }
             Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -676,28 +667,6 @@ fn resume_backup_tmp_path(disk: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Removes `path` if present, ignoring `NotFound`.
-fn remove_if_exists(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
-/// Checks that `path`, if it exists, is a regular file (never a symlink or
-/// directory), returning whether it exists.
-fn ensure_regular_file_if_exists(path: &Path) -> Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(true),
-        Ok(_) => Err(HostError::Driver(format!(
-            "{} is not a regular file",
-            path.display()
-        ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// Rolls `disk` back to its pre-resume backup if an earlier resume failed
 /// or was cancelled before committing, and clears any half-written staging
 /// file.
@@ -1133,7 +1102,7 @@ mod tests {
         );
         assert_eq!(mock.take_calls(), mock.boot_calls());
         let mkfs = std::fs::read_to_string(mock.dir.join("mkfs.log")).expect("formatted");
-        assert!(mkfs.contains("-E root_owner=1000:1000"), "{mkfs}");
+        assert!(mkfs.contains("-E root_owner=0:0"), "{mkfs}");
 
         let snapshot = mock.dir.join("snapshot");
         seat.pause(&snapshot).await.expect("pauses");
