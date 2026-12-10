@@ -241,7 +241,7 @@ pub fn delete_permanently(home: &Path, name: &OsStr) -> io::Result<()> {
         trash, files, info, ..
     } = existing_in(&home_fd, FlockOperation::LockExclusive)?.ok_or(io::ErrorKind::NotFound)?;
     let stat = statat(&files, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    let staged = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+    let (staged, _staging_lock) = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
         let (staging_name, staging) = make_staging(&trash, owner)?;
         let c_name = CString::new(name.as_bytes())?;
         if let Err(errno) = renameat_with(&files, name, &staging, name, RenameFlags::NOREPLACE) {
@@ -250,14 +250,15 @@ pub fn delete_permanently(home: &Path, name: &OsStr) -> io::Result<()> {
                 unlock_dir(&files, &c_name, mode | Mode::RWXU)?;
                 renameat_with(&files, name, &staging, name, RenameFlags::NOREPLACE)?;
             } else {
+                drop(staging);
                 let _ = unlinkat(&trash, staging_name.as_c_str(), AtFlags::REMOVEDIR);
                 return Err(errno.into());
             }
         }
-        Some(staging_name)
+        (Some(staging_name), Some(staging))
     } else {
         unlinkat(&files, name, AtFlags::empty())?;
-        None
+        (None, None)
     };
     let info_removed = match unlinkat(&info, info_name(name).as_os_str(), AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
@@ -277,8 +278,9 @@ pub fn delete_permanently(home: &Path, name: &OsStr) -> io::Result<()> {
 ///
 /// Swaps `files` and `info` into a private staging directory under `flock`
 /// in O(1) time, recreates fresh empty directories, releases `flock`, and
-/// removes the staged tree completely unlocked so large empties never block
-/// concurrent Trash operations on the desktop thread.
+/// removes the staged tree (plus any abandoned `.emptying-*` directories)
+/// completely unlocked so large empties never block concurrent Trash
+/// operations on the desktop thread.
 ///
 /// # Errors
 ///
@@ -297,22 +299,36 @@ pub fn empty_trash(home: &Path) -> io::Result<()> {
         return Ok(());
     };
     let has_items = !children(&files)?.is_empty() || !children(&info)?.is_empty();
-    if !has_items {
-        return Ok(());
-    }
-    let (staging_name, staging) = make_staging(&trash, owner)?;
-    drop((files, info));
-    renameat_with(&trash, FILES, &staging, FILES, RenameFlags::NOREPLACE)?;
-    if let Err(errno) = renameat_with(&trash, INFO, &staging, INFO, RenameFlags::NOREPLACE) {
-        let _ = renameat_with(&staging, FILES, &trash, FILES, RenameFlags::NOREPLACE);
-        let _ = unlinkat(&trash, staging_name.as_c_str(), AtFlags::REMOVEDIR);
-        return Err(errno.into());
-    }
-    let _ = walk(&trash, &[OsStr::new(FILES)], true, owner)?;
-    let _ = walk(&trash, &[OsStr::new(INFO)], true, owner)?;
-    drop(staging);
+    let staged = if has_items {
+        let (staging_name, staging) = make_staging(&trash, owner)?;
+        drop((files, info));
+        renameat_with(&trash, FILES, &staging, FILES, RenameFlags::NOREPLACE)?;
+        if let Err(errno) = renameat_with(&trash, INFO, &staging, INFO, RenameFlags::NOREPLACE) {
+            let _ = renameat_with(&staging, FILES, &trash, FILES, RenameFlags::NOREPLACE);
+            drop(staging);
+            let _ = unlinkat(&trash, staging_name.as_c_str(), AtFlags::REMOVEDIR);
+            return Err(errno.into());
+        }
+        let _ = walk(&trash, &[OsStr::new(FILES)], true, owner)?;
+        let _ = walk(&trash, &[OsStr::new(INFO)], true, owner)?;
+        Some((staging_name, staging))
+    } else {
+        drop((files, info));
+        None
+    };
     let _ = flock(&trash, FlockOperation::Unlock);
-    remove_at(&trash, &staging_name, 0)
+    let mut first_error = None;
+    if let Some((staging_name, _staging_lock)) = staged
+        && let Err(error) = remove_at(&trash, &staging_name, 0)
+    {
+        first_error = Some(error);
+    }
+    if let Err(error) = sweep_abandoned(&trash)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Whether nothing is in the Trash: one look at its `files`, cheap enough
@@ -407,8 +423,11 @@ struct TrashDirs {
     info: OwnedFd,
 }
 
-/// Creates a fresh private staging directory inside `trash` for unlocked
-/// recursive deletion.
+const STAGING_PREFIX: &[u8] = b".emptying-";
+
+/// Creates a fresh private staging directory inside `trash` held under an
+/// exclusive `flock` until the returned descriptor is dropped, so active
+/// empties are never touched by [`sweep_abandoned`].
 fn make_staging(trash: &OwnedFd, owner: Owner) -> io::Result<(CString, OwnedFd)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -420,6 +439,7 @@ fn make_staging(trash: &OwnedFd, owner: Owner) -> io::Result<(CString, OwnedFd)>
             Ok(()) => {
                 let fd = open_dir(trash, name.as_c_str())?;
                 chown(&fd, owner)?;
+                lock_trash(&fd, FlockOperation::LockExclusive)?;
                 return Ok((name, fd));
             }
             Err(Errno::EXIST) => {}
@@ -427,6 +447,31 @@ fn make_staging(trash: &OwnedFd, owner: Owner) -> io::Result<(CString, OwnedFd)>
         }
     }
     Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// Retries deletion of any `.emptying-*` staging directories left behind by
+/// an earlier failed or interrupted delete, skipping any directory still
+/// actively locked by another process.
+fn sweep_abandoned(trash: &OwnedFd) -> io::Result<()> {
+    let mut first_error = None;
+    for child in children(trash)? {
+        if !child.as_bytes().starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let Ok(fd) = open_dir(trash, child.as_c_str()) else {
+            continue;
+        };
+        if flock(&fd, FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        if let Err(error) = remove_at(trash, &child, 0)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        drop(fd);
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn lock_trash(trash: &OwnedFd, op: FlockOperation) -> io::Result<()> {
@@ -946,5 +991,35 @@ mod tests {
             listed.len(),
             "every remaining file in Trash/files must have its .trashinfo"
         );
+    }
+
+    #[test]
+    fn empty_trash_sweeps_abandoned_staging_dirs_and_skips_active_ones() {
+        let home = Home::new("sweep");
+        let root = home.home();
+        let path = root.join("seed.txt");
+        fs::write(&path, "x").expect("write");
+        move_to_trash(&root, &path).expect("trash");
+        empty_trash(&root).expect("initial empty");
+
+        let trash_root = root.join(".local/share/Trash");
+        let stale = trash_root.join(".emptying-stale-1");
+        fs::create_dir_all(stale.join("files")).expect("mkdir");
+        fs::write(stale.join("files/leftover.txt"), "old").expect("write");
+
+        let active = trash_root.join(".emptying-active-2");
+        fs::create_dir_all(&active).expect("mkdir");
+        let active_fd = open_dir(CWD, &active).expect("open");
+        lock_trash(&active_fd, FlockOperation::LockExclusive).expect("lock");
+
+        // Even with fresh files/info empty, empty_trash sweeps abandoned
+        // staging dirs while leaving actively locked ones untouched.
+        empty_trash(&root).expect("sweep");
+        assert!(!stale.exists(), "abandoned staging dir must be removed");
+        assert!(active.exists(), "actively locked staging dir must remain");
+        drop(active_fd);
+
+        empty_trash(&root).expect("sweep after unlock");
+        assert!(!active.exists(), "unlocked staging dir is now swept");
     }
 }
