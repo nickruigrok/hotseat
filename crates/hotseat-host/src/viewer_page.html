@@ -685,12 +685,14 @@
           canvas.style.width = `${viewport.width * scale}px`;
           canvas.style.height = `${viewport.height * scale}px`;
         };
+        // The largest side the Seat's compositor accepts.
+        const MAX_SCREEN_SIDE = 4096;
         // Asks the Seat for the stage's settled CSS size at one Seat pixel to
         // a CSS pixel, unless it has it or was just asked for it.
         const fit = () => {
           if (!stageSize || !viewport || !connected || !canDrive) return;
-          const width = Math.min(stageSize.width, 0xffff);
-          const height = Math.min(stageSize.height, 0xffff);
+          const width = Math.min(stageSize.width, MAX_SCREEN_SIDE);
+          const height = Math.min(stageSize.height, MAX_SCREEN_SIDE);
           const same = (v) =>
             v?.width === width && v.height === height && v.dpr === 1;
           if (width === 0 || height === 0 || same(viewport) || same(asked)) {

@@ -103,6 +103,17 @@ enum HangUp {
     Lost,
 }
 
+/// Whether a guest connection is still open, closed on purpose, or lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnLiveness {
+    /// Still connected.
+    Open,
+    /// Closed after the host asked for it (for instance while pausing).
+    ExpectedClose,
+    /// Closed unexpectedly: the guest crashed or its VM died.
+    Lost,
+}
+
 /// What the guest answered a request with.
 #[derive(Debug)]
 enum Reply {
@@ -751,6 +762,18 @@ impl GuestConn {
     #[must_use]
     pub fn is_lost(&self) -> bool {
         lock(&self.shared.state).hang_up == HangUp::Lost
+    }
+
+    /// Reads whether the connection is open, closed as expected, or lost
+    /// atomically under the connection state lock.
+    #[must_use]
+    pub(crate) fn liveness(&self) -> ConnLiveness {
+        let state = lock(&self.shared.state);
+        match (state.closed, state.hang_up) {
+            (false, _) => ConnLiveness::Open,
+            (true, HangUp::Lost) => ConnLiveness::Lost,
+            (true, HangUp::Expected | HangUp::Open) => ConnLiveness::ExpectedClose,
+        }
     }
 
     /// Tells the connection the host is stopping or pausing the Seat: the

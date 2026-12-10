@@ -23,7 +23,7 @@ use hotseat_host::{
     DriverConfig, DriverKind, EgressGuard, EgressRules, HostError, SeatManager, TokenSigner,
     ViewerScope,
 };
-use hotseat_proto::{SeatId, SeatInfo, SeatSpec, SeatStatus};
+use hotseat_proto::{SeatId, SeatInfo, SeatSpec};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::http::uri::Authority;
 use hyper::{Method, Request, StatusCode, header};
@@ -527,22 +527,6 @@ impl LocalHost {
     }
 }
 
-/// Resolves once `id`'s guest is gone unexpectedly and no other Seat on
-/// `manager` is running or paused: the Seat `up` started stopped, and the
-/// host it started has nothing left to serve.
-async fn seat_stopped(manager: &SeatManager, id: &SeatId) {
-    if let Ok(conn) = manager.guest(id) {
-        conn.closed().await;
-    }
-    let alone = manager
-        .list_seats()
-        .iter()
-        .all(|seat| seat.status == SeatStatus::Stopped);
-    if !alone {
-        std::future::pending::<()>().await;
-    }
-}
-
 async fn shutdown_signal() -> std::io::Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -711,11 +695,12 @@ async fn up(args: UpArgs<'_>, sandbox: &SandboxArgs, no_open: bool) -> Result<()
         signal = shutdown_signal() => signal.map(|()| None).map_err(CliError::from),
     };
     match up {
-        // The Seat stopping on its own, its VM gone, ends `up` too.
+        // The Seat stopping on its own, its VM gone, ends `up` too once no
+        // other Seat is still running or paused on this host.
         Ok(Some(id)) => {
             let manager = Arc::clone(&host.manager);
             host.run_until(async move {
-                seat_stopped(&manager, &id).await;
+                manager.wait_until_idle().await;
                 CliError::SeatStopped(id)
             })
             .await
@@ -1654,14 +1639,14 @@ mod tests {
     /// the test hangs it up, as a VM that dies would.
     #[derive(Default)]
     struct HangUpDriver {
-        /// Each Seat's guest, in the order they started: dropping its
-        /// sender hangs it up.
-        guests: std::sync::Mutex<Vec<std::sync::mpsc::Sender<()>>>,
+        /// Each guest connection, in the order created or restored: dropping
+        /// its sender hangs it up.
+        guests: std::sync::Mutex<Vec<Option<std::sync::mpsc::Sender<()>>>>,
     }
 
     impl HangUpDriver {
-        fn hang_up(&self, seat: usize) {
-            drop(self.guests.lock().expect("lock").remove(seat));
+        fn hang_up(&self, guest: usize) {
+            drop(self.guests.lock().expect("lock")[guest].take());
         }
     }
 
@@ -1677,7 +1662,7 @@ mod tests {
         }
 
         fn supports_snapshots(&self) -> bool {
-            false
+            true
         }
 
         fn supports_egress(&self) -> bool {
@@ -1705,7 +1690,7 @@ mod tests {
             })
             .expect("encodes");
             let (sender, until_hung_up) = std::sync::mpsc::channel::<()>();
-            self.guests.lock().expect("lock").push(sender);
+            self.guests.lock().expect("lock").push(Some(sender));
             std::thread::spawn(move || {
                 if let Ok((mut stream, _)) = listener.accept()
                     && stream.write_all(&ready).is_ok()
@@ -1722,11 +1707,11 @@ mod tests {
         async fn restore(
             &self,
             _snapshot: &Path,
-            _spec: &SeatSpec,
-            _egress: &Arc<EgressGuard>,
+            spec: &SeatSpec,
+            egress: &Arc<EgressGuard>,
             _lease: &mut Option<hotseat_host::profiles::ProfileLease>,
         ) -> hotseat_host::Result<Box<dyn hotseat_host::RunningSeat>> {
-            Err(HostError::SnapshotsUnsupported(DriverKind::Libkrun))
+            self.create(spec, egress).await
         }
     }
 
@@ -1737,7 +1722,7 @@ mod tests {
         }
 
         async fn pause(&self, _target: &Path) -> hotseat_host::Result<()> {
-            Err(HostError::SnapshotsUnsupported(DriverKind::Libkrun))
+            Ok(())
         }
 
         async fn destroy(self: Box<Self>) -> hotseat_host::Result<()> {
@@ -1746,8 +1731,9 @@ mod tests {
         }
     }
 
-    /// `up`'s Seat stopping on its own ends `up`, but only once nothing
-    /// else runs on its host.
+    /// `up`'s host stops once every Seat on it has stopped or been destroyed,
+    /// including after another Seat later stops or a paused Seat resumes and
+    /// crashes on its replacement connection.
     #[tokio::test]
     async fn ups_seat_stopping_ends_up_once_nothing_else_runs() {
         let within = Duration::from_secs(20);
@@ -1757,6 +1743,10 @@ mod tests {
             TokenSigner::generate().expect("a signer"),
         )
         .expect("a manager");
+
+        // Guest 0 (`ups`) and guest 1 (`other`): `ups` crashing keeps the
+        // original waiter pending while `other` runs, then resolves it once
+        // `other` is destroyed.
         let ups = manager
             .create_seat(SeatSpec::default())
             .await
@@ -1767,61 +1757,89 @@ mod tests {
             .await
             .expect("starts")
             .id;
-        let stopped = seat_stopped(&manager, &ups);
+        let stopped = manager.wait_until_idle();
         tokio::pin!(stopped);
 
-        // Another Seat still runs: `up` keeps serving it.
         driver.hang_up(0);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut stopped)
                 .await
-                .is_err()
+                .is_err(),
+            "keeps serving while another Seat runs"
         );
         manager.destroy_seat(&other).await.expect("destroys");
-        let alone = seat_stopped(&manager, &ups);
-        tokio::time::timeout(within, alone)
+        tokio::time::timeout(within, stopped)
             .await
-            .expect("stopped in time");
+            .expect("original future resolves once the other Seat is destroyed");
+        manager.destroy_seat(&ups).await.expect("cleans up");
 
-        // Alone, its Seat stopping ends `up` at once.
-        let ups = manager
+        // Guest 2 (`first`) and guest 3 (`second`): both crashing resolves
+        // the original waiter once the last active Seat drops.
+        let first = manager
             .create_seat(SeatSpec::default())
             .await
             .expect("starts")
             .id;
-        let stopped = seat_stopped(&manager, &ups);
+        let second = manager
+            .create_seat(SeatSpec::default())
+            .await
+            .expect("starts")
+            .id;
+        let stopped = manager.wait_until_idle();
         tokio::pin!(stopped);
+        driver.hang_up(2);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut stopped)
                 .await
                 .is_err(),
-            "runs while its guest does"
+            "keeps serving while the second Seat runs"
         );
-        driver.hang_up(1);
+        driver.hang_up(3);
         tokio::time::timeout(within, stopped)
             .await
-            .expect("stopped in time");
+            .expect("original future resolves once the second Seat crashes");
         assert_eq!(
-            CliError::SeatStopped(ups.clone()).to_string(),
-            format!("seat {ups} stopped")
+            CliError::SeatStopped(first.clone()).to_string(),
+            format!("seat {first} stopped")
         );
-        // An expected hang-up (such as a guest closing while pausing) does not
-        // end `up`.
+        manager.destroy_seat(&first).await.expect("cleans up");
+        manager.destroy_seat(&second).await.expect("cleans up");
+
+        // Guest 4 (`pausing`) pauses and resumes onto guest 5: the original
+        // waiter stays pending while paused and while resumed, then resolves
+        // when the replacement guest connection crashes.
         let pausing = manager
             .create_seat(SeatSpec::default())
             .await
             .expect("starts")
             .id;
-        let stopped = seat_stopped(&manager, &pausing);
+        let stopped = manager.wait_until_idle();
         tokio::pin!(stopped);
-        manager.guest(&pausing).expect("guest").expect_hang_up();
-        driver.hang_up(1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stopped)
+                .await
+                .is_err(),
+            "watches the initial connection before pause"
+        );
+        manager.pause_seat(&pausing).await.expect("pauses");
+        driver.hang_up(4);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut stopped)
                 .await
                 .is_err(),
-            "an expected hang-up while pausing never stops `up`"
+            "stays up while the Seat is paused"
         );
+        manager.resume_seat(&pausing).await.expect("resumes");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut stopped)
+                .await
+                .is_err(),
+            "stays up after the Seat resumes onto a replacement connection"
+        );
+        driver.hang_up(5);
+        tokio::time::timeout(within, stopped)
+            .await
+            .expect("original future resolves when the resumed connection crashes");
         manager.shutdown_all().await;
     }
 

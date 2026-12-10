@@ -540,6 +540,17 @@ describe("the Seat's screen size", () => {
     expect(resizes(socket)).toStrictEqual([]);
   });
 
+  it("clamps oversized stages and pixel ratios to the compositor's limits", () => {
+    vi.stubGlobal("devicePixelRatio", 5);
+    const { socket } = connectedSeat("agent");
+    layout(5120, 2880);
+    vi.advanceTimersByTime(150);
+
+    expect(resizes(socket)).toStrictEqual([
+      { dpr: 4, height: 2880, width: 4096 },
+    ]);
+  });
+
   it("stops watching on close, dropping a resize still waiting", () => {
     const { socket, viewer } = connectedSeat("agent");
     const observer = FakeResizeObserver.made.at(-1);

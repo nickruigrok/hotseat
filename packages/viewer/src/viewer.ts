@@ -28,7 +28,9 @@ export const TOKEN_PROTOCOL_PREFIX = "hotseat.token.";
 /** The MIME type of text a viewer copies to the Seat. */
 const TEXT_MIME = "text/plain;charset=utf-8";
 
-const U16_MAX = 0xff_ff;
+/** The largest screen side and pixel ratio the Seat's compositor accepts. */
+const MAX_SCREEN_SIDE = 4096;
+const MAX_DPR = 4;
 
 /**
  * The largest canvas side, in pixels, a `config` frame may ask for: what
@@ -93,7 +95,7 @@ interface Connection {
 }
 
 const validDpr = (dpr: number): number =>
-  Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  Number.isFinite(dpr) && dpr > 0 ? Math.min(dpr, MAX_DPR) : 1;
 
 /** A canvas side in pixels for a side of the Seat's screen. */
 const canvasPixels = (css: number, dpr: number): number => {
@@ -416,8 +418,8 @@ export class HotseatViewer extends EventTarget {
     if (followsPixels && !sharper) {
       return;
     }
-    const width = Math.min(Math.round(size.width), U16_MAX);
-    const height = Math.min(Math.round(size.height), U16_MAX);
+    const width = Math.min(Math.round(size.width), MAX_SCREEN_SIDE);
+    const height = Math.min(Math.round(size.height), MAX_SCREEN_SIDE);
     // The wire carries dpr as an f32, so the Seat's dpr is rounded to one.
     const same = (viewport: Viewport | null): boolean =>
       width === viewport?.width &&
