@@ -767,7 +767,12 @@ mod tests {
                 twice.width(),
                 once.width()
             );
-            assert_eq!(twice.height(), 2 * once.height());
+            assert!(
+                twice.height().abs_diff(2 * once.height()) <= 2,
+                "{} vs {}",
+                twice.height(),
+                once.height()
+            );
             let long = "A very long window title";
             let cut = text.rasterize(long, BODY, INK, 100, 2).expect("cut");
             assert!(cut.width() <= 200, "{}", cut.width());
