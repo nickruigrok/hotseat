@@ -109,12 +109,16 @@ pub enum MenuCommand {
     OpenWith,
     /// Edits the icon's name in place.
     Rename,
-    /// Deletes what the icon is.
-    Delete,
+    /// Moves what the icon is to the Trash.
+    MoveToTrash,
     /// Puts a shortcut to a Start menu app on the desktop.
     AddToDesktop,
-    /// Deletes what the icon is, once asked.
+    /// Deletes what the icon is for good, once asked.
     ConfirmDelete,
+    /// Asks to delete everything in the Trash for good.
+    EmptyTrash,
+    /// Deletes everything in the Trash for good, once asked.
+    ConfirmEmptyTrash,
     /// Keeps it.
     Cancel,
 }
@@ -130,7 +134,9 @@ impl MenuCommand {
             Self::Open => "Open",
             Self::OpenWith => open_with::OPEN_WITH,
             Self::Rename => "Rename",
-            Self::Delete | Self::ConfirmDelete => "Delete",
+            Self::MoveToTrash => "Move to Trash",
+            Self::ConfirmDelete => "Delete",
+            Self::EmptyTrash | Self::ConfirmEmptyTrash => "Empty Trash",
             Self::AddToDesktop => "Add to Desktop",
             Self::Cancel => "Cancel",
         }
@@ -142,18 +148,21 @@ impl MenuCommand {
         match self {
             Self::NewFolder => Some("Ctrl+Shift+N"),
             Self::Refresh => Some("F5"),
-            Self::Open | Self::ConfirmDelete => Some("Enter"),
+            Self::Open | Self::ConfirmDelete | Self::ConfirmEmptyTrash => Some("Enter"),
             Self::Rename => Some("F2"),
-            Self::Delete => Some("Del"),
+            Self::MoveToTrash => Some("Del"),
             Self::Cancel => Some("Esc"),
-            Self::OpenInFiles | Self::OpenWith | Self::AddToDesktop => None,
+            Self::OpenInFiles | Self::OpenWith | Self::AddToDesktop | Self::EmptyTrash => None,
         }
     }
 
     /// Whether it destroys something.
     #[must_use]
     pub const fn danger(self) -> bool {
-        matches!(self, Self::Delete | Self::ConfirmDelete)
+        matches!(
+            self,
+            Self::ConfirmDelete | Self::EmptyTrash | Self::ConfirmEmptyTrash
+        )
     }
 }
 
@@ -690,7 +699,10 @@ impl WindowManager {
             return;
         };
         let item = &self.desktop.items[index];
-        if matches!(item.kind, DesktopKind::Shortcut(_)) {
+        if matches!(
+            item.kind,
+            DesktopKind::Shortcut(_) | DesktopKind::Trash { .. }
+        ) {
             return;
         }
         let mut field = TextField::new(&item.name);
@@ -802,13 +814,25 @@ impl WindowManager {
             MouseButton::Right => {
                 let item_line = |command| vec![MenuLine::Item(command)];
                 let (groups, target, open_with) = match item {
+                    Some(DesktopItem {
+                        name,
+                        kind: DesktopKind::Trash { full },
+                    }) => {
+                        let empty = if full {
+                            item_line(MenuCommand::EmptyTrash)
+                        } else {
+                            Vec::new()
+                        };
+                        let groups = vec![item_line(MenuCommand::Open), empty];
+                        (groups, MenuTarget::Item(name), None)
+                    }
                     Some(item) => {
                         let change = if matches!(item.kind, DesktopKind::Shortcut(_)) {
-                            item_line(MenuCommand::Delete)
+                            item_line(MenuCommand::MoveToTrash)
                         } else {
                             vec![
                                 MenuLine::Item(MenuCommand::Rename),
-                                MenuLine::Item(MenuCommand::Delete),
+                                MenuLine::Item(MenuCommand::MoveToTrash),
                             ]
                         };
                         let mut open = item_line(MenuCommand::Open);
@@ -890,8 +914,8 @@ impl WindowManager {
         ControlFlow::Continue(())
     }
 
-    /// The action opening the `index`th icon: an app starts, a folder
-    /// opens in Files and a file in its default app.
+    /// The action opening the `index`th icon: an app starts, a folder and
+    /// the Trash open in Files and a file in its default app.
     fn open_desktop_item(&self, index: usize) -> Option<ShellAction> {
         let item = self.desktop_items().get(index)?;
         let path = self.desktop.dir.as_ref()?.join(&item.name);
@@ -899,12 +923,14 @@ impl WindowManager {
             DesktopKind::Shortcut(app) => ShellAction::LaunchApp((**app).clone()),
             DesktopKind::Folder => ShellAction::OpenDesktopFolder(path),
             DesktopKind::File(_) => ShellAction::OpenDesktopFile(path),
+            DesktopKind::Trash { .. } => ShellAction::OpenTrash,
         })
     }
 
     /// A key while the desktop has the keyboard: the arrows move the
     /// selection through the grid, `Enter` opens it, `F2` renames it,
-    /// `Delete` asks to delete it and `Escape` clears it; `Ctrl+Shift+N`
+    /// `Delete` moves it to the Trash, `Shift+Delete` asks to delete it
+    /// for good and `Escape` clears it; `Ctrl+Shift+N`
     /// makes a folder and `F5` or `Ctrl+R` lists the folder again, the
     /// keys its menus show. While a name is edited, keys edit it.
     pub(super) fn desktop_key(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
@@ -939,7 +965,14 @@ impl WindowManager {
             }
             "Delete" => {
                 let index = self.desktop_selected()?;
-                let name = self.desktop.items.get(index)?.name.clone();
+                let item = self.desktop.items.get(index)?;
+                if item.is_trash() {
+                    return None;
+                }
+                let name = item.name.clone();
+                if !shift {
+                    return Some(ShellAction::DesktopTrash(name));
+                }
                 self.reveal_desktop_item(index);
                 // Beside the tile, clear of its icon and label.
                 let tile = self.desktop_tile(index)?;
@@ -1202,13 +1235,31 @@ impl WindowManager {
                 self.begin_desktop_rename(&name);
                 None
             }
-            (MenuCommand::Delete, MenuTarget::Item(name)) => {
-                self.confirm_desktop_delete(menu.at, name);
-                None
+            (MenuCommand::MoveToTrash, MenuTarget::Item(name)) => {
+                Some(ShellAction::DesktopTrash(name))
             }
             (MenuCommand::ConfirmDelete, MenuTarget::Item(name)) => {
                 Some(ShellAction::DesktopDelete(name))
             }
+            (MenuCommand::EmptyTrash, target) => {
+                self.open_context_menu(
+                    menu.at,
+                    vec![
+                        vec![MenuLine::Caption(
+                            "Permanently delete everything in the Trash?".to_owned(),
+                        )],
+                        vec![
+                            MenuLine::Item(MenuCommand::ConfirmEmptyTrash),
+                            MenuLine::Item(MenuCommand::Cancel),
+                        ],
+                    ],
+                    target,
+                    None,
+                    true,
+                );
+                None
+            }
+            (MenuCommand::ConfirmEmptyTrash, _) => Some(ShellAction::EmptyTrash),
             (MenuCommand::AddToDesktop, MenuTarget::App(app)) => {
                 Some(ShellAction::AddToDesktop(app))
             }

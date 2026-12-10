@@ -1793,12 +1793,13 @@ fn a_persons_files_dropped_on_the_desktop_land_on_it() {
     std::fs::write(dir.join("files/q1 report.pdf"), b"%PDF").expect("a file");
     std::fs::write(dir.join("files/drops/notes.md"), b"# notes").expect("a file");
     guest.set_mode(SeatMode::Human, "person-1");
+    // The Trash takes the first tile, so the first file the second, below.
     let first_icon = |guest: &mut Guest| {
         let ActionData::Screenshot { data, .. } = guest.ok(ControlAction::Screenshot) else {
             panic!("not a screenshot");
         };
         let (width, _, rgba) = decode_webp(&data);
-        (12..100)
+        (116..204)
             .step_by(4)
             .flat_map(|y| (12..100).step_by(4).map(move |x| (x, y)))
             .map(|(x, y)| pixel(&rgba, width, x, y))
@@ -1914,7 +1915,7 @@ fn an_app_opens_a_file_in_the_browser() {
 
     let error = app.request(&open("notes.md")).expect_err("a relative path");
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    app.request(&open("/home/seat/files/Q4 Summary.pdf"))
+    app.request(&open("/home/seat/Files/Q4 Summary.pdf"))
         .expect("opens");
     let deadline = Instant::now() + TIMEOUT;
     let started = loop {
@@ -1926,7 +1927,7 @@ fn an_app_opens_a_file_in_the_browser() {
     };
     assert_eq!(
         started.lines().last(),
-        Some("file:///home/seat/files/Q4%20Summary.pdf")
+        Some("file:///home/seat/Files/Q4%20Summary.pdf")
     );
 }
 
@@ -2011,7 +2012,7 @@ fn an_app_opens_a_file_with_its_default_app_or_one_it_chose() {
         config.apps_dirs = vec![apps];
     });
     let mut app = ShellClient::connect(&socket).expect("connects");
-    let pdf = std::path::Path::new("/home/seat/files/Q4 Summary $HOME.pdf");
+    let pdf = std::path::Path::new("/home/seat/Files/Q4 Summary $HOME.pdf");
 
     let handlers: Vec<(String, String)> = app
         .handlers(pdf)
@@ -2036,19 +2037,19 @@ fn an_app_opens_a_file_with_its_default_app_or_one_it_chose() {
     app.open_with(pdf, None).expect("opens");
     assert_eq!(
         recorded(&viewer),
-        ["--view", "/home/seat/files/Q4 Summary $HOME.pdf"]
+        ["--view", "/home/seat/Files/Q4 Summary $HOME.pdf"]
     );
     app.open_with(pdf, Some("reader"))
         .expect("opens with the reader");
     assert_eq!(
         recorded(&reader),
-        ["file:///home/seat/files/Q4%20Summary%20%24HOME.pdf"]
+        ["file:///home/seat/Files/Q4%20Summary%20%24HOME.pdf"]
     );
     app.open_with(pdf, Some("hotseat-browser"))
         .expect("opens in the browser");
     assert_eq!(
         recorded(&browser).last().map(String::as_str),
-        Some("file:///home/seat/files/Q4%20Summary%20%24HOME.pdf")
+        Some("file:///home/seat/Files/Q4%20Summary%20%24HOME.pdf")
     );
     let error = app
         .open_with(pdf, Some("editor"))
@@ -2057,15 +2058,15 @@ fn an_app_opens_a_file_with_its_default_app_or_one_it_chose() {
 
     // Markdown is text: the editor opens it too, the path appended to an
     // `Exec` without a field code.
-    let notes = std::path::Path::new("/home/seat/files/notes.md");
+    let notes = std::path::Path::new("/home/seat/Files/notes.md");
     app.open_with(notes, Some("editor")).expect("opens");
-    assert_eq!(recorded(&editor), ["/home/seat/files/notes.md"]);
+    assert_eq!(recorded(&editor), ["/home/seat/Files/notes.md"]);
     // Nothing but the browser opens an archive.
-    app.open_with(std::path::Path::new("/home/seat/files/a.zip"), None)
+    app.open_with(std::path::Path::new("/home/seat/Files/a.zip"), None)
         .expect("opens");
     assert_eq!(
         recorded(&browser).last().map(String::as_str),
-        Some("file:///home/seat/files/a.zip")
+        Some("file:///home/seat/Files/a.zip")
     );
     std::fs::remove_dir_all(&bin).expect("cleans up");
 }

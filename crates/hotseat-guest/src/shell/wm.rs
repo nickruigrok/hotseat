@@ -270,8 +270,14 @@ pub enum ShellAction {
         /// The name it gets.
         to: String,
     },
-    /// Delete this desktop icon's file or folder.
+    /// Delete this desktop icon's file or folder for good.
     DesktopDelete(String),
+    /// Move this desktop icon's file or folder to the Trash.
+    DesktopTrash(String),
+    /// Open the Trash in Files.
+    OpenTrash,
+    /// Delete everything in the Trash for good.
+    EmptyTrash,
     /// List the desktop's folder again.
     DesktopRefresh,
     /// Put a shortcut to this app on the desktop.

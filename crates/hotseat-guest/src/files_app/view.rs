@@ -1,6 +1,8 @@
-//! Files' window: places in a sidebar on the window's glass, and on the
-//! content sheet a toolbar, the folder's sortable list under a pinned
-//! header, and a status bar, drawn in the desktop's own theme.
+//! Files' window: places in a sidebar on the window's glass, the Trash
+//! last, and on the content sheet a toolbar, the folder's sortable list
+//! under a pinned header, and a status bar, drawn in the desktop's own
+//! theme. Rows drag onto folders, places and breadcrumbs, and `Ctrl+Z`
+//! takes back the last moves, renames and moves to the Trash.
 
 #[cfg(test)]
 mod tests;
@@ -14,12 +16,13 @@ use std::time::{Duration, Instant, SystemTime};
 use tiny_skia::{Color, ColorU8, Pixmap, Transform};
 
 use super::{
-    Column, Entry, copy_into, list, modified_label, move_into, new_folder, remove, rename,
-    size_label, sort,
+    Column, Entry, copy_into, list, list_trash, modified_label, move_into, move_into_as,
+    new_folder, remove, rename, size_label, sort,
 };
 use crate::damage::Rect;
 use crate::shell::{ShellStyle, to_f32};
 use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
+use crate::trash;
 use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, LabelCache, STRONG, with_alpha};
 use crate::ui::icons::{self, Direction, Glyph};
 use crate::ui::open_with::{self, Choice, OpenWith};
@@ -31,7 +34,7 @@ use crate::ui::window::{AppView, PointerEvent};
 use crate::wayland::keys::{
     ALT, CONTROL, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC,
     KEY_F, KEY_F2, KEY_F5, KEY_H, KEY_HOME, KEY_KPENTER, KEY_LEFT, KEY_N, KEY_PAGEDOWN, KEY_PAGEUP,
-    KEY_R, KEY_RIGHT, KEY_TAB, KEY_UP, KEY_V, KEY_X, SHIFT,
+    KEY_R, KEY_RIGHT, KEY_TAB, KEY_UP, KEY_V, KEY_X, KEY_Z, SHIFT,
 };
 
 /// The toolbar's height, its hairline on the last row, and its buttons'
@@ -90,36 +93,174 @@ const SELECTED_ALPHA: u8 = 34;
 const EMPTY_CHIP: i32 = 40;
 const EMPTY_GROUP: i32 = 88;
 const EMPTY_LIFT: i32 = 8;
+/// How far a press on a row moves before it drags.
+const DRAG_THRESHOLD: i32 = 4;
+/// The most changes `Ctrl+Z` takes back.
+const UNDO_DEPTH: usize = 20;
 
-/// A place in the sidebar, in its order.
+/// A place in the sidebar, in its order: the Trash alone after a divider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Home,
-    Files,
-    Downloads,
     Desktop,
+    Downloads,
+    Files,
+    Trash,
 }
 
 impl Place {
-    const ALL: [Self; 4] = [Self::Home, Self::Files, Self::Downloads, Self::Desktop];
+    const ALL: [Self; 5] = [
+        Self::Home,
+        Self::Desktop,
+        Self::Downloads,
+        Self::Files,
+        Self::Trash,
+    ];
+    /// How many come before the divider.
+    const FOLDERS: usize = 4;
 
     const fn name(self) -> &'static str {
         match self {
             Self::Home => "Home",
-            Self::Files => "Files",
-            Self::Downloads => "Downloads",
             Self::Desktop => "Desktop",
+            Self::Downloads => "Downloads",
+            Self::Files => "Files",
+            Self::Trash => "Trash",
         }
     }
 
     const fn glyph(self) -> Glyph {
         match self {
             Self::Home => Glyph::Home,
-            Self::Files => Glyph::Folder,
-            Self::Downloads => Glyph::Download,
             Self::Desktop => Glyph::Desktop,
+            Self::Downloads => Glyph::Download,
+            Self::Files => Glyph::Folder,
+            Self::Trash => Glyph::Trash,
         }
     }
+}
+
+/// Where dragged rows go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    Folder(PathBuf),
+    Trash,
+}
+
+/// A press on selected rows, which drags them once it moves far enough.
+#[derive(Debug)]
+struct Drag {
+    from: (i32, i32),
+    names: Vec<OsString>,
+    moving: bool,
+    /// The row a press on one of several selected rows selects alone, when
+    /// it ends without dragging.
+    collapse: Option<OsString>,
+}
+
+/// A file's on-disk identity (`(st_dev, st_ino)`), so `Ctrl+Z` never acts on
+/// a different file that later took the same path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId(u64, u64);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(FileId(meta.dev(), meta.ino()))
+}
+
+fn same_file(path: &Path, expected: Option<FileId>) -> bool {
+    expected.is_none_or(|id| file_id(path) == Some(id))
+}
+
+/// Replaces a matching `old` path prefix on `path` with `new`.
+fn replace_prefix(path: &mut PathBuf, old: &Path, new: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(old) else {
+        return false;
+    };
+    *path = if rest.as_os_str().is_empty() {
+        new.to_path_buf()
+    } else {
+        new.join(rest)
+    };
+    true
+}
+
+/// Updates earlier undo entries when an undo restores a moved or trashed item
+/// under a numbered name (`new` instead of `old`) or with a new on-disk
+/// identity (`new_id` instead of `old_id`, as after a cross-filesystem copy),
+/// so subsequent `Ctrl+Z` steps keep tracking the restored item.
+fn retarget_undo(
+    undo: &mut [Undo],
+    old_id: Option<FileId>,
+    old: &Path,
+    new: &Path,
+    new_id: Option<FileId>,
+) {
+    let copied = old_id.is_some() && new_id != old_id;
+    for entry in undo.iter_mut().rev() {
+        match entry {
+            Undo::Rename(from, to, entry_id) => {
+                if *to == old {
+                    if old_id.is_none() || *entry_id == old_id {
+                        *to = new.to_path_buf();
+                        *entry_id = new_id;
+                        return;
+                    }
+                } else {
+                    replace_prefix(from, old, new);
+                    if replace_prefix(to, old, new) && copied {
+                        *entry_id = file_id(to);
+                    }
+                }
+            }
+            Undo::Move(moves) => {
+                for move_entry in moves {
+                    if move_entry.to == old {
+                        if old_id.is_none() || move_entry.after_id == old_id {
+                            move_entry.to = new.to_path_buf();
+                            move_entry.after_id = new_id;
+                            return;
+                        }
+                    } else {
+                        replace_prefix(&mut move_entry.from, old, new);
+                        if replace_prefix(&mut move_entry.to, old, new) && copied {
+                            move_entry.after_id = file_id(&move_entry.to);
+                        }
+                    }
+                }
+            }
+            Undo::Trash(_) => {}
+        }
+    }
+}
+
+/// One moved item tracked by `Ctrl+Z`, with its identity before and after the
+/// move so cross-filesystem copies still match earlier undo steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MovedItem {
+    from: PathBuf,
+    to: PathBuf,
+    before_id: Option<FileId>,
+    after_id: Option<FileId>,
+}
+
+/// One trashed item tracked by `Ctrl+Z`, with its original identity and its
+/// identity inside the Trash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrashedItem {
+    name: OsString,
+    original: PathBuf,
+    before_id: Option<FileId>,
+    trash_id: Option<FileId>,
+}
+
+/// A change `Ctrl+Z` takes back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Undo {
+    Move(Vec<MovedItem>),
+    Rename(PathBuf, PathBuf, Option<FileId>),
+    Trash(Vec<TrashedItem>),
 }
 
 /// Where the keys go when no menu, confirmation or rename takes them.
@@ -141,6 +282,7 @@ enum Action {
     ClearSearch,
     NewFolder,
     ToggleHidden,
+    EmptyTrash,
     Sort(Column),
     /// The `i`th row shown.
     Row(usize),
@@ -164,11 +306,15 @@ enum Item {
     Paste,
     CopyPath,
     Rename,
-    Delete,
+    MoveToTrash,
+    Restore,
+    DeletePermanently,
+    EmptyTrash,
     NewFolder,
     ToggleHidden,
     Refresh,
     ConfirmDelete,
+    ConfirmEmptyTrash,
     Cancel,
 }
 
@@ -183,7 +329,11 @@ impl Item {
             Self::Paste => "Paste",
             Self::CopyPath => "Copy path",
             Self::Rename => "Rename",
-            Self::Delete | Self::ConfirmDelete => "Delete",
+            Self::MoveToTrash => "Move to Trash",
+            Self::Restore => "Restore",
+            Self::DeletePermanently => "Delete Permanently",
+            Self::EmptyTrash | Self::ConfirmEmptyTrash => "Empty Trash",
+            Self::ConfirmDelete => "Delete",
             Self::NewFolder => "New folder",
             Self::ToggleHidden => "Show hidden files",
             Self::Refresh => "Refresh",
@@ -193,14 +343,14 @@ impl Item {
 
     const fn shortcut(self) -> Option<&'static str> {
         match self {
-            Self::Open | Self::ConfirmDelete => Some("Enter"),
-            Self::Download | Self::OpenWith => None,
+            Self::Open | Self::ConfirmDelete | Self::ConfirmEmptyTrash => Some("Enter"),
+            Self::Download | Self::OpenWith | Self::Restore | Self::EmptyTrash => None,
             Self::Cut => Some("Ctrl+X"),
             Self::Copy => Some("Ctrl+C"),
             Self::Paste => Some("Ctrl+V"),
             Self::CopyPath => Some("Ctrl+Shift+C"),
             Self::Rename => Some("F2"),
-            Self::Delete => Some("Del"),
+            Self::MoveToTrash | Self::DeletePermanently => Some("Del"),
             Self::NewFolder => Some("Ctrl+Shift+N"),
             Self::ToggleHidden => Some("Ctrl+H"),
             Self::Refresh => Some("F5"),
@@ -209,7 +359,13 @@ impl Item {
     }
 
     const fn danger(self) -> bool {
-        matches!(self, Self::Delete | Self::ConfirmDelete)
+        matches!(
+            self,
+            Self::DeletePermanently
+                | Self::EmptyTrash
+                | Self::ConfirmDelete
+                | Self::ConfirmEmptyTrash
+        )
     }
 }
 
@@ -468,6 +624,10 @@ pub struct FilesView {
     layer: Option<Pixmap>,
     /// Paths copied to the system clipboard, until the window takes them.
     copied: Option<String>,
+    /// A press on rows that may drag them.
+    drag: Option<Drag>,
+    /// What `Ctrl+Z` takes back, the last last.
+    undo: Vec<Undo>,
 }
 
 impl FilesView {
@@ -513,6 +673,8 @@ impl FilesView {
             last_press: None,
             layer: None,
             copied: None,
+            drag: None,
+            undo: Vec::new(),
         };
         view.show(dir);
         view
@@ -531,6 +693,13 @@ impl FilesView {
         self
     }
 
+    /// Opens at the Trash instead of the files folder.
+    #[must_use]
+    pub fn trash(mut self) -> Self {
+        self.show(self.place_path(Place::Trash));
+        self
+    }
+
     /// Opens and downloads files through the desktop's `client`.
     #[must_use]
     pub fn with_client(mut self, client: ShellClient) -> Self {
@@ -546,6 +715,21 @@ impl FilesView {
             Place::Files => self.info.files_dir.clone(),
             Place::Downloads => self.home.join("Downloads"),
             Place::Desktop => self.home.join("Desktop"),
+            Place::Trash => trash::files_dir(&self.home),
+        }
+    }
+
+    /// Whether the Trash is shown.
+    fn in_trash(&self) -> bool {
+        self.dir == self.place_path(Place::Trash)
+    }
+
+    /// What `path` holds: the Trash's items as what they were called.
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<Entry>> {
+        if *path == self.place_path(Place::Trash) {
+            list_trash(&self.home)
+        } else {
+            list(path)
         }
     }
 
@@ -560,9 +744,12 @@ impl FilesView {
             .map_or(usize::MAX, |(index, _)| index)
     }
 
-    /// Where Up stops: the home when `dir` is in it, else the files folder.
+    /// Where Up stops: the Trash in it, the home when `dir` is in it, else
+    /// the files folder.
     fn root(&self) -> &Path {
-        if self.dir.starts_with(&self.home) {
+        if self.in_trash() {
+            &self.dir
+        } else if self.dir.starts_with(&self.home) {
             &self.home
         } else {
             &self.info.files_dir
@@ -598,13 +785,14 @@ impl FilesView {
     /// Shows `path`, its search, selection and scroll cleared; on failure,
     /// stays put with a notice.
     fn show(&mut self, path: PathBuf) -> bool {
-        match list(&path) {
+        match self.list_dir(&path) {
             Ok(entries) => {
                 self.dir = path;
                 self.entries = entries;
                 self.search.clear();
                 self.notice = None;
                 self.focus = Focus::List;
+                self.drag = None;
                 self.clear_selection();
                 self.scroll = 0;
                 self.resort();
@@ -667,21 +855,29 @@ impl FilesView {
     }
 
     fn go_place(&mut self, place: Place) {
+        if let Some(path) = self.place_dir(place) {
+            self.go(path, History::Push);
+        }
+    }
+
+    /// The folder of `place`, made first should it be one made on first
+    /// use; on failure, `None` with a notice.
+    fn place_dir(&mut self, place: Place) -> Option<PathBuf> {
         let path = self.place_path(place);
         if matches!(place, Place::Downloads | Place::Desktop)
             && let Err(error) = std::fs::create_dir_all(&path)
         {
             self.notice = failed("create", &[(place.name().to_owned(), error)]);
-            return;
+            return None;
         }
-        self.go(path, History::Push);
+        Some(path)
     }
 
     /// Lists `dir` again, keeping the selection and scroll by name; a
     /// folder that is gone gives way to its nearest ancestor that lists.
     fn refresh(&mut self) {
         loop {
-            if let Ok(entries) = list(&self.dir) {
+            if let Ok(entries) = self.list_dir(&self.dir) {
                 self.entries = entries;
                 break;
             }
@@ -707,7 +903,8 @@ impl FilesView {
     /// keeps the selection to it.
     fn filter(&mut self) {
         let query = self.search.text().to_lowercase();
-        let show_hidden = self.show_hidden;
+        // What was trashed shows however it is called, to be restored.
+        let show_hidden = self.show_hidden || self.in_trash();
         self.shown = (0..self.entries.len())
             .filter(|&index| {
                 let entry = &self.entries[index];
@@ -837,6 +1034,10 @@ impl FilesView {
     /// Opens `name`, or the cursor's item: a folder here, a file with the
     /// app `app_id` names or else its default app.
     fn open_with(&mut self, name: Option<OsString>, app_id: Option<String>) {
+        // What is in the Trash is restored before it is opened.
+        if self.in_trash() {
+            return;
+        }
         let Some(name) = name.or_else(|| self.cursor.clone()) else {
             return;
         };
@@ -954,25 +1155,220 @@ impl FilesView {
         let Some((cut, paths)) = self.clipboard.clone() else {
             return;
         };
-        let into_itself = paths.iter().any(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-                && super::is_into_itself(path, &self.dir)
-        });
-        if into_itself {
-            self.notice = Some("Can't paste a folder into itself.".to_owned());
-            return;
-        }
         let dir = self.dir.clone();
-        let (verb, outcome) = if cut {
-            ("move", move_all(&paths, &dir))
-        } else {
-            let copied = paths.iter().map(|path| (path, copy_into(path, &dir)));
-            ("paste", collect(copied))
-        };
         if cut {
-            self.clipboard = None;
+            if self.move_to(&paths, &dir) {
+                self.clipboard = None;
+            }
+        } else if !self.refuse_into_itself(&paths, &dir) {
+            let copied = paths.iter().map(|path| (path, copy_into(path, &dir)));
+            self.finish("paste", collect(copied));
         }
-        self.finish(verb, outcome);
+    }
+
+    /// Whether any of `paths` is a folder `dir` is in, saying so.
+    fn refuse_into_itself(&mut self, paths: &[PathBuf], dir: &Path) -> bool {
+        let into_itself = any_into_itself(paths, dir);
+        if into_itself {
+            self.notice = Some("Can't put a folder into itself.".to_owned());
+        }
+        into_itself
+    }
+
+    /// Moves `paths` into `dir`, never over anything and never a folder
+    /// into itself, so `Ctrl+Z` takes it back; whether it tried.
+    fn move_to(&mut self, paths: &[PathBuf], dir: &Path) -> bool {
+        if self.refuse_into_itself(paths, dir) {
+            return false;
+        }
+        let before_ids: std::collections::HashMap<PathBuf, Option<FileId>> = paths
+            .iter()
+            .map(|path| (path.clone(), file_id(path)))
+            .collect();
+        let (moves, failures) = move_all(paths, dir);
+        let made = moves.iter().map(|(_, to)| to.clone()).collect();
+        if !moves.is_empty() {
+            let tracked = moves
+                .into_iter()
+                .map(|(from, to)| {
+                    let before_id = before_ids.get(&from).copied().flatten();
+                    let after_id = file_id(&to);
+                    MovedItem {
+                        from,
+                        to,
+                        before_id,
+                        after_id,
+                    }
+                })
+                .collect();
+            self.push_undo(Undo::Move(tracked));
+        }
+        self.finish("move", (made, failures));
+        true
+    }
+
+    /// Moves `names` in `dir` to the Trash, so `Ctrl+Z` takes it back.
+    fn move_to_trash(&mut self, names: &[OsString]) {
+        let mut trashed = Vec::new();
+        let mut failures = Vec::new();
+        let files = trash::files_dir(&self.home);
+        for name in names {
+            let original = self.dir.join(name);
+            let before_id = file_id(&original);
+            match trash::move_to_trash(&self.home, &original) {
+                Ok(item) => {
+                    let trash_id = file_id(&files.join(&item.name));
+                    trashed.push(TrashedItem {
+                        name: item.name,
+                        original,
+                        before_id,
+                        trash_id,
+                    });
+                }
+                Err(error) => failures.push((name.to_string_lossy().into_owned(), error)),
+            }
+        }
+        if !trashed.is_empty() {
+            self.push_undo(Undo::Trash(trashed));
+        }
+        self.finish("move to the Trash", (Vec::new(), failures));
+    }
+
+    /// Moves the Trash's items `names` back where they were.
+    fn restore(&mut self, names: &[OsString]) {
+        let failures = names
+            .iter()
+            .filter_map(|name| {
+                let error = trash::restore_from_trash(&self.home, name).err()?;
+                Some((self.shown_label(name), error))
+            })
+            .collect();
+        self.finish("restore", (Vec::new(), failures));
+    }
+
+    fn empty_trash(&mut self) {
+        let failures = trash::empty_trash(&self.home)
+            .err()
+            .map(|error| ("Trash".to_owned(), error))
+            .into_iter()
+            .collect();
+        self.forget_deleted();
+        self.finish("empty", (Vec::new(), failures));
+    }
+
+    /// Drops from what `Ctrl+Z` takes back the moves to the Trash of items
+    /// since deleted from it for good.
+    fn forget_deleted(&mut self) {
+        let files = trash::files_dir(&self.home);
+        for undo in &mut self.undo {
+            if let Undo::Trash(items) = undo {
+                items.retain(|item| std::fs::symlink_metadata(files.join(&item.name)).is_ok());
+            }
+        }
+        self.undo
+            .retain(|undo| !matches!(undo, Undo::Trash(items) if items.is_empty()));
+    }
+
+    fn push_undo(&mut self, undo: Undo) {
+        if self.undo.len() == UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.undo.push(undo);
+    }
+
+    /// Takes back the last move, rename or move to the Trash.
+    fn undo(&mut self) {
+        let Some(undo) = self.undo.pop() else {
+            return;
+        };
+        let mut retargets: Vec<(Option<FileId>, PathBuf, PathBuf, Option<FileId>)> = Vec::new();
+        let outcome = match undo {
+            Undo::Move(moves) => collect(moves.iter().map(|item| {
+                let back = if !same_file(&item.to, item.after_id) {
+                    Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the item changed since it was moved",
+                    ))
+                } else if let (Some(dir), Some(name)) = (item.from.parent(), item.from.file_name())
+                {
+                    let restored = move_into_as(&item.to, dir, name);
+                    if let Ok(ref actual) = restored {
+                        let restored_id = file_id(actual);
+                        if actual != &item.from || restored_id != item.before_id {
+                            retargets.push((
+                                item.before_id,
+                                item.from.clone(),
+                                actual.clone(),
+                                restored_id,
+                            ));
+                        }
+                    }
+                    restored
+                } else {
+                    Err(io::ErrorKind::InvalidInput.into())
+                };
+                (&item.to, back)
+            })),
+            Undo::Rename(from, to, id) => {
+                let back = if same_file(&to, id) {
+                    rename(&to, &from).map(|()| from.clone())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the item changed since it was renamed",
+                    ))
+                };
+                collect(std::iter::once((&to, back)))
+            }
+            Undo::Trash(items) => {
+                let mut outcome: Outcome = (Vec::new(), Vec::new());
+                let files = trash::files_dir(&self.home);
+                for item in items {
+                    if !same_file(&files.join(&item.name), item.trash_id) {
+                        outcome.1.push((
+                            item.name.to_string_lossy().into_owned(),
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "the item changed since it was trashed",
+                            ),
+                        ));
+                        continue;
+                    }
+                    match trash::restore_from_trash(&self.home, &item.name) {
+                        Ok(path) => {
+                            let restored_id = file_id(&path);
+                            if path != item.original || restored_id != item.before_id {
+                                retargets.push((
+                                    item.before_id,
+                                    item.original,
+                                    path.clone(),
+                                    restored_id,
+                                ));
+                            }
+                            outcome.0.push(path);
+                        }
+                        Err(error) => {
+                            outcome
+                                .1
+                                .push((item.name.to_string_lossy().into_owned(), error));
+                        }
+                    }
+                }
+                outcome
+            }
+        };
+        for (old_id, old, new, new_id) in retargets {
+            retarget_undo(&mut self.undo, old_id, &old, &new, new_id);
+        }
+        self.finish("undo", outcome);
+    }
+
+    /// What the item `name` shows as.
+    fn shown_label(&self, name: &OsStr) -> String {
+        self.entry(name).map_or_else(
+            || name.to_string_lossy().into_owned(),
+            |entry| entry.label.clone(),
+        )
     }
 
     /// Lists `dir` again after an operation: what it `made` selected, the
@@ -1045,8 +1441,13 @@ impl FilesView {
             self.notice = Some(format!("\"{typed}\" isn't a valid name."));
             return;
         }
-        match rename(&self.dir.join(&name), &self.dir.join(typed)) {
-            Ok(()) => self.finish("rename", (vec![self.dir.join(typed)], Vec::new())),
+        let (from, to) = (self.dir.join(&name), self.dir.join(typed));
+        match rename(&from, &to) {
+            Ok(()) => {
+                let id = file_id(&to);
+                self.push_undo(Undo::Rename(from, to.clone(), id));
+                self.finish("rename", (vec![to], Vec::new()));
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 self.notice = Some(format!("\"{typed}\" already exists."));
             }
@@ -1057,14 +1458,22 @@ impl FilesView {
         }
     }
 
+    /// Deletes `names` for good, from the Trash or the folder.
     fn delete(&mut self, names: &[OsString]) {
         let failures = names
             .iter()
             .filter_map(|name| {
-                let error = remove(&self.dir.join(name)).err()?;
-                Some((name.to_string_lossy().into_owned(), error))
+                let deleted = if self.in_trash() {
+                    trash::delete_permanently(&self.home, name)
+                } else {
+                    remove(&self.dir.join(name))
+                };
+                Some((self.shown_label(name), deleted.err()?))
             })
             .collect();
+        if self.in_trash() {
+            self.forget_deleted();
+        }
         self.finish("delete", (Vec::new(), failures));
     }
 
@@ -1088,6 +1497,11 @@ impl FilesView {
     /// The menu for a right click on the row of `target`, with an `Open
     /// with` submenu of `handlers`, its default first, when it has any.
     fn item_menu(&self, at: (i32, i32), target: OsString, handlers: Vec<FileHandler>) -> Menu {
+        if self.in_trash() {
+            let restore = vec![Line::Item(Item::Restore)];
+            let delete = vec![Line::Item(Item::DeletePermanently)];
+            return Menu::new(at, vec![restore, delete], Some(target));
+        }
         let open_with = OpenWith::new(&self.dir.join(&target), handlers);
         let mut open = vec![Line::Item(Item::Open)];
         if open_with.is_some() {
@@ -1105,7 +1519,7 @@ impl FilesView {
         if self.selected.len() == 1 {
             change.push(Line::Item(Item::Rename));
         }
-        change.push(Line::Item(Item::Delete));
+        change.push(Line::Item(Item::MoveToTrash));
         let mut menu = Menu::new(at, vec![open, edit, change], Some(target));
         menu.open_with = open_with;
         menu
@@ -1113,6 +1527,14 @@ impl FilesView {
 
     /// The menu for a right click on the list around the rows.
     fn background_menu(&self, at: (i32, i32)) -> Menu {
+        if self.in_trash() {
+            let empty = if self.entries.is_empty() {
+                Vec::new()
+            } else {
+                vec![Line::Item(Item::EmptyTrash)]
+            };
+            return Menu::new(at, vec![empty, vec![Line::Item(Item::Refresh)]], None);
+        }
         let mut make = vec![Line::Item(Item::NewFolder)];
         if self.clipboard.is_some() {
             make.push(Line::Item(Item::Paste));
@@ -1126,20 +1548,35 @@ impl FilesView {
         let delete = self.targets();
         let question = match delete.as_slice() {
             [] => return,
-            [name] => format!("Permanently delete \"{}\"?", name.to_string_lossy()),
+            [name] => format!("Permanently delete \"{}\"?", self.shown_label(name)),
             _ => format!("Permanently delete {} items?", delete.len()),
         };
+        self.confirm(at, question, Item::ConfirmDelete);
+        if let Some(menu) = &mut self.menu {
+            menu.delete = delete;
+        }
+    }
+
+    /// Asks before emptying the Trash, in a menu at `at`.
+    fn confirm_empty_trash(&mut self, at: (i32, i32)) {
+        if !self.entries.is_empty() {
+            let question = "Permanently delete everything in the Trash?".to_owned();
+            self.confirm(at, question, Item::ConfirmEmptyTrash);
+        }
+    }
+
+    /// Asks `question` in a menu at `at`, its `yes` lit and `Cancel` after.
+    fn confirm(&mut self, at: (i32, i32), question: String, yes: Item) {
         let mut menu = Menu::new(
             at,
             vec![
                 vec![Line::Caption(question)],
-                vec![Line::Item(Item::ConfirmDelete), Line::Item(Item::Cancel)],
+                vec![Line::Item(yes), Line::Item(Item::Cancel)],
             ],
             None,
         );
         let first = menu.items().next();
         menu.highlight = first;
-        menu.delete = delete;
         self.menu = Some(menu);
     }
 
@@ -1173,11 +1610,15 @@ impl FilesView {
                     self.start_rename(&target);
                 }
             }
-            Item::Delete => self.confirm_delete(menu.at),
+            Item::MoveToTrash => self.move_to_trash(&self.targets()),
+            Item::Restore => self.restore(&self.targets()),
+            Item::DeletePermanently => self.confirm_delete(menu.at),
+            Item::EmptyTrash => self.confirm_empty_trash(menu.at),
             Item::NewFolder => self.create_folder(),
             Item::ToggleHidden => self.toggle_hidden(),
             Item::Refresh => self.refresh(),
             Item::ConfirmDelete => self.delete(&menu.delete),
+            Item::ConfirmEmptyTrash => self.empty_trash(),
             Item::Cancel => {}
         }
     }
@@ -1243,6 +1684,7 @@ impl FilesView {
     }
 
     fn press(&mut self, (x, y): (i32, i32), modifiers: u32) {
+        self.drag = None;
         let hovered = self.hovered();
         if let Some(menu) = &self.menu {
             match menu.on((x, y), hovered) {
@@ -1287,15 +1729,96 @@ impl FilesView {
             }
             Action::NewFolder => self.create_folder(),
             Action::ToggleHidden => self.toggle_hidden(),
+            Action::EmptyTrash => {
+                let at = self.hits.iter().find(|(_, hit)| *hit == Action::EmptyTrash);
+                let at = at.map_or((x, y), |(rect, _)| (rect.x(), rect.bottom() + 4));
+                self.confirm_empty_trash(at);
+            }
             Action::Sort(column) => self.sort_by(column),
             Action::Row(_) => {
                 if let Some(name) = row {
-                    self.click_row(name, modifiers);
+                    self.press_row(name, (x, y), modifiers);
                 }
             }
             Action::Background => self.clear_selection(),
             Action::DismissNotice => self.notice = None,
             Action::RenameField | Action::Menu(_) | Action::Submenu(_) => {}
+        }
+    }
+
+    /// A press at `at` on the row of `name`, as [`FilesView::click_row`]
+    /// has it, that drags the selection once it moves; a plain press on
+    /// one of several selected rows keeps them all for the drag.
+    fn press_row(&mut self, name: OsString, at: (i32, i32), modifiers: u32) {
+        let plain = modifiers & (SHIFT | CONTROL) == 0;
+        let keep = plain && self.selected.len() > 1 && self.selected.contains(&name);
+        if !keep {
+            self.click_row(name.clone(), modifiers);
+        }
+        if plain && !self.in_trash() && self.selected.contains(&name) {
+            self.drag = Some(Drag {
+                from: at,
+                names: self.targets(),
+                moving: false,
+                collapse: keep.then_some(name),
+            });
+        }
+    }
+
+    /// Where the dragged `names` go when dropped on `action`: a folder's
+    /// row not among them, a place or a breadcrumb, but not where they are.
+    fn drop_target(&self, action: Option<Action>, names: &[OsString]) -> Option<Target> {
+        let paths: Vec<PathBuf> = names.iter().map(|name| self.dir.join(name)).collect();
+        let dir = match action? {
+            Action::Place(Place::Trash) => {
+                let trashable = paths
+                    .iter()
+                    .all(|path| trash::is_trashable(&self.home, path));
+                return trashable.then_some(Target::Trash);
+            }
+            Action::Place(place) => self.place_path(place),
+            Action::Crumb(depth) => self.crumbs().into_iter().nth(depth)?.0,
+            Action::Row(position) => {
+                let entry = self.shown_at(position)?;
+                if !entry.is_folder() || names.contains(&entry.name) {
+                    return None;
+                }
+                self.dir.join(&entry.name)
+            }
+            _ => return None,
+        };
+        (dir != self.dir && !any_into_itself(&paths, &dir)).then_some(Target::Folder(dir))
+    }
+
+    /// Ends a press on rows at `x`, `y`: a drag drops them there, and a
+    /// press that never moved selects its row alone if it kept several.
+    fn release(&mut self, (x, y): (i32, i32)) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        if drag.moving {
+            let hit = self.hit_at(x, y);
+            match self.drop_target(hit, &drag.names) {
+                Some(Target::Trash) => self.move_to_trash(&drag.names),
+                Some(Target::Folder(dir)) => {
+                    let ready = match hit {
+                        Some(Action::Place(place)) => self.place_dir(place).is_some(),
+                        _ => true,
+                    };
+                    if ready {
+                        let paths: Vec<PathBuf> =
+                            drag.names.iter().map(|name| self.dir.join(name)).collect();
+                        self.move_to(&paths, &dir);
+                    }
+                }
+                None => {}
+            }
+            true
+        } else if let Some(name) = drag.collapse {
+            self.click_row(name, 0);
+            true
+        } else {
+            false
         }
     }
 
@@ -1329,6 +1852,7 @@ impl FilesView {
     /// A right click at `at`: a row's menu, or the list's.
     fn context_menu(&mut self, at: (i32, i32)) {
         self.menu = None;
+        self.drag = None;
         let hovered = self.hovered();
         let row = self.row_name(hovered);
         self.commit_rename();
@@ -1445,6 +1969,7 @@ impl FilesView {
             modifiers & SHIFT != 0,
             modifiers & ALT != 0,
         );
+        let trash = self.in_trash();
         match key {
             KEY_UP if alt => self.go_up(),
             KEY_LEFT if alt => self.go_back(),
@@ -1454,18 +1979,21 @@ impl FilesView {
             }
             KEY_ENTER | KEY_KPENTER => self.open(None),
             KEY_BACKSPACE => self.go_up(),
-            KEY_F2 => {
+            KEY_F2 if !trash => {
                 if let [name] = self.targets().as_slice() {
                     self.start_rename(&name.clone());
                 }
             }
-            KEY_DELETE => self.delete_key(),
+            KEY_DELETE if shift || trash => self.delete_key(),
+            KEY_DELETE => self.move_to_trash(&self.targets()),
+            KEY_Z if ctrl => self.undo(),
             KEY_A if ctrl => {
                 self.selected = self.shown_names().collect();
                 if self.cursor.is_none() {
                     self.cursor = self.shown_at(0).map(|entry| entry.name.clone());
                 }
             }
+            KEY_ESC if self.drag.is_some() => self.drag = None,
             KEY_ESC if !self.search.text().is_empty() => {
                 self.search.clear();
                 self.filter();
@@ -1473,14 +2001,14 @@ impl FilesView {
             KEY_ESC => self.clear_selection(),
             KEY_C if ctrl && shift => self.copy_paths(),
             KEY_C if ctrl => self.set_clipboard(false),
-            KEY_X if ctrl => self.set_clipboard(true),
-            KEY_V if ctrl => self.paste(),
+            KEY_X if ctrl && !trash => self.set_clipboard(true),
+            KEY_V if ctrl && !trash => self.paste(),
             KEY_F if ctrl => {
                 self.focus = Focus::Search;
                 self.search.select_all();
             }
             KEY_H if ctrl => self.toggle_hidden(),
-            KEY_N if ctrl && shift => self.create_folder(),
+            KEY_N if ctrl && shift && !trash => self.create_folder(),
             KEY_F5 => self.refresh(),
             KEY_R if ctrl => self.refresh(),
             KEY_TAB => self.focus = Focus::Search,
@@ -1517,8 +2045,8 @@ impl FilesView {
         self.reveal_row(target);
     }
 
-    /// The Delete key: asks under the cursor's row (or first selected row),
-    /// scrolled into view.
+    /// The Delete key in the Trash, or with Shift: asks under the cursor's
+    /// row (or first selected row), scrolled into view.
     fn delete_key(&mut self) {
         let position = self
             .cursor
@@ -1548,16 +2076,32 @@ enum History {
     Forward,
 }
 
-/// What an operation made, and what failed, by name.
-type Outcome = (Vec<PathBuf>, Vec<(String, io::Error)>);
+/// What failed, by name.
+type Failures = Vec<(String, io::Error)>;
+/// What an operation made, and what failed.
+type Outcome = (Vec<PathBuf>, Failures);
+/// Items moved, each from where it was to where it went.
+type Moves = Vec<(PathBuf, PathBuf)>;
 
-/// Moves each of `paths` into `dir`, skipping those already in it.
-fn move_all(paths: &[PathBuf], dir: &Path) -> Outcome {
-    let moved = paths
-        .iter()
-        .filter(|path| path.parent() != Some(dir))
-        .map(|path| (path, move_into(path, dir)));
-    collect(moved)
+/// Whether any of `paths` is a folder `dir` is, or is in.
+fn any_into_itself(paths: &[PathBuf], dir: &Path) -> bool {
+    paths.iter().any(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+            && super::is_into_itself(path, dir)
+    })
+}
+
+/// Moves each of `paths` into `dir`, skipping those already in it: each
+/// moved from where it was to where it went, and what failed, by name.
+fn move_all(paths: &[PathBuf], dir: &Path) -> (Moves, Failures) {
+    let mut outcome = (Vec::new(), Vec::new());
+    for path in paths.iter().filter(|path| path.parent() != Some(dir)) {
+        match move_into(path, dir) {
+            Ok(to) => outcome.0.push((path.clone(), to)),
+            Err(error) => outcome.1.push((label(path), error)),
+        }
+    }
+    outcome
 }
 
 fn collect<'a>(results: impl Iterator<Item = (&'a PathBuf, io::Result<PathBuf>)>) -> Outcome {
@@ -1635,16 +2179,28 @@ impl AppView for FilesView {
                     let on = menu.on((x, y), hovered);
                     menu.hover(on)
                 });
-                lit || hovered != before
+                let dragging = self.drag.as_mut().is_some_and(|drag| {
+                    let far = (x - drag.from.0).abs().max((y - drag.from.1).abs());
+                    let start = !drag.moving && far > DRAG_THRESHOLD;
+                    drag.moving |= start;
+                    start
+                });
+                lit || dragging || hovered != before
             }
-            PointerEvent::Leave => self.pointer.take().is_some(),
+            PointerEvent::Leave => {
+                let dragged = self.drag.take().is_some();
+                self.pointer.take().is_some() || dragged
+            }
             PointerEvent::Press { x, y, modifiers } => {
                 self.pointer = Some((x, y));
                 self.keyboard = false;
                 self.press((x, y), modifiers);
                 true
             }
-            PointerEvent::Release { .. } => false,
+            PointerEvent::Release { x, y } => {
+                self.pointer = Some((x, y));
+                self.release((x, y))
+            }
             PointerEvent::Menu { x, y } => {
                 self.pointer = Some((x, y));
                 self.keyboard = false;
@@ -1727,6 +2283,7 @@ impl AppView for FilesView {
             self.refresh();
         } else {
             self.menu = None;
+            self.drag = None;
         }
         true
     }
@@ -1740,12 +2297,14 @@ impl AppView for FilesView {
     }
 
     fn on_drop(&mut self, x: i32, y: i32, paths: Vec<PathBuf>) -> bool {
+        if self.in_trash() {
+            return false;
+        }
         let into = match self.row_name(self.hit_at(x, y)) {
             Some(name) if self.entry(&name).is_some_and(Entry::is_folder) => self.dir.join(name),
             _ => self.dir.clone(),
         };
-        let outcome = move_all(&paths, &into);
-        self.finish("move", outcome);
+        self.move_to(&paths, &into);
         true
     }
 }
@@ -1770,10 +2329,7 @@ impl FilesView {
         let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
         {
             let mut ui = Ui::new(pixmap, labels, palette, (0, 0), window, pointer, &mut hits);
-            let places =
-                Place::ALL.map(|place| (place.glyph(), place.name(), Action::Place(place)));
-            let sidebar = pane.sidebar.map_or(0, Rect::width);
-            ui.sidebar(sidebar, &places, self.selected_place());
+            self.sidebar(&mut ui, pane.sidebar.map_or(0, Rect::width));
         }
         {
             let mut ui = Ui::new(
@@ -1838,6 +2394,7 @@ impl FilesView {
             );
             pane.end_in(&mut ui, layout.list, self.scroll, self.content_height());
         }
+        self.drop_ring(pixmap, &hits);
         if let Some(menu) = &mut self.menu {
             let mut ui = Ui::new(
                 pixmap,
@@ -1854,6 +2411,34 @@ impl FilesView {
         self.hits = hits;
     }
 
+    /// The places, the Trash after a divider under the rest.
+    fn sidebar(&self, ui: &mut Ui<'_, Action>, width: i32) {
+        let places = Place::ALL.map(|place| (place.glyph(), place.name(), Action::Place(place)));
+        let (folders, trash) = places.split_at(Place::FOLDERS);
+        let selected = self.selected_place();
+        let y = ui.sidebar(width, folders, selected);
+        ui.divider(20, y + 3, width - 40);
+        let selected = selected.checked_sub(Place::FOLDERS).unwrap_or(usize::MAX);
+        ui.sidebar_from(y + 8, width, trash, selected);
+    }
+
+    /// Rings where a drag would drop, among the click targets `hits`.
+    fn drop_ring(&self, pixmap: &mut Pixmap, hits: &[(Rect, Action)]) {
+        let Some(drag) = self.drag.as_ref().filter(|drag| drag.moving) else {
+            return;
+        };
+        let Some((x, y)) = self.pointer else {
+            return;
+        };
+        let hit = hits.iter().rev().find(|(rect, _)| rect.contains(x, y));
+        if let Some(&(rect, action)) = hit
+            && self.drop_target(Some(action), &drag.names).is_some()
+        {
+            let (radius, accent) = ([to_f32(CONTROL_RADIUS); 4], self.style.palette.accent);
+            draw::stroke_rounded(pixmap, rect, radius, 2.0, accent, Transform::identity());
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut Ui<'_, Action>, layout: &Layout) {
         let back = (!self.back.is_empty()).then_some(Action::Back);
         ui.tool_button(layout.back, Glyph::Chevron(Direction::Left), false, back);
@@ -1866,9 +2451,20 @@ impl FilesView {
         );
         let up = (self.dir.as_path() != self.root()).then_some(Action::Up);
         ui.tool_button(layout.up, Glyph::Up, false, up);
-        self.breadcrumbs(ui, layout.crumbs);
-        let new_folder = Some(Action::NewFolder);
-        ui.tool_button(layout.new_folder, Glyph::NewFolder, false, new_folder);
+        if self.in_trash() {
+            let mut left = layout.new_folder.right();
+            if !self.entries.is_empty() {
+                let width = ui.button_width("Empty Trash");
+                let button = Rect::new_clamped(left - width, TOOL_TOP, width, TOOL_BUTTON);
+                ui.button(button, "Empty Trash", Action::EmptyTrash);
+                left = button.x();
+            }
+            self.breadcrumbs(ui, (layout.crumbs.0, left - GUTTER));
+        } else {
+            self.breadcrumbs(ui, layout.crumbs);
+            let new_folder = Some(Action::NewFolder);
+            ui.tool_button(layout.new_folder, Glyph::NewFolder, false, new_folder);
+        }
         let hidden = Some(Action::ToggleHidden);
         ui.tool_button(layout.hidden, Glyph::Eye, self.show_hidden, hidden);
         self.search_field(ui, layout.search);
@@ -2104,18 +2700,22 @@ impl FilesView {
         if !self.shown.is_empty() {
             return None;
         }
-        Some(if self.search.text().is_empty() {
-            (
-                Glyph::Folder,
-                "This folder is empty",
-                "Drop files here or create a new folder.",
-            )
-        } else {
-            (
+        Some(match (self.search.text().is_empty(), self.in_trash()) {
+            (false, _) => (
                 Glyph::Search,
                 "No matching files",
                 "Try a different search term.",
-            )
+            ),
+            (true, true) => (
+                Glyph::Trash,
+                "Trash is empty",
+                "Items moved to the Trash show here.",
+            ),
+            (true, false) => (
+                Glyph::Folder,
+                "This folder is empty",
+                "Drop files here or create a new folder.",
+            ),
         })
     }
 

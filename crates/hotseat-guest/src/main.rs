@@ -157,7 +157,7 @@ mod guest {
         /// their accessibility trees too.
         #[arg(long, default_value = "dbus-daemon")]
         dbus_daemon: OsString,
-        /// Where files put on the Seat go; by default `files` in the apps'
+        /// Where files put on the Seat go; by default `Files` in the apps'
         /// home.
         #[arg(long)]
         files_dir: Option<PathBuf>,
@@ -177,6 +177,9 @@ mod guest {
             /// The folder to open at; by default the files folder.
             #[arg(long)]
             dir: Option<PathBuf>,
+            /// Open at the Trash.
+            #[arg(long, conflicts_with = "dir")]
+            trash: bool,
         },
         /// The app container's init (`hotseat_guest::contain`).
         #[command(name = hotseat_guest::contain::APP_HOST, hide = true)]
@@ -202,8 +205,8 @@ mod guest {
         let args = Args::parse();
         match args.app {
             Some(App::Settings) => return app_exit("Settings", hotseat_guest::settings::run()),
-            Some(App::Files { dir }) => {
-                return app_exit("Files", hotseat_guest::files_app::run(dir));
+            Some(App::Files { dir, trash }) => {
+                return app_exit("Files", hotseat_guest::files_app::run(dir, trash));
             }
             Some(App::Container) => return app_host(),
             None => {}
@@ -379,14 +382,35 @@ mod guest {
             let args = Args::try_parse_from(["hotseat-guest", "settings"]).expect("parses");
             assert!(matches!(args.app, Some(App::Settings)));
             let args = Args::try_parse_from(["hotseat-guest", "files"]).expect("parses");
-            assert!(matches!(args.app, Some(App::Files { dir: None })));
+            assert!(matches!(
+                args.app,
+                Some(App::Files {
+                    dir: None,
+                    trash: false
+                })
+            ));
             let args =
                 Args::try_parse_from(["hotseat-guest", "files", "--dir", "/home/seat/Desktop"])
                     .expect("parses");
-            let Some(App::Files { dir: Some(dir) }) = args.app else {
+            let Some(App::Files {
+                dir: Some(dir),
+                trash: false,
+            }) = args.app
+            else {
                 panic!("files at a folder");
             };
             assert_eq!(dir, std::path::Path::new("/home/seat/Desktop"));
+            let args = Args::try_parse_from(["hotseat-guest", "files", "--trash"]).expect("parses");
+            assert!(matches!(
+                args.app,
+                Some(App::Files {
+                    dir: None,
+                    trash: true
+                })
+            ));
+            assert!(
+                Args::try_parse_from(["hotseat-guest", "files", "--trash", "--dir", "/a"]).is_err()
+            );
             let args = Args::try_parse_from(["hotseat-guest", "--socket", "/s"]).expect("parses");
             assert!(args.app.is_none());
             assert!(Args::try_parse_from(["hotseat-guest", "--socket", "/s", "settings"]).is_err());

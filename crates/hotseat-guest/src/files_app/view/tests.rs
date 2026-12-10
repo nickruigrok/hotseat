@@ -19,12 +19,17 @@ impl Home {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("files")).expect("files");
+        std::fs::create_dir_all(root.join("Files")).expect("files");
         Self(root)
     }
 
     fn files(&self) -> PathBuf {
-        self.0.join("files")
+        self.0.join("Files")
+    }
+
+    /// What is in its Trash.
+    fn trashed(&self) -> PathBuf {
+        trash::files_dir(&self.0)
     }
 
     /// Files open on the files folder, with `made` made in it first.
@@ -234,7 +239,7 @@ fn keys_walk_the_list_into_folders_and_back() {
     assert_eq!(view.dir, home.0, "up to the home");
     key(&mut view, KEY_UP, ALT);
     assert_eq!(view.dir, home.0, "never above it");
-    assert_eq!(selected(&view), ["files"]);
+    assert_eq!(selected(&view), ["Files"]);
 }
 
 #[test]
@@ -286,7 +291,7 @@ fn copies_never_overwrite_moves_move_and_folders_never_paste_into_themselves() {
     key(&mut view, KEY_V, CONTROL);
     assert_eq!(
         view.notice.as_deref(),
-        Some("Can't paste a folder into itself.")
+        Some("Can't put a folder into itself.")
     );
     assert_eq!(shown(&view), ["a.txt"]);
 }
@@ -334,11 +339,11 @@ fn a_files_folder_not_made_yet_is_made_on_opening() {
 }
 
 #[test]
-fn delete_asks_first() {
+fn shift_delete_asks_first() {
     let home = Home::new();
     let mut view = home.view(&["old.log"]);
     click_row(&mut view, "old.log", 0);
-    key(&mut view, KEY_DELETE, 0);
+    key(&mut view, KEY_DELETE, SHIFT);
     let menu = view.menu.as_ref().expect("asks");
     assert_eq!(
         menu.lines.first(),
@@ -347,7 +352,7 @@ fn delete_asks_first() {
     key(&mut view, KEY_ESC, 0);
     assert!(home.files().join("old.log").exists(), "Esc keeps it");
 
-    key(&mut view, KEY_DELETE, 0);
+    key(&mut view, KEY_DELETE, SHIFT);
     key(&mut view, KEY_ENTER, 0);
     assert!(!home.files().join("old.log").exists(), "Enter deletes it");
     assert_eq!(
@@ -476,10 +481,11 @@ fn files_dropped_on_a_folder_move_into_it() {
 fn select_all_then_delete_and_external_delete_during_rename_behave_cleanly() {
     let home = Home::new();
     let mut view = home.view(&["one.txt", "two.txt"]);
-    // Without moving the cursor first, Ctrl+A followed by Delete must still ask.
+    // Without moving the cursor first, Ctrl+A followed by Shift+Delete must
+    // still ask.
     assert_eq!(view.cursor, None);
     key(&mut view, KEY_A, CONTROL);
-    key(&mut view, KEY_DELETE, 0);
+    key(&mut view, KEY_DELETE, SHIFT);
     assert!(view.menu.is_some(), "confirmation opens after Ctrl+A");
     key(&mut view, KEY_ESC, 0);
 
@@ -713,4 +719,408 @@ fn a_submenu_over_the_menu_takes_the_pointer_from_the_lines_beneath() {
     drop(view);
     desktop.join().expect("the desktop ran");
     assert!(asked.try_recv().is_err(), "nothing was asked");
+}
+
+/// Drags the row of `from` to `to` as drawn, past the threshold, and
+/// drops it there.
+fn drag(view: &mut FilesView, from: &str, to: Action) {
+    let (to_x, to_y) = start_drag(view, from, to);
+    view.on_pointer(PointerEvent::Release { x: to_x, y: to_y });
+    draw(view);
+}
+
+/// Drags the row of `from` over `to` as drawn, past the threshold, and
+/// draws again; where it is.
+fn start_drag(view: &mut FilesView, from: &str, to: Action) -> (i32, i32) {
+    let (x, y) = center(view, row(view, from));
+    let (to_x, to_y) = center(view, to);
+    // Long after any click before it, so never a double click.
+    view.last_press = None;
+    view.on_pointer(PointerEvent::Motion { x, y });
+    view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    view.on_pointer(PointerEvent::Motion { x: x + 2, y });
+    assert!(
+        view.drag.as_ref().is_some_and(|drag| !drag.moving),
+        "not yet"
+    );
+    assert!(
+        view.on_pointer(PointerEvent::Motion { x: x + 40, y }),
+        "a drag"
+    );
+    view.on_pointer(PointerEvent::Motion { x: to_x, y: to_y });
+    draw(view);
+    (to_x, to_y)
+}
+
+#[test]
+fn delete_moves_to_the_trash_at_once_and_ctrl_z_restores() {
+    let home = Home::new();
+    let mut view = home.view(&["old.log", "keep.txt"]);
+    click_row(&mut view, "old.log", 0);
+    key(&mut view, KEY_DELETE, 0);
+    assert!(view.menu.is_none(), "no question: the Trash keeps it");
+    assert!(!home.files().join("old.log").exists());
+    assert!(home.trashed().join("old.log").is_file());
+    assert_eq!(shown(&view), ["keep.txt"]);
+
+    key(&mut view, KEY_Z, CONTROL);
+    assert!(home.files().join("old.log").is_file());
+    assert!(trash::is_empty(&home.0));
+    assert_eq!(selected(&view), ["old.log"], "back, and selected");
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None, "nothing more to take back");
+}
+
+#[test]
+fn the_trash_lists_restores_deletes_and_empties() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "Reports/q1.pdf", "b.md"]);
+    for name in ["a.txt", "Reports", "b.md"] {
+        click_row(&mut view, name, 0);
+        key(&mut view, KEY_DELETE, 0);
+    }
+    click(&mut view, Action::Place(Place::Trash));
+    assert!(view.in_trash());
+    assert_eq!(view.selected_place(), Place::FOLDERS, "the Trash is lit");
+    assert_eq!(shown(&view), ["Reports", "a.txt", "b.md"]);
+    assert_eq!(
+        view.crumbs(),
+        [(home.trashed(), "Trash".to_owned())],
+        "the Trash alone"
+    );
+
+    let at = center(&view, row(&view, "a.txt"));
+    right_click(&mut view, at);
+    assert_eq!(menu_items(&view), [Item::Restore, Item::DeletePermanently]);
+    let restore = menu_line(&view, Item::Restore);
+    click(&mut view, restore);
+    assert!(home.files().join("a.txt").is_file(), "restored");
+    assert_eq!(shown(&view), ["Reports", "b.md"]);
+
+    // Nothing in the Trash opens, renames, pastes or drags.
+    click_row(&mut view, "Reports", 0);
+    key(&mut view, KEY_ENTER, 0);
+    key(&mut view, KEY_F2, 0);
+    assert!(view.in_trash() && view.rename.is_none());
+    // Delete asks there, and deletes for good.
+    key(&mut view, KEY_DELETE, 0);
+    let menu = view.menu.as_ref().expect("asks");
+    assert_eq!(
+        menu.lines.first(),
+        Some(&Line::Caption("Permanently delete \"Reports\"?".to_owned()))
+    );
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(shown(&view), ["b.md"]);
+    assert!(!home.trashed().join("Reports").exists());
+
+    click(&mut view, Action::EmptyTrash);
+    assert_eq!(menu_items(&view), [Item::ConfirmEmptyTrash, Item::Cancel]);
+    key(&mut view, KEY_ESC, 0);
+    assert_eq!(shown(&view), ["b.md"], "Esc keeps it");
+    click(&mut view, Action::EmptyTrash);
+    key(&mut view, KEY_ENTER, 0);
+    assert!(trash::is_empty(&home.0));
+    assert_eq!(
+        view.empty_state().map(|(_, title, _)| title),
+        Some("Trash is empty")
+    );
+    assert!(
+        !view.hits.iter().any(|(_, hit)| *hit == Action::EmptyTrash),
+        "nothing left to empty"
+    );
+}
+
+#[test]
+fn dragged_rows_move_onto_folders_breadcrumbs_and_the_trash() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "b.txt", "c.txt", "Inbox/", "Sub/deep/"]);
+    click_row(&mut view, "a.txt", 0);
+    click_row(&mut view, "b.txt", CONTROL);
+    // A press that never drags selects its row alone.
+    let (x, y) = center(&view, row(&view, "a.txt"));
+    view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    assert_eq!(selected(&view), ["a.txt", "b.txt"], "kept for a drag");
+    view.on_pointer(PointerEvent::Release { x, y });
+    assert_eq!(selected(&view), ["a.txt"]);
+
+    click_row(&mut view, "b.txt", CONTROL);
+    let to = row(&view, "Inbox");
+    drag(&mut view, "b.txt", to);
+    assert!(home.files().join("Inbox/a.txt").is_file());
+    assert!(home.files().join("Inbox/b.txt").is_file());
+    assert_eq!(shown(&view), ["Inbox", "Sub", "c.txt"]);
+
+    // Onto a file, or the folder itself, nothing moves.
+    let to = row(&view, "c.txt");
+    drag(&mut view, "Inbox", to);
+    let to = row(&view, "Inbox");
+    drag(&mut view, "Inbox", to);
+    assert_eq!(shown(&view), ["Inbox", "Sub", "c.txt"]);
+
+    // Up a breadcrumb, from a folder in it.
+    click_row(&mut view, "Sub", 0);
+    key(&mut view, KEY_ENTER, 0);
+    drag(&mut view, "deep", Action::Crumb(1));
+    assert!(home.files().join("deep").is_dir());
+    assert_eq!(shown(&view), Vec::<&str>::new());
+    key(&mut view, KEY_BACKSPACE, 0);
+
+    drag(&mut view, "c.txt", Action::Place(Place::Trash));
+    assert!(home.trashed().join("c.txt").is_file());
+
+    // Each takes back in turn.
+    key(&mut view, KEY_Z, CONTROL);
+    assert!(home.files().join("c.txt").is_file());
+    key(&mut view, KEY_Z, CONTROL);
+    assert!(home.files().join("Sub/deep").is_dir());
+    key(&mut view, KEY_Z, CONTROL);
+    assert!(home.files().join("a.txt").is_file() && home.files().join("b.txt").is_file());
+    assert!(!home.files().join("Inbox/a.txt").exists());
+}
+
+#[test]
+fn ctrl_z_takes_back_a_rename_and_keeps_the_last_twenty_changes() {
+    let home = Home::new();
+    let names: Vec<String> = (0..22).map(|index| format!("f{index:02}.txt")).collect();
+    let made: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut view = home.view(&made);
+    click_row(&mut view, "f00.txt", 0);
+    key(&mut view, KEY_F2, 0);
+    type_text(&mut view, "renamed");
+    key(&mut view, KEY_ENTER, 0);
+    assert!(home.files().join("renamed.txt").is_file());
+    key(&mut view, KEY_Z, CONTROL);
+    assert!(home.files().join("f00.txt").is_file() && !home.files().join("renamed.txt").exists());
+
+    for name in &names {
+        click_row(&mut view, name, 0);
+        key(&mut view, KEY_DELETE, 0);
+    }
+    assert_eq!(shown(&view), Vec::<&str>::new());
+    for _ in 0..names.len() {
+        key(&mut view, KEY_Z, CONTROL);
+    }
+    assert_eq!(shown(&view).len(), UNDO_DEPTH, "the last twenty came back");
+    assert!(home.trashed().join("f00.txt").exists() && home.trashed().join("f01.txt").exists());
+}
+
+#[test]
+fn ctrl_z_skips_what_left_the_trash_for_good_and_takes_back_what_came_before() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "b.txt", "c.txt", "x.txt", "Inbox/"]);
+    let to = row(&view, "Inbox");
+    drag(&mut view, "a.txt", to);
+    click_row(&mut view, "x.txt", 0);
+    key(&mut view, KEY_F2, 0);
+    type_text(&mut view, "y");
+    key(&mut view, KEY_ENTER, 0);
+    for name in ["b.txt", "c.txt"] {
+        click_row(&mut view, name, 0);
+        key(&mut view, KEY_DELETE, 0);
+    }
+
+    click(&mut view, Action::Place(Place::Trash));
+    click_row(&mut view, "c.txt", 0);
+    key(&mut view, KEY_DELETE, 0);
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(shown(&view), ["b.txt"]);
+    assert_eq!(view.undo.len(), 3, "c.txt's move to the Trash forgotten");
+    click(&mut view, Action::EmptyTrash);
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(view.undo.len(), 2, "and b.txt's");
+
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert!(home.files().join("x.txt").is_file() && !home.files().join("y.txt").exists());
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert!(home.files().join("a.txt").is_file() && !home.files().join("Inbox/a.txt").exists());
+}
+
+#[test]
+fn a_drag_ends_when_the_pointer_leaves_or_escape_is_pressed() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "Inbox/"]);
+    let inbox = row(&view, "Inbox");
+    start_drag(&mut view, "a.txt", inbox);
+    assert!(view.on_pointer(PointerEvent::Leave), "the ring goes");
+    assert!(view.drag.is_none());
+    click(&mut view, inbox);
+    start_drag(&mut view, "a.txt", inbox);
+    key(&mut view, KEY_ESC, 0);
+    assert!(view.drag.is_none());
+    assert_eq!(selected(&view), ["a.txt"], "Esc ends the drag first");
+    let (x, y) = center(&view, inbox);
+    view.on_pointer(PointerEvent::Release { x, y });
+    assert!(home.files().join("a.txt").is_file(), "never dropped");
+    assert!(!home.files().join("Inbox/a.txt").exists());
+}
+
+#[test]
+fn rows_dropped_on_downloads_or_the_desktop_make_it_first() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "b.txt"]);
+    assert!(!home.0.join("Downloads").exists() && !home.0.join("Desktop").exists());
+    drag(&mut view, "a.txt", Action::Place(Place::Downloads));
+    drag(&mut view, "b.txt", Action::Place(Place::Desktop));
+    assert_eq!(view.notice, None);
+    assert!(home.0.join("Downloads/a.txt").is_file());
+    assert!(home.0.join("Desktop/b.txt").is_file());
+}
+
+#[test]
+fn nothing_drops_into_itself_or_trashes_what_holds_the_trash() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join(".local/share")).expect("share");
+    let mut view = home.view(&["Inbox/deep/"]);
+    std::os::unix::fs::symlink(home.files().join("Inbox/deep"), home.files().join("Link"))
+        .expect("symlink");
+    view.refresh();
+    let names = |names: &[&str]| -> Vec<OsString> { names.iter().map(OsString::from).collect() };
+    let (files, trash) = (Action::Place(Place::Files), Action::Place(Place::Trash));
+    let link = row(&view, "Link");
+    assert_eq!(
+        view.drop_target(Some(link), &names(&["Inbox"])),
+        None,
+        "into itself, linked"
+    );
+    assert_eq!(
+        view.drop_target(Some(files), &names(&["Inbox"])),
+        None,
+        "already there"
+    );
+
+    click(&mut view, Action::Place(Place::Home));
+    assert_eq!(
+        view.drop_target(Some(files), &names(&["Files"])),
+        None,
+        "onto itself"
+    );
+    assert_eq!(
+        view.drop_target(Some(trash), &names(&[".local"])),
+        None,
+        "holds the Trash"
+    );
+    assert_eq!(
+        view.drop_target(Some(trash), &names(&["Files"])),
+        Some(Target::Trash)
+    );
+
+    click(&mut view, files);
+    click_row(&mut view, "Inbox", 0);
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(
+        view.drop_target(Some(Action::Crumb(1)), &names(&["deep"])),
+        Some(Target::Folder(home.files())),
+        "out to a folder holding it"
+    );
+}
+
+#[test]
+fn a_move_that_took_a_numbered_name_comes_back_under_its_own() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "Inbox/a.txt"]);
+    let to = row(&view, "Inbox");
+    drag(&mut view, "a.txt", to);
+    assert!(home.files().join("Inbox/a 2.txt").is_file());
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert!(home.files().join("a.txt").is_file());
+    assert!(!home.files().join("Inbox/a 2.txt").exists());
+    assert!(home.files().join("Inbox/a.txt").is_file(), "untouched");
+}
+
+#[test]
+fn the_trash_shows_hidden_items_and_ties_by_their_names_in_it() {
+    let home = Home::new();
+    let mut view = home.view(&[".env", "a.txt", "Inbox/a.txt"]);
+    for path in [".env", "a.txt", "Inbox/a.txt"] {
+        trash::move_to_trash(&home.0, &home.files().join(path)).expect("trashed");
+    }
+    click(&mut view, Action::Place(Place::Trash));
+    assert!(!view.show_hidden);
+    assert_eq!(shown(&view), [".env", "a.txt", "a.txt"]);
+    let names: Vec<&OsStr> = view
+        .shown
+        .iter()
+        .map(|&index| view.entries[index].name.as_os_str())
+        .collect();
+    assert_eq!(names, [".env", "a.txt", "a.txt (2)"]);
+    assert_eq!(view.empty_state(), None);
+}
+
+#[test]
+fn undo_tracks_renamed_file_when_restore_picks_a_numbered_name() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "Inbox/placeholder.txt"]);
+    std::fs::write(home.files().join("a.txt"), "original").expect("write");
+    // 1. Rename a.txt -> b.txt.
+    click_row(&mut view, "a.txt", 0);
+    key(&mut view, KEY_F2, 0);
+    type_text(&mut view, "b");
+    key(&mut view, KEY_ENTER, 0);
+    assert!(home.files().join("b.txt").is_file());
+    // 2. Move b.txt -> Inbox/b.txt.
+    let inbox = row(&view, "Inbox");
+    drag(&mut view, "b.txt", inbox);
+    assert!(home.files().join("Inbox/b.txt").is_file());
+    // 3. Place a different b.txt in the original folder.
+    std::fs::write(home.files().join("b.txt"), "replacement").expect("write");
+    // 4. First Ctrl+Z brings original back as b 2.txt; second Ctrl+Z renames
+    //    b 2.txt -> a.txt while leaving replacement b.txt untouched.
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert_eq!(
+        std::fs::read_to_string(home.files().join("b 2.txt")).expect("read"),
+        "original"
+    );
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert_eq!(
+        std::fs::read_to_string(home.files().join("a.txt")).expect("read"),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.files().join("b.txt")).expect("read"),
+        "replacement"
+    );
+    assert!(!home.files().join("b 2.txt").exists());
+}
+
+#[test]
+fn undo_updates_earlier_identity_when_cross_fs_move_changes_inode() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "Inbox/placeholder.txt"]);
+    std::fs::write(home.files().join("a.txt"), "original").expect("write");
+    // 1. Rename a.txt -> b.txt.
+    click_row(&mut view, "a.txt", 0);
+    key(&mut view, KEY_F2, 0);
+    type_text(&mut view, "b");
+    key(&mut view, KEY_ENTER, 0);
+    // 2. Move b.txt -> Inbox/b.txt.
+    let inbox = row(&view, "Inbox");
+    drag(&mut view, "b.txt", inbox);
+    // Simulate a cross-filesystem copy that changed the file's inode on the way
+    // into Inbox (different inode than before_id), then restore via Ctrl+Z.
+    let in_inbox = home.files().join("Inbox/b.txt");
+    let copy_path = home.files().join("Inbox/b-copy.txt");
+    std::fs::copy(&in_inbox, &copy_path).expect("copy");
+    std::fs::rename(&copy_path, &in_inbox).expect("replace");
+    let new_inbox_id = file_id(&in_inbox);
+    if let Some(Undo::Move(moves)) = view.undo.last_mut() {
+        moves[0].after_id = new_inbox_id;
+    }
+    // First Ctrl+Z brings b.txt back with the new inode; earlier Rename entry
+    // must be updated to that inode even though the path stayed b.txt.
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert!(home.files().join("b.txt").is_file());
+    // Second Ctrl+Z must still undo Rename b.txt -> a.txt cleanly.
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert_eq!(
+        std::fs::read_to_string(home.files().join("a.txt")).expect("read"),
+        "original"
+    );
+    assert!(!home.files().join("b.txt").exists());
 }

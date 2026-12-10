@@ -473,9 +473,19 @@ impl<'a, A: Copy> Ui<'a, A> {
 
     /// The sidebar's entries from the top of a sidebar `width` wide, each
     /// with its glyph: the `selected` one filled, and clicking one runs its
-    /// action.
-    pub fn sidebar(&mut self, width: i32, items: &[(Glyph, &str, A)], selected: usize) {
-        let mut y = 8;
+    /// action. Returns where the next entry would start.
+    pub fn sidebar(&mut self, width: i32, items: &[(Glyph, &str, A)], selected: usize) -> i32 {
+        self.sidebar_from(8, width, items, selected)
+    }
+
+    /// The sidebar's entries as [`Ui::sidebar`] has them, from `y`.
+    pub fn sidebar_from(
+        &mut self,
+        mut y: i32,
+        width: i32,
+        items: &[(Glyph, &str, A)],
+        selected: usize,
+    ) -> i32 {
         for (index, &(glyph, text, action)) in items.iter().enumerate() {
             let rect = Rect::new_clamped(8, y, width - 16, NAV_ITEM_HEIGHT);
             let color = self.nav_item(rect, text, index == selected, action);
@@ -483,6 +493,7 @@ impl<'a, A: Copy> Ui<'a, A> {
             icons::glyph(self.pixmap, glyph, center, color);
             y += NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
         }
+        y
     }
 
     /// A page's title on a line from `top`; returns where that line ends.

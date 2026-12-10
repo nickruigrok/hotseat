@@ -29,6 +29,7 @@ use crate::apps::{self, AppEntry};
 use crate::files::FilesRoot;
 use crate::files_app::{Kind, MAX_NAME_ATTEMPTS, nth_name};
 use crate::init::SeatUser;
+use crate::trash::{self, remove_at};
 use crate::ui::icons::Glyph;
 
 /// The most icons shown: a folder with more shows its first ones, so a
@@ -42,8 +43,8 @@ const DESKTOP_DIR: &str = "Desktop";
 const NEW_FOLDER: &str = "New folder";
 /// A shortcut's extension.
 const SHORTCUT: &str = ".desktop";
-/// The deepest folder deleted.
-const MAX_DEPTH: usize = 64;
+/// The Trash's icon's name: never a file's, so no file can take its place.
+pub const TRASH_ITEM_NAME: &str = "\0trash";
 /// Folders and files made here, as the apps' user would make them.
 const FOLDER_MODE: Mode = Mode::from_raw_mode(0o755);
 const FILE_MODE: Mode = Mode::from_raw_mode(0o644);
@@ -57,6 +58,11 @@ pub enum DesktopKind {
     Shortcut(Box<AppEntry>),
     /// Any other file, drawn with its kind's glyph.
     File(Glyph),
+    /// The Trash, first on the desktop and in no folder.
+    Trash {
+        /// Whether anything is in it.
+        full: bool,
+    },
 }
 
 /// One icon on the desktop.
@@ -68,11 +74,22 @@ pub struct DesktopItem {
 }
 
 impl DesktopItem {
-    /// What its icon says: a shortcut's app name, or the file name.
+    /// The Trash's icon, `full` or not.
+    #[must_use]
+    pub fn trash(full: bool) -> Self {
+        Self {
+            name: TRASH_ITEM_NAME.to_owned(),
+            kind: DesktopKind::Trash { full },
+        }
+    }
+
+    /// What its icon says: a shortcut's app name, the Trash's, or the
+    /// file name.
     #[must_use]
     pub fn label(&self) -> &str {
         match &self.kind {
             DesktopKind::Shortcut(app) => &app.name,
+            DesktopKind::Trash { .. } => "Trash",
             DesktopKind::Folder | DesktopKind::File(_) => &self.name,
         }
     }
@@ -80,6 +97,11 @@ impl DesktopItem {
     #[must_use]
     pub const fn is_folder(&self) -> bool {
         matches!(self.kind, DesktopKind::Folder)
+    }
+
+    #[must_use]
+    pub const fn is_trash(&self) -> bool {
+        matches!(self.kind, DesktopKind::Trash { .. })
     }
 }
 
@@ -96,6 +118,8 @@ pub struct Stamp {
 /// The desktop's folder, and who owns what is made in it.
 #[derive(Debug, Clone)]
 pub struct DesktopDir {
+    /// The apps' home, which holds the folder and the Trash.
+    home: PathBuf,
     dir: PathBuf,
     owner: Option<SeatUser>,
     /// Where shortcuts' icons are looked up ([`apps::default_icon_dirs`]).
@@ -116,6 +140,7 @@ impl DesktopDir {
         browser: OsString,
     ) -> Self {
         Self {
+            home: home.to_path_buf(),
             dir: home.join(DESKTOP_DIR),
             owner,
             icon_dirs,
@@ -366,7 +391,33 @@ impl DesktopDir {
     pub fn delete(&self, name: &str) -> io::Result<()> {
         let name = CString::new(plain_name(name)?)?;
         let dir = self.open(false)?;
-        remove(&dir, &name, 0)
+        remove_at(&dir, &name, 0)
+    }
+
+    /// Moves `name` to the Trash ([`trash::move_to_trash`]).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a name that isn't one plain segment, or why it
+    /// couldn't be moved.
+    pub fn trash(&self, name: &str) -> io::Result<()> {
+        let path = self.dir.join(plain_name(name)?);
+        trash::move_to_trash(&self.home, &path).map(drop)
+    }
+
+    /// Whether anything is in the Trash.
+    #[must_use]
+    pub fn trash_full(&self) -> bool {
+        !trash::is_empty(&self.home)
+    }
+
+    /// Deletes everything in the Trash for good.
+    ///
+    /// # Errors
+    ///
+    /// Why something couldn't be deleted.
+    pub fn empty_trash(&self) -> io::Result<()> {
+        trash::empty_trash(&self.home)
     }
 
     /// Puts a shortcut that starts `app` on the desktop, named after its
@@ -526,28 +577,6 @@ fn claim(
         }
     }
     Err(io::ErrorKind::AlreadyExists.into())
-}
-
-/// Deletes `name` in `dir`: a folder with everything in it, reached
-/// without following a link, anything else alone.
-fn remove(dir: &OwnedFd, name: &CStr, depth: usize) -> io::Result<()> {
-    let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return Ok(unlinkat(dir, name, AtFlags::empty())?);
-    }
-    if depth == MAX_DEPTH {
-        return Err(io::Error::other("the folder is nested too deeply"));
-    }
-    let folder = open_dir(dir, name)?;
-    let children: Vec<CString> = Dir::read_from(&folder)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_owned())
-        .filter(|child| !matches!(child.as_bytes(), b"." | b".."))
-        .collect();
-    for child in &children {
-        remove(&folder, child, depth + 1)?;
-    }
-    Ok(unlinkat(dir, name, AtFlags::REMOVEDIR)?)
 }
 
 /// A desktop entry that starts `app`, as the [Desktop Entry
@@ -976,6 +1005,35 @@ mod tests {
             );
         }
         assert!(home.outside().join("keep.txt").exists());
+    }
+
+    #[test]
+    fn icons_go_to_the_trash_and_it_empties_for_good() {
+        let home = Home::new("trash");
+        home.with(&[("note.txt", "note")]);
+        fs::create_dir_all(home.desktop().join("Trash")).expect("a folder called Trash");
+        let desktop = home.desktop_dir();
+        assert!(!desktop.trash_full());
+        for refused in ["", "..", "../outside", TRASH_ITEM_NAME] {
+            assert_eq!(
+                desktop.trash(refused).expect_err(refused).kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        desktop.trash("note.txt").expect("trashed");
+        desktop.trash("Trash").expect("a folder, whatever its name");
+        assert!(desktop.trash_full());
+        assert_eq!(home.names(), Vec::<String>::new());
+        let trashed = trash::files_dir(&home.0.join("home"));
+        assert_eq!(
+            fs::read_to_string(trashed.join("note.txt")).expect("in the Trash"),
+            "note"
+        );
+        desktop.empty_trash().expect("emptied");
+        assert!(!desktop.trash_full());
+        assert!(!trashed.join("note.txt").exists());
+        assert_eq!(DesktopItem::trash(true).label(), "Trash");
+        assert!(DesktopItem::trash(false).is_trash() && !DesktopItem::trash(false).is_folder());
     }
 
     #[test]

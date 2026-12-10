@@ -75,7 +75,7 @@ use crate::mime;
 use crate::shell::desktop::Stamp;
 use crate::shell::theme::ShellStyle;
 use crate::shell::wm::DesktopDrop;
-use crate::shell::{DesktopDir, ShellAction, ShellRenderer, WindowId, WindowManager};
+use crate::shell::{DesktopDir, DesktopItem, ShellAction, ShellRenderer, WindowId, WindowManager};
 use crate::ui::draw;
 use crate::xwayland::{Server, XWayland};
 
@@ -454,12 +454,14 @@ impl Compositor {
         self.refresh_desktop();
     }
 
-    /// Lists the desktop's folder again and shows what is in it.
+    /// Lists the desktop's folder again and shows what is in it, after the
+    /// Trash.
     pub fn refresh_desktop(&mut self) {
         let Some(desktop) = &self.desktop else {
             return;
         };
-        let (items, stamp) = desktop.scan_with_stamp();
+        let (mut items, stamp) = desktop.scan_with_stamp();
+        items.insert(0, DesktopItem::trash(desktop.trash_full()));
         self.desktop_stamp = stamp;
         self.desktop_due = Instant::now() + DESKTOP_POLL;
         self.state
@@ -469,15 +471,19 @@ impl Compositor {
     }
 
     /// Lists the desktop's folder again if it or any `.desktop` file in it
-    /// changed since it was last listed, once [`DESKTOP_POLL`] has passed.
+    /// changed, or the Trash filled or emptied, since it was last listed,
+    /// once [`DESKTOP_POLL`] has passed.
     fn watch_desktop(&mut self, now: Instant) {
         if now < self.desktop_due {
             return;
         }
         self.desktop_due = now + DESKTOP_POLL;
+        let Some(desktop) = &self.desktop else {
+            return;
+        };
         let items = self.state.wm.stored_desktop_items();
-        let stamp = self.desktop.as_ref().and_then(|dir| dir.stamp(items));
-        if stamp != self.desktop_stamp {
+        let trash = DesktopItem::trash(desktop.trash_full());
+        if desktop.stamp(items) != self.desktop_stamp || items.first() != Some(&trash) {
             self.refresh_desktop();
         }
     }
@@ -506,18 +512,9 @@ impl Compositor {
                 {
                     tracing::warn!(%error, "couldn't create the Desktop folder");
                 }
-                // The guest is the Files app too, run as the apps' user.
-                let started = std::env::current_exe().and_then(|program| {
-                    let args = [OsString::from("files"), "--dir".into(), path.into()];
-                    (self.launcher)(LaunchRequest::Program {
-                        program: program.as_os_str(),
-                        args: &args,
-                    })
-                });
-                if let Err(error) = started {
-                    tracing::warn!(%error, "couldn't open a desktop folder in Files");
-                }
+                self.open_files(&["--dir".into(), path.into()]);
             }
+            ShellAction::OpenTrash => self.open_files(&["--trash".into()]),
             ShellAction::OpenDesktopFile(path) => {
                 if let Err(error) = self.open_file(&path, None) {
                     tracing::warn!(%error, "couldn't open a desktop file");
@@ -551,6 +548,12 @@ impl Compositor {
             ShellAction::DesktopDelete(name) => {
                 self.change_desktop(|desktop| desktop.delete(&name));
             }
+            ShellAction::DesktopTrash(name) => {
+                self.change_desktop(|desktop| desktop.trash(&name));
+            }
+            ShellAction::EmptyTrash => {
+                self.change_desktop(DesktopDir::empty_trash);
+            }
             ShellAction::DesktopRefresh => {
                 // Apps just installed or edited show too.
                 self.reload_apps();
@@ -563,6 +566,23 @@ impl Compositor {
             | ShellAction::Key { .. }
             | ShellAction::Close(_)
             | ShellAction::LaunchApp(_) => {}
+        }
+    }
+
+    /// Opens Files with `args`: the guest is the Files app too, run as the
+    /// apps' user.
+    fn open_files(&mut self, args: &[OsString]) {
+        let started = std::env::current_exe().and_then(|program| {
+            let args: Vec<OsString> = std::iter::once("files".into())
+                .chain(args.iter().cloned())
+                .collect();
+            (self.launcher)(LaunchRequest::Program {
+                program: program.as_os_str(),
+                args: &args,
+            })
+        });
+        if let Err(error) = started {
+            tracing::warn!(%error, "couldn't open Files");
         }
     }
 

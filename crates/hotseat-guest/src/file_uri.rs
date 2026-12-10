@@ -8,11 +8,17 @@ use std::path::{Path, PathBuf};
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-/// `path` as a `file:` URI with an empty authority: RFC 3986's unreserved
-/// characters and `/` as they are, every other byte as `%XX`.
+/// `path` as a `file:` URI with an empty authority.
 #[must_use]
 pub fn encode(path: &Path) -> String {
-    let mut uri = String::from("file://");
+    format!("file://{}", escape(path))
+}
+
+/// `path` with RFC 3986's unreserved characters and `/` as they are, and
+/// every other byte as `%XX`: a URI's path, and a `.trashinfo`'s `Path`.
+#[must_use]
+pub fn escape(path: &Path) -> String {
+    let mut uri = String::new();
     for &byte in path.as_os_str().as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
             uri.push(char::from(byte));
@@ -52,12 +58,13 @@ fn path(uri: &[u8]) -> Option<PathBuf> {
     if !authority.is_empty() && !authority.eq_ignore_ascii_case(b"localhost") {
         return None;
     }
-    let decoded = decode(encoded)?;
+    let decoded = unescape(encoded)?;
     (!decoded.contains(&0)).then(|| PathBuf::from(OsString::from_vec(decoded)))
 }
 
 /// `encoded` with its `%XX` escapes undone; `None` for a bad escape.
-fn decode(encoded: &[u8]) -> Option<Vec<u8>> {
+#[must_use]
+pub fn unescape(encoded: &[u8]) -> Option<Vec<u8>> {
     let hex = |byte: u8| {
         char::from(byte)
             .to_digit(16)
@@ -83,9 +90,9 @@ mod tests {
 
     #[test]
     fn paths_round_trip_through_file_uris() {
-        let odd = OsString::from_vec(b"/home/seat/files/q1 report%/\xC3\xBC\xFF #?.pdf".to_vec());
+        let odd = OsString::from_vec(b"/home/seat/Files/q1 report%/\xC3\xBC\xFF #?.pdf".to_vec());
         for path in [
-            PathBuf::from("/home/seat/files/notes.md"),
+            PathBuf::from("/home/seat/Files/notes.md"),
             PathBuf::from(odd),
         ] {
             let uri = encode(&path);
@@ -101,9 +108,9 @@ mod tests {
     #[test]
     fn uri_lists_read_as_rfc_2483_says() {
         let list = b"# dropped from the viewer\r\n\
-            file:///home/seat/files/a.txt\r\n\
+            file:///home/seat/Files/a.txt\r\n\
             \r\n\
-            FILE://localhost/home/seat/files/b%20c.txt\n\
+            FILE://localhost/home/seat/Files/b%20c.txt\n\
             file://elsewhere/etc/passwd\n\
             https://example.test/x\n\
             file:///bad%2escape%zz\n\
@@ -114,8 +121,8 @@ mod tests {
         assert_eq!(
             paths(list),
             [
-                PathBuf::from("/home/seat/files/a.txt"),
-                PathBuf::from("/home/seat/files/b c.txt"),
+                PathBuf::from("/home/seat/Files/a.txt"),
+                PathBuf::from("/home/seat/Files/b c.txt"),
                 PathBuf::from("/last"),
             ]
         );

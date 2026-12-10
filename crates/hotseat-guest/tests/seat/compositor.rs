@@ -1023,7 +1023,7 @@ fn images_and_file_lists_go_both_ways_between_apps_and_the_host() {
         ("image/png", png.clone()),
         (
             "text/uri-list",
-            b"file:///home/seat/files/a.txt\r\n".to_vec(),
+            b"file:///home/seat/Files/a.txt\r\n".to_vec(),
         ),
     ] {
         // The host's copy is offered as its type alone, and pastes as is.
@@ -1086,7 +1086,7 @@ fn an_apps_text_wins_over_its_image_of_the_same_copy() {
     );
 }
 
-const URIS: &[u8] = b"file:///home/seat/files/q1%20report.pdf\r\n";
+const URIS: &[u8] = b"file:///home/seat/Files/q1%20report.pdf\r\n";
 
 #[test]
 fn files_dropped_on_a_window_reach_its_app_to_copy() {
@@ -1727,7 +1727,7 @@ fn a_built_in_app_draws_redraws_on_a_click_and_exits_on_close() {
             scheme: ColorScheme::Light,
             viewport: Viewport::default(),
             xwayland_active: false,
-            files_dir: PathBuf::from("/home/seat/files"),
+            files_dir: PathBuf::from("/home/seat/Files"),
             apps_count: 0,
             version: "0.0.0".to_owned(),
         };
