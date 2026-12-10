@@ -103,6 +103,17 @@ enum HangUp {
     Lost,
 }
 
+/// Whether a guest connection is still open, closed on purpose, or lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnLiveness {
+    /// Still connected.
+    Open,
+    /// Closed after the host asked for it (for instance while pausing).
+    ExpectedClose,
+    /// Closed unexpectedly: the guest crashed or its VM died.
+    Lost,
+}
+
 /// What the guest answered a request with.
 #[derive(Debug)]
 enum Reply {
@@ -170,6 +181,11 @@ struct Shared {
     mode: watch::Sender<SeatMode>,
     viewport: watch::Sender<Viewport>,
     closed: watch::Sender<bool>,
+    /// Incremented on real agent activity (executed actions, window changes,
+    /// CDP commands), so viewers watching an active agent don't idle out even
+    /// without sending input, while a still recorded Seat ticking its clock
+    /// still idles out.
+    agent_activity: watch::Sender<u64>,
     /// The bytes queued for every CDP session's client.
     cdp_budget: Arc<ByteBudget>,
     /// The Seat's replay, when it records one.
@@ -251,6 +267,12 @@ impl Shared {
         drop(waiting);
     }
 
+    fn note_agent_activity(&self) {
+        self.agent_activity.send_modify(|tick| {
+            *tick = tick.wrapping_add(1);
+        });
+    }
+
     fn dispatch(&self, message: GuestMessage, raw: &Bytes) {
         match message {
             GuestMessage::Stream(frame) => {
@@ -291,8 +313,16 @@ impl Shared {
                 }
             }
             GuestMessage::Event { event } => {
-                if let SeatEvent::ModeChanged { to, .. } = &event {
-                    self.mode.send_replace(*to);
+                match &event {
+                    SeatEvent::ModeChanged { to, .. } => {
+                        self.mode.send_replace(*to);
+                    }
+                    SeatEvent::ActionPerformed { .. }
+                    | SeatEvent::WindowChanged { .. }
+                    | SeatEvent::HumanRequested { .. } => {
+                        self.note_agent_activity();
+                    }
+                    SeatEvent::StatusChanged { .. } => {}
                 }
                 let _ = self.events.send(event);
             }
@@ -495,6 +525,7 @@ impl GuestConn {
             mode: watch::channel(ready.mode).0,
             viewport: watch::channel(ready.viewport).0,
             closed: watch::channel(false).0,
+            agent_activity: watch::channel(0).0,
             cdp_budget: ByteBudget::new(MAX_CDP_QUEUED_BYTES),
             tap,
         });
@@ -608,6 +639,7 @@ impl GuestConn {
         .unwrap_or(Err(HostError::GuestTimeout))?;
         match answered {
             Ok(target_url) => {
+                self.shared.note_agent_activity();
                 cdp.target_url = target_url;
                 Ok(cdp)
             }
@@ -671,6 +703,13 @@ impl GuestConn {
         self.shared.events.subscribe()
     }
 
+    /// Fires whenever the Seat reports agent activity (actions, window
+    /// changes, or CDP traffic).
+    #[must_use]
+    pub fn subscribe_agent_activity(&self) -> watch::Receiver<u64> {
+        self.shared.agent_activity.subscribe()
+    }
+
     /// Tells listeners about something the host did, such as stopping the
     /// Seat.
     pub fn publish_event(&self, event: SeatEvent) {
@@ -723,6 +762,18 @@ impl GuestConn {
     #[must_use]
     pub fn is_lost(&self) -> bool {
         lock(&self.shared.state).hang_up == HangUp::Lost
+    }
+
+    /// Reads whether the connection is open, closed as expected, or lost
+    /// atomically under the connection state lock.
+    #[must_use]
+    pub(crate) fn liveness(&self) -> ConnLiveness {
+        let state = lock(&self.shared.state);
+        match (state.closed, state.hang_up) {
+            (false, _) => ConnLiveness::Open,
+            (true, HangUp::Lost) => ConnLiveness::Lost,
+            (true, HangUp::Expected | HangUp::Open) => ConnLiveness::ExpectedClose,
+        }
     }
 
     /// Tells the connection the host is stopping or pausing the Seat: the
@@ -817,6 +868,7 @@ impl CdpSession {
     /// [`HostError::GuestDisconnected`] once the guest is gone, and
     /// [`HostError::GuestProtocol`] for a message too large to send.
     pub async fn send(&self, text: String) -> Result<()> {
+        self.shared.note_agent_activity();
         self.shared
             .send(&HostMessage::CdpSend {
                 session: self.session,

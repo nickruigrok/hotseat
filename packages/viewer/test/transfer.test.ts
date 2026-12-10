@@ -456,9 +456,16 @@ describe("the clipboard, while a person drives", () => {
   it("pastes a copied image as a PNG, and copied files as a drop", async () => {
     const fetch = fakeFetch();
     const { canvas, socket } = seatOnPage("human");
-    canvas.dispatchEvent(
-      new PointerEvent("pointermove", { clientX: 64, clientY: 40 })
-    );
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame"] });
+    try {
+      canvas.dispatchEvent(
+        new PointerEvent("pointermove", { clientX: 64, clientY: 40 })
+      );
+      // The move goes on the next animation frame.
+      vi.advanceTimersToNextFrame();
+    } finally {
+      vi.useRealTimers();
+    }
     socket.sent.length = 0;
     const paste = (files: File[]): void => {
       const data = new DataTransfer();

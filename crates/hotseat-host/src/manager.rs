@@ -24,7 +24,7 @@ use hotseat_proto::{
 };
 
 use crate::driver::{RunningSeat, SeatDir, SeatDriver, check_egress, remove_all_blocking};
-use crate::guest_conn::{CdpSession, GuestConn};
+use crate::guest_conn::{CdpSession, ConnLiveness, GuestConn};
 use crate::network::{EgressGuard, EgressRules};
 use crate::profiles::{self, ProfileLease};
 use crate::replay::{Replay, ReplayError, ReplayRecorder};
@@ -132,6 +132,8 @@ pub struct SeatManager {
     signer: TokenSigner,
     snapshots: SnapshotRoot,
     seats: Mutex<HashMap<SeatId, Arc<ManagedSeat>>>,
+    /// Bumped whenever a Seat is added, removed, paused, or resumed.
+    lifecycle: tokio::sync::watch::Sender<u64>,
     /// Set once [`SeatManager::shutdown_all`] begins; Seats still booting
     /// then are destroyed instead of joining.
     shutting_down: AtomicBool,
@@ -195,12 +197,64 @@ impl SeatManager {
         signer: TokenSigner,
         snapshots: SnapshotRoot,
     ) -> Self {
+        let (lifecycle, _) = tokio::sync::watch::channel(0_u64);
         Self {
             driver,
             signer,
             snapshots,
             seats: Mutex::new(HashMap::new()),
+            lifecycle,
             shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    fn note_lifecycle(&self) {
+        self.lifecycle
+            .send_modify(|tick| *tick = tick.wrapping_add(1));
+    }
+
+    /// Waits until no Seat is running or paused: every Seat has either been
+    /// destroyed or lost its guest connection unexpectedly.
+    pub async fn wait_until_idle(&self) {
+        let mut lifecycle = self.lifecycle.subscribe();
+        loop {
+            lifecycle.borrow_and_update();
+            let (stay_alive, open_conns) = {
+                let seats = lock(&self.seats);
+                let mut stay_alive = false;
+                let mut open_conns = Vec::new();
+                for seat in seats.values() {
+                    let live = lock(&seat.live);
+                    match &live.conn {
+                        Some(conn) => match conn.liveness() {
+                            ConnLiveness::Open => open_conns.push(Box::pin(conn.closed())),
+                            ConnLiveness::ExpectedClose => stay_alive = true,
+                            ConnLiveness::Lost => {}
+                        },
+                        None if live.status == SeatStatus::Paused => stay_alive = true,
+                        None => {}
+                    }
+                }
+                (stay_alive, open_conns)
+            };
+            if !stay_alive && open_conns.is_empty() {
+                return;
+            }
+            let any_closed = async {
+                if open_conns.is_empty() {
+                    std::future::pending::<()>().await;
+                } else {
+                    let _ = futures_util::future::select_all(open_conns).await;
+                }
+            };
+            tokio::select! {
+                result = lifecycle.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                () = any_closed => {}
+            }
         }
     }
 
@@ -284,6 +338,7 @@ impl SeatManager {
             }
             return Err(HostError::ShuttingDown);
         }
+        self.note_lifecycle();
         tracing::info!(seat = %id, "seat started");
         Ok(info)
     }
@@ -523,9 +578,17 @@ impl SeatManager {
     /// [`HostError::SeatNotFound`], or why the driver failed to destroy it;
     /// the Seat is gone from the manager either way.
     pub async fn destroy_seat(&self, id: &SeatId) -> Result<()> {
+        struct NotifyOnDrop<'a>(&'a SeatManager);
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.note_lifecycle();
+            }
+        }
+
         let seat = lock(&self.seats)
             .remove(id)
             .ok_or_else(|| HostError::SeatNotFound(id.clone()))?;
+        let _notify = NotifyOnDrop(self);
         let result = stop(&seat).await;
         tracing::info!(seat = %id, "seat destroyed");
         result
@@ -551,6 +614,7 @@ impl SeatManager {
         conn.expect_hang_up();
         if let Err(error) = handle.pause(&seat.snapshot).await {
             conn.cancel_expected_hang_up();
+            self.note_lifecycle();
             return Err(error);
         }
         let mut live = lock(&seat.live);
@@ -562,6 +626,7 @@ impl SeatManager {
         });
         conn.close();
         drop(live);
+        self.note_lifecycle();
         Ok(seat.info())
     }
 
@@ -634,6 +699,7 @@ impl SeatManager {
             live.status = SeatStatus::Running;
             live.conn = Some(Arc::new(conn));
         }
+        self.note_lifecycle();
         if let Some(paused) = paused
             && let Err(error) = paused.destroy().await
         {

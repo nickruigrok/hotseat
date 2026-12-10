@@ -69,9 +69,17 @@ const key = (
   return event;
 };
 
+/** Runs the animation frames the page asked for. */
+const nextFrame = (): void => {
+  vi.advanceTimersToNextFrame();
+};
+
 describe("input from a viewer", () => {
   beforeEach(() => {
     vi.stubGlobal("WebSocket", FakeSocket);
+    vi.useFakeTimers({
+      toFake: ["requestAnimationFrame", "cancelAnimationFrame"],
+    });
   });
 
   afterEach(() => {
@@ -79,12 +87,15 @@ describe("input from a viewer", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     FakeSocket.opened.length = 0;
+    vi.useRealTimers();
   });
 
   it("scales pointer positions to the Seat's screen and clamps them to it", () => {
     const { canvas, inputs } = seatOnPage("human");
     pointer(canvas, "pointermove", { clientX: 330, clientY: 220 });
+    nextFrame();
     pointer(canvas, "pointermove", { clientX: 9999, clientY: -5 });
+    nextFrame();
 
     expect(inputs()).toStrictEqual([
       { kind: "pointer_move", x: 640, y: 400 },
@@ -128,6 +139,7 @@ describe("input from a viewer", () => {
     const { canvas, inputs } = seatOnPage("human");
     const pixels = wheel({ clientX: 330, clientY: 220, deltaY: 53.4 });
     canvas.dispatchEvent(pixels);
+    nextFrame();
     canvas.dispatchEvent(
       wheel({
         clientX: 330,
@@ -136,6 +148,7 @@ describe("input from a viewer", () => {
         deltaX: -3,
       })
     );
+    nextFrame();
 
     expect(pixels.defaultPrevented).toBeTruthy();
     expect(inputs()).toStrictEqual([
@@ -181,6 +194,7 @@ describe("input from a viewer", () => {
     pointer(canvas, "pointerup", { button: 2, clientX: 12, clientY: 22 });
     // A pointer pressed elsewhere and dragged in presses nothing.
     pointer(canvas, "pointermove", { buttons: 1, clientX: 13, clientY: 23 });
+    nextFrame();
 
     expect(inputs()).toStrictEqual([
       { button: "left", kind: "pointer_down", x: 0, y: 0 },
@@ -218,6 +232,7 @@ describe("input from a viewer", () => {
     const scroll = wheel({ clientX: 330, clientY: 220, deltaY: 10 });
     Object.defineProperty(scroll, "deltaX", { value: Number.NaN });
     canvas.dispatchEvent(scroll);
+    nextFrame();
 
     expect(inputs()).toStrictEqual([
       { dx: 0, dy: 10, kind: "wheel", x: 640, y: 400 },
@@ -317,10 +332,72 @@ describe("input from a viewer", () => {
     socket.receive(new Uint8Array([0x20, 0, 0, 0, 4, 1, 0, 0, 0]));
     expect(viewer.state.mode).toBe("human");
     pointer(canvas, "pointermove", { clientX: 12, clientY: 22 });
+    nextFrame();
     socket.receive(new Uint8Array([0x20, 0, 0, 0, 4, 0, 0, 0, 0]));
     pointer(canvas, "pointermove", { clientX: 14, clientY: 24 });
 
     expect(inputs()).toStrictEqual([{ kind: "pointer_move", x: 4, y: 4 }]);
+  });
+
+  it("sends the latest move and the wheel's sum once a frame", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    for (const clientX of [12, 14, 16]) {
+      pointer(canvas, "pointermove", { clientX, clientY: 20 });
+    }
+    expect(inputs()).toStrictEqual([]);
+    nextFrame();
+    for (const deltaY of [10, 20, 30]) {
+      canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY }));
+    }
+    canvas.dispatchEvent(wheel({ clientX: 332, clientY: 222, deltaX: 5 }));
+    // A move after the wheel goes after it.
+    pointer(canvas, "pointermove", { clientX: 18, clientY: 20 });
+    nextFrame();
+    nextFrame();
+
+    expect(inputs()).toStrictEqual([
+      { kind: "pointer_move", x: 12, y: 0 },
+      { dx: 5, dy: 60, kind: "wheel", x: 644, y: 404 },
+      { kind: "pointer_move", x: 16, y: 0 },
+    ]);
+  });
+
+  it("sends queued movement before a button or a key", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    pointer(canvas, "pointermove", { clientX: 12, clientY: 22 });
+    pointer(canvas, "pointerdown", { button: 0, clientX: 12, clientY: 22 });
+    pointer(canvas, "pointermove", { buttons: 1, clientX: 14, clientY: 24 });
+    pointer(canvas, "pointerup", { button: 0, clientX: 14, clientY: 24 });
+    canvas.dispatchEvent(wheel({ clientX: 14, clientY: 24, deltaY: 10 }));
+    key(canvas, "keydown", { code: "KeyA", key: "a" });
+    pointer(canvas, "pointermove", { clientX: 16, clientY: 26 });
+    key(canvas, "keyup", { code: "KeyA", key: "a" });
+
+    expect(inputs()).toStrictEqual([
+      { kind: "pointer_move", x: 4, y: 4 },
+      { button: "left", kind: "pointer_down", x: 4, y: 4 },
+      { kind: "pointer_move", x: 8, y: 8 },
+      { button: "left", kind: "pointer_up", x: 8, y: 8 },
+      { dx: 0, dy: 10, kind: "wheel", x: 8, y: 8 },
+      { code: "KeyA", keysym: 0x61, kind: "key_down" },
+      { kind: "pointer_move", x: 12, y: 12 },
+      { code: "KeyA", keysym: 0x61, kind: "key_up" },
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("drops queued movement once the person stops driving or the viewer moves on", () => {
+    const { canvas, inputs, socket, viewer } = seatOnPage("human");
+    pointer(canvas, "pointermove", { clientX: 12, clientY: 22 });
+    socket.receive(encodeFrame({ actorId: "a", mode: "agent", type: "mode" }));
+    expect(vi.getTimerCount()).toBe(0);
+    socket.receive(encodeFrame({ actorId: "a", mode: "human", type: "mode" }));
+    pointer(canvas, "pointermove", { clientX: 14, clientY: 24 });
+    viewer.close();
+    nextFrame();
+
+    expect(inputs()).toStrictEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("stops listening to a canvas once the viewer moves on", () => {

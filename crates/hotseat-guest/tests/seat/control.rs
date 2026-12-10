@@ -754,29 +754,29 @@ fn a_recorded_seat_streams_a_small_change_as_video_with_no_viewer() {
         let mut app = Client::connect(&guest.wayland);
         let (surface, ..) = open_red_toplevel(&mut app);
         let (width, height) = app.app.configured.expect("configured");
-        // Wait for the red window's crisp full-screen refresh tile BEFORE
-        // calling `guest.windows()` (which discards earlier stream frames).
-        // Receiving that tile proves the encoder finished both the window's
-        // initial video frame and its post-motion refresh, even when debug
-        // OpenH264 takes > 1 s on a busy CI runner.
+        // Wait for the red window's crisp full-screen refresh, in bands
+        // across the screen, to end BEFORE calling `guest.windows()` (which
+        // discards earlier stream frames). Its last band proves the encoder
+        // finished both the window's initial video frame and its
+        // post-motion refresh, even when debug OpenH264 takes > 1 s on a
+        // busy CI runner.
+        let mut red = false;
         guest.until(|message| match message {
             GuestMessage::Stream(StreamFrame::Tile {
                 x: 0,
-                y: 0,
+                y,
                 width,
                 height,
                 webp,
-            }) if width == viewport.width && height == viewport.height => {
+            }) if width == viewport.width => {
                 let (_, _, rgba) = decode_webp(&webp);
-                rgba.as_chunks::<4>()
-                    .0
-                    .contains(&[255, 0, 0, 255])
-                    .then_some(())
+                red |= rgba.as_chunks::<4>().0.contains(&[255, 0, 0, 255]);
+                (red && y + height == viewport.height).then_some(())
             }
             _ => None,
         });
         assert_eq!(guest.windows().len(), 1);
-        // Past the 1-second motion rate window before the single small update.
+        // Past the motion rate window before the single small update.
         thread::sleep(Duration::from_millis(1100));
 
         let buffer = app.buffer(width, height, [0, 255, 0, 255]);

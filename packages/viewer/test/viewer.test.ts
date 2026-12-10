@@ -206,6 +206,41 @@ describe(HotseatViewer, () => {
     }
   });
 
+  it("draws a tile where the video draws its area on a high-density canvas", async () => {
+    const canvas2d = stub2dContext();
+    const bitmap = { close: vi.fn<() => void>(), height: 6, width: 10 };
+    vi.stubGlobal(
+      "createImageBitmap",
+      async () => await Promise.resolve(bitmap)
+    );
+    try {
+      const { canvas, socket } = connected();
+      socket.receive(
+        encodeFrame(config("agent", { dpr: 2, height: 800, width: 1280 }))
+      );
+      socket.receive(
+        encodeFrame({
+          height: 6,
+          type: "tile",
+          webp: new Uint8Array([1]),
+          width: 10,
+          x: 3,
+          y: 4,
+        })
+      );
+      await vi.waitFor(() => {
+        expect(bitmap.close).toHaveBeenCalledOnce();
+      });
+
+      expect([canvas.width, canvas.height]).toStrictEqual([2560, 1600]);
+      expect(canvas2d.drawImage.mock.calls).toStrictEqual([
+        [bitmap, 6, 8, 20, 12],
+      ]);
+    } finally {
+      canvas2d.restore();
+    }
+  });
+
   it("hides the cursor for an empty RGBA image and resets it on close", () => {
     const { canvas, socket, viewer } = connected();
     socket.receive(
@@ -503,6 +538,17 @@ describe("the Seat's screen size", () => {
     layout(2560, 1600);
     vi.advanceTimersByTime(150);
     expect(resizes(socket)).toStrictEqual([]);
+  });
+
+  it("clamps oversized stages and pixel ratios to the compositor's limits", () => {
+    vi.stubGlobal("devicePixelRatio", 5);
+    const { socket } = connectedSeat("agent");
+    layout(5120, 2880);
+    vi.advanceTimersByTime(150);
+
+    expect(resizes(socket)).toStrictEqual([
+      { dpr: 4, height: 2880, width: 4096 },
+    ]);
   });
 
   it("stops watching on close, dropping a resize still waiting", () => {

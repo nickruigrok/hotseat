@@ -32,8 +32,8 @@ use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1
 use wayland_protocols::xdg::shell::client::{xdg_positioner, xdg_surface, xdg_toplevel};
 
 use crate::app::{
-    Client, DragEvent, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel,
-    shm_file,
+    Client, DragEvent, PointerEvent, decode_webp, open_red_toplevel, open_red_toplevel_framed_by,
+    open_red_window, pixel, shm_file,
 };
 
 type Job = Box<dyn FnOnce(&mut Compositor) + Send>;
@@ -225,6 +225,121 @@ fn an_app_window_is_framed_drawn_and_streamed() {
     assert!(red_tile, "a WebP tile shows the window");
     client.roundtrip();
     assert!(client.app.frames >= 1, "the frame callback fired");
+}
+
+/// The color at screen point `x`, `y` of a screenshot.
+fn screen_pixel(seat: &Seat, x: i32, y: i32) -> [u8; 4] {
+    let screenshot = seat.with(|compositor| compositor.screenshot().expect("screenshot"));
+    let ActionData::Screenshot { data, .. } = screenshot else {
+        panic!("not a screenshot");
+    };
+    let (width, _, rgba) = decode_webp(&data);
+    pixel(&rgba, width, x, y)
+}
+
+#[test]
+fn an_app_drawing_its_own_frame_fills_it_and_drags_it_while_a_button_is_held() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let (_surface, _xdg, toplevel) = open_red_toplevel_framed_by(
+        &mut client,
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+    );
+    assert_eq!(
+        client.app.decoration,
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide)
+    );
+    let window = only_window(&seat);
+    let (width, height) = client.app.configured.expect("configured");
+    assert_eq!(
+        (window.width, window.height),
+        (
+            u32::try_from(width).expect("w"),
+            u32::try_from(height).expect("h")
+        ),
+        "the frame is the app's size, with no titlebar"
+    );
+    assert_eq!(
+        screen_pixel(&seat, window.x + 40, window.y + 10),
+        [255, 0, 0, 255],
+        "the app draws where the shell's titlebar would be"
+    );
+
+    // An app may not take the pointer without a button held in it.
+    toplevel._move(&client.seat, client.app.button_serial);
+    client.roundtrip();
+    let at = |dx: i32, dy: i32| {
+        (
+            u16::try_from(window.x + dx).expect("x"),
+            u16::try_from(window.y + dy).expect("y"),
+        )
+    };
+    let (x, y) = at(140, 60);
+    seat.input(InputEvent::PointerMove { x, y });
+    assert_eq!(
+        (only_window(&seat).x, only_window(&seat).y),
+        (window.x, window.y)
+    );
+
+    // A non-primary button press may not start a shell move either.
+    let (x, y) = at(40, 10);
+    seat.input(InputEvent::PointerMove { x, y });
+    seat.input(InputEvent::PointerDown {
+        x,
+        y,
+        button: MouseButton::Right,
+    });
+    client.roundtrip();
+    toplevel._move(&client.seat, client.app.button_serial);
+    client.roundtrip();
+    let (mx, my) = at(140, 60);
+    seat.input(InputEvent::PointerMove { x: mx, y: my });
+    seat.input(InputEvent::PointerUp {
+        x: mx,
+        y: my,
+        button: MouseButton::Right,
+    });
+    client.roundtrip();
+    assert_eq!(
+        (only_window(&seat).x, only_window(&seat).y),
+        (window.x, window.y),
+        "right-button move is ignored and leaves no drag stuck"
+    );
+
+    // Pressed on its own titlebar, it asks to move, and the shell drags it.
+    let (x, y) = at(40, 10);
+    seat.input(InputEvent::PointerMove { x, y });
+    seat.input(InputEvent::PointerDown {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    client.roundtrip();
+    toplevel._move(&client.seat, client.app.button_serial);
+    client.roundtrip();
+    client.app.pointer.clear();
+    for (dx, dy) in [(90, 35), (140, 60)] {
+        let (x, y) = at(dx, dy);
+        seat.input(InputEvent::PointerMove { x, y });
+    }
+    let (x, y) = at(140, 60);
+    seat.input(InputEvent::PointerUp {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    client.roundtrip();
+    let moved = only_window(&seat);
+    assert_eq!((moved.x, moved.y), (window.x + 100, window.y + 50));
+    assert!(
+        client
+            .app
+            .pointer
+            .iter()
+            .all(|event| !matches!(event, PointerEvent::Motion(..) | PointerEvent::Button(..))),
+        "the shell had the pointer: {:?}",
+        client.app.pointer
+    );
 }
 
 #[test]

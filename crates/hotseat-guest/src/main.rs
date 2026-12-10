@@ -60,8 +60,11 @@ mod guest {
     /// shared by an unprivileged user on the host, keeps no setuid helper.
     /// Both have a small `/dev/shm`.
     const UNSANDBOXED_BROWSER: &[&str] = &["gvisor", LIBKRUN];
-    /// The browser's arguments in those.
-    const UNSANDBOXED_BROWSER_ARGS: &[&str] = &["--no-sandbox", "--disable-dev-shm-usage"];
+    /// The browser's arguments in those: `--test-type` keeps it from
+    /// warning on every page that it runs without its sandbox, which the
+    /// Seat's own isolation stands in for.
+    const UNSANDBOXED_BROWSER_ARGS: &[&str] =
+        &["--no-sandbox", "--disable-dev-shm-usage", "--test-type"];
 
     /// The browser's arguments in the sandbox named by [`SANDBOX_ENV`].
     fn browser_args(sandbox: Option<&OsStr>) -> Vec<OsString> {
@@ -341,7 +344,7 @@ mod guest {
             ];
             for sandbox in ["gvisor", "libkrun"] {
                 let mut expected: Vec<&str> = ALWAYS.to_vec();
-                expected.extend(["--no-sandbox", "--disable-dev-shm-usage"]);
+                expected.extend(["--no-sandbox", "--disable-dev-shm-usage", "--test-type"]);
                 assert_eq!(
                     browser_args(Some(OsStr::new(sandbox))),
                     expected,

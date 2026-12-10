@@ -73,7 +73,8 @@
       }
       #mode-pill {
         --tone: #94a3b8;
-        flex: none;
+        flex: 0 1 auto;
+        min-width: 0;
         display: inline-flex;
         align-items: center;
         gap: 6px;
@@ -97,7 +98,12 @@
       #mode-pill[data-state="off"] {
         --tone: #ef4444;
       }
+      #status {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
       .dot {
+        flex: none;
         width: 6px;
         height: 6px;
         border-radius: 50%;
@@ -130,14 +136,16 @@
         outline: 2px solid #3b82f6;
         outline-offset: 2px;
       }
-      #drive {
+      #drive,
+      #reconnect {
         padding: 0 12px;
         background: #2563eb;
         color: #fff;
         font-size: 12.5px;
         font-weight: 500;
       }
-      #drive:hover {
+      #drive:hover,
+      #reconnect:hover {
         background: #1d4ed8;
       }
       #drive.secondary {
@@ -173,7 +181,9 @@
         padding: 12px;
       }
       /* The edge is a shadow ring, not a border, so the canvas's box is
-         its picture and pointer positions map onto it exactly. */
+         its picture and pointer positions map onto it exactly. Its CSS size
+         is the Seat's screen, which follows the stage: one Seat pixel to a
+         CSS pixel, never a blurry fraction. */
       canvas {
         display: block;
         max-width: 100%;
@@ -241,6 +251,7 @@
       </div>
       <div class="actions">
         <button id="drive" type="button" hidden>Take seat</button>
+        <button id="reconnect" type="button" hidden>Reconnect</button>
         <button
           id="fullscreen"
           type="button"
@@ -282,7 +293,7 @@
         </button>
       </div>
     </header>
-    <main>
+    <main class="stage">
       <canvas id="screen" tabindex="0"></canvas>
       <div id="drop-hint" aria-hidden="true">Drop files to upload</div>
     </main>
@@ -301,6 +312,9 @@
         const MAX_CLIPBOARD_BYTES = 16 * 1024 * 1024 - 256;
         // The Seat's buttons by DOM `button`: each one's `buttons` bit.
         const BUTTON_BITS = [1, 4, 2];
+        // How long the stage's size settles before the Seat follows it.
+        const RESIZE_SETTLE_MS = 80;
+        const I32_MAX = 0x7fffffff;
         const CURSORS = new Set([
           "alias",
           "all-scroll",
@@ -367,6 +381,8 @@
         const status = document.getElementById("status");
         const pill = document.getElementById("mode-pill");
         const drive = document.getElementById("drive");
+        const reconnect = document.getElementById("reconnect");
+        const stage = document.querySelector(".stage");
         const fullscreen = document.getElementById("fullscreen");
         const canvas = document.getElementById("screen");
         const context = canvas.getContext("2d");
@@ -424,6 +440,8 @@
         let generation = 0;
         let decoder = null;
         let codec = "avc1.42001f";
+        // Why the host closed the stream, once it has.
+        let closed = null;
 
         const show = () => {
           const who = {
@@ -432,7 +450,9 @@
             observe: "Read-only",
           }[mode];
           pill.dataset.state = connected ? mode : "off";
-          status.textContent = connected ? who : "Disconnected";
+          status.textContent = connected ? who : (closed ?? "Connecting…");
+          pill.title = status.textContent;
+          reconnect.hidden = connected || closed === null;
           drive.hidden = !(connected && canDrive);
           drive.textContent = mode === "human" ? "Hand back" : "Take seat";
           drive.classList.toggle("secondary", mode === "human");
@@ -549,6 +569,11 @@
           const w = {
             u8: (v) => push(Uint8Array.of(v & 0xff)),
             u16: (v) => push(Uint8Array.of((v >> 8) & 0xff, v & 0xff)),
+            f32: (v) => {
+              const bytes = new Uint8Array(4);
+              new DataView(bytes.buffer).setFloat32(0, v);
+              push(bytes);
+            },
             u32: (v) =>
               push(
                 Uint8Array.of(
@@ -583,20 +608,115 @@
         const filesBase = streamUrl
           .replace(/^ws/, "http")
           .replace(/\/stream$/, "/files");
-        const socket = new WebSocket(streamUrl, [
-          "hotseat.v1",
-          `hotseat.token.${token}`,
-        ]);
-        socket.binaryType = "arraybuffer";
+        let socket = null;
         const send = (bytes) => {
-          if (socket.readyState === WebSocket.OPEN) socket.send(bytes);
+          if (socket?.readyState === WebSocket.OPEN) socket.send(bytes);
         };
         const sendMode = (next) =>
           send(
             frame(0x20, (w) => (w.u8(MODES.indexOf(next)), w.str(""), w.u8(0)))
           );
-        const input = (kind, fill) =>
+        const sendInput = (kind, fill) =>
           send(frame(0x10, (w) => (w.u8(kind), fill(w))));
+
+        // Pointer moves and wheel turns go at most once an animation frame,
+        // the latest move or the wheel's sum, so a fast trackpad can't flood
+        // the Seat. Any other input sends them first, keeping the order.
+        let queued = null;
+        let queuedFrame = 0;
+        const dropQueued = () => {
+          if (queuedFrame !== 0) cancelAnimationFrame(queuedFrame);
+          queuedFrame = 0;
+          queued = null;
+        };
+        const flush = () => {
+          const q = queued;
+          dropQueued();
+          if (q === null) return;
+          if (q.dx === undefined) {
+            sendInput(0x01, (w) => (w.u16(q.x), w.u16(q.y)));
+          } else if (q.dx !== 0 || q.dy !== 0) {
+            sendInput(
+              0x04,
+              (w) => (w.u16(q.x), w.u16(q.y), w.u32(q.dx), w.u32(q.dy))
+            );
+          }
+        };
+        // Queues a move, `{ x, y }`, or a wheel turn, `{ x, y, dx, dy }`: a
+        // move replaces the one before it, a turn adds to the one before
+        // it, and either sends the other kind first.
+        const enqueue = (next) => {
+          const wheel = next.dx !== undefined;
+          if (wheel && queued?.dx !== undefined) {
+            const sum = (a, b) => Math.max(-I32_MAX, Math.min(I32_MAX, a + b));
+            next = {
+              ...next,
+              dx: sum(queued.dx, next.dx),
+              dy: sum(queued.dy, next.dy),
+            };
+          } else if (queued !== null && (queued.dx !== undefined) !== wheel) {
+            flush();
+          }
+          queued = next;
+          if (queuedFrame === 0) queuedFrame = requestAnimationFrame(flush);
+        };
+        const input = (kind, fill) => {
+          flush();
+          sendInput(kind, fill);
+        };
+
+        // ---- The Seat's screen follows the stage ----
+        // The stage's CSS size as it lays out now, and as it settled.
+        let room = null;
+        let stageSize = null;
+        let asked = null;
+        // Lays the canvas out at one Seat pixel to a CSS pixel: sharp at 1x,
+        // scaled by whole pixels on a 2x screen. A Seat larger than the
+        // stage, until it follows it, is shown whole, smaller.
+        const place = () => {
+          if (!viewport) return;
+          const scale = room
+            ? Math.min(
+                1,
+                room.width / viewport.width,
+                room.height / viewport.height
+              )
+            : 1;
+          canvas.style.width = `${viewport.width * scale}px`;
+          canvas.style.height = `${viewport.height * scale}px`;
+        };
+        // The largest side the Seat's compositor accepts.
+        const MAX_SCREEN_SIDE = 4096;
+        // Asks the Seat for the stage's settled CSS size at one Seat pixel to
+        // a CSS pixel, unless it has it or was just asked for it.
+        const fit = () => {
+          if (!stageSize || !viewport || !connected || !canDrive) return;
+          const width = Math.min(stageSize.width, MAX_SCREEN_SIDE);
+          const height = Math.min(stageSize.height, MAX_SCREEN_SIDE);
+          const same = (v) =>
+            v?.width === width && v.height === height && v.dpr === 1;
+          if (width === 0 || height === 0 || same(viewport) || same(asked)) {
+            return;
+          }
+          asked = { width, height, dpr: 1 };
+          send(frame(0x11, (w) => (w.u16(width), w.u16(height), w.f32(1))));
+        };
+        let settling = 0;
+        new ResizeObserver(([entry]) => {
+          const width = Math.floor(entry.contentRect.width);
+          const height = Math.floor(entry.contentRect.height);
+          room = { width, height };
+          place();
+          clearTimeout(settling);
+          if (width === stageSize?.width && height === stageSize?.height) {
+            return;
+          }
+          settling = setTimeout(() => {
+            stageSize = { width, height };
+            asked = null;
+            fit();
+          }, RESIZE_SETTLE_MS);
+        }).observe(stage);
 
         // ---- Video ----
         const resetDecoder = () => {
@@ -618,7 +738,11 @@
             },
           });
           try {
-            made.configure({ codec, optimizeForLatency: true });
+            made.configure({
+              codec,
+              hardwareAcceleration: "prefer-hardware",
+              optimizeForLatency: true,
+            });
           } catch {
             made.close();
             return null;
@@ -639,6 +763,7 @@
                 Math.round(viewport.height * viewport.dpr),
                 16384
               );
+              place();
               generation += 1;
               codec = /^avc[13]\.[\da-f]{6}$/i.test(f.videoCodec)
                 ? f.videoCodec
@@ -646,6 +771,7 @@
               resetDecoder();
               setMode(f.mode);
               show();
+              fit();
               break;
             }
             case "mode":
@@ -656,7 +782,19 @@
               const drawn = generation;
               createImageBitmap(new Blob([f.webp], { type: "image/webp" }))
                 .then((bitmap) => {
-                  if (drawn === generation) context.drawImage(bitmap, f.x, f.y);
+                  // Tiles are in the Seat's screen pixels, as the video's
+                  // pictures are, which cover the whole canvas.
+                  if (drawn === generation && viewport) {
+                    const scaleX = canvas.width / viewport.width;
+                    const scaleY = canvas.height / viewport.height;
+                    context.drawImage(
+                      bitmap,
+                      f.x * scaleX,
+                      f.y * scaleY,
+                      bitmap.width * scaleX,
+                      bitmap.height * scaleY
+                    );
+                  }
                   bitmap.close();
                 })
                 .catch(() => {});
@@ -696,22 +834,52 @@
           }
         };
 
-        socket.addEventListener("open", () => {
-          connected = true;
+        // Opens the stream, with the same token each time.
+        const connect = () => {
+          const previous = socket;
+          const made = new WebSocket(streamUrl, [
+            "hotseat.v1",
+            `hotseat.token.${token}`,
+          ]);
+          made.binaryType = "arraybuffer";
+          socket = made;
+          previous?.close();
+          closed = null;
+          asked = null;
           show();
-        });
-        socket.addEventListener("close", () => {
-          connected = false;
-          resetDecoder();
-          show();
-        });
-        socket.addEventListener("message", (event) => {
-          if (!(event.data instanceof ArrayBuffer)) return;
-          try {
-            apply(decodeFrame(new Uint8Array(event.data)));
-          } catch {
-            // A frame this page can't read is skipped.
-          }
+          made.addEventListener("open", () => {
+            if (socket !== made) return;
+            connected = true;
+            show();
+          });
+          made.addEventListener("close", (event) => {
+            if (socket !== made) return;
+            connected = false;
+            generation += 1;
+            dropQueued();
+            setMode("observe");
+            resetDecoder();
+            canvas.style.cursor = "default";
+            // The host says why it closed: idle, or the token expired.
+            const reason = event.reason.trim();
+            closed =
+              reason === ""
+                ? "Disconnected"
+                : reason[0].toUpperCase() + reason.slice(1);
+            show();
+          });
+          made.addEventListener("message", (event) => {
+            if (socket !== made || !(event.data instanceof ArrayBuffer)) return;
+            try {
+              apply(decodeFrame(new Uint8Array(event.data)));
+            } catch {
+              // A frame this page can't read is skipped.
+            }
+          });
+        };
+        reconnect.addEventListener("click", () => {
+          connect();
+          canvas.focus();
         });
         drive.addEventListener("click", () => {
           sendMode(mode === "human" ? "agent" : "human");
@@ -787,7 +955,7 @@
           if (!driving()) return;
           const p = point(event);
           if (!p) return;
-          input(0x01, (w) => (w.u16(p.x), w.u16(p.y)));
+          enqueue(p);
           // Only a pointer that went down on the canvas: one pressed
           // elsewhere and dragged in presses nothing.
           if (pressed.has(event.pointerId)) {
@@ -827,20 +995,15 @@
             const p = point(event);
             if (!p) return;
             const scale = [1, 16, viewport.height][event.deltaMode] || 1;
-            const clamp = (v) =>
-              Math.max(
-                -0x7fffffff,
-                Math.min(0x7fffffff, Math.round(v * scale))
-              );
-            input(
-              0x04,
-              (w) => (
-                w.u16(p.x),
-                w.u16(p.y),
-                w.u32(clamp(event.deltaX)),
-                w.u32(clamp(event.deltaY))
-              )
-            );
+            const pixels = (v) => {
+              const scaled = Math.round(v * scale);
+              return Number.isFinite(scaled)
+                ? Math.max(-I32_MAX, Math.min(I32_MAX, scaled))
+                : 0;
+            };
+            const dx = pixels(event.deltaX);
+            const dy = pixels(event.deltaY);
+            if (dx !== 0 || dy !== 0) enqueue({ ...p, dx, dy });
           },
           { passive: false }
         );
@@ -966,6 +1129,7 @@
         const dropFiles = async (p, files) => {
           const paths = await upload(files);
           if (paths.length === 0 || !driving()) return;
+          flush();
           send(
             frame(0x12, (w) => {
               w.u16(p.x);
@@ -1006,8 +1170,10 @@
           }
           written?.catch(() => {});
         };
-        const sendClipboard = (mime, data) =>
+        const sendClipboard = (mime, data) => {
+          flush();
           send(frame(0x05, (w) => (w.str(mime), w.bytes(data))));
+        };
         const key = (kind, code, sym) =>
           input(kind, (w) => (w.u32(sym), w.str(code)));
         // Puts a clipboard on the Seat's, then presses Control+V there. A
@@ -1137,9 +1303,11 @@
           if (mode === "human" && next !== "human") {
             held.clear();
             pressed.clear();
+            dropQueued();
           }
           mode = next;
         };
+        connect();
       })();
     </script>
   </body>

@@ -365,6 +365,20 @@ impl SilentDriver {
     fn hang_up(&self) {
         drop(self.guest.lock().expect("lock").take());
     }
+
+    /// The guest says `message`, once it is connected.
+    async fn say(&self, message: &GuestMessage) {
+        let bytes = encode_guest_message(message).expect("encodes");
+        let started = Instant::now();
+        loop {
+            if let Some(stream) = self.guest.lock().expect("lock").as_mut() {
+                stream.write_all(&bytes).expect("says");
+                return;
+            }
+            assert!(started.elapsed() < TIMEOUT, "the guest connects in time");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 struct SilentSeat {
@@ -470,11 +484,20 @@ impl Host {
     }
 
     async fn start_on(driver: Arc<dyn SeatDriver>, api_key: Option<&str>) -> Self {
-        let manager = SeatManager::new(driver, TokenSigner::from_key(KEY)).expect("a manager");
-        Self::serve(Arc::new(manager), api_key).await
+        Self::start_idling(driver, api_key, api::VIEWER_IDLE_TIMEOUT).await
     }
 
-    async fn serve(manager: Arc<SeatManager>, api_key: Option<&str>) -> Self {
+    /// A host whose stream viewers are disconnected when idle for `idle`.
+    async fn start_idling(
+        driver: Arc<dyn SeatDriver>,
+        api_key: Option<&str>,
+        idle: Duration,
+    ) -> Self {
+        let manager = SeatManager::new(driver, TokenSigner::from_key(KEY)).expect("a manager");
+        Self::serve(Arc::new(manager), api_key, idle).await
+    }
+
+    async fn serve(manager: Arc<SeatManager>, api_key: Option<&str>, idle: Duration) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("binds");
@@ -484,6 +507,7 @@ impl Host {
             ApiConfig {
                 api_key: api_key.map(str::to_owned),
                 listen: addr,
+                viewer_idle_timeout: idle,
             },
         );
         tokio::spawn(api::serve(listener, router, std::future::pending()));
@@ -1270,6 +1294,119 @@ async fn viewers_go_when_their_tokens_expire() {
     host.stop().await;
 }
 
+/// Sends a key every `every` until the host closes `socket`; the close
+/// frame it sent, if any.
+async fn typing_until_closed(socket: &mut Socket, every: Duration) -> Option<CloseFrame> {
+    let key = StreamFrame::Input(InputEvent::KeyDown {
+        keysym: 0x61,
+        code: "KeyA".to_owned(),
+    });
+    let key = Message::Binary(Bytes::from(key.encode().expect("encodes")));
+    loop {
+        if socket.send(key.clone()).await.is_err() {
+            return None;
+        }
+        match tokio::time::timeout(every, socket.next()).await {
+            Ok(Some(Ok(Message::Close(frame)))) => return frame,
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(Some(Err(_)) | None) => return None,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_viewer_is_disconnected_but_a_busy_one_only_when_its_token_expires() {
+    let idle = Duration::from_millis(300);
+    let host = Host::start_idling(Arc::new(SilentDriver::default()), None, idle).await;
+    let id = host.create_seat(json!({})).await;
+
+    // Nobody at it: it goes once it has been idle that long.
+    let token = host.viewer_token(&id, "human").await;
+    let connected = Instant::now();
+    let mut stream = host.stream(&id, &token).await;
+    let frame = closed(&mut stream, TIMEOUT).await.expect("a close frame");
+    assert_eq!(frame.code, CloseCode::Normal);
+    assert_eq!(
+        frame.reason.as_str(),
+        "disconnected after 10 minutes of inactivity"
+    );
+    assert!(connected.elapsed() >= idle);
+
+    // Someone typing stays, many idle spans long, until the token's
+    // expiry ends it all the same.
+    let ttl = 2;
+    let token = host.viewer_token_lasting(&id, "human", ttl).await;
+    let connected = Instant::now();
+    let mut stream = host.stream(&id, &token).await;
+    let frame = typing_until_closed(&mut stream, idle / 6)
+        .await
+        .expect("a close frame");
+    assert_eq!(frame.code, CloseCode::Policy);
+    assert_eq!(frame.reason.as_str(), "the viewer token expired");
+    assert!(connected.elapsed() >= idle * 3);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watching_an_agent_at_work_is_not_idling() {
+    let idle = Duration::from_millis(300);
+    let driver = Arc::new(SilentDriver::default());
+    let host = Host::start_idling(Arc::clone(&driver) as Arc<dyn SeatDriver>, None, idle).await;
+    let id = host.create_seat(json!({})).await;
+    let token = host.viewer_token(&id, "observe").await;
+    let mut stream = host.stream(&id, &token).await;
+
+    // The agent drives and executes actions across many idle spans.
+    let started = Instant::now();
+    for step in 0..12 {
+        driver
+            .say(&GuestMessage::Event {
+                event: hotseat_proto::SeatEvent::ActionPerformed {
+                    actor_id: "agent".to_owned(),
+                    action: hotseat_proto::ControlAction::Screenshot,
+                },
+            })
+            .await;
+        driver
+            .say(&GuestMessage::Stream(StreamFrame::Video {
+                ts_us: step,
+                keyframe: true,
+                h264: vec![0, 0, 0, 1, 0x65],
+            }))
+            .await;
+        let seen = tokio::time::timeout(idle / 2, async {
+            while !matches!(next_frame(&mut stream).await, StreamFrame::Video { .. }) {}
+        });
+        seen.await
+            .expect("the viewer stays and sees the agent work");
+        tokio::time::sleep(idle / 3).await;
+    }
+    assert!(started.elapsed() >= idle * 3);
+
+    // Once the agent stops acting, even periodic video frames (such as a
+    // recorded Seat's 1-minute taskbar clock tick) do not defeat the idle
+    // timeout.
+    let ticker = tokio::spawn({
+        let driver = Arc::clone(&driver);
+        async move {
+            for ts_us in 100..110 {
+                tokio::time::sleep(idle / 3).await;
+                driver
+                    .say(&GuestMessage::Stream(StreamFrame::Video {
+                        ts_us,
+                        keyframe: true,
+                        h264: vec![0, 0, 0, 1, 0x65],
+                    }))
+                    .await;
+            }
+        }
+    });
+    let frame = closed(&mut stream, TIMEOUT).await.expect("a close frame");
+    ticker.abort();
+    assert_eq!(frame.code, CloseCode::Normal);
+    host.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn egress_a_driver_cant_enforce_is_refused() {
     let host = Host::start(None).await;
@@ -1445,7 +1582,7 @@ async fn a_paused_seat_takes_its_snapshot_when_it_goes() {
         0o700,
         "only the host's user reads snapshots"
     );
-    let host = Host::serve(Arc::new(manager), None).await;
+    let host = Host::serve(Arc::new(manager), None, api::VIEWER_IDLE_TIMEOUT).await;
     let id = host.create_seat(json!({})).await;
     let paused = host
         .call(Method::POST, &format!("/v1/seats/{id}/pause"), None)
@@ -1596,7 +1733,7 @@ fn recorded_frames() -> Vec<StreamFrame> {
         frames.extend(
             video
                 .encode(VideoFrame {
-                    pixmap,
+                    pixmap: Arc::new(pixmap),
                     damage: vec![Rect::new(0, 0, 320, 240).expect("a rect")],
                     at,
                     restart: step == 0,
@@ -1726,7 +1863,7 @@ async fn a_recording_downloads_as_an_mp4_until_the_seat_goes() {
         &root,
     )
     .expect("a manager");
-    let host = Host::serve(Arc::new(manager), None).await;
+    let host = Host::serve(Arc::new(manager), None, api::VIEWER_IDLE_TIMEOUT).await;
     let id = host.create_seat(json!({ "record": true })).await;
     let spool = root.join(format!("{id}.replay"));
     assert_eq!(
@@ -1818,7 +1955,7 @@ fn recorded_typing(keys: u8) -> Vec<StreamFrame> {
         frames.extend(
             video
                 .encode(VideoFrame {
-                    pixmap: pixmap.clone(),
+                    pixmap: Arc::new(pixmap.clone()),
                     damage: vec![damage.expect("a rect")],
                     at: epoch + Duration::from_secs(u64::from(key)),
                     restart: key == 0,
@@ -1858,7 +1995,7 @@ async fn small_rare_changes_on_a_recorded_seat_land_in_its_replay() {
         &root,
     )
     .expect("a manager");
-    let host = Host::serve(Arc::new(manager), None).await;
+    let host = Host::serve(Arc::new(manager), None, api::VIEWER_IDLE_TIMEOUT).await;
     // Nobody watches it.
     let id = host.create_seat(json!({ "record": true })).await;
     let deadline = Instant::now() + TIMEOUT;
