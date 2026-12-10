@@ -193,6 +193,7 @@ enum Work {
     Scroll {
         unseen: Box<Unseen>,
         backend: Arc<dyn A11yBackend>,
+        arbiter: Arc<Arbiter>,
     },
 }
 
@@ -600,12 +601,34 @@ async fn run_jobs(
                     backend,
                     refs,
                 } => read_a11y(request, backend, &refs).await,
-                Work::Scroll { unseen, backend } => {
+                Work::Scroll {
+                    unseen,
+                    backend,
+                    arbiter,
+                } => {
                     let hidden = unseen.hidden.clone();
-                    let scroll = move || a11y::scroll_into_view(backend.as_ref(), &hidden);
-                    let at = tokio::task::spawn_blocking(scroll)
-                        .await
-                        .unwrap_or_else(|failure| Err(A11yError(failure.to_string())));
+                    let check_action = action.clone();
+                    let scroll = move || -> Result<Result<Point, A11yError>, ArbiterError> {
+                        // Re-check mode through the arbiter right before issuing
+                        // AT-SPI2 ScrollTo so a human takeover while this job
+                        // was queued never moves the person's page; release the
+                        // gate before blocking D-Bus I/O so takeover stays instant.
+                        arbiter.dispatch_agent_action(&check_action, || ())?;
+                        Ok(a11y::scroll_into_view(backend.as_ref(), &hidden))
+                    };
+                    let at = match tokio::task::spawn_blocking(scroll).await {
+                        Ok(Ok(at)) => at,
+                        Ok(Err(refused)) => {
+                            let _ = replies
+                                .send(GuestMessage::ActionResult {
+                                    id,
+                                    result: refusal(refused),
+                                })
+                                .await;
+                            return;
+                        }
+                        Err(failure) => Err(A11yError(failure.to_string())),
+                    };
                     let scrolled = Scrolled {
                         epoch,
                         id,
@@ -1683,6 +1706,7 @@ impl Session {
             work: Work::Scroll {
                 unseen,
                 backend: Arc::clone(&self.a11y),
+                arbiter: Arc::clone(&self.arbiter),
             },
         };
         let sent = self
