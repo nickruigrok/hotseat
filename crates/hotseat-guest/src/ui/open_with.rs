@@ -9,7 +9,9 @@
 
 use std::path::Path;
 
-use super::widgets::{MenuEntry, MenuItem, menu_heights, menu_step};
+use super::widgets::{
+    MENU_PADDING, MenuEntry, MenuItem, menu_content_height, menu_heights, menu_step,
+};
 use crate::mime::FileHandler;
 
 /// What the menu item that opens the submenu says.
@@ -40,6 +42,8 @@ pub struct OpenWith {
     picking: bool,
     /// The lit line, by index: while one is, the keyboard is here.
     hovered: Option<usize>,
+    /// How far down the submenu is scrolled when its lines exceed the window.
+    scroll: i32,
 }
 
 impl OpenWith {
@@ -60,6 +64,7 @@ impl OpenWith {
             open: false,
             picking: false,
             hovered: None,
+            scroll: 0,
         })
     }
 
@@ -81,6 +86,43 @@ impl OpenWith {
         self.hovered
     }
 
+    /// How far down the submenu is scrolled.
+    #[must_use]
+    pub const fn scroll_offset(&self) -> i32 {
+        self.scroll
+    }
+
+    /// Scrolls by `delta` pixels inside a card `card_height` tall; returns
+    /// whether the offset changed.
+    pub fn scroll(&mut self, delta: i32, card_height: i32) -> bool {
+        let max = (menu_content_height(&self.heights()) - card_height).max(0);
+        let next = self.scroll.saturating_add(delta).clamp(0, max);
+        let changed = next != self.scroll;
+        self.scroll = next;
+        changed
+    }
+
+    /// Adjusts `scroll` so the lit line sits inside a card `card_height` tall.
+    pub fn keep_hovered_in_view(&mut self, card_height: i32) {
+        let heights = self.heights();
+        let max = (menu_content_height(&heights) - card_height).max(0);
+        self.scroll = self.scroll.clamp(0, max);
+        let Some(index) = self.hovered else {
+            return;
+        };
+        let Some(&row_height) = heights.get(index) else {
+            return;
+        };
+        let top: i32 = heights.iter().take(index).sum();
+        let bottom = top + row_height;
+        let visible = (card_height - 2 * MENU_PADDING).max(0);
+        if top < self.scroll {
+            self.scroll = top.clamp(0, max);
+        } else if bottom > self.scroll + visible {
+            self.scroll = (bottom - visible).clamp(0, max);
+        }
+    }
+
     /// Whether the keyboard is in it: it is open with a line lit.
     #[must_use]
     pub const fn is_focused(&self) -> bool {
@@ -91,6 +133,9 @@ impl OpenWith {
     /// opened from the `keyboard`, so the keys go to it, and else nothing,
     /// as the pointer is on its menu's item.
     pub fn open(&mut self, keyboard: bool) {
+        if !self.open {
+            self.scroll = 0;
+        }
         self.open = true;
         self.hovered = if keyboard {
             self.items().first().copied()
@@ -104,6 +149,7 @@ impl OpenWith {
         self.open = false;
         self.picking = false;
         self.hovered = None;
+        self.scroll = 0;
     }
 
     /// Lights line `index` when it is an item; off its items the lit one
@@ -134,6 +180,7 @@ impl OpenWith {
         }
         if self.apps.len() >= 2 && index == self.apps.len() + 1 {
             self.picking = true;
+            self.scroll = 0;
             self.hovered = self.items().first().copied();
         }
         None
@@ -312,5 +359,33 @@ mod tests {
             "# Default app",
             "a file without an extension"
         );
+    }
+
+    #[test]
+    fn a_tall_submenu_scrolls_to_reach_change_default() {
+        let names = [
+            "App1", "App2", "App3", "App4", "App5", "App6", "App7", "App8", "App9", "App10",
+        ];
+        let mut open_with = OpenWith::new(Path::new("notes.md"), apps(&names)).expect("a submenu");
+        let card_height = 140;
+        open_with.open(true);
+        assert_eq!(open_with.scroll_offset(), 0);
+        // Stepping down to the final item (`Change default…`) scrolls it into view.
+        for _ in 0..names.len() {
+            open_with.step(true);
+            open_with.keep_hovered_in_view(card_height);
+        }
+        let change_default = names.len() + 1;
+        assert_eq!(open_with.hovered(), Some(change_default));
+        assert!(open_with.scroll_offset() > 0, "scrolled down to bottom");
+        // Wheel scrolling clamps cleanly to both ends.
+        assert!(open_with.scroll(-10_000, card_height));
+        assert_eq!(open_with.scroll_offset(), 0);
+        assert!(open_with.scroll(10_000, card_height));
+        assert!(open_with.scroll_offset() > 0);
+        // Entering default-picker mode resets scroll to the top.
+        assert_eq!(open_with.choose(change_default), None);
+        assert!(open_with.is_picking());
+        assert_eq!(open_with.scroll_offset(), 0);
     }
 }

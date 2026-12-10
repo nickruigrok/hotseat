@@ -1354,6 +1354,7 @@ impl FilesView {
             return false;
         };
         let down = key == KEY_DOWN;
+        let submenu_height = menu.submenu.map(Rect::height);
         if let Some(open_with) = menu
             .open_with
             .as_mut()
@@ -1362,7 +1363,12 @@ impl FilesView {
             match key {
                 KEY_ESC => self.menu = None,
                 KEY_LEFT => open_with.close(),
-                KEY_DOWN | KEY_UP => open_with.step(down),
+                KEY_DOWN | KEY_UP => {
+                    open_with.step(down);
+                    if let Some(height) = submenu_height {
+                        open_with.keep_hovered_in_view(height);
+                    }
+                }
                 KEY_ENTER | KEY_KPENTER => {
                     if let Some(index) = open_with.hovered() {
                         self.choose_open_with(index);
@@ -1648,15 +1654,21 @@ impl AppView for FilesView {
         }
     }
 
-    fn on_scroll(&mut self, _x: i32, _y: i32, delta: f32) -> bool {
-        if self.menu.is_some() {
-            return false;
-        }
+    fn on_scroll(&mut self, x: i32, y: i32, delta: f32) -> bool {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "float to int casts saturate, and a wheel step is small"
         )]
         let delta = delta.round() as i32;
+        if let Some(menu) = &mut self.menu {
+            let Some(submenu) = menu.submenu.filter(|submenu| submenu.contains(x, y)) else {
+                return false;
+            };
+            return menu
+                .open_with
+                .as_mut()
+                .is_some_and(|open_with| open_with.scroll(delta, submenu.height()));
+        }
         let before = self.scroll;
         self.scroll = self.scroll.saturating_add(delta);
         self.clamp_scroll();
@@ -2365,7 +2377,13 @@ fn draw_menu(ui: &mut Ui<'_, Action>, menu: &Menu, show_hidden: bool) -> (Rect, 
                 .position(|line| *line == Line::Item(Item::OpenWith))?;
             let trigger = menu_row_rect(card, &menu_heights(&entries), line)?;
             let entries = open_with.entries(Action::Submenu);
-            Some(ui.submenu(card, trigger, &entries, open_with.hovered()))
+            Some(ui.submenu_scrolled(
+                card,
+                trigger,
+                &entries,
+                open_with.hovered(),
+                open_with.scroll_offset(),
+            ))
         });
     (card, submenu)
 }

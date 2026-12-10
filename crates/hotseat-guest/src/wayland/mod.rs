@@ -545,8 +545,8 @@ impl Compositor {
                 self.change_desktop(|desktop| desktop.delete(&name));
             }
             ShellAction::DesktopRefresh => {
-                // Apps just installed show too.
-                self.apps_due = Instant::now();
+                // Apps just installed or edited show too.
+                self.reload_apps();
                 self.refresh_desktop();
             }
             ShellAction::AddToDesktop(app) => {

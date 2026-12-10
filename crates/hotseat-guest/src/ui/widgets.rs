@@ -192,12 +192,18 @@ pub const fn menu_card_width(widest: i32) -> i32 {
     }
 }
 
+/// The total height a menu holding lines `heights` tall takes, including padding.
+#[must_use]
+pub fn menu_content_height(heights: &[i32]) -> i32 {
+    2 * MENU_PADDING + heights.iter().sum::<i32>()
+}
+
 /// A menu's card `width` wide holding lines `heights` tall, with its
 /// top-left corner at `at`: flipped left or up to end at `at` when it
 /// would cross `bounds` less [`MENU_MARGIN`], then kept inside them.
 #[must_use]
 pub fn menu_card_rect(at: (i32, i32), bounds: Rect, width: i32, heights: &[i32]) -> Rect {
-    let height = 2 * MENU_PADDING + heights.iter().sum::<i32>();
+    let height = menu_content_height(heights);
     Rect::new_clamped(
         place(at.0, width, (bounds.x(), bounds.right())),
         place(at.1, height, (bounds.y(), bounds.bottom())),
@@ -210,7 +216,8 @@ pub fn menu_card_rect(at: (i32, i32), bounds: Rect, width: i32, heights: &[i32])
 /// the row `trigger` of the menu card `parent`: beside it on the right,
 /// overlapping its edge a little, its first line level with `trigger`;
 /// on the left instead when it would cross `bounds` less [`MENU_MARGIN`],
-/// then kept inside them.
+/// then kept inside them. When the lines are taller than `bounds` less
+/// margins, the card caps its height to fit so its content scrolls.
 #[must_use]
 pub fn submenu_card_rect(
     parent: Rect,
@@ -219,7 +226,8 @@ pub fn submenu_card_rect(
     width: i32,
     heights: &[i32],
 ) -> Rect {
-    let height = 2 * MENU_PADDING + heights.iter().sum::<i32>();
+    let max_height = (bounds.height() - 2 * MENU_MARGIN).max(NAV_ITEM_HEIGHT + 2 * MENU_PADDING);
+    let height = menu_content_height(heights).min(max_height);
     let right = parent.right() - SUBMENU_OVERLAP;
     let x = if right + width > bounds.right() - MENU_MARGIN {
         parent.x() - width + SUBMENU_OVERLAP
@@ -244,14 +252,36 @@ pub fn submenu_card_rect(
 /// The `index`th line's row in a menu `card` of lines `heights` tall.
 #[must_use]
 pub fn menu_row_rect(card: Rect, heights: &[i32], index: usize) -> Option<Rect> {
+    menu_row_rect_scrolled(card, heights, index, 0)
+}
+
+/// The visible part of the `index`th line's row in a menu `card` scrolled
+/// down by `scroll`, or `None` when scrolled outside the card's inner area.
+#[must_use]
+pub fn menu_row_rect_scrolled(
+    card: Rect,
+    heights: &[i32],
+    index: usize,
+    scroll: i32,
+) -> Option<Rect> {
     let height = *heights.get(index)?;
     let above: i32 = heights.iter().take(index).sum();
-    Some(Rect::new_clamped(
+    let row = Rect::new_clamped(
         card.x() + MENU_PADDING,
-        card.y() + MENU_PADDING + above,
+        card.y() + MENU_PADDING + above - scroll,
         card.width() - 2 * MENU_PADDING,
         height,
-    ))
+    );
+    if scroll == 0 && menu_content_height(heights) <= card.height() {
+        return Some(row);
+    }
+    let viewport = Rect::new_clamped(
+        card.x() + MENU_PADDING,
+        card.y() + MENU_PADDING,
+        card.width() - 2 * MENU_PADDING,
+        card.height() - 2 * MENU_PADDING,
+    );
+    row.intersect(viewport)
 }
 
 /// A faint shadow line under raised controls, and a toggle's knob shadow.
@@ -1032,19 +1062,21 @@ impl<'a, A: Copy> Ui<'a, A> {
     }
 
     /// A submenu of `entries` opened from the row `trigger` of the menu
-    /// `parent`, beside it ([`submenu_card_rect`]); the `highlight`ed
-    /// entry is lit. Returns the submenu's card.
-    pub fn submenu(
+    /// `parent`, beside it ([`submenu_card_rect`]), scrolled down by `scroll`
+    /// when its lines exceed the window; the `highlight`ed entry is lit.
+    /// Returns the submenu's card.
+    pub fn submenu_scrolled(
         &mut self,
         parent: Rect,
         trigger: Rect,
         entries: &[MenuEntry<'_, A>],
         highlight: Option<usize>,
+        scroll: i32,
     ) -> Rect {
         let width = self.menu_width(entries);
         let heights = menu_heights(entries);
         let card = submenu_card_rect(parent, trigger, self.bounds(), width, &heights);
-        self.menu_in(card, entries, highlight);
+        self.menu_in_scrolled(card, entries, highlight, scroll);
         card
     }
 
@@ -1065,18 +1097,91 @@ impl<'a, A: Copy> Ui<'a, A> {
     /// captions muted and hairlines between groups; the `highlight`ed
     /// entry is lit.
     pub fn menu_in(&mut self, card: Rect, entries: &[MenuEntry<'_, A>], highlight: Option<usize>) {
+        self.menu_in_scrolled(card, entries, highlight, 0);
+    }
+
+    /// As [`Ui::menu_in`], scrolled down by `scroll` and clipped to `card`'s
+    /// inner area with a thin scrollbar when `entries` are taller than `card`.
+    pub fn menu_in_scrolled(
+        &mut self,
+        card: Rect,
+        entries: &[MenuEntry<'_, A>],
+        highlight: Option<usize>,
+        scroll: i32,
+    ) {
+        let heights = menu_heights(entries);
+        let content = menu_content_height(&heights);
+        let max_scroll = (content - card.height()).max(0);
+        let scroll = scroll.clamp(0, max_scroll);
+        self.menu_card(card);
+        if max_scroll == 0 {
+            self.menu_rows(card, &heights, entries, highlight, 0);
+            return;
+        }
+        let viewport = Rect::new_clamped(
+            card.x() + MENU_PADDING,
+            card.y() + MENU_PADDING,
+            card.width() - 2 * MENU_PADDING,
+            card.height() - 2 * MENU_PADDING,
+        );
+        let (Ok(width), Ok(height)) = (
+            u32::try_from(viewport.width()),
+            u32::try_from(viewport.height()),
+        ) else {
+            return;
+        };
+        let Some(mut layer) = Pixmap::new(width, height) else {
+            return;
+        };
+        let inner_card =
+            Rect::new_clamped(-MENU_PADDING, -MENU_PADDING, card.width(), card.height());
+        let layer_origin = (self.origin.0 + viewport.x(), self.origin.1 + viewport.y());
+        let layer_clip = viewport
+            .translate(self.origin.0, self.origin.1)
+            .intersect(self.clip)
+            .unwrap_or_else(|| Rect::new_clamped(0, 0, 0, 0));
+        {
+            let mut inner = Ui::new(
+                &mut layer,
+                self.labels,
+                self.palette,
+                layer_origin,
+                layer_clip,
+                self.pointer,
+                self.hits,
+            );
+            inner.menu_rows(inner_card, &heights, entries, highlight, scroll);
+        }
+        draw::blit(self.pixmap, &layer, viewport.x(), viewport.y());
+        self.scrollbar(card, scroll, content);
+    }
+
+    fn menu_rows(
+        &mut self,
+        card: Rect,
+        heights: &[i32],
+        entries: &[MenuEntry<'_, A>],
+        highlight: Option<usize>,
+        scroll: i32,
+    ) {
         let palette = self.palette;
         let lead = if menu_checks(entries) {
             MENU_CHECK_LEAD
         } else {
             MENU_LEAD
         };
-        let heights = menu_heights(entries);
-        self.menu_card(card);
-        for (index, entry) in entries.iter().enumerate() {
-            let Some(row) = menu_row_rect(card, &heights, index) else {
+        let mut above = 0;
+        for (index, (entry, &height)) in entries.iter().zip(heights).enumerate() {
+            let row = Rect::new_clamped(
+                card.x() + MENU_PADDING,
+                card.y() + MENU_PADDING + above - scroll,
+                card.width() - 2 * MENU_PADDING,
+                height,
+            );
+            above += height;
+            if row.bottom() <= card.y() || row.y() >= card.bottom() {
                 continue;
-            };
+            }
             let center_y = row.y() + row.height() / 2;
             match entry {
                 MenuEntry::Item(item) => {
@@ -1226,6 +1331,59 @@ mod tests {
         let wide = submenu_card_rect(parent, trigger, bounds, 700, &heights);
         assert_eq!(wide.x(), bounds.x() + MENU_MARGIN);
         assert!(wide.right() <= bounds.right() - MENU_MARGIN);
+
+        // Many rows never spill outside a short window: the card caps its
+        // height so its content can scroll inside it.
+        let short = Rect::new_clamped(0, 0, 800, 160);
+        let many = [32; 12];
+        let capped = submenu_card_rect(parent, trigger, short, 180, &many);
+        assert_eq!(capped.y(), short.y() + MENU_MARGIN);
+        assert_eq!(capped.bottom(), short.bottom() - MENU_MARGIN);
+        assert!(capped.height() < menu_content_height(&many));
+
+        // Drawing a scrolled submenu clips click targets to the card and
+        // reveals the bottom item once scrolled down.
+        let mut pixmap = Pixmap::new(300, 160).expect("pixmap");
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        let entries: Vec<MenuEntry<'_, usize>> = (0..12)
+            .map(|index| {
+                MenuEntry::Item(MenuItem {
+                    label: "App",
+                    shortcut: None,
+                    checked: None,
+                    danger: false,
+                    submenu: false,
+                    action: index,
+                })
+            })
+            .collect();
+        let card = Rect::new_clamped(20, 8, 180, 144);
+        let max_scroll = menu_content_height(&many) - card.height();
+        let mut hits = Vec::new();
+        {
+            let mut ui = Ui::new(
+                &mut pixmap,
+                &mut labels,
+                ShellStyle::default().palette,
+                (0, 0),
+                Rect::new_clamped(0, 0, 300, 160),
+                None,
+                &mut hits,
+            );
+            ui.menu_in_scrolled(card, &entries, Some(11), max_scroll);
+        }
+        assert!(
+            hits.iter().any(|&(_, id)| id == 11),
+            "bottom item reachable"
+        );
+        assert!(!hits.iter().any(|&(_, id)| id == 0), "top item clipped out");
+        for &(target, _) in &hits {
+            assert!(
+                target.y() >= card.y() + MENU_PADDING
+                    && target.bottom() <= card.bottom() - MENU_PADDING,
+                "{target:?} escaped {card:?}"
+            );
+        }
     }
 
     #[test]

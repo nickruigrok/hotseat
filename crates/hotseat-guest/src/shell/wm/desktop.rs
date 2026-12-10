@@ -21,7 +21,8 @@ use crate::ui::text_field::TextField;
 use crate::ui::tokens::CARD_INSET;
 use crate::ui::widgets::{
     MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind,
-    menu_card_rect, menu_heights, menu_row_rect, menu_step, menu_width_by, submenu_card_rect,
+    menu_card_rect, menu_heights, menu_row_rect, menu_row_rect_scrolled, menu_step, menu_width_by,
+    submenu_card_rect,
 };
 use crate::wayland::keys::{
     CONTROL, KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, SHIFT,
@@ -290,12 +291,20 @@ impl ContextMenu {
         ))
     }
 
-    /// The open submenu's `index`th line's row, when it is an item.
+    /// The open submenu's `index`th line's visible row, when it is an item.
     #[must_use]
     pub fn submenu_item(&self, index: usize) -> Option<Rect> {
-        let entries = self.open_with.as_ref()?.entries(|index| index);
+        let open_with = self.open_with.as_ref()?;
+        let entries = open_with.entries(|index| index);
         matches!(entries.get(index), Some(MenuEntry::Item(_)))
-            .then(|| menu_row_rect(self.submenu()?, &menu_heights(&entries), index))
+            .then(|| {
+                menu_row_rect_scrolled(
+                    self.submenu()?,
+                    &menu_heights(&entries),
+                    index,
+                    open_with.scroll_offset(),
+                )
+            })
             .flatten()
     }
 
@@ -1286,6 +1295,20 @@ impl WindowManager {
         }
     }
 
+    /// Scrolls the open `Open with` submenu when `(x, y)` is over it.
+    pub(super) fn scroll_context_menu(&mut self, x: i32, y: i32, delta: i32) {
+        let Some(submenu) = self
+            .desktop
+            .menu
+            .as_ref()
+            .and_then(ContextMenu::submenu)
+            .filter(|submenu| submenu.contains(x, y))
+        else {
+            return;
+        };
+        self.update_open_with(|open_with| open_with.scroll(delta, submenu.height()));
+    }
+
     /// A key while a context menu is open: the arrows move through its
     /// items, past its captions and dividers, `Enter` picks one and
     /// `Escape` closes it. On `Open with`, the right arrow or `Enter`
@@ -1306,7 +1329,13 @@ impl WindowManager {
                     self.update_open_with(OpenWith::close);
                 }
                 "ArrowDown" | "ArrowUp" => {
-                    self.update_open_with(|open_with| open_with.step(down));
+                    let height = menu.submenu().map_or(0, Rect::height);
+                    self.update_open_with(|open_with| {
+                        open_with.step(down);
+                        if height > 0 {
+                            open_with.keep_hovered_in_view(height);
+                        }
+                    });
                 }
                 _ if enter => return self.choose_open_with(hovered?),
                 _ => {}

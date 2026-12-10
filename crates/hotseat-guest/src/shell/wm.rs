@@ -2284,6 +2284,12 @@ impl WindowManager {
     /// elsewhere it goes to the app under it.
     fn wheel(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Option<ShellAction> {
         if self.drag.is_none() {
+            if self.context_menu().is_some() {
+                if dy != 0 {
+                    self.scroll_context_menu(x, y, dy);
+                }
+                return None;
+            }
             match self.hit_test(x, y) {
                 Hit::Menu => {
                     if dy != 0 {

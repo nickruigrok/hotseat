@@ -436,9 +436,11 @@ impl AppSources {
     }
 
     /// Each place's modification time, inode and size, or that it is
-    /// missing: a few `stat` calls, so it is cheap to ask often. Installing
-    /// or removing an app changes its directories' times. Nothing
-    /// untrusted is reached through a link ([`Trust`]).
+    /// missing, plus each discovered subdirectory and `.desktop` entry inside
+    /// `self.dirs`: a handful of `stat` calls, so it is cheap to ask often
+    /// while still catching in-place edits and files added inside existing
+    /// vendor subdirectories. Nothing untrusted is reached through a link
+    /// ([`Trust`]).
     #[must_use]
     pub fn stamp(&self) -> SourcesStamp {
         let trust = self.trust();
@@ -448,20 +450,99 @@ impl AppSources {
             .chain(&self.icon_dirs)
             .chain(&self.mimeapps)
             .chain(&self.mime_types);
-        SourcesStamp(
-            places
-                .map(|place| {
-                    trust.stat(place).map(|stat| {
-                        (
-                            i128::from(stat.st_mtime),
-                            i128::from(stat.st_mtime_nsec),
-                            stat.st_ino,
-                            i128::from(stat.st_size),
-                        )
-                    })
-                })
-                .collect(),
-        )
+        let mut stamps: Vec<Option<(i128, i128, u64, i128)>> = places
+            .map(|place| trust.stat(place).map(stat_key))
+            .collect();
+        let mut scanned = 0;
+        for dir in &self.dirs {
+            let Some(dir_fd) = trust.open_dir(dir) else {
+                continue;
+            };
+            stamps.push(None);
+            let trusted = trust.trusts(dir);
+            stamp_dir(&dir_fd, trusted, 0, &mut scanned, &mut stamps);
+        }
+        SourcesStamp(stamps)
+    }
+}
+
+fn stat_key(stat: Stat) -> (i128, i128, u64, i128) {
+    (
+        i128::from(stat.st_mtime),
+        i128::from(stat.st_mtime_nsec),
+        stat.st_ino,
+        i128::from(stat.st_size),
+    )
+}
+
+/// Stamps subdirectories and `.desktop` entries inside `dir` in sorted order
+/// without following links in untrusted directories or ever walking into
+/// symlinked subdirectories.
+fn stamp_dir(
+    dir: &OwnedFd,
+    trusted: bool,
+    depth: usize,
+    scanned: &mut usize,
+    stamps: &mut Vec<Option<(i128, i128, u64, i128)>>,
+) {
+    let Ok(entries) = Dir::read_from(dir) else {
+        return;
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let raw = entry.file_name();
+        if matches!(raw.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if *scanned >= MAX_SCANNED {
+            break;
+        }
+        *scanned += 1;
+        if let Ok(name) = raw.to_str() {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    let mut subdirs = Vec::new();
+    for name in names {
+        let Ok(stat) = statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind == FileType::Directory {
+            stamps.push(Some(stat_key(stat)));
+            if depth < MAX_DEPTH {
+                subdirs.push(name);
+            }
+            continue;
+        }
+        if !name.ends_with(".desktop") {
+            continue;
+        }
+        match kind {
+            FileType::RegularFile => stamps.push(Some(stat_key(stat))),
+            FileType::Symlink if trusted => {
+                stamps.push(
+                    statat(dir, name.as_str(), AtFlags::empty())
+                        .ok()
+                        .map(stat_key),
+                );
+            }
+            FileType::CharacterDevice if stat.st_rdev == 0 => stamps.push(Some(stat_key(stat))),
+            _ => {}
+        }
+    }
+    for name in subdirs {
+        if *scanned >= MAX_SCANNED {
+            return;
+        }
+        if let Ok(subdir) = openat(dir, name.as_str(), DIR_FLAGS, Mode::empty()) {
+            stamps.push(None);
+            stamp_dir(&subdir, trusted, depth + 1, scanned, stamps);
+        }
     }
 }
 
@@ -2009,8 +2090,10 @@ mod tests {
     }
 
     #[test]
-    fn the_sources_stamp_changes_when_an_app_is_installed() {
+    fn the_sources_stamp_changes_when_an_app_is_installed_or_edited() {
         let dir = Dir::new("stamp");
+        let vendor = dir.0.join("vendor");
+        fs::create_dir_all(&vendor).expect("vendor");
         let sources = AppSources {
             dirs: vec![dir.0.clone(), dir.0.join("missing")],
             mimeapps: vec![dir.0.join("mimeapps.list")],
@@ -2019,11 +2102,31 @@ mod tests {
         let before = sources.stamp();
         assert_eq!(sources.stamp(), before, "nothing changed");
         dir.entry("calc", &app("Calculator", "galculator"));
-        let after = sources.stamp();
-        assert_ne!(after, before);
+        let after_install = sources.stamp();
+        assert_ne!(after_install, before);
+        // Editing an existing `.desktop` entry in place leaves the top-level
+        // directory's mtime unchanged, so the file itself must be stamped.
+        fs::write(
+            dir.0.join("calc.desktop"),
+            format!(
+                "{}\nMimeType=text/plain;\n",
+                app("Calculator", "galculator")
+            ),
+        )
+        .expect("edits in place");
+        let after_edit = sources.stamp();
+        assert_ne!(after_edit, after_install, "in-place edit changes stamp");
+        // Adding an entry inside an existing vendor subdirectory leaves the
+        // top-level directory unchanged, so subdirectories must be stamped.
+        fs::write(vendor.join("tool.desktop"), app("Tool", "tool")).expect("writes vendor");
+        let after_subdir = sources.stamp();
+        assert_ne!(
+            after_subdir, after_edit,
+            "vendor subdir install changes stamp"
+        );
         fs::write(dir.0.join("mimeapps.list"), "[Default Applications]\n").expect("writes");
-        assert_ne!(sources.stamp(), after);
+        assert_ne!(sources.stamp(), after_subdir);
         let (apps, _) = sources.load();
-        assert_eq!(apps.len(), 1);
+        assert_eq!(apps.len(), 2);
     }
 }

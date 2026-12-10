@@ -306,7 +306,12 @@ pub(super) fn draw_context_menu(
     ui.menu_in(card, &menu.entries(), menu.hovered);
     if let (Some(submenu), Some(open_with)) = (menu.submenu(), &menu.open_with) {
         let card = submenu.translate(-area.x(), -area.y());
-        ui.menu_in(card, &open_with.entries(|index| index), open_with.hovered());
+        ui.menu_in_scrolled(
+            card,
+            &open_with.entries(|index| index),
+            open_with.hovered(),
+            open_with.scroll_offset(),
+        );
     }
 }
 
