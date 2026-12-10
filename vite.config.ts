@@ -5,8 +5,12 @@ import react from "ultracite/oxlint/react";
 import vitest from "ultracite/oxlint/vitest";
 import { defineConfig } from "vite-plus";
 
-/** Rust's build output and the packages' bundles. */
-const generated = ["target/**", "**/dist/**"];
+/** Rust's build output, the packages' bundles and the host's viewer page script. */
+const generated = [
+  "target/**",
+  "**/dist/**",
+  "crates/hotseat-host/src/viewer_page.js",
+];
 
 export default defineConfig({
   fmt: {

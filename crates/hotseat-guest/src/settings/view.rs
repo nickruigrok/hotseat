@@ -15,7 +15,7 @@ use crate::damage::Rect;
 use crate::shell::{Palette, ShellStyle, to_f32};
 use crate::shell_ipc::{ShellClient, ShellInfo, ShellRequest, personalize, theme_config};
 use crate::ui::draw::{self, BADGE, BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache};
-use crate::ui::icons::{self, Glyph};
+use crate::ui::icons::Glyph;
 use crate::ui::motion::ColorFade;
 use crate::ui::tokens::{
     CARD_INSET, CONTROL_HEIGHT, CONTROL_RADIUS, PAGE_PADDING, ROW_HEIGHT, TALL_ROW_HEIGHT,
@@ -546,7 +546,8 @@ impl SettingsView {
         width: i32,
         height: i32,
     ) {
-        let pane = pane::begin(pixmap, &palette, (width, height), true);
+        let scale = labels.scale();
+        let pane = pane::begin(pixmap, &palette, ((width, height), scale), true);
         let mut hits = std::mem::take(&mut self.hits);
         hits.clear();
         let window = Rect::new_clamped(0, 0, width, height);
@@ -597,7 +598,7 @@ impl SettingsView {
                 [to_f32(CONTROL_RADIUS + FOCUS_RING); 4],
                 to_f32(FOCUS_RING),
                 palette.accent,
-                Transform::identity(),
+                Transform::from_scale(to_f32(scale), to_f32(scale)),
             );
         }
         self.hits = hits;
@@ -663,9 +664,11 @@ impl SettingsView {
         let picker = self.picker_height();
         let card = Rect::new_clamped(left, y, width, tiles + picker);
         ui.card(card);
+        // Thumbnails in the pixmap's pixels, so they stay sharp.
+        let scale = ui.scale();
         let size = (
-            u32::try_from(tile_width.max(1)).unwrap_or(1),
-            u32::try_from(tile_height.max(1)).unwrap_or(1),
+            u32::try_from((tile_width * scale).max(1)).unwrap_or(1),
+            u32::try_from((tile_height * scale).max(1)).unwrap_or(1),
         );
         let thumbnails: Vec<Pixmap> = self.thumbnails(size).to_vec();
         for ((column, preset), thumbnail) in (0..).zip(WallpaperPreset::ALL).zip(&thumbnails) {
@@ -689,7 +692,7 @@ impl SettingsView {
         );
         ui.fill(icon, to_f32(CONTROL_RADIUS), palette.hover);
         let center = (icon.x() + ROW_ICON / 2, icon.y() + ROW_ICON / 2);
-        icons::glyph(ui.pixmap(), Glyph::Image, center, palette.text_muted);
+        ui.glyph(Glyph::Image, center, palette.text_muted);
         let lead = ROW_ICON + ROW_ICON_GAP;
         let toggle = if self.picker_open {
             "Hide"
@@ -860,7 +863,7 @@ fn wallpaper_tile(
     let name_line = tile.bottom() + TILE_NAME_GAP + 8;
     let hit = Rect::new_clamped(tile.x(), tile.y(), tile.width(), name_line + 8 - tile.y());
     let hovered = ui.hit(hit, Action::Wallpaper(preset));
-    let identity = Transform::identity();
+    let transform = ui.transform();
     let radius = to_f32(CONTROL_RADIUS);
     draw::image_rounded(
         ui.pixmap(),
@@ -868,7 +871,7 @@ fn wallpaper_tile(
         (tile.x(), tile.y()),
         tile,
         [radius; 4],
-        identity,
+        transform,
     );
     ui.outline(tile, radius, palette.border);
     let ring = match (chosen, hovered) {
@@ -885,7 +888,7 @@ fn wallpaper_tile(
             [ring_radius; 4],
             2.0,
             ring,
-            identity,
+            transform,
         );
     }
     let name = preset_name(preset);
@@ -996,6 +999,26 @@ mod tests {
         let mut labels = LabelCache::new(TextRenderer::bitmap());
         view.on_resize(width, height);
         view.render(&mut pixmap, &mut labels, width, height);
+    }
+
+    /// At 2x the page is the 1x page in twice the pixels, with its click
+    /// targets where they were.
+    #[test]
+    fn a_2x_page_is_the_1x_page_in_twice_the_pixels() {
+        let (width, height) = super::super::WINDOW_SIZE;
+        let render = |scale: u32| {
+            let mut view = SettingsView::new(info(), "seat".to_owned());
+            let mut pixmap = Pixmap::new(width * scale, height * scale).expect("pixmap");
+            let mut labels = LabelCache::new(TextRenderer::bitmap());
+            labels.set_scale(i32::try_from(scale).expect("scale"));
+            view.on_resize(width, height);
+            view.render(&mut pixmap, &mut labels, width, height);
+            (pixmap, view.hits)
+        };
+        let (once, once_hits) = render(1);
+        let (twice, twice_hits) = render(2);
+        assert_eq!(twice_hits, once_hits);
+        draw::assert_2x_shows_1x(&twice, &once);
     }
 
     /// Clicks the first target for `action`, scrolling down to it from

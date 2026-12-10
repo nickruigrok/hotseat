@@ -23,9 +23,9 @@ use crate::shell::{to_f32, to_i32};
 /// The grid app icons are drawn on, scaled to their size.
 const GRID: f32 = 40.0;
 /// The largest an app's own icon is kept, on its longer side: more than
-/// any size it is drawn at.
-pub const STORED_ICON: i32 = 64;
-/// The thinnest stroke an app icon draws, in pixels.
+/// any size it is drawn at, on a 2x screen too.
+pub const STORED_ICON: i32 = 128;
+/// The thinnest stroke an app icon draws, in screen pixels.
 const MIN_STROKE: f32 = 1.25;
 /// The square a 16 pixel glyph is drawn in, its strokes and all.
 const GLYPH_LAYER: i32 = 20;
@@ -183,7 +183,7 @@ impl AppIcon {
     }
 
     /// Draws the icon filling the square `rect`, on a light or `dark`
-    /// surface, shifted by `transform`'s whole-pixel translation.
+    /// surface, at `transform`'s whole-pixel scale and translation.
     pub fn draw(
         &self,
         pixmap: &mut Pixmap,
@@ -200,15 +200,18 @@ impl AppIcon {
     /// Paints the icon filling `pixmap`, a square.
     fn paint(&self, pixmap: &mut Pixmap, labels: &mut LabelCache, dark: bool) {
         let side = pixmap_width(pixmap);
+        let screen = labels.scale();
         let scale = to_f32(side) / GRID;
         let grid = Transform::from_scale(scale, scale);
         // A stroke `width` grid units wide, but never thinner than
-        // `MIN_STROKE` pixels.
-        let stroke = |width: f32| (width * scale).max(MIN_STROKE) / scale;
+        // `MIN_STROKE` screen pixels.
+        let thinnest = MIN_STROKE * to_f32(screen);
+        let stroke = |width: f32| (width * scale).max(thinnest) / scale;
         let mut icon = Icon {
             pixmap,
             grid,
             pixel: 1.0 / scale,
+            screen,
         };
         let scheme = usize::from(dark);
         match self {
@@ -286,23 +289,7 @@ impl AppIcon {
                 icon.page(scheme);
                 icon.app(app, labels, dark);
             }
-            Self::Other { initial, hue } => {
-                let hue = HUES.get(usize::from(*hue)).copied().unwrap_or(HUES[0]);
-                icon.tile((mix(hue, WHITE, SHEEN.0), mix(hue, BLACK, SHEEN.1)));
-                icon.lit(with_alpha(WHITE, 0));
-                let style = if side >= 36 {
-                    HERO
-                } else if side >= 24 {
-                    HEADING
-                } else {
-                    BADGE
-                };
-                if let Some(label) = labels.get(initial, style, WHITE, side) {
-                    let x = (side - pixmap_width(label)) / 2;
-                    let y = side / 2 - pixmap_height(label) / 2;
-                    draw::blit(icon.pixmap, label, x, y);
-                }
-            }
+            Self::Other { initial, hue } => icon.initial(initial, *hue, labels),
         }
     }
 }
@@ -345,17 +332,19 @@ pub fn shrink(image: Pixmap) -> Option<Pixmap> {
     }
 }
 
-/// Paints `paint` into a pixmap of `rect`'s size, then copies it onto
-/// `pixmap` at `rect` shifted by `transform`'s whole-pixel translation:
-/// curves rasterized at one origin come out the same wherever they are
-/// drawn, so a partial redraw matches a full one.
+/// Paints `paint` into a pixmap of `rect`'s size at `transform`'s
+/// whole-pixel scale, then copies it onto `pixmap` at `rect` mapped by
+/// `transform`: curves rasterized at one origin come out the same wherever
+/// they are drawn, so a partial redraw matches a full one.
 fn offscreen(
     pixmap: &mut Pixmap,
     rect: Rect,
     transform: Transform,
     paint: impl FnOnce(&mut Pixmap),
 ) {
-    let (Ok(width), Ok(height)) = (u32::try_from(rect.width()), u32::try_from(rect.height()))
+    let scale = to_i32(transform.sx.round()).max(1);
+    let shown = rect.scale(scale);
+    let (Ok(width), Ok(height)) = (u32::try_from(shown.width()), u32::try_from(shown.height()))
     else {
         return;
     };
@@ -363,8 +352,8 @@ fn offscreen(
         return;
     };
     paint(&mut layer);
-    let x = rect.x() + to_i32(transform.tx);
-    let y = rect.y() + to_i32(transform.ty);
+    let x = shown.x() + to_i32(transform.tx);
+    let y = shown.y() + to_i32(transform.ty);
     draw::blit(pixmap, &layer, x, y);
 }
 
@@ -374,6 +363,8 @@ struct Icon<'a> {
     grid: Transform,
     /// One pixel, in grid units.
     pixel: f32,
+    /// The screen's scale, which keeps a glyph's screen size.
+    screen: i32,
 }
 
 impl Icon<'_> {
@@ -532,7 +523,30 @@ impl Icon<'_> {
         let side = pixmap_width(self.pixmap);
         let center_y = f32::midpoint(PAGE_INSET.1, GRID - PAGE_INSET.1) + PAGE_GLYPH_DROP;
         let center = (side / 2, to_i32((center_y / self.pixel).round()));
-        glyph(self.pixmap, kind, center, tint);
+        glyph_at(self.pixmap, kind, center, tint, self.screen);
+    }
+
+    /// `initial` on a tile of its `hue`, in a style for the icon's size on
+    /// the screen.
+    fn initial(&mut self, initial: &str, hue: u8, labels: &mut LabelCache) {
+        let hue = HUES.get(usize::from(hue)).copied().unwrap_or(HUES[0]);
+        self.tile((mix(hue, WHITE, SHEEN.0), mix(hue, BLACK, SHEEN.1)));
+        self.lit(with_alpha(WHITE, 0));
+        let side = pixmap_width(self.pixmap);
+        let logical = side / self.screen.max(1);
+        let style = if logical >= 36 {
+            HERO
+        } else if logical >= 24 {
+            HEADING
+        } else {
+            BADGE
+        };
+        if let Some(label) = labels.get(initial, style, WHITE, logical) {
+            let label = label.pixmap();
+            let x = (side - pixmap_width(label)) / 2;
+            let y = side / 2 - pixmap_height(label) / 2;
+            draw::blit(self.pixmap, label, x, y);
+        }
     }
 
     /// `app`'s icon alone in the page's body, under its folded corner, on
@@ -615,11 +629,13 @@ fn fnv1a(text: &str) -> u32 {
 /// on every side.
 pub fn launcher_glyph(pixmap: &mut Pixmap, button: Rect, color: ColorU8, t: Transform) {
     let middle = (to_f32(button.width()) / 2.0, to_f32(button.height()) / 2.0);
+    let scale = t.sx.round().max(1.0);
     offscreen(pixmap, button, t, |layer| {
         for row in [-5.0, 0.0, 5.0] {
             for column in [-5.0, 0.0, 5.0] {
                 let center = (middle.0 + column, middle.1 + row);
-                draw::fill_circle(layer, center, 1.4, color, Transform::identity());
+                let at = Transform::from_scale(scale, scale);
+                draw::fill_circle(layer, center, 1.4, color, at);
             }
         }
     });
@@ -711,58 +727,87 @@ const PAGE: [(f32, f32); 5] = [
     (-5.25, 6.75),
 ];
 
-/// Draws `kind` centered at `center`, in pixmap coordinates.
-pub fn glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: ColorU8) {
-    let half = GLYPH_LAYER / 2;
-    let layer = Rect::new_clamped(center.0 - half, center.1 - half, GLYPH_LAYER, GLYPH_LAYER);
-    offscreen(pixmap, layer, Transform::identity(), |layer| {
-        paint_glyph(layer, kind, (half, half), color);
-    });
+/// Draws `kind` centered at `center`, in screen pixels of a pixmap at
+/// `scale`.
+pub fn glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: ColorU8, scale: i32) {
+    let scale = scale.max(1);
+    glyph_at(
+        pixmap,
+        kind,
+        (center.0 * scale, center.1 * scale),
+        color,
+        scale,
+    );
 }
 
-fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: ColorU8) {
+/// Draws `kind` at `scale`, centered at `center` in the pixmap's own
+/// pixels.
+fn glyph_at(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: ColorU8, scale: i32) {
+    let scale = scale.max(1);
+    let side = GLYPH_LAYER * scale;
+    let layer = Rect::new_clamped(center.0 - side / 2, center.1 - side / 2, side, side);
+    let Some(mut drawn) = u32::try_from(side)
+        .ok()
+        .and_then(|side| Pixmap::new(side, side))
+    else {
+        return;
+    };
+    let half = GLYPH_LAYER / 2;
+    let at = Transform::from_scale(to_f32(scale), to_f32(scale));
+    paint_glyph(&mut drawn, kind, (half, half), color, at);
+    draw::blit(pixmap, &drawn, layer.x(), layer.y());
+}
+
+fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: ColorU8, t: Transform) {
     let (x, y) = (to_f32(center.0), to_f32(center.1));
-    let identity = Transform::identity();
     match kind {
         Glyph::Search => {
-            draw::stroke_circle(pixmap, (x - 1.0, y - 1.0), 4.85, STROKE, color, identity);
+            draw::stroke_circle(pixmap, (x - 1.0, y - 1.0), 4.85, STROKE, color, t);
             lines(
                 pixmap,
                 (x, y),
                 &[&[(2.55, 2.55), (5.75, 5.75)]],
                 STROKE,
                 color,
+                t,
             );
         }
         Glyph::Appearance => {
-            draw::stroke_circle(pixmap, (x, y), 6.5, STROKE, color, identity);
+            draw::stroke_circle(pixmap, (x, y), 6.5, STROKE, color, t);
             let mut half = PathBuilder::new();
             half.move_to(x, y - 6.5);
             half.cubic_to(x - 3.6, y - 6.5, x - 6.5, y - 3.6, x - 6.5, y);
             half.cubic_to(x - 6.5, y + 3.6, x - 3.6, y + 6.5, x, y + 6.5);
             half.close();
             if let Some(path) = half.finish() {
-                draw::fill_path(pixmap, &path, color, identity);
+                draw::fill_path(pixmap, &path, color, t);
             }
         }
         Glyph::Desktop => {
             if let Some(screen) =
                 draw::rounded_path((x - 6.5, y - 5.75), (x + 6.5, y + 2.75), [2.25; 4])
             {
-                stroke_round(pixmap, &screen, STROKE, color);
+                stroke_round(pixmap, &screen, STROKE, color, t);
             }
             let stand: [&[(f32, f32)]; 2] =
                 [&[(0.0, 2.75), (0.0, 5.75)], &[(-3.25, 5.75), (3.25, 5.75)]];
-            lines(pixmap, (x, y), &stand, STROKE, color);
+            lines(pixmap, (x, y), &stand, STROKE, color, t);
         }
         Glyph::About => {
-            draw::stroke_circle(pixmap, (x, y), 6.5, STROKE, color, identity);
-            draw::fill_circle(pixmap, (x, y - 3.0), 1.0, color, identity);
-            lines(pixmap, (x, y), &[&[(0.0, -0.5), (0.0, 3.5)]], STROKE, color);
+            draw::stroke_circle(pixmap, (x, y), 6.5, STROKE, color, t);
+            draw::fill_circle(pixmap, (x, y - 3.0), 1.0, color, t);
+            lines(
+                pixmap,
+                (x, y),
+                &[&[(0.0, -0.5), (0.0, 3.5)]],
+                STROKE,
+                color,
+                t,
+            );
         }
-        Glyph::Image => image_glyph(pixmap, (x, y), color),
+        Glyph::Image => image_glyph(pixmap, (x, y), color, t),
         Glyph::Sun => {
-            draw::stroke_circle(pixmap, (x, y), 2.75, SMALL_STROKE, color, identity);
+            draw::stroke_circle(pixmap, (x, y), 2.75, SMALL_STROKE, color, t);
             for step in 0_u8..8 {
                 let angle = f32::from(step) * std::f32::consts::FRAC_PI_4;
                 let (sin, cos) = angle.sin_cos();
@@ -770,12 +815,12 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
                     (x + 5.0 * cos, y + 5.0 * sin),
                     (x + 6.5 * cos, y + 6.5 * sin),
                 ];
-                draw::line(pixmap, ray, SMALL_STROKE, color, identity);
+                draw::line(pixmap, ray, SMALL_STROKE, color, t);
             }
         }
         Glyph::Moon => {
             if let Some(path) = moon_path((x, y)) {
-                draw::stroke_path(pixmap, &path, SMALL_STROKE, color, identity);
+                draw::stroke_path(pixmap, &path, SMALL_STROKE, color, t);
             }
         }
         Glyph::Folder
@@ -792,37 +837,42 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
         | Glyph::SmallChevron(_)
         | Glyph::Eye
         | Glyph::Close
-        | Glyph::Trash => paint_line_glyph(pixmap, kind, (x, y), color),
+        | Glyph::Trash => paint_line_glyph(pixmap, kind, (x, y), color, t),
     }
 }
 
 /// Paints one of the glyphs drawn as round-capped lines through points
 /// around `center`.
-fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color: ColorU8) {
-    let identity = Transform::identity();
+fn paint_line_glyph(
+    pixmap: &mut Pixmap,
+    kind: Glyph,
+    (x, y): (f32, f32),
+    color: ColorU8,
+    t: Transform,
+) {
     match kind {
         Glyph::Folder => {
             if let Some(folder) = folder_path((x, y)) {
                 let tint = with_alpha(color, color.alpha() / 6);
-                draw::fill_path(pixmap, &folder, tint, identity);
-                stroke_round(pixmap, &folder, STROKE, color);
+                draw::fill_path(pixmap, &folder, tint, t);
+                stroke_round(pixmap, &folder, STROKE, color, t);
             }
         }
         Glyph::NewFolder => {
             if let Some(folder) = folder_path((x, y)) {
-                stroke_round(pixmap, &folder, STROKE, color);
+                stroke_round(pixmap, &folder, STROKE, color, t);
             }
             // Centered optically on the folder's body, below its tab.
             let plus: [&[(f32, f32)]; 2] =
                 [&[(-2.25, 0.75), (2.25, 0.75)], &[(0.0, -1.5), (0.0, 3.0)]];
-            lines(pixmap, (x, y), &plus, STROKE, color);
+            lines(pixmap, (x, y), &plus, STROKE, color, t);
         }
         Glyph::File | Glyph::Text | Glyph::Code | Glyph::Pdf | Glyph::Archive => {
-            page(pixmap, kind, (x, y), color);
+            page(pixmap, kind, (x, y), color, t);
         }
         Glyph::Home => {
             if let Some(path) = home_path((x, y)) {
-                stroke_round(pixmap, &path, STROKE, color);
+                stroke_round(pixmap, &path, STROKE, color, t);
             }
             lines(
                 pixmap,
@@ -830,6 +880,7 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
                 &[&[(-2.0, 2.75), (2.0, 2.75)]],
                 STROKE,
                 color,
+                t,
             );
         }
         Glyph::Download => {
@@ -839,12 +890,13 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
                 &[&[(0.0, -6.25), (0.0, 2.0)]],
                 STROKE,
                 color,
+                t,
             );
             if let Some(head) = soft_chevron((x, y + 2.0), Direction::Down, 3.25) {
-                stroke_round(pixmap, &head, STROKE, color);
+                stroke_round(pixmap, &head, STROKE, color, t);
             }
             if let Some(tray) = download_tray_path((x, y)) {
-                stroke_round(pixmap, &tray, STROKE, color);
+                stroke_round(pixmap, &tray, STROKE, color, t);
             }
         }
         Glyph::Up => {
@@ -854,31 +906,32 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
                 &[&[(0.0, 5.5), (0.0, -5.25)]],
                 STROKE,
                 color,
+                t,
             );
             if let Some(head) = soft_chevron((x, y - 5.25), Direction::Up, 3.75) {
-                stroke_round(pixmap, &head, STROKE, color);
+                stroke_round(pixmap, &head, STROKE, color, t);
             }
         }
         Glyph::Chevron(direction) => {
             let (dx, dy) = direction.turn((2.0, 0.0));
             if let Some(path) = soft_chevron((x + dx, y + dy), direction, 4.25) {
-                stroke_round(pixmap, &path, STROKE, color);
+                stroke_round(pixmap, &path, STROKE, color, t);
             }
         }
         Glyph::SmallChevron(direction) => {
             let points = [(-1.5, -3.0), (1.5, 0.0), (-1.5, 3.0)].map(|at| direction.turn(at));
-            lines(pixmap, (x, y), &[&points], SMALL_STROKE, color);
+            lines(pixmap, (x, y), &[&points], SMALL_STROKE, color, t);
         }
         Glyph::Eye => {
             if let Some(eye) = eye_path((x, y)) {
-                stroke_round(pixmap, &eye, STROKE, color);
+                stroke_round(pixmap, &eye, STROKE, color, t);
             }
-            draw::stroke_circle(pixmap, (x, y), 2.25, STROKE, color, identity);
+            draw::stroke_circle(pixmap, (x, y), 2.25, STROKE, color, t);
         }
         Glyph::Close => {
             let cross: [&[(f32, f32)]; 2] =
                 [&[(-3.5, -3.5), (3.5, 3.5)], &[(3.5, -3.5), (-3.5, 3.5)]];
-            lines(pixmap, (x, y), &cross, STROKE, color);
+            lines(pixmap, (x, y), &cross, STROKE, color, t);
         }
         Glyph::Trash => {
             let bin: [&[(f32, f32)]; 3] = [
@@ -886,33 +939,27 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
                 &[(-2.25, -4.25), (-2.25, -6.25), (2.25, -6.25), (2.25, -4.25)],
                 &[(-5.0, -2.0), (-4.25, 6.25), (4.25, 6.25), (5.0, -2.0)],
             ];
-            lines(pixmap, (x, y), &bin, STROKE, color);
+            lines(pixmap, (x, y), &bin, STROKE, color, t);
             let grooves: [&[(f32, f32)]; 2] =
                 [&[(-1.75, 0.25), (-1.5, 3.75)], &[(1.75, 0.25), (1.5, 3.75)]];
-            lines(pixmap, (x, y), &grooves, SMALL_STROKE, color);
+            lines(pixmap, (x, y), &grooves, SMALL_STROKE, color, t);
         }
         _ => {}
     }
 }
 
 /// A picture glyph: a rounded frame, a sun, and rolling hills.
-fn image_glyph(pixmap: &mut Pixmap, (x, y): (f32, f32), color: ColorU8) {
+fn image_glyph(pixmap: &mut Pixmap, (x, y): (f32, f32), color: ColorU8, t: Transform) {
     if let Some(frame) = draw::rounded_path((x - 6.5, y - 5.5), (x + 6.5, y + 5.5), [2.5; 4]) {
-        stroke_round(pixmap, &frame, STROKE, color);
+        stroke_round(pixmap, &frame, STROKE, color, t);
     }
-    draw::fill_circle(
-        pixmap,
-        (x - 2.5, y - 1.75),
-        1.25,
-        color,
-        Transform::identity(),
-    );
+    draw::fill_circle(pixmap, (x - 2.5, y - 1.75), 1.25, color, t);
     let mut hill = PathBuilder::new();
     hill.move_to(x - 5.75, y + 4.0);
     hill.cubic_to(x - 3.5, y + 0.5, x - 1.5, y + 0.25, x + 0.5, y + 2.25);
     hill.cubic_to(x + 2.0, y + 0.5, x + 3.75, y + 0.5, x + 5.75, y + 3.0);
     if let Some(path) = hill.finish() {
-        stroke_round(pixmap, &path, STROKE, color);
+        stroke_round(pixmap, &path, STROKE, color, t);
     }
 }
 
@@ -1022,9 +1069,9 @@ fn soft_chevron(tip: (f32, f32), direction: Direction, arm: f32) -> Option<Path>
 }
 
 /// A page glyph: the page, and what marks its `kind`.
-fn page(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color: ColorU8) {
+fn page(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color: ColorU8, t: Transform) {
     if let Some(outline) = rounded_polygon((x, y), &PAGE, 1.75) {
-        stroke_round(pixmap, &outline, STROKE, color);
+        stroke_round(pixmap, &outline, STROKE, color, t);
     }
     let mut fold = PathBuilder::new();
     fold.move_to(x + 1.25, y - 6.35);
@@ -1032,28 +1079,28 @@ fn page(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color: ColorU8) {
     fold.quad_to(x + 1.25, y - 2.75, x + 2.25, y - 2.75);
     fold.line_to(x + 4.85, y - 2.75);
     if let Some(fold) = fold.finish() {
-        stroke_round(pixmap, &fold, STROKE, color);
+        stroke_round(pixmap, &fold, STROKE, color, t);
     }
     let fill =
         |pixmap: &mut Pixmap, (left, top): (f32, f32), (right, bottom): (f32, f32), radius| {
             if let Some(path) =
                 draw::rounded_path((x + left, y + top), (x + right, y + bottom), [radius; 4])
             {
-                draw::fill_path(pixmap, &path, color, Transform::identity());
+                draw::fill_path(pixmap, &path, color, t);
             }
         };
     match kind {
         Glyph::Text => {
             let rules: [&[(f32, f32)]; 2] =
                 [&[(-2.5, 0.75), (2.5, 0.75)], &[(-2.5, 3.5), (2.5, 3.5)]];
-            lines(pixmap, (x, y), &rules, SMALL_STROKE, color);
+            lines(pixmap, (x, y), &rules, SMALL_STROKE, color, t);
         }
         Glyph::Code => {
             let brackets: [&[(f32, f32)]; 2] = [
                 &[(-1.0, 0.0), (-3.0, 2.0), (-1.0, 4.0)],
                 &[(1.0, 0.0), (3.0, 2.0), (1.0, 4.0)],
             ];
-            lines(pixmap, (x, y), &brackets, SMALL_STROKE, color);
+            lines(pixmap, (x, y), &brackets, SMALL_STROKE, color, t);
         }
         Glyph::Pdf => fill(pixmap, (-3.0, 1.0), (3.0, 4.25), 1.0),
         Glyph::Archive => {
@@ -1063,7 +1110,7 @@ fn page(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color: ColorU8) {
             if let Some(pull) =
                 draw::rounded_path((x - 3.25, y + 0.75), (x + 0.25, y + 4.5), [1.0; 4])
             {
-                stroke_round(pixmap, &pull, SMALL_STROKE, color);
+                stroke_round(pixmap, &pull, SMALL_STROKE, color, t);
             }
         }
         _ => {}
@@ -1112,30 +1159,25 @@ fn lines(
     strokes: &[&[(f32, f32)]],
     width: f32,
     color: ColorU8,
+    t: Transform,
 ) {
     for points in strokes {
         if let Some(path) = polyline(center, points) {
-            stroke_round(pixmap, &path, width, color);
+            stroke_round(pixmap, &path, width, color, t);
         }
     }
 }
 
 /// Strokes `path` `width` pixels wide with round caps and joins, so line
 /// glyphs end and turn softly.
-fn stroke_round(pixmap: &mut Pixmap, path: &Path, width: f32, color: ColorU8) {
+fn stroke_round(pixmap: &mut Pixmap, path: &Path, width: f32, color: ColorU8, t: Transform) {
     let stroke = Stroke {
         width,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
-    pixmap.stroke_path(
-        path,
-        &draw::solid(color),
-        &stroke,
-        Transform::identity(),
-        None,
-    );
+    pixmap.stroke_path(path, &draw::solid(color), &stroke, t, None);
 }
 
 #[cfg(test)]
@@ -1347,7 +1389,7 @@ mod tests {
         let white = rgb(0xFF, 0xFF, 0xFF);
         let draw = |kind| {
             let mut pixmap = Pixmap::new(20, 20).expect("pixmap");
-            glyph(&mut pixmap, kind, (10, 10), white);
+            glyph(&mut pixmap, kind, (10, 10), white, 1);
             pixmap
         };
         let alpha = |pixmap: &Pixmap, x: u32, y: u32| pixmap.pixel(x, y).expect("pixel").alpha();
@@ -1430,7 +1472,7 @@ mod tests {
     #[test]
     fn a_large_icon_is_kept_small_and_a_small_one_as_it_is() {
         let large = shrink(Pixmap::clone(&image(256))).expect("shrinks");
-        assert_eq!((large.width(), large.height()), (64, 64));
+        assert_eq!((large.width(), large.height()), (128, 128));
         let small = shrink(Pixmap::clone(&image(32))).expect("kept");
         assert_eq!(small, *image(32));
     }

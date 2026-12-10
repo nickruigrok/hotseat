@@ -255,7 +255,7 @@ describe(HotseatViewer, () => {
     }
   });
 
-  it("draws a tile where the video draws its area on a high-density canvas", async () => {
+  it("draws a tile pixel for pixel on a high-density canvas", async () => {
     const canvas2d = stub2dContext();
     const bitmap = { close: vi.fn<() => void>(), height: 6, width: 10 };
     vi.stubGlobal(
@@ -282,9 +282,7 @@ describe(HotseatViewer, () => {
       });
 
       expect([canvas.width, canvas.height]).toStrictEqual([2560, 1600]);
-      expect(canvas2d.drawImage.mock.calls).toStrictEqual([
-        [bitmap, 6, 8, 20, 12],
-      ]);
+      expect(canvas2d.drawImage.mock.calls).toStrictEqual([[bitmap, 3, 4]]);
     } finally {
       canvas2d.restore();
     }
@@ -428,6 +426,25 @@ describe(HotseatViewer, () => {
     });
   });
 
+  it("says why the host closed the stream, until the page connects again", () => {
+    const { socket, viewer } = connectedSeat("human");
+    expect(viewer.state.closeReason).toBeNull();
+    socket.close(4001, " seat stopped ");
+    expect(viewer.state).toMatchObject({
+      closeReason: "seat stopped",
+      connected: false,
+    });
+
+    viewer.connect({
+      canvas: document.createElement("canvas"),
+      token: "next",
+      url: URL,
+    });
+    expect(viewer.state.closeReason).toBeNull();
+    lastSocket().close();
+    expect(viewer.state.closeReason).toBe("");
+  });
+
   it("gives the page its canvas back when the host disconnects", () => {
     const { canvas, socket, viewer } = connectedSeat("human");
     canvas.style.cursor = "text";
@@ -496,7 +513,7 @@ describe("the Seat's screen size", () => {
 
     vi.advanceTimersByTime(1);
     expect(resizes(socket)).toStrictEqual([
-      { dpr: 1.5, height: 700, width: 1001 },
+      { dpr: 1.5, height: 700, width: 1000 },
     ]);
   });
 
@@ -589,14 +606,63 @@ describe("the Seat's screen size", () => {
     expect(resizes(socket)).toStrictEqual([]);
   });
 
-  it("clamps oversized stages and pixel ratios to the compositor's limits", () => {
+  it("scales oversized stages proportionally to fit the video encoder limits", () => {
     vi.stubGlobal("devicePixelRatio", 5);
     const { socket } = connectedSeat("agent");
     layout(5120, 2880);
     vi.advanceTimersByTime(150);
+    layout(5120, 1440);
+    vi.advanceTimersByTime(150);
 
     expect(resizes(socket)).toStrictEqual([
-      { dpr: 4, height: 2880, width: 4096 },
+      { dpr: 4, height: 2160, width: 3840 },
+      { dpr: 4, height: 1080, width: 3840 },
+    ]);
+  });
+
+  it("keeps read-only viewers from resizing or overwriting the browser clipboard", () => {
+    const writeText = vi
+      .fn<(text: string) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const viewer = new HotseatViewer();
+    const canvas = document.createElement("canvas");
+    const observeToken = `${btoa(JSON.stringify({ mode: "observe" })).replaceAll("=", "")}.sig`;
+    viewer.connect({ canvas, token: observeToken, url: URL });
+    const socket = lastSocket();
+    socket.open();
+    socket.receive(encodeFrame(config("human")));
+    layout(1000, 700);
+    vi.advanceTimersByTime(150);
+    socket.receive(
+      encodeFrame({
+        data: new TextEncoder().encode("secret"),
+        mime: "text/plain;charset=utf-8",
+        type: "clipboard",
+      })
+    );
+
+    expect(resizes(socket)).toStrictEqual([]);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("follows the size of the element the page names, whatever the canvas's", () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const viewer = new HotseatViewer();
+    const canvas = document.createElement("canvas");
+    const stage = document.createElement("main");
+    viewer.connect({ canvas, resizeTarget: stage, token: "t", url: URL });
+    const socket = lastSocket();
+    socket.open();
+    socket.receive(encodeFrame(config("agent")));
+    expect(FakeResizeObserver.made.at(-1)?.observed).toBe(stage);
+    // A stage the size of the canvas's pixels is still followed.
+    layout(canvas.width, canvas.height);
+    vi.advanceTimersByTime(150);
+
+    expect(resizes(socket)).toStrictEqual([
+      { dpr: 2, height: canvas.height, width: canvas.width },
     ]);
   });
 

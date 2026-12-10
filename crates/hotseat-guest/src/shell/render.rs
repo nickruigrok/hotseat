@@ -24,6 +24,10 @@
 //!
 //! A damaged rectangle wholly inside an opaque window's app draws neither
 //! the wallpaper nor anything under that window.
+//!
+//! Layout and damage are in screen pixels; the frame is drawn at the
+//! screen's scale, 1 or 2 buffer pixels to each, with the wallpaper, its
+//! glass and the apps' pixels at that scale too, so a 2x screen is sharp.
 
 mod desktop;
 
@@ -48,8 +52,8 @@ use super::wm::{
 use super::{to_f32, to_i32, to_u8};
 use crate::damage::Rect;
 use crate::ui::draw::{
-    self, BADGE, BODY, CAPTION, CAPTION_STRONG, LabelCache, WHITE, pixmap_height, pixmap_width,
-    with_alpha,
+    self, BADGE, BODY, CAPTION, CAPTION_STRONG, Label, LabelCache, WHITE, pixmap_height,
+    pixmap_width, with_alpha,
 };
 use crate::ui::icons::{self, AppIcon, Glyph};
 use crate::ui::motion::{ColorFade, Tween, ease_in_out_quad};
@@ -113,6 +117,10 @@ const ACCENT_FADE: Duration = Duration::from_millis(180);
 /// Draws the shell into a persistent premultiplied RGBA frame.
 #[derive(Debug)]
 pub struct ShellRenderer {
+    /// The buffer pixels drawn to each screen pixel.
+    scale: i32,
+    /// The scale `frame` was last drawn at.
+    frame_scale: i32,
     frame: Arc<Pixmap>,
     /// Earlier frames, oldest first, drawn into next while the encoder
     /// still holds `frame`; each with what it lacks of `frame`, what was
@@ -146,9 +154,9 @@ pub struct ShellRenderer {
     shadows: Option<Shadows>,
 }
 
-/// What a wallpaper is drawn for: the screen's size, the scheme, the
-/// wallpaper, and the taskbar's and windows' glass tints.
-type WallpaperKey = (u32, u32, ColorScheme, Wallpaper, ColorU8, ColorU8);
+/// What a wallpaper is drawn for: the frame's size, the scheme, the
+/// wallpaper, the taskbar's and windows' glass tints, and the scale.
+type WallpaperKey = (u32, u32, ColorScheme, Wallpaper, ColorU8, ColorU8, i32);
 
 /// A wallpaper drawn for one screen size and style, and the glass made
 /// from it with the palette's tints.
@@ -288,6 +296,8 @@ impl ShellRenderer {
     fn build(wm: &WindowManager, text: TextRenderer, themed: bool) -> Option<Self> {
         let (width, height) = wm.size();
         Some(Self {
+            scale: 1,
+            frame_scale: 1,
             frame: Arc::new(Pixmap::new(
                 u32::try_from(width).ok()?,
                 u32::try_from(height).ok()?,
@@ -308,14 +318,33 @@ impl ShellRenderer {
         })
     }
 
+    /// Draws the frame `scale` buffer pixels to each screen pixel from the
+    /// next render on, which then redraws all of it.
+    pub fn set_scale(&mut self, scale: i32) {
+        let scale = scale.max(1);
+        if scale != self.scale {
+            self.scale = scale;
+            self.labels.set_scale(scale);
+            self.desktop_labels.clear();
+            self.spares.clear();
+            self.prev_wallpaper = None;
+        }
+    }
+
+    /// The frame's size for `wm`'s screen at the scale.
+    fn frame_size(&self, wm: &WindowManager) -> (u32, u32) {
+        let (width, height) = wm.size();
+        let side = |value: i32| u32::try_from(value.saturating_mul(self.scale)).unwrap_or(0);
+        (side(width), side(height))
+    }
+
     /// Draws a wallpaper `wm`'s theme or screen changed to, and all its
     /// glass, ahead of the tick that fades it in: drawing and blurring it
     /// takes longer than its fade, which would otherwise end before its
     /// first frame shows.
     pub fn prepare(&mut self, wm: &WindowManager) {
-        let (width, height) = wm.size();
-        let side = |value: i32| u32::try_from(value).unwrap_or(0);
-        let key = wallpaper_key(side(width), side(height), wm.style());
+        let (width, height) = self.frame_size(wm);
+        let key = wallpaper_key(width, height, wm.style(), self.scale);
         let ready = [&self.wallpaper, &self.prepared]
             .into_iter()
             .flatten()
@@ -332,10 +361,11 @@ impl ShellRenderer {
     /// the old wallpaper is let go the moment its crossfade ends.
     pub fn tick(&mut self, wm: &WindowManager, now: Instant) -> Option<Rect> {
         self.now = now;
-        let (width, height) = wm.size();
-        let side = |value: i32| u32::try_from(value).unwrap_or(0);
-        let key = wallpaper_key(side(width), side(height), wm.style());
-        let same_size = |cached: &CachedWallpaper| cached.key.0 == key.0 && cached.key.1 == key.1;
+        let (frame_width, frame_height) = self.frame_size(wm);
+        let key = wallpaper_key(frame_width, frame_height, wm.style(), self.scale);
+        let same_size = |cached: &CachedWallpaper| {
+            cached.key.0 == key.0 && cached.key.1 == key.1 && cached.key.6 == key.6
+        };
         self.prev_wallpaper = self
             .prev_wallpaper
             .take()
@@ -363,6 +393,7 @@ impl ShellRenderer {
         let active = self.prev_wallpaper.is_some() || self.accent.is_active(now);
         let redraw = active || self.animating;
         self.animating = active;
+        let (width, height) = wm.size();
         redraw.then(|| Rect::new_clamped(0, 0, width, height))
     }
 
@@ -379,7 +410,7 @@ impl ShellRenderer {
         self.animating
     }
 
-    /// The current frame.
+    /// The current frame, in buffer pixels at the scale.
     #[must_use]
     pub fn frame(&self) -> &Pixmap {
         &self.frame
@@ -393,22 +424,20 @@ impl ShellRenderer {
     }
 
     /// Redraws `damage` from `wm`'s state, and returns what it redrew: the
-    /// damage on the screen and the popups it drew again whole. After a
-    /// screen resize, it redraws everything.
+    /// damage on the screen and the popups it drew again whole, in screen
+    /// pixels. After a screen resize or a new scale, it redraws everything.
     pub fn render(&mut self, wm: &WindowManager, damage: &[Rect]) -> Vec<Rect> {
         let (width, height) = wm.size();
         let screen = Rect::new_clamped(0, 0, width, height);
-        let resized = Ok(self.frame.width()) != u32::try_from(width)
-            || Ok(self.frame.height()) != u32::try_from(height);
+        let size = self.frame_size(wm);
+        let resized =
+            (self.frame.width(), self.frame.height()) != size || self.frame_scale != self.scale;
         if resized {
-            let Some(frame) = u32::try_from(width)
-                .ok()
-                .zip(u32::try_from(height).ok())
-                .and_then(|(width, height)| Pixmap::new(width, height))
-            else {
+            let Some(frame) = Pixmap::new(size.0, size.1) else {
                 return Vec::new();
             };
             self.frame = Arc::new(frame);
+            self.frame_scale = self.scale;
             self.spares.clear();
         }
         if self.themed && self.font != wm.style().font {
@@ -458,7 +487,8 @@ impl ShellRenderer {
         rects.extend(popups);
         for &rect in &rects {
             let pixels = std::mem::take(&mut self.scratch);
-            let Some(mut canvas) = Canvas::reusing(pixels, rect, &backdrop, palette) else {
+            let Some(mut canvas) = Canvas::reusing(pixels, rect, self.scale, &backdrop, palette)
+            else {
                 continue;
             };
             draw_scene(
@@ -500,7 +530,7 @@ impl ShellRenderer {
             let (mut spare, behind) = self.spares.remove(index);
             if let Some(pixels) = Arc::get_mut(&mut spare) {
                 for &rect in &behind {
-                    draw::copy_rect(&self.frame, pixels, rect);
+                    draw::copy_rect(&self.frame, pixels, rect.scale(self.scale));
                 }
             }
             spare
@@ -517,7 +547,7 @@ impl ShellRenderer {
     /// The wallpaper for the frame's size and `style`, drawn and frosted
     /// again only when either changed, unless already prepared.
     fn wallpaper(&mut self, style: &ShellStyle) -> CachedWallpaper {
-        let key = wallpaper_key(self.frame.width(), self.frame.height(), style);
+        let key = wallpaper_key(self.frame.width(), self.frame.height(), style, self.scale);
         let prepared = self.prepared.take().filter(|cached| cached.key == key);
         match self.wallpaper.take() {
             Some(cached) if cached.key == key => cached,
@@ -541,7 +571,7 @@ impl ShellRenderer {
 fn bake_wallpaper(key: WallpaperKey) -> CachedWallpaper {
     let pixmap = wallpaper::render(&key.3, key.0, key.1, key.2);
     // One blur, tinted for each glass.
-    let small = pixmap.as_ref().and_then(blur);
+    let small = pixmap.as_ref().and_then(|pixmap| blur(pixmap, key.6));
     let glass = |saturation, tint| {
         small
             .as_ref()
@@ -564,7 +594,7 @@ fn fade_opacity(fade: &Tween, now: Instant) -> f32 {
     fade.value_eased(now, ease_in_out_quad)
 }
 
-fn wallpaper_key(width: u32, height: u32, style: &ShellStyle) -> WallpaperKey {
+fn wallpaper_key(width: u32, height: u32, style: &ShellStyle, scale: i32) -> WallpaperKey {
     (
         width,
         height,
@@ -572,6 +602,7 @@ fn wallpaper_key(width: u32, height: u32, style: &ShellStyle) -> WallpaperKey {
         style.wallpaper.clone(),
         style.palette.glass,
         style.palette.mica,
+        scale,
     )
 }
 
@@ -589,9 +620,10 @@ fn popup_areas(wm: &WindowManager) -> impl Iterator<Item = Rect> {
         .chain(desktop::context_menu_area(wm))
 }
 
-/// `image` halved three times: smoothly stretched back to its size, it is
-/// a wide, soft blur.
-fn blur(image: &Pixmap) -> Option<Pixmap> {
+/// `image`, drawn `scale` buffer pixels to each screen pixel, halved until
+/// it is an eighth of the screen's size: smoothly stretched back to its
+/// size, it is a wide, soft blur, as wide at every scale.
+fn blur(image: &Pixmap, scale: i32) -> Option<Pixmap> {
     let half = |image: &Pixmap| {
         draw::resample(
             image,
@@ -600,7 +632,13 @@ fn blur(image: &Pixmap) -> Option<Pixmap> {
             FilterQuality::Bilinear,
         )
     };
-    half(&half(&half(image)?)?)
+    let mut small = half(&half(&half(image)?)?)?;
+    let mut scale = scale;
+    while scale > 1 {
+        small = half(&small)?;
+        scale /= 2;
+    }
+    Some(small)
 }
 
 /// Frosted glass `size` big from `small`, an image [`blur`]red: its colors
@@ -705,11 +743,15 @@ fn box_blur(values: &mut [f32], side: usize, radius: usize) {
     }
 }
 
-/// A damaged rectangle being drawn: a pixmap of its size, with drawing in
-/// screen coordinates shifted onto it.
+/// A damaged rectangle being drawn: a pixmap of its size at the scale,
+/// with drawing in screen coordinates scaled and shifted onto it.
 struct Canvas<'a> {
     pixmap: Pixmap,
+    /// Where it is on the screen, in screen pixels.
     area: Rect,
+    /// The buffer pixels to each screen pixel.
+    scale: i32,
+    /// Screen coordinates to the pixmap's.
     transform: Transform,
     /// The wallpapers, bottom first, each at its opacity: the new one over
     /// the old one while it fades in. Glass shows their frosted glass.
@@ -721,42 +763,45 @@ struct Canvas<'a> {
 impl<'a> Canvas<'a> {
     fn new(
         area: Rect,
+        scale: i32,
         backdrop: &'a [(&'a CachedWallpaper, f32)],
         palette: Palette,
     ) -> Option<Self> {
-        Some(Self {
-            pixmap: Pixmap::new(
-                u32::try_from(area.width()).ok()?,
-                u32::try_from(area.height()).ok()?,
-            )?,
-            area,
-            transform: Transform::from_translate(-to_f32(area.x()), -to_f32(area.y())),
-            backdrop,
-            palette,
-        })
+        Self::reusing(Vec::new(), area, scale, backdrop, palette)
     }
 
     /// [`Self::new`], drawing into `pixels`, cleared, in place of new ones.
     fn reusing(
         mut pixels: Vec<u8>,
         area: Rect,
+        scale: i32,
         backdrop: &'a [(&'a CachedWallpaper, f32)],
         palette: Palette,
     ) -> Option<Self> {
+        let scale = scale.max(1);
         let size = tiny_skia::IntSize::from_wh(
-            u32::try_from(area.width()).ok()?,
-            u32::try_from(area.height()).ok()?,
+            u32::try_from(area.width().checked_mul(scale)?).ok()?,
+            u32::try_from(area.height().checked_mul(scale)?).ok()?,
         )?;
         let bytes = usize::try_from(size.width()).ok()? * usize::try_from(size.height()).ok()? * 4;
         pixels.clear();
         pixels.resize(bytes, 0);
+        let ratio = to_f32(scale);
         Some(Self {
             pixmap: Pixmap::from_vec(pixels, size)?,
             area,
-            transform: Transform::from_translate(-to_f32(area.x()), -to_f32(area.y())),
+            scale,
+            transform: Transform::from_scale(ratio, ratio)
+                .pre_translate(-to_f32(area.x()), -to_f32(area.y())),
             backdrop,
             palette,
         })
+    }
+
+    /// One buffer pixel, in screen pixels: what undoes the scale when an
+    /// image drawn at it is placed on the screen.
+    fn pixel(&self) -> f32 {
+        1.0 / to_f32(self.scale)
     }
 
     fn visible(&self, rect: Rect) -> bool {
@@ -793,13 +838,14 @@ impl<'a> Canvas<'a> {
         draw::line(&mut self.pixmap, [from, to], width, color, self.transform);
     }
 
-    /// Draws `image` with its top-left corner at `x`, `y` on the screen.
-    fn image(&mut self, image: &Pixmap, x: i32, y: i32) {
+    /// Draws `image`, in buffer pixels at the scale, with its top-left
+    /// corner at buffer pixel `x`, `y` of the frame.
+    fn image_at(&mut self, image: &Pixmap, (x, y): (i32, i32)) {
         draw::blit(
             &mut self.pixmap,
             image,
-            x - self.area.x(),
-            y - self.area.y(),
+            x - self.area.x() * self.scale,
+            y - self.area.y() * self.scale,
         );
     }
 
@@ -813,12 +859,22 @@ impl<'a> Canvas<'a> {
     /// Draws `kind` centered at `center` on the screen.
     fn glyph(&mut self, kind: Glyph, center: (i32, i32), color: ColorU8) {
         let at = (center.0 - self.area.x(), center.1 - self.area.y());
-        icons::glyph(&mut self.pixmap, kind, at, color);
+        icons::glyph(&mut self.pixmap, kind, at, color, self.scale);
+    }
+
+    /// Where `label` from `x` with its capital letters centered on
+    /// `center_y` has its top-left corner, in buffer pixels of the frame.
+    fn label_origin(&self, label: &Label, x: i32, center_y: i32) -> (i32, i32) {
+        (
+            x * self.scale,
+            center_y * self.scale - pixmap_height(label.pixmap()) / 2,
+        )
     }
 
     /// Draws a label with its capital letters centered on `center_y`.
-    fn label_centered(&mut self, label: &Pixmap, x: i32, center_y: i32) {
-        self.image(label, x, center_y - pixmap_height(label) / 2);
+    fn label_centered(&mut self, label: &Label, x: i32, center_y: i32) {
+        let origin = self.label_origin(label, x, center_y);
+        self.image_at(label.pixmap(), origin);
     }
 
     /// The wallpaper's glass that `glass` picks, filling `rect` with corner
@@ -844,6 +900,8 @@ impl<'a> Canvas<'a> {
         let Some(path) = draw::rounded_rect_path(rect, radii, 0.0) else {
             return;
         };
+        // The glass is in buffer pixels: one to one with the canvas's.
+        let pixel = self.pixel();
         for (frosted, opacity) in layers {
             let paint = Paint {
                 shader: Pattern::new(
@@ -851,7 +909,7 @@ impl<'a> Canvas<'a> {
                     SpreadMode::Pad,
                     FilterQuality::Nearest,
                     opacity,
-                    Transform::identity(),
+                    Transform::from_scale(pixel, pixel),
                 ),
                 ..Paint::default()
             };
@@ -867,19 +925,23 @@ impl<'a> Canvas<'a> {
 
     /// What is drawn so far under `rect`, made popup glass: blurred, its
     /// colors lifted by [`POPUP_SATURATION`] and tinted with the palette's
-    /// popup glass; with where on the screen it is, or `None` when none of
-    /// `rect` is on this canvas.
+    /// popup glass, in buffer pixels; with where on the screen it is, or
+    /// `None` when none of `rect` is on this canvas.
     fn vibrancy(&self, rect: Rect) -> Option<(Pixmap, Rect)> {
         let source = rect.intersect(self.area)?;
+        let pixels = source.scale(self.scale);
         let (width, height) = (
-            u32::try_from(source.width()).ok()?,
-            u32::try_from(source.height()).ok()?,
+            u32::try_from(pixels.width()).ok()?,
+            u32::try_from(pixels.height()).ok()?,
         );
         let mut behind = Pixmap::new(width, height)?;
-        let (x, y) = (self.area.x() - source.x(), self.area.y() - source.y());
+        let (x, y) = (
+            (self.area.x() - source.x()) * self.scale,
+            (self.area.y() - source.y()) * self.scale,
+        );
         draw::copy(&mut behind, &self.pixmap, x, y);
         let glass = frost(
-            &blur(&behind)?,
+            &blur(&behind, self.scale)?,
             (width, height),
             POPUP_SATURATION,
             self.palette.popup_glass,
@@ -890,7 +952,7 @@ impl<'a> Canvas<'a> {
     /// The wallpapers under everything, the new one blended over the old
     /// one while it fades in.
     fn wallpaper(&mut self) {
-        let (x, y) = (-self.area.x(), -self.area.y());
+        let (x, y) = (-self.area.x() * self.scale, -self.area.y() * self.scale);
         for (wallpaper, opacity) in self.backdrop {
             let Some(wallpaper) = &wallpaper.pixmap else {
                 continue;
@@ -914,13 +976,20 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// `shadow` around `frame`, its middle slices stretched to fit.
+    /// `shadow` around `frame`, its middle slices stretched to fit. The
+    /// shadow is baked in screen pixels: at 2x it is smoothly stretched,
+    /// soft as it is.
     fn shadow(&mut self, shadow: Option<&Shadow>, frame: Rect) {
         let Some(shadow) = shadow.filter(|_| self.visible(frame.outset(SHADOW_EXTENT))) else {
             return;
         };
         let (pad, core) = (SHADOW_EXTENT, shadow.core);
         let side = pixmap_width(&shadow.pixmap);
+        let quality = if self.scale == 1 {
+            FilterQuality::Nearest
+        } else {
+            FilterQuality::Bilinear
+        };
         // Per axis, each slice as (source start, source length, target
         // start, target length); a frame smaller than the baked one shows
         // its corners cut at its middle.
@@ -946,7 +1015,7 @@ impl<'a> Canvas<'a> {
                     shader: Pattern::new(
                         shadow.pixmap.as_ref(),
                         SpreadMode::Pad,
-                        FilterQuality::Nearest,
+                        quality,
                         1.0,
                         Transform::from_row(
                             scale_x,
@@ -1002,10 +1071,11 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws `image` scaled by `scale` from `origin`, clipped to `clip`
-    /// with corner `radii` and to the whole pixels the scaled image covers,
-    /// so its edges never smear past it. A corner the image doesn't reach
-    /// stays square.
+    /// Draws `image` scaled by `scale`, screen pixels to each of its
+    /// pixels, from `origin`, clipped to `clip` with corner `radii` and to
+    /// the whole pixels the scaled image covers, so its edges never smear
+    /// past it. A corner the image doesn't reach stays square. An image
+    /// one to one with the canvas's pixels is copied as it is.
     fn image_in(
         &mut self,
         image: &Pixmap,
@@ -1038,10 +1108,11 @@ impl<'a> Canvas<'a> {
             keep(left && bottom, radii[3]),
         ];
         let square = radii.iter().all(|&radius| radius <= 0.0);
-        if square && (scale - 1.0).abs() < f32::EPSILON && self.copy_opaque(image, origin, drawn) {
+        let one_to_one = (scale * to_f32(self.scale) - 1.0).abs() < f32::EPSILON;
+        if square && one_to_one && self.copy_opaque(image, origin, drawn) {
             return;
         }
-        let quality = if (scale - 1.0).abs() < f32::EPSILON {
+        let quality = if one_to_one {
             FilterQuality::Nearest
         } else {
             FilterQuality::Bilinear
@@ -1068,14 +1139,16 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Copies `drawn` of `image`, whose top-left corner is at `origin` on
-    /// the screen, row by row: what drawing it over does when all of it is
-    /// opaque. `false`, copying nothing, when some of it isn't.
+    /// Copies `drawn` of `image`, in buffer pixels at the scale with its
+    /// top-left corner at `origin` on the screen, row by row: what drawing
+    /// it over does when all of it is opaque. `false`, copying nothing,
+    /// when some of it isn't.
     fn copy_opaque(&mut self, image: &Pixmap, origin: (i32, i32), drawn: Rect) -> bool {
         let Some(target) = drawn.intersect(self.area) else {
             return true;
         };
-        let index = |value: i32| usize::try_from(value).ok();
+        let scale = self.scale;
+        let index = |value: i32| usize::try_from(value.checked_mul(scale)?).ok();
         let (Some(x), Some(y), Some(width), Some(height), Some(stride), Some(canvas_width)) = (
             index(target.x() - origin.0),
             index(target.y() - origin.1),
@@ -1119,26 +1192,23 @@ impl<'a> Canvas<'a> {
         true
     }
 
-    /// Draws `image` with its top-left corner at `origin` on the screen at
+    /// Draws `label` with its top-left corner at `origin` on the screen at
     /// `opacity`, clipped to `clip`.
-    fn faded(&mut self, image: &Pixmap, origin: (i32, i32), clip: Rect, opacity: f32) {
-        let Some(drawn) = Rect::new(
-            origin.0,
-            origin.1,
-            pixmap_width(image),
-            pixmap_height(image),
-        )
-        .and_then(|drawn| drawn.intersect(clip))
-        .filter(|&drawn| self.visible(drawn)) else {
+    fn faded(&mut self, label: &Label, origin: (i32, i32), clip: Rect, opacity: f32) {
+        let Some(drawn) = Rect::new(origin.0, origin.1, label.width(), label.height())
+            .and_then(|drawn| drawn.intersect(clip))
+            .filter(|&drawn| self.visible(drawn))
+        else {
             return;
         };
+        let pixel = self.pixel();
         let paint = Paint {
             shader: Pattern::new(
-                image.as_ref(),
+                label.pixmap().as_ref(),
                 SpreadMode::Pad,
                 FilterQuality::Nearest,
                 opacity,
-                Transform::from_translate(to_f32(origin.0), to_f32(origin.1)),
+                Transform::from_row(pixel, 0.0, 0.0, pixel, to_f32(origin.0), to_f32(origin.1)),
             ),
             ..Paint::default()
         };
@@ -1153,10 +1223,10 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// An empty canvas over `area` of the screen, with the same backdrop
-    /// and colors, for [`Self::composite`].
+    /// An empty canvas over `area` of the screen, with the same scale,
+    /// backdrop and colors, for [`Self::composite`].
     fn layer(&self, area: Rect) -> Option<Self> {
-        Self::new(area, self.backdrop, self.palette)
+        Self::new(area, self.scale, self.backdrop, self.palette)
     }
 
     /// Blends `layer`, made by [`Self::layer`], over this canvas at
@@ -1173,21 +1243,25 @@ impl<'a> Canvas<'a> {
             quality,
             ..PixmapPaint::default()
         };
+        let pixel = self.pixel();
         let transform = self
             .transform
             .pre_concat(motion)
-            .pre_translate(to_f32(layer.area.x()), to_f32(layer.area.y()));
+            .pre_translate(to_f32(layer.area.x()), to_f32(layer.area.y()))
+            .pre_scale(pixel, pixel);
         self.pixmap
             .draw_pixmap(0, 0, layer.pixmap.as_ref(), &paint, transform, None);
     }
 
-    /// Writes the drawn rectangle into `frame`, which holds the screen.
+    /// Writes the drawn rectangle into `frame`, which holds the screen at
+    /// the same scale.
     fn copy_into(&self, frame: &mut Pixmap) {
+        let pixels = self.area.scale(self.scale);
         let (Ok(frame_width), Ok(x), Ok(y), Ok(width)) = (
             usize::try_from(frame.width()),
-            usize::try_from(self.area.x()),
-            usize::try_from(self.area.y()),
-            usize::try_from(self.area.width()),
+            usize::try_from(pixels.x()),
+            usize::try_from(pixels.y()),
+            usize::try_from(pixels.width()),
         ) else {
             return;
         };
@@ -1276,13 +1350,15 @@ fn draw_scene(
 }
 
 /// Whether `window`'s app is drawn over all of `canvas`, opaque: its
-/// buffer reaches across the canvas inside its client area, square of the
-/// frame's rounded corners, and every pixel of it there is opaque.
+/// buffer, at the canvas's scale, reaches across the canvas inside its
+/// client area, square of the frame's rounded corners, and every pixel of
+/// it there is opaque.
 fn covers(canvas: &Canvas<'_>, wm: &WindowManager, window: &Window) -> bool {
     let client = wm.client_rect(window);
     let Some(buffer) = window.buffer() else {
         return false;
     };
+    let scale = canvas.scale;
     let corner = if wm.is_borderless() || window.placement() != Placement::Normal {
         0
     } else {
@@ -1291,8 +1367,8 @@ fn covers(canvas: &Canvas<'_>, wm: &WindowManager, window: &Window) -> bool {
     let shown = Rect::new(
         client.x(),
         client.y(),
-        pixmap_width(buffer),
-        pixmap_height(buffer),
+        pixmap_width(buffer) / scale,
+        pixmap_height(buffer) / scale,
     )
     .and_then(|shown| shown.intersect(client))
     .and_then(|shown| {
@@ -1304,14 +1380,14 @@ fn covers(canvas: &Canvas<'_>, wm: &WindowManager, window: &Window) -> bool {
     }
     let area = canvas.area;
     let (Ok(x), Ok(y), Ok(width), Ok(stride)) = (
-        usize::try_from(area.x() - client.x()),
-        usize::try_from(area.y() - client.y()),
-        usize::try_from(area.width()),
+        usize::try_from((area.x() - client.x()) * scale),
+        usize::try_from((area.y() - client.y()) * scale),
+        usize::try_from(area.width() * scale),
         usize::try_from(buffer.width()),
     ) else {
         return false;
     };
-    let rows = usize::try_from(area.height()).unwrap_or(0);
+    let rows = usize::try_from(area.height() * scale).unwrap_or(0);
     (y..y + rows).all(|row| {
         let start = (row * stride + x) * 4;
         buffer
@@ -1375,7 +1451,8 @@ fn draw_overlays(canvas: &mut Canvas<'_>, wm: &WindowManager) {
     for overlay in wm.overlays() {
         let rect = overlay.rect();
         if let Some(buffer) = overlay.buffer() {
-            canvas.image_in(buffer, (rect.x(), rect.y()), 1.0, rect, [0.0; 4]);
+            let pixel = canvas.pixel();
+            canvas.image_in(buffer, (rect.x(), rect.y()), pixel, rect, [0.0; 4]);
         }
     }
 }
@@ -1474,7 +1551,7 @@ fn draw_title(
     let room = area.width() - lead;
     let title_width = labels
         .get(window.title(), CAPTION_STRONG, color, room)
-        .map_or(0, |label| pixmap_width(label));
+        .map_or(0, Label::width);
     let x = if wm.style().window_controls == WindowControlsPosition::Left {
         area.x() + (area.width() - lead - title_width) / 2
     } else {
@@ -1564,11 +1641,13 @@ fn draw_client(
     let Some(buffer) = window.buffer() else {
         return;
     };
+    // The app's pixels are at the screen's scale: one to one.
+    let pixel = canvas.pixel();
     let origin = (client.x(), client.y());
     let head = to_i32(top.ceil()).min(client.height());
     let foot = to_i32(bottom.ceil()).min(client.height() - head);
     if let Some(head) = Rect::new(client.x(), client.y(), client.width(), head) {
-        canvas.image_in(buffer, origin, 1.0, head, [top, top, 0.0, 0.0]);
+        canvas.image_in(buffer, origin, pixel, head, [top, top, 0.0, 0.0]);
     }
     if let Some(body) = Rect::new(
         client.x(),
@@ -1576,10 +1655,10 @@ fn draw_client(
         client.width(),
         client.height() - head - foot,
     ) {
-        canvas.image_in(buffer, origin, 1.0, body, [0.0; 4]);
+        canvas.image_in(buffer, origin, pixel, body, [0.0; 4]);
     }
     if let Some(foot) = Rect::new(client.x(), client.bottom() - foot, client.width(), foot) {
-        canvas.image_in(buffer, origin, 1.0, foot, [0.0, 0.0, bottom, bottom]);
+        canvas.image_in(buffer, origin, pixel, foot, [0.0, 0.0, bottom, bottom]);
     }
 }
 
@@ -1654,7 +1733,7 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
             with_alpha(palette.text, 230),
             clock.width(),
         ) {
-            let x = clock.x() + (clock.width() - pixmap_width(label)) / 2;
+            let x = clock.x() + (clock.width() - label.width()) / 2;
             canvas.label_centered(label, x, clock.y() + clock.height() / 2);
         }
     }
@@ -1682,7 +1761,7 @@ fn draw_mode(canvas: &mut Canvas<'_>, wm: &WindowManager, pill: Rect, labels: &m
     let room = pill.width() - MODE_DOT - MODE_DOT_GAP;
     let ink = draw::mix(palette.text, color, 0.3);
     let label = labels.get(mode_name(wm.mode()), MODE_LABEL, ink, room);
-    let content = MODE_DOT + MODE_DOT_GAP + label.map_or(0, |label| pixmap_width(label));
+    let content = MODE_DOT + MODE_DOT_GAP + label.map_or(0, Label::width);
     let x = pill.x() + (pill.width() - content) / 2;
     let center_y = pill.y() + pill.height() / 2;
     let dot = (to_f32(x) + to_f32(MODE_DOT) / 2.0, to_f32(center_y));
@@ -1749,7 +1828,7 @@ fn draw_pill(
             pill.height(),
         );
         if let (Some(label), Some(clip)) = (labels.get(window.title(), style, color, room), clip) {
-            let top = center_y - pixmap_height(label) / 2;
+            let top = center_y - label.height() / 2;
             canvas.faded(label, (text_x, top), clip, opacity);
         }
     }
@@ -1921,7 +2000,7 @@ fn draw_menu_search(canvas: &mut Canvas<'_>, query: &str, search: Rect, labels: 
     };
     let typed = labels.get(text, BODY, color, room).map(|label| {
         canvas.label_centered(label, text_x, center_y);
-        pixmap_width(label)
+        label.width()
     });
     let caret_x = if query.is_empty() {
         text_x
@@ -1962,7 +2041,7 @@ fn draw_menu_apps(
         if canvas.visible(body)
             && let Some(label) = labels.get(empty, CAPTION, palette.text_muted, body.width())
         {
-            let x = body.x() + (body.width() - pixmap_width(label)) / 2;
+            let x = body.x() + (body.width() - label.width()) / 2;
             canvas.label_centered(label, x, body.y() + body.height() / 2);
         }
         return;
@@ -1988,7 +2067,7 @@ fn draw_menu_apps(
             let tile = Rect::new_clamped(center_x - side / 2, item.y() + TILE_ICON_TOP, side, side);
             canvas.icon(&icon, tile, palette.dark, labels);
             if let Some(name) = labels.get(&app.name, CAPTION, palette.text, item.width() - 12) {
-                let x = center_x - pixmap_width(name) / 2;
+                let x = center_x - name.width() / 2;
                 canvas.label_centered(name, x, tile.bottom() + TILE_NAME_GAP + 8);
             }
             continue;
@@ -2339,6 +2418,7 @@ mod tests {
 
     fn assert_matches_full_redraw(wm: &WindowManager, incremental: &ShellRenderer) {
         let mut full = renderer(wm);
+        full.set_scale(incremental.scale);
         let (width, height) = wm.size();
         full.render(wm, &[Rect::new_clamped(0, 0, width, height)]);
         let close = incremental
@@ -2348,6 +2428,71 @@ mod tests {
             .zip(full.frame().data())
             .all(|(a, b)| a.abs_diff(*b) <= 1);
         assert!(close, "incremental redraw differs from a full redraw");
+    }
+
+    /// The scene of a window, the desktop's icons and the Start menu, its
+    /// window drawn by an app at the renderer's `scale`.
+    fn scene(scale: i32) -> (WindowManager, ShellRenderer, super::super::wm::WindowId) {
+        use crate::shell::{DesktopItem, DesktopKind};
+        let mut wm = WindowManager::new(800, 600, Theme::default(), SeatMode::Human);
+        let id = wm.add_window("Files");
+        wm.set_desktop(
+            "/home/seat/Desktop".into(),
+            vec![DesktopItem {
+                name: "notes.md".to_owned(),
+                kind: DesktopKind::File(Glyph::Text),
+            }],
+        );
+        let client = wm.client_rect(wm.window(id).expect("window"));
+        let side = |pixels: i32| u32::try_from(pixels * scale).expect("side");
+        let blue = ColorU8::from_rgba(30, 60, 200, 255);
+        let buffer = solid_buffer(side(client.width()), side(client.height()), blue);
+        wm.commit_client_buffer(id, buffer, &[]);
+        open_menu(&mut wm);
+        let mut renderer = renderer(&wm);
+        renderer.set_scale(scale);
+        let (width, height) = wm.size();
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, width, height)]);
+        (wm, renderer, id)
+    }
+
+    /// At 2x the frame has four pixels for each of the screen's, showing
+    /// the picture drawn at 1x, and a partial redraw matches a full one.
+    #[test]
+    fn a_2x_frame_shows_the_1x_picture_in_twice_the_pixels() {
+        let (_, once, _) = scene(1);
+        let (mut wm, mut twice, id) = scene(2);
+        assert_eq!(
+            (twice.frame().width(), twice.frame().height()),
+            (1600, 1200)
+        );
+        draw::assert_2x_shows_1x(twice.frame(), once.frame());
+
+        let now = Instant::now();
+        let rect = window_rect(&wm, id);
+        let (x, y) = (
+            u16::try_from(rect.x() + 200).expect("x"),
+            u16::try_from(rect.y() + 10).expect("y"),
+        );
+        let button = MouseButton::Left;
+        for event in [
+            InputEvent::KeyDown {
+                keysym: 0xff1b,
+                code: "Escape".to_owned(),
+            },
+            InputEvent::PointerDown { x, y, button },
+            InputEvent::PointerMove { x: 300, y: 260 },
+            InputEvent::PointerUp {
+                x: 300,
+                y: 260,
+                button,
+            },
+        ] {
+            wm.handle_input(&event, now);
+            let damage = wm.take_damage();
+            twice.render(&wm, &damage);
+        }
+        assert_matches_full_redraw(&wm, &twice);
     }
 
     fn app(name: &str, comment: Option<&str>) -> crate::apps::AppEntry {
@@ -3116,5 +3261,30 @@ mod tests {
             assert!(wm.desktop_rename().is_some(), "renaming");
             assert_matches_full_redraw(&wm, &incremental);
         }
+    }
+
+    /// Switching scale while keeping identical physical frame dimensions
+    /// (e.g. 800x600@2x -> 1600x1200@1x) still redraws the whole frame and
+    /// drops stale wallpaper fades and spares.
+    #[test]
+    fn rescaling_at_equal_physical_size_redraws_everything() {
+        let mut wm = WindowManager::new(800, 600, Theme::Mode(ColorScheme::Light), SeatMode::Human);
+        let mut renderer = ShellRenderer::with_text(&wm, TextRenderer::bitmap()).expect("renderer");
+        renderer.set_scale(2);
+        let start = Instant::now();
+        renderer.tick(&wm, start);
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, 800, 600)]);
+        assert_eq!(
+            (renderer.frame().width(), renderer.frame().height()),
+            (1600, 1200)
+        );
+
+        // Transition to 1600x1200@1x (same 1600x1200 physical buffer).
+        wm.resize_viewport(1600, 1200);
+        renderer.set_scale(1);
+        renderer.tick(&wm, start + Duration::from_millis(16));
+        let drawn = renderer.render(&wm, &[]);
+        assert_eq!(drawn, vec![Rect::new_clamped(0, 0, 1600, 1200)]);
+        assert_matches_full_redraw(&wm, &renderer);
     }
 }

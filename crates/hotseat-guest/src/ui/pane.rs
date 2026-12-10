@@ -26,23 +26,30 @@ pub struct Pane {
     pub column: Rect,
 }
 
-/// Paints a window of `size`, cleared to transparent, with its opaque
-/// content sheet, beside a sidebar of [`SIDEBAR_WIDTH`] (at most half the
+/// Paints a window of `size` screen pixels on a pixmap at `scale`,
+/// cleared to transparent, with its opaque content sheet, beside a sidebar of [`SIDEBAR_WIDTH`] (at most half the
 /// window) when `sidebar` is set; returns where its parts are. The base
 /// and sidebar stay transparent: the shell draws its glass under them, so
 /// they are one piece with the titlebar. Drawn on its own, an app lays it
 /// over [`Palette::surface`].
-pub fn begin(pixmap: &mut Pixmap, palette: &Palette, size: (i32, i32), sidebar: bool) -> Pane {
+pub fn begin(
+    pixmap: &mut Pixmap,
+    palette: &Palette,
+    (size, scale): ((i32, i32), i32),
+    sidebar: bool,
+) -> Pane {
     let height = size.1;
     pixmap.fill(Color::TRANSPARENT);
     let sheet = sheet(size, sidebar);
     let sidebar_width = sheet.x();
+    let scale = to_f32(scale.max(1));
+    let transform = Transform::from_scale(scale, scale);
     draw::fill_rounded(
         pixmap,
         sheet,
         sheet_radii(sidebar),
         palette.sheet,
-        Transform::identity(),
+        transform,
     );
     let content = (sheet.width() - 2 * PAGE_PADDING).clamp(1, MAX_CONTENT);
     Pane {
@@ -92,7 +99,8 @@ impl Pane {
         );
         let border = ui.palette.border;
         let radii = sheet_radii(self.sidebar.is_some());
-        draw::stroke_rounded(ui.pixmap(), edge, radii, 1.0, border, Transform::identity());
+        let transform = ui.transform();
+        draw::stroke_rounded(ui.pixmap(), edge, radii, 1.0, border, transform);
     }
 }
 

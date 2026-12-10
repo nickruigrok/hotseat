@@ -250,8 +250,8 @@ pub fn blit(pixmap: &mut Pixmap, image: &Pixmap, x: i32, y: i32) {
     );
 }
 
-/// Draws `image` with its top-left corner at `origin`, clipped to `rect`
-/// with corner `radii`.
+/// Draws `image`, whose pixels are at `transform`'s scale, with its
+/// top-left corner at `origin`, clipped to `rect` with corner `radii`.
 pub fn image_rounded(
     pixmap: &mut Pixmap,
     image: &Pixmap,
@@ -269,7 +269,14 @@ pub fn image_rounded(
             SpreadMode::Pad,
             FilterQuality::Nearest,
             1.0,
-            Transform::from_translate(to_f32(origin.0), to_f32(origin.1)),
+            Transform::from_row(
+                1.0 / transform.sx.max(1.0),
+                0.0,
+                0.0,
+                1.0 / transform.sy.max(1.0),
+                to_f32(origin.0),
+                to_f32(origin.1),
+            ),
         ),
         anti_alias: true,
         ..Paint::default()
@@ -368,6 +375,29 @@ pub fn copy_rect(from: &Pixmap, to: &mut Pixmap, rect: Rect) {
     }
 }
 
+/// Asserts that `twice`, a frame drawn at 2x, halved, shows `once`, the
+/// same frame at 1x: hairlines and edges anti-alias a little differently,
+/// in under a 500th of the pixels; a label drawn even 3 pixels out of place
+/// differs in several times as many.
+#[cfg(test)]
+pub(crate) fn assert_2x_shows_1x(twice: &Pixmap, once: &Pixmap) {
+    let halved = resample(twice, once.width(), once.height(), FilterQuality::Bilinear);
+    let halved = halved.expect("halved");
+    let apart = halved
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(once.data().as_chunks::<4>().0)
+        .filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > 48))
+        .count();
+    let pixels = usize::try_from(once.width() * once.height()).expect("pixels");
+    assert!(
+        apart <= pixels / 500,
+        "{apart} pixels of a 2x frame are far from 1x"
+    );
+}
+
 /// `image` stretched or squeezed to `width` by `height`, filtered with
 /// `quality`; at least one pixel each way.
 #[must_use]
@@ -398,13 +428,65 @@ pub fn pixmap_height(pixmap: &Pixmap) -> i32 {
     i32::try_from(pixmap.height()).unwrap_or(0)
 }
 
+/// A rasterized label: its pixels at the cache's scale, and its size in
+/// screen pixels for layout.
+#[derive(Debug, Clone)]
+pub struct Label {
+    pixmap: Arc<Pixmap>,
+    scale: i32,
+}
+
+impl Label {
+    /// The label's pixels, `scale` to each screen pixel.
+    #[must_use]
+    pub fn pixmap(&self) -> &Pixmap {
+        &self.pixmap
+    }
+
+    /// Its width in screen pixels.
+    #[must_use]
+    pub fn width(&self) -> i32 {
+        pixmap_width(&self.pixmap).saturating_add(self.scale - 1) / self.scale
+    }
+
+    /// Its height in screen pixels.
+    #[must_use]
+    pub fn height(&self) -> i32 {
+        pixmap_height(&self.pixmap).saturating_add(self.scale - 1) / self.scale
+    }
+
+    /// Draws it over `pixmap`, whose pixels are at the label's scale, with
+    /// its top-left corner at screen point `x`, `y`.
+    pub fn draw(&self, pixmap: &mut Pixmap, x: i32, y: i32) {
+        blit(
+            pixmap,
+            &self.pixmap,
+            x.saturating_mul(self.scale),
+            y.saturating_mul(self.scale),
+        );
+    }
+
+    /// Draws it from screen point `x`, its capital letters centered on
+    /// `center_y`, as its line box centers them.
+    pub fn draw_centered(&self, pixmap: &mut Pixmap, x: i32, center_y: i32) {
+        blit(
+            pixmap,
+            &self.pixmap,
+            x.saturating_mul(self.scale),
+            center_y.saturating_mul(self.scale) - pixmap_height(&self.pixmap) / 2,
+        );
+    }
+}
+
 /// Rasterized labels, kept so redraws copy pixels instead of shaping text.
 #[derive(Debug)]
 pub struct LabelCache {
     text: TextRenderer,
+    /// The buffer pixels labels are drawn to each screen pixel.
+    scale: i32,
     /// Labels by their text, then by how they are drawn: looked up by the
     /// borrowed text, so a hit copies neither the text nor the pixels.
-    cache: HashMap<String, HashMap<LabelStyle, Arc<Pixmap>>>,
+    cache: HashMap<String, HashMap<LabelStyle, Label>>,
     /// How many labels `cache` holds.
     cached: usize,
 }
@@ -419,11 +501,12 @@ struct LabelStyle {
 }
 
 impl LabelCache {
-    /// A cache drawing labels with `text`.
+    /// A cache drawing labels with `text`, at 1x.
     #[must_use]
     pub fn new(text: TextRenderer) -> Self {
         Self {
             text,
+            scale: 1,
             cache: HashMap::new(),
             cached: 0,
         }
@@ -435,15 +518,31 @@ impl LabelCache {
         self.clear();
     }
 
-    /// `text` set in `text_style` in `color`, cut to `max_width`; `None`
-    /// when nothing fits.
+    /// Draws labels `scale` buffer pixels to each screen pixel from now
+    /// on, forgetting those drawn at another scale.
+    pub fn set_scale(&mut self, scale: i32) {
+        let scale = scale.max(1);
+        if scale != self.scale {
+            self.scale = scale;
+            self.clear();
+        }
+    }
+
+    /// The buffer pixels labels are drawn to each screen pixel.
+    #[must_use]
+    pub const fn scale(&self) -> i32 {
+        self.scale
+    }
+
+    /// `text` set in `text_style` in `color`, cut to `max_width` screen
+    /// pixels; `None` when nothing fits.
     pub fn get(
         &mut self,
         text: &str,
         text_style: TextStyle,
         color: ColorU8,
         max_width: i32,
-    ) -> Option<&Arc<Pixmap>> {
+    ) -> Option<&Label> {
         let style = LabelStyle {
             size: text_style.size.to_bits(),
             weight: text_style.weight,
@@ -459,7 +558,13 @@ impl LabelCache {
             if self.cached >= MAX_CACHED_LABELS {
                 self.clear();
             }
-            let label = Arc::new(self.text.rasterize(text, text_style, color, max_width)?);
+            let pixmap = self
+                .text
+                .rasterize(text, text_style, color, max_width, self.scale)?;
+            let label = Label {
+                pixmap: Arc::new(pixmap),
+                scale: self.scale,
+            };
             if let Some(styles) = self.cache.get_mut(text) {
                 styles.insert(style, label);
             } else {
@@ -471,7 +576,8 @@ impl LabelCache {
         self.cache.get(text)?.get(&style)
     }
 
-    /// The horizontal pen position of byte offset `bytes` in `text`.
+    /// The horizontal pen position, in screen pixels, of byte offset
+    /// `bytes` in `text`.
     pub fn cursor_x(&mut self, text: &str, bytes: usize, style: TextStyle) -> i32 {
         self.text.cursor_x(text, bytes, style)
     }

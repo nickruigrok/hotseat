@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -201,28 +201,12 @@ fn an_app_window_is_framed_drawn_and_streamed() {
 
     // The encoder streams the frame; once motion settles, a lossless tile
     // of the screen shows the red window.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut red_tile = false;
-    while !red_tile && Instant::now() < deadline {
-        let Ok(frame) = seat.stream.recv_timeout(Duration::from_millis(500)) else {
-            continue;
-        };
-        if let StreamFrame::Tile {
-            x,
-            y,
-            width,
-            height,
-            webp,
-        } = frame
-        {
-            let (tile_width, _, rgba) = decode_webp(&webp);
-            let (tx, ty) = (inside.0 - i32::from(x), inside.1 - i32::from(y));
-            if tx >= 0 && ty >= 0 && tx < i32::from(width) && ty < i32::from(height) {
-                red_tile = pixel(&rgba, tile_width, tx, ty) == [255, 0, 0, 255];
-            }
-        }
-    }
-    assert!(red_tile, "a WebP tile shows the window");
+    let red = [[255, 0, 0, 255]];
+    assert_eq!(
+        streamed(&seat, &[inside], &red),
+        red,
+        "a WebP tile shows the window"
+    );
     client.roundtrip();
     assert!(client.app.frames >= 1, "the frame callback fired");
 }
@@ -1355,6 +1339,189 @@ fn an_apps_damage_alone_is_redrawn_and_the_rest_keeps_its_pixels() {
     assert_eq!(shown(&seat, 60, 10), [255, 0, 0, 255], "the untouched half");
 }
 
+#[test]
+fn a_2x_screen_takes_2x_buffers_and_streams_every_pixel_of_them() {
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    // Asked at 1.75, the screen is drawn at 2x (640x400 -> 1280x800 buffer).
+    let seat = Seat::start(Viewport {
+        width: 640,
+        height: 400,
+        dpr: 1.75,
+    });
+    let StreamFrame::Config { viewport, .. } = seat.with(|compositor| compositor.config_frame())
+    else {
+        panic!("not a config");
+    };
+    assert_eq!((viewport.width, viewport.height), (640, 400));
+    assert!((viewport.dpr - 2.0).abs() < f32::EPSILON, "{viewport:?}");
+    let mut client = Client::connect(&seat.socket);
+    assert_eq!(client.app.output, Some((1280, 800)), "a mode in pixels");
+    assert_eq!(client.app.output_scale, Some(2));
+
+    let qh = client.queue.handle();
+    let surface = client.compositor.create_surface(&qh, ());
+    client.roundtrip();
+    assert_eq!(
+        client.app.preferred_scale,
+        Some(2),
+        "every surface hears preferred_buffer_scale on creation"
+    );
+    let xdg = client.wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg.get_toplevel(&qh, ());
+    surface.commit();
+    client.roundtrip();
+    let (width, height) = client.app.configured.expect("configured");
+    assert!(width <= 640 && height <= 400, "configured in screen pixels");
+    // Buffer columns alternate green and red: drawn 1:1, each stays apart.
+    let (buffer_width, buffer_height) = (2 * width, 2 * height);
+    let stripes: Vec<u8> = (0..buffer_width * buffer_height)
+        .flat_map(|index| if index % 2 == 0 { GREEN } else { RED })
+        .collect();
+    let buffer = client.buffer_of(buffer_width, buffer_height, &stripes);
+    surface.set_buffer_scale(2);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, buffer_width, buffer_height);
+    surface.commit();
+    client.roundtrip();
+    assert_eq!(client.app.preferred_scale, Some(2));
+    let window = only_window(&seat);
+    assert_eq!(
+        (window.width, window.height),
+        (
+            u32::try_from(width).expect("w"),
+            u32::try_from(height + TITLEBAR_HEIGHT).expect("h")
+        ),
+        "windows are placed in screen pixels"
+    );
+
+    // A lossless tile, in the frame's pixels, shows both columns of every
+    // screen pixel.
+    let (left, top) = (2 * (window.x + 20), 2 * (window.y + TITLEBAR_HEIGHT + 20));
+    let stripe = [[0, 255, 0, 255], [255, 0, 0, 255]];
+    assert_eq!(
+        streamed(&seat, &[(left, top), (left + 1, top)], &stripe),
+        stripe,
+        "the buffer's own pixels reach the viewer"
+    );
+
+    // Damage in buffer pixels is redrawn whole: its last pixel too.
+    let blue = [255, 0, 0, 255].repeat(usize::try_from(buffer_width * buffer_height).expect("len"));
+    let buffer = client.buffer_of(buffer_width, buffer_height, &blue);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, 40, 40);
+    surface.commit();
+    client.roundtrip();
+    let corner = (2 * window.x + 39, 2 * (window.y + TITLEBAR_HEIGHT) + 39);
+    let shown = [[0, 0, 255, 255]];
+    assert_eq!(streamed(&seat, &[corner], &shown), shown, "the far corner");
+    drop((toplevel, xdg, surface));
+}
+
+#[test]
+fn a_resized_screen_changes_its_scale_with_its_size() {
+    let size = |width, height, dpr| Viewport { width, height, dpr };
+    // Too large for 2x, the screen is drawn at 1x.
+    let seat = Seat::start(size(3000, 2000, 2.0));
+    let mut client = Client::connect(&seat.socket);
+    let surface = open_red_window(&mut client);
+    assert_eq!(client.app.output, Some((3000, 2000)));
+    assert_eq!(client.app.output_scale, Some(1));
+    assert_eq!(client.app.preferred_scale, Some(1));
+    for (viewport, mode, scale) in [
+        (size(1280, 800, 2.0), (2560, 1600), 2),
+        // Equal physical pixels across a 2x -> 1x transition still rescales cleanly.
+        (size(2560, 1600, 1.0), (2560, 1600), 1),
+        (size(1280, 800, 2.0), (2560, 1600), 2),
+        (size(1280, 800, 1.0), (1280, 800), 1),
+    ] {
+        assert!(seat.with(move |compositor| compositor.resize(viewport)));
+        client.roundtrip();
+        assert_eq!(client.app.output, Some(mode), "{viewport:?}");
+        assert_eq!(client.app.output_scale, Some(scale), "{viewport:?}");
+        assert_eq!(client.app.preferred_scale, Some(scale), "{viewport:?}");
+    }
+    drop(surface);
+}
+
+/// The colors at `points`, in the frame's pixels, of the first tile
+/// streamed within 20 seconds that covers them all and shows `expected`,
+/// or else of the last that covers them.
+fn streamed<const N: usize>(
+    seat: &Seat,
+    points: &[(i32, i32); N],
+    expected: &[[u8; 4]; N],
+) -> [[u8; 4]; N] {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut shown = [[0; 4]; N];
+    while shown != *expected && Instant::now() < deadline {
+        let Ok(StreamFrame::Tile {
+            x,
+            y,
+            width,
+            height,
+            webp,
+        }) = seat.stream.recv_timeout(Duration::from_millis(500))
+        else {
+            continue;
+        };
+        let inside = |&(px, py): &(i32, i32)| {
+            let (tx, ty) = (px - i32::from(x), py - i32::from(y));
+            (0..i32::from(width)).contains(&tx) && (0..i32::from(height)).contains(&ty)
+        };
+        if points.iter().all(inside) {
+            let (tile_width, _, rgba) = decode_webp(&webp);
+            shown = points
+                .map(|(px, py)| pixel(&rgba, tile_width, px - i32::from(x), py - i32::from(y)));
+        }
+    }
+    shown
+}
+
+/// Whether a tile streamed within 10 seconds shows `strip`, in the frame's
+/// pixels, with a step between pixels side by side of over 3/4 of its
+/// range of light: a buffer stretched to twice its size steps by half of
+/// it at most.
+fn steps_sharply(seat: &Seat, (columns, rows): &(Range<i32>, Range<i32>)) -> bool {
+    let luma = |[r, g, b, _]: [u8; 4]| 3 * i32::from(r) + 6 * i32::from(g) + i32::from(b);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let Ok(StreamFrame::Tile {
+            x,
+            y,
+            width,
+            height,
+            webp,
+        }) = seat.stream.recv_timeout(Duration::from_millis(200))
+        else {
+            continue;
+        };
+        let (x, y) = (i32::from(x), i32::from(y));
+        let covers = x <= columns.start
+            && y <= rows.start
+            && x + i32::from(width) >= columns.end
+            && y + i32::from(height) >= rows.end;
+        if !covers {
+            continue;
+        }
+        let (tile_width, _, rgba) = decode_webp(&webp);
+        let shade = |px: i32, py: i32| luma(pixel(&rgba, tile_width, px - x, py - y));
+        let (mut low, mut high, mut step) = (i32::MAX, 0, 0);
+        for py in rows.clone() {
+            for px in columns.clone() {
+                let here = shade(px, py);
+                low = low.min(here);
+                high = high.max(here);
+                step = step.max((shade(px + 1, py) - here).abs());
+            }
+        }
+        if 4 * step > 3 * (high - low) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The screen as RGBA, with its width.
 fn screen(seat: &Seat) -> (u32, Vec<u8>) {
     let ActionData::Screenshot { data, .. } =
@@ -1717,65 +1884,94 @@ fn an_apps_cursor_reaches_viewers_and_follows_its_buffer() {
 /// clicked, and exits when the window is closed.
 #[test]
 fn a_built_in_app_draws_redraws_on_a_click_and_exits_on_close() {
-    let seat = Seat::start(Viewport::default());
-    let socket = seat.socket.clone();
-    let app = thread::spawn(move || {
-        let stream = UnixStream::connect(&socket).expect("connects");
-        let conn = wayland_client::Connection::from_socket(stream).expect("connection");
-        let info = ShellInfo {
-            theme: Theme::Mode(ColorScheme::Light),
-            scheme: ColorScheme::Light,
-            viewport: Viewport::default(),
-            xwayland_active: false,
-            files_dir: PathBuf::from("/home/seat/Files"),
-            apps_count: 0,
-            version: "0.0.0".to_owned(),
-        };
-        let view = SettingsView::new(info, "seat".to_owned());
-        window::run_on(&conn, view, (780, 540)).map_err(|error| error.to_string())
-    });
+    // At 1x, and at 2x in buffers of twice its size, placed and clicked in
+    // screen pixels.
+    let plain = Viewport {
+        width: 900,
+        height: 640,
+        dpr: 1.0,
+    };
+    let dense = Viewport {
+        width: 900,
+        height: 640,
+        dpr: 2.0,
+    };
+    let mut sizes = Vec::new();
+    for viewport in [plain, dense] {
+        let seat = Seat::start(viewport);
+        let socket = seat.socket.clone();
+        let app = thread::spawn(move || {
+            let stream = UnixStream::connect(&socket).expect("connects");
+            let conn = wayland_client::Connection::from_socket(stream).expect("connection");
+            let info = ShellInfo {
+                theme: Theme::Mode(ColorScheme::Light),
+                scheme: ColorScheme::Light,
+                viewport: Viewport::default(),
+                xwayland_active: false,
+                files_dir: PathBuf::from("/home/seat/Files"),
+                apps_count: 0,
+                version: "0.0.0".to_owned(),
+            };
+            let view = SettingsView::new(info, "seat".to_owned());
+            window::run_on(&conn, view, (780, 540)).map_err(|error| error.to_string())
+        });
 
-    // The sidebar is transparent, over the window's glass; its first entry
-    // is highlighted, a shade darker than the one under it. Probes sit at
-    // the right end of a row, clear of its label.
-    let luma = |[r, g, b, _]: [u8; 4]| 3 * i32::from(r) + 6 * i32::from(g) + i32::from(b);
-    let wait_for = |what: &str, check: &dyn Fn(&WindowInfo, u32, &[u8]) -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let windows = seat.with(|compositor| compositor.windows());
-            if let Some(window) = windows.iter().find(|window| window.title == "Settings") {
-                let (width, rgba) = screen(&seat);
-                if check(window, width, &rgba) {
-                    return window.clone();
+        // The sidebar is transparent, over the window's glass; its first entry
+        // is highlighted, a shade darker than the one under it. Probes sit at
+        // the right end of a row, clear of its label.
+        let luma = |[r, g, b, _]: [u8; 4]| 3 * i32::from(r) + 6 * i32::from(g) + i32::from(b);
+        let wait_for = |what: &str, check: &dyn Fn(&WindowInfo, u32, &[u8]) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let windows = seat.with(|compositor| compositor.windows());
+                if let Some(window) = windows.iter().find(|window| window.title == "Settings") {
+                    let (width, rgba) = screen(&seat);
+                    if check(window, width, &rgba) {
+                        return window.clone();
+                    }
                 }
+                assert!(Instant::now() < deadline, "{what}");
+                thread::sleep(Duration::from_millis(20));
             }
-            assert!(Instant::now() < deadline, "{what}");
-            thread::sleep(Duration::from_millis(20));
+        };
+        let pixel_at = |window: &WindowInfo, width: u32, rgba: &[u8], x: i32, y: i32| {
+            let (x, y) = at(window, x, y);
+            pixel(rgba, width, x.into(), y.into())
+        };
+        let highlighted =
+            |window: &WindowInfo, width: u32, rgba: &[u8], (row, other): (i32, i32)| {
+                let shade = |y| luma(pixel_at(window, width, rgba, 170, y));
+                shade(row) + 60 < shade(other)
+            };
+        let window = wait_for("Settings never drew", &|window, width, rgba| {
+            highlighted(window, width, rgba, (25, 61))
+        });
+        assert_eq!(window.app_id, "hotseat-settings");
+        sizes.push((window.width, window.height));
+        if viewport.dpr > 1.0 {
+            // The app's own pixels reach the screen: the first entry's label
+            // steps from its text to the glass in one pixel, as no 1x buffer
+            // stretched to twice its size could.
+            let (left, top) = at(&window, 40, 25);
+            let strip = (
+                2 * i32::from(left)..2 * (i32::from(left) + 100),
+                2 * (i32::from(top) - 6)..2 * (i32::from(top) + 6),
+            );
+            assert!(steps_sharply(&seat, &strip), "the label is sharp at 2x");
         }
-    };
-    let pixel_at = |window: &WindowInfo, width: u32, rgba: &[u8], x: i32, y: i32| {
-        let (x, y) = at(window, x, y);
-        pixel(rgba, width, x.into(), y.into())
-    };
-    let highlighted = |window: &WindowInfo, width: u32, rgba: &[u8], (row, other): (i32, i32)| {
-        let shade = |y| luma(pixel_at(window, width, rgba, 170, y));
-        shade(row) + 60 < shade(other)
-    };
-    let window = wait_for("Settings never drew", &|window, width, rgba| {
-        highlighted(window, width, rgba, (25, 61))
-    });
-    assert_eq!(window.app_id, "hotseat-settings");
 
-    let (x, y) = at(&window, 100, 61);
-    seat.input(InputEvent::PointerMove { x, y });
-    let button = MouseButton::Left;
-    seat.input(InputEvent::PointerDown { x, y, button });
-    seat.input(InputEvent::PointerUp { x, y, button });
-    wait_for(
-        "the click never redrew the sidebar",
-        &|window, width, rgba| highlighted(window, width, rgba, (61, 25)),
-    );
+        let (x, y) = at(&window, 100, 61);
+        seat.input(InputEvent::PointerMove { x, y });
+        let button = MouseButton::Left;
+        seat.input(InputEvent::PointerDown { x, y, button });
+        seat.input(InputEvent::PointerUp { x, y, button });
+        wait_for(
+            "the click never redrew the sidebar",
+            &|window, width, rgba| highlighted(window, width, rgba, (61, 25)),
+        );
 
-    seat.with(|compositor| assert!(compositor.press_chord("Alt+F4")));
-    assert_eq!(app.join().expect("no panic"), Ok(()));
+        seat.with(|compositor| assert!(compositor.press_chord("Alt+F4")));
+        assert_eq!(app.join().expect("no panic"), Ok(()));
+    }
+    assert_eq!(sizes[0], sizes[1], "the same window in screen pixels");
 }

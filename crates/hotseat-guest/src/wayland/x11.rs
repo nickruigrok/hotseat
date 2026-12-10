@@ -459,6 +459,7 @@ impl State {
                 surface.enter(output);
             }
         }
+        super::protocol::send_preferred_scale(&surface, self.scale());
         self.x11_try_show(window);
     }
 

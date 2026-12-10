@@ -1,6 +1,8 @@
 //! The viewer page `hotseat up` and `hotseat open` open: one HTML file
 //! with its script and style inline and nothing from elsewhere, under a
 //! Content Security Policy that allows exactly those and the Seat's stream.
+//! Its script is `@hotseat/viewer`'s host page, built into
+//! `viewer_page.js` by the package's build and committed.
 
 use std::sync::LazyLock;
 
@@ -10,27 +12,61 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 
-const PAGE: &str = include_str!("viewer_page.html");
+const TEMPLATE: &str = include_str!("viewer_page.html");
+const SCRIPT: &str = include_str!("viewer_page.js");
 
-/// What the page's inline element `tag` holds.
-fn inline_body(tag: &str) -> &'static str {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    PAGE.split_once(&open)
-        .and_then(|(_, rest)| rest.split_once(&close))
-        .map_or("", |(body, _)| body)
+// The script goes in as it is, so nothing in it may end its element or
+// open an HTML comment there; the template has the one `<script>` it fills,
+// holding only `/*__VIEWER_SCRIPT__*/`.
+const _: () = assert!(occurrences(SCRIPT.as_bytes(), b"</script") == 0);
+const _: () = assert!(occurrences(SCRIPT.as_bytes(), b"<!--") == 0);
+const _: () = assert!(occurrences(TEMPLATE.as_bytes(), b"<script") == 1);
+const _: () = assert!(occurrences(TEMPLATE.as_bytes(), b"<script>") == 1);
+const _: () = assert!(occurrences(TEMPLATE.as_bytes(), b"</script>") == 1);
+const _: () = assert!(occurrences(TEMPLATE.as_bytes(), b"/*__viewer_script__*/") == 1);
+
+/// How many times `needle`, lowercase, is in `text`, ASCII case aside.
+const fn occurrences(text: &[u8], needle: &[u8]) -> usize {
+    let mut found = 0;
+    let mut start = 0;
+    while start + needle.len() <= text.len() {
+        let mut at = 0;
+        while at < needle.len() && text[start + at].to_ascii_lowercase() == needle[at] {
+            at += 1;
+        }
+        if at == needle.len() {
+            found += 1;
+        }
+        start += 1;
+    }
+    found
 }
 
-/// The `sha256-…` CSP source of the page's inline element `tag`.
-fn inline_hash(tag: &str) -> String {
+/// The template with its `<script>` holding the script, exactly.
+static PAGE: LazyLock<String> = LazyLock::new(|| {
+    let (head, rest) = TEMPLATE.split_once("<script>").unwrap_or((TEMPLATE, ""));
+    let (_, tail) = rest.split_once("</script>").unwrap_or(("", rest));
+    format!("{head}<script>{SCRIPT}</script>{tail}")
+});
+
+/// The `sha256-…` CSP source of an inline element holding `body`.
+fn inline_hash(body: &str) -> String {
     format!(
         "'sha256-{}'",
-        STANDARD.encode(Sha256::digest(inline_body(tag).as_bytes()))
+        STANDARD.encode(Sha256::digest(body.as_bytes()))
     )
 }
 
-static SCRIPT_SOURCE: LazyLock<String> = LazyLock::new(|| inline_hash("script"));
-static STYLE_SOURCE: LazyLock<String> = LazyLock::new(|| inline_hash("style"));
+/// What the template's inline `<style>` holds.
+fn style() -> &'static str {
+    TEMPLATE
+        .split_once("<style>")
+        .and_then(|(_, rest)| rest.split_once("</style>"))
+        .map_or("", |(body, _)| body)
+}
+
+static SCRIPT_SOURCE: LazyLock<String> = LazyLock::new(|| inline_hash(SCRIPT));
+static STYLE_SOURCE: LazyLock<String> = LazyLock::new(|| inline_hash(style()));
 
 /// The page, for a request to `host` (already checked to be a plain
 /// authority), whose stream it may connect to.
@@ -63,7 +99,7 @@ pub(crate) fn page(host: Option<&str>) -> Response {
                 HeaderValue::from_static("nosniff"),
             ),
         ],
-        PAGE,
+        PAGE.as_str(),
     )
         .into_response()
 }
@@ -72,15 +108,39 @@ pub(crate) fn page(host: Option<&str>) -> Response {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_policy_allows_the_pages_own_script_and_style() {
-        for tag in ["script", "style"] {
-            assert!(!inline_body(tag).trim().is_empty(), "the page has no {tag}");
-        }
-        let nothing = format!("'sha256-{}'", STANDARD.encode(Sha256::digest(b"")));
-        for source in [&*SCRIPT_SOURCE, &*STYLE_SOURCE] {
-            assert!(source.starts_with("'sha256-"), "{source}");
-            assert_ne!(*source, nothing);
-        }
+    /// The served page's inline element `tag` holds what `policy` allows
+    /// for it under `directive`.
+    fn allowed(page: &str, policy: &str, (tag, directive): (&str, &str)) -> String {
+        let (_, rest) = page.split_once(&format!("<{tag}>")).expect("opens");
+        let (inline, _) = rest.split_once(&format!("</{tag}>")).expect("closes");
+        assert!(!inline.trim().is_empty(), "the page has no {tag}");
+        let source = inline_hash(inline);
+        assert!(
+            policy.contains(&format!("{directive} {source};")),
+            "{policy}"
+        );
+        inline.to_owned()
+    }
+
+    #[tokio::test]
+    async fn the_policy_allows_the_pages_own_script_and_style() {
+        let response = page(Some("seat.test"));
+        let policy = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|policy| policy.to_str().ok())
+            .expect("a policy")
+            .to_owned();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let page = std::str::from_utf8(&body).expect("utf-8");
+        assert_eq!(
+            allowed(page, &policy, ("script", "script-src")),
+            SCRIPT,
+            "the script goes in whole"
+        );
+        allowed(page, &policy, ("style", "style-src"));
+        assert!(policy.contains("connect-src 'self' ws://seat.test wss://seat.test;"));
     }
 }

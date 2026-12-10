@@ -1,4 +1,4 @@
-/** How long the canvas's size must hold before the Seat follows it. */
+/** How long a size must hold before the Seat follows it. */
 export const RESIZE_DEBOUNCE_MS = 150;
 
 /** A size in CSS pixels. */
@@ -8,12 +8,12 @@ export interface Size {
 }
 
 /**
- * Calls `onResize` with the canvas's CSS content size once it has held for
+ * Calls `onResize` with `element`'s CSS content size once it has held for
  * {@link RESIZE_DEBOUNCE_MS}, until `signal` aborts. Does nothing where the
  * browser has no `ResizeObserver`.
  */
 export const watchSize = (
-  canvas: HTMLCanvasElement,
+  element: Element,
   onResize: (size: Size) => void,
   signal: AbortSignal
 ): void => {
@@ -32,7 +32,7 @@ export const watchSize = (
       onResize({ height, width });
     }, RESIZE_DEBOUNCE_MS);
   });
-  observer.observe(canvas);
+  observer.observe(element);
   signal.addEventListener(
     "abort",
     () => {

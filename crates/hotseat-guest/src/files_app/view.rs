@@ -24,7 +24,7 @@ use crate::shell::{ShellStyle, to_f32};
 use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
 use crate::trash;
 use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, LabelCache, STRONG, with_alpha};
-use crate::ui::icons::{self, Direction, Glyph};
+use crate::ui::icons::{Direction, Glyph};
 use crate::ui::open_with::{self, Choice, OpenWith};
 use crate::ui::pane;
 use crate::ui::text_field::TextField;
@@ -2317,7 +2317,7 @@ impl FilesView {
     fn draw(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache) {
         let palette = self.style.palette;
         let layout = self.layout();
-        let pane = pane::begin(pixmap, &palette, self.size, true);
+        let pane = pane::begin(pixmap, &palette, (self.size, labels.scale()), true);
         let mut hits = std::mem::take(&mut self.hits);
         hits.clear();
         // Nothing under an open menu lights up.
@@ -2355,16 +2355,18 @@ impl FilesView {
             self.header(&mut ui, &layout);
             self.status(&mut ui, &layout);
         }
+        // The list's own layer, in the pixmap's pixels.
+        let shown = layout.list.scale(labels.scale());
         let mut layer = self
             .layer
             .take()
             .filter(|layer| {
                 (draw::pixmap_width(layer), draw::pixmap_height(layer))
-                    == (layout.list.width(), layout.list.height())
+                    == (shown.width(), shown.height())
             })
             .or_else(|| {
                 let side = |pixels: i32| u32::try_from(pixels).unwrap_or(1);
-                Pixmap::new(side(layout.list.width()), side(layout.list.height()))
+                Pixmap::new(side(shown.width()), side(shown.height()))
             });
         if let Some(layer) = &mut layer {
             layer.fill(Color::TRANSPARENT);
@@ -2379,10 +2381,10 @@ impl FilesView {
                 &mut hits,
             );
             self.list(&mut ui, &layout);
-            draw::blit(pixmap, ui.pixmap(), layout.list.x(), layout.list.y());
+            draw::blit(pixmap, ui.pixmap(), shown.x(), shown.y());
         }
         self.layer = layer;
-        {
+        let transform = {
             let mut ui = Ui::new(
                 pixmap,
                 labels,
@@ -2393,8 +2395,9 @@ impl FilesView {
                 &mut hits,
             );
             pane.end_in(&mut ui, layout.list, self.scroll, self.content_height());
-        }
-        self.drop_ring(pixmap, &hits);
+            ui.transform()
+        };
+        self.drop_ring(pixmap, &hits, transform);
         if let Some(menu) = &mut self.menu {
             let mut ui = Ui::new(
                 pixmap,
@@ -2423,7 +2426,7 @@ impl FilesView {
     }
 
     /// Rings where a drag would drop, among the click targets `hits`.
-    fn drop_ring(&self, pixmap: &mut Pixmap, hits: &[(Rect, Action)]) {
+    fn drop_ring(&self, pixmap: &mut Pixmap, hits: &[(Rect, Action)], transform: Transform) {
         let Some(drag) = self.drag.as_ref().filter(|drag| drag.moving) else {
             return;
         };
@@ -2435,7 +2438,7 @@ impl FilesView {
             && self.drop_target(Some(action), &drag.names).is_some()
         {
             let (radius, accent) = ([to_f32(CONTROL_RADIUS); 4], self.style.palette.accent);
-            draw::stroke_rounded(pixmap, rect, radius, 2.0, accent, Transform::identity());
+            draw::stroke_rounded(pixmap, rect, radius, 2.0, accent, transform);
         }
     }
 
@@ -2504,8 +2507,7 @@ impl FilesView {
                 ellipsis,
             );
             x += ellipsis + CRUMB_SEPARATOR;
-            icons::glyph(
-                ui.pixmap(),
+            ui.glyph(
                 Glyph::SmallChevron(Direction::Right),
                 (x - CRUMB_SEPARATOR / 2, center_y),
                 palette.text_muted,
@@ -2536,8 +2538,7 @@ impl FilesView {
             x += width;
             if depth < current {
                 let chevron = (x + CRUMB_SEPARATOR / 2, center_y);
-                icons::glyph(
-                    ui.pixmap(),
+                ui.glyph(
                     Glyph::SmallChevron(Direction::Right),
                     chevron,
                     palette.text_muted,
@@ -2553,8 +2554,7 @@ impl FilesView {
         ui.hit(search, Action::SearchField);
         ui.field(search, PILL_RADIUS, focused);
         let center_y = search.y() + search.height() / 2;
-        icons::glyph(
-            ui.pixmap(),
+        ui.glyph(
             Glyph::Search,
             (search.x() + 16, center_y),
             palette.text_muted,
@@ -2623,12 +2623,7 @@ impl FilesView {
                 } else {
                     Direction::Up
                 };
-                icons::glyph(
-                    ui.pixmap(),
-                    Glyph::SmallChevron(direction),
-                    (chevron_x, center_y),
-                    color,
-                );
+                ui.glyph(Glyph::SmallChevron(direction), (chevron_x, center_y), color);
             }
         }
         ui.divider(
@@ -2794,12 +2789,13 @@ impl FilesView {
             } else {
                 palette.pressed
             };
+            let transform = ui.transform();
             draw::fill_rounded(
                 ui.pixmap(),
                 rect,
                 [above, above, below, below],
                 fade(fill),
-                Transform::identity(),
+                transform,
             );
         } else if hovered {
             ui.fill(rect, radius, fade(palette.hover));
@@ -2808,13 +2804,14 @@ impl FilesView {
         let ring =
             self.keyboard && self.focus == Focus::List && self.cursor.as_ref() == Some(&entry.name);
         if ring {
+            let transform = ui.transform();
             draw::stroke_rounded(
                 ui.pixmap(),
                 rect,
                 [radius; 4],
                 2.0,
                 palette.accent,
-                Transform::identity(),
+                transform,
             );
         }
     }
@@ -2838,12 +2835,7 @@ impl FilesView {
         } else {
             palette.text_muted
         };
-        icons::glyph(
-            ui.pixmap(),
-            glyph,
-            (content_x + ICON / 2, center_y),
-            fade(glyph_color),
-        );
+        ui.glyph(glyph, (content_x + ICON / 2, center_y), fade(glyph_color));
         let renaming = self
             .rename
             .as_ref()
@@ -2923,7 +2915,7 @@ fn empty_state(
     let chip = Rect::new_clamped((width - EMPTY_CHIP) / 2, top, EMPTY_CHIP, EMPTY_CHIP);
     ui.fill(chip, to_f32(CARD_RADIUS), palette.hover);
     let center = (chip.x() + EMPTY_CHIP / 2, chip.y() + EMPTY_CHIP / 2);
-    icons::glyph(ui.pixmap(), glyph, center, palette.text_muted);
+    ui.glyph(glyph, center, palette.text_muted);
     let room = width - 48;
     for (text, style, color, center_y) in [
         (title, STRONG, palette.text, chip.bottom() + 12 + 8),
