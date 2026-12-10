@@ -32,7 +32,7 @@ CONFIG_INOTIFY_USER=y
 CONFIG_BINFMT_ELF=y
 CONFIG_BINFMT_SCRIPT=y
 
-# The browser's own sandbox.
+# The browser's own sandbox, and the app container that lets apps use sudo.
 CONFIG_SECCOMP=y
 CONFIG_SECCOMP_FILTER=y
 CONFIG_NAMESPACES=y
@@ -88,6 +88,9 @@ CONFIG_OVERLAY_FS=y
 CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
 CONFIG_TMPFS=y
+# Extended attributes on tmpfs: the system directories' writable layers in
+# memory need them for overlayfs's whiteouts and opaque directories.
+CONFIG_TMPFS_XATTR=y
 CONFIG_DEVTMPFS=y
 
 # Nothing a Seat doesn't use.

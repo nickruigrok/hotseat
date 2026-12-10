@@ -39,7 +39,14 @@ x11rb.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["mount", "net", "process", "system"] }
+# `thread` for the app container's namespaces and capabilities.
+rustix = { workspace = true, features = [
+  "mount",
+  "net",
+  "process",
+  "system",
+  "thread",
+] }
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]

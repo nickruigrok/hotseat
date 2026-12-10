@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds a Seat's root file system: a stripped Debian 13 (trixie) with
-# Chromium, its fonts and audio, an unprivileged `seat` user (UID 1000) and
-# hotseat-guest at /sbin/hotseat-guest.
+# Chromium, its fonts and audio, an unprivileged `seat` user (UID 1000) who
+# may use sudo, and hotseat-guest at /sbin/hotseat-guest.
 #
 #   sudo image/rootfs/build.sh --guest target/release/hotseat-guest \
 #     [--arch arm64|amd64] [--format squashfs|dir|tar.zst|release] [--out dist] \
@@ -29,6 +29,7 @@ PACKAGES=(
   pulseaudio
   pulseaudio-utils
   ca-certificates
+  sudo
   fonts-inter
   fonts-noto-core
   fonts-noto-mono
@@ -126,6 +127,18 @@ in_root useradd --uid "$SEAT_UID" --user-group --create-home \
   --home-dir /home/seat --shell /usr/sbin/nologin seat
 
 install -m 0755 "$guest" "$root/sbin/hotseat-guest"
+
+# `seat` may run anything as root with sudo, keeping the Seat's egress proxy:
+# hotseat-guest's app container bounds what that root can reach, and keeps
+# sudo from raising anything outside it. A tar.zst or dir image loses these
+# owners and modes (readable_tree below); hotseat-guest restores them at boot.
+cat <<'EOF' >"$work/sudoers-seat"
+Defaults !fqdn
+Defaults env_keep += "HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy"
+seat ALL=(ALL:ALL) NOPASSWD: ALL
+EOF
+install -m 0440 -o root -g root "$work/sudoers-seat" "$root/etc/sudoers.d/seat"
+in_root visudo -cf /etc/sudoers.d/seat || die "/etc/sudoers.d/seat doesn't parse"
 
 # Expose foot in the launcher as a single clean "Terminal" entry running bash
 # (seat's passwd shell stays /usr/sbin/nologin) and hide foot-server/footclient.

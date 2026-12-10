@@ -76,6 +76,7 @@ impl Guest {
             egress: None,
             user: None,
             reap_children: false,
+            contain_apps: false,
             xwayland: None,
             files_dir: Some(dir.join("files")),
             home: dir.join("home"),

@@ -12,6 +12,8 @@
 //! - [`a11y`]: windows' accessibility trees, and the refs agents click.
 //! - [`audio`]: the speaker, into the encoder.
 //! - [`control`]: the link to the host, and the session behind it.
+//! - [`contain`]: the app container, where a microVM Seat's apps may use
+//!   `sudo` without reaching the guest or the host.
 //! - [`files`]: files the host puts on the Seat and gets from it.
 //! - [`file_uri`]: `file:` URIs and the `text/uri-list`s that carry them.
 //! - [`shell_ipc`]: the desktop's local socket for the built-in apps.
@@ -30,6 +32,8 @@ pub mod arbiter;
 pub mod audio;
 #[cfg(unix)]
 pub mod cdp;
+#[cfg(unix)]
+pub mod contain;
 #[cfg(unix)]
 pub mod control;
 pub mod damage;
