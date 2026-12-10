@@ -12,7 +12,7 @@
 //! system.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -47,6 +47,8 @@ const RELEASE_LOCK_SUFFIX: &str = ".lock";
 /// How many times acquiring a release lease retries if a concurrent pruner
 /// unlinks the lock file right before we lock it.
 const MAX_LOCK_ATTEMPTS: usize = 16;
+/// How long to wait before retrying a release lock held by a concurrent pruner.
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// The file of SHA-256s a release publishes for its assets.
 const CHECKSUMS: &str = "SHA256SUMS.txt";
 /// The largest `SHA256SUMS.txt` read: 64 KiB.
@@ -178,9 +180,10 @@ fn same_file(file: &File, path: &Path) -> bool {
     !on_disk.file_type().is_symlink() && open.dev() == on_disk.dev() && open.ino() == on_disk.ino()
 }
 
-/// Takes a shared [`ReleaseLease`] on `version`'s directory under
-/// `<data_dir>/releases`.
-fn acquire_release_lease(data_dir: &Path, version: &str) -> io::Result<ReleaseLease> {
+/// Attempts once to take a shared [`ReleaseLease`] on `version`'s directory
+/// under `<data_dir>/releases`. Returns `Ok(None)` while a concurrent pruner
+/// holds the exclusive lock.
+fn try_acquire_release_lease(data_dir: &Path, version: &str) -> io::Result<Option<ReleaseLease>> {
     let releases = data_dir.join(RELEASES_DIR);
     fs::create_dir_all(&releases)?;
     let name = format!("v{version}");
@@ -198,16 +201,46 @@ fn acquire_release_lease(data_dir: &Path, version: &str) -> io::Result<ReleaseLe
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        lock.lock_shared()?;
-        if same_file(&lock, &lock_path) {
-            return Ok(ReleaseLease { lock });
+        match lock.try_lock_shared() {
+            Ok(()) => {
+                if same_file(&lock, &lock_path) {
+                    return Ok(Some(ReleaseLease { lock }));
+                }
+                let _ = lock.unlock();
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
         }
-        let _ = lock.unlock();
     }
     Err(io::Error::other(format!(
         "couldn't acquire release lock {}",
         lock_path.display()
     )))
+}
+
+/// Waits for a shared [`ReleaseLease`] on `version`'s directory, stopping
+/// immediately if `cancel` fires while a concurrent pruner holds the lock.
+async fn acquire_release_lease(
+    data_dir: &Path,
+    version: &str,
+    cancel: &Cancel,
+) -> Result<ReleaseLease, CliError> {
+    loop {
+        if cancel.stop.load(Ordering::Relaxed) {
+            return Err(CliError::Interrupted);
+        }
+        if let Some(lease) = try_acquire_release_lease(data_dir, version)? {
+            return Ok(lease);
+        }
+        or_cancel(
+            async {
+                tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
+                Ok(())
+            },
+            cancel,
+        )
+        .await?;
+    }
 }
 
 /// Downloads what the `kind` driver boots from and `config` doesn't have
@@ -238,18 +271,7 @@ pub(crate) async fn ensure_assets(
     }));
     let result: Result<Option<ReleaseLease>, CliError> = async {
         let lease = if uses_default_release(kind, sandbox, version) {
-            let data_dir = config.data_dir.clone();
-            let acquired = or_cancel(
-                async move {
-                    tokio::task::spawn_blocking(move || acquire_release_lease(&data_dir, version))
-                        .await
-                        .map_err(|error| CliError::Io(io::Error::other(error)))?
-                        .map_err(CliError::from)
-                },
-                &cancel,
-            )
-            .await?;
-            Some(acquired)
+            Some(acquire_release_lease(&config.data_dir, version, &cancel).await?)
         } else {
             None
         };
@@ -1733,18 +1755,23 @@ mod tests {
         assert_eq!(names(&data.path().join("snapshots")), ["base"]);
     }
 
-    #[test]
-    fn pruning_keeps_releases_held_by_a_running_host_until_released() {
+    #[tokio::test]
+    async fn pruning_keeps_releases_held_by_a_running_host_until_released() {
         let data = TempDir::new();
         let older = data.path().join("releases/v0.0.1");
         fs::create_dir_all(older.join("rootfs/sbin")).expect("mkdir");
         fs::write(older.join("rootfs/sbin/hotseat-guest"), "old").expect("writes");
         let newer = data.path().join("releases/v0.1.0");
         fs::create_dir_all(&newer).expect("mkdir");
+        let (cancel, _trigger) = Cancel::channel();
 
         // Two concurrent hosts of the same version both acquire shared leases.
-        let lease_a = acquire_release_lease(data.path(), "0.0.1").expect("first lease");
-        let lease_b = acquire_release_lease(data.path(), "0.0.1").expect("second lease");
+        let lease_a = acquire_release_lease(data.path(), "0.0.1", &cancel)
+            .await
+            .expect("first lease");
+        let lease_b = acquire_release_lease(data.path(), "0.0.1", &cancel)
+            .await
+            .expect("second lease");
 
         // Pruning for a newer version skips the in-use directory and its lock.
         prune_releases(data.path(), "0.1.0");
@@ -1767,7 +1794,9 @@ mod tests {
         assert!(newer.is_dir());
 
         // An orphan lock file with no directory is removed only when unlocked.
-        let orphan_lease = acquire_release_lease(data.path(), "0.0.2").expect("orphan lease");
+        let orphan_lease = acquire_release_lease(data.path(), "0.0.2", &cancel)
+            .await
+            .expect("orphan lease");
         prune_releases(data.path(), "0.1.0");
         assert!(data.path().join("releases/v0.0.2.lock").is_file());
         drop(orphan_lease);
@@ -1781,13 +1810,16 @@ mod tests {
         fs::create_dir_all(&bad_dir).expect("mkdir");
         let bad_lock = data.path().join("releases/v0.0.3.lock");
         std::os::unix::fs::symlink(&target, &bad_lock).expect("symlink");
-        assert!(acquire_release_lease(data.path(), "0.0.3").is_err());
+        assert!(
+            acquire_release_lease(data.path(), "0.0.3", &cancel)
+                .await
+                .is_err()
+        );
         prune_releases(data.path(), "0.1.0");
         assert!(bad_dir.is_dir());
         assert_eq!(fs::read(&target).expect("outside untouched"), b"keep");
 
-        // A waiter blocked on a lock that a pruner unlinks before releasing
-        // retries cleanly onto a fresh lock file.
+        // Cancelling while a pruner holds the exclusive lock stops immediately.
         let raced_lock = data.path().join("releases/v0.0.4.lock");
         let pruner = OpenOptions::new()
             .read(true)
@@ -1797,13 +1829,29 @@ mod tests {
             .open(&raced_lock)
             .expect("opens lock");
         pruner.lock().expect("exclusive lock");
+        let (stop_cancel, stop_trigger) = Cancel::channel();
         let data_dir = data.path().to_path_buf();
-        let waiter = std::thread::spawn(move || acquire_release_lease(&data_dir, "0.0.4"));
-        // Give the waiter a moment to open and block on the old lock inode.
-        std::thread::sleep(Duration::from_millis(20));
+        let cancelled =
+            tokio::spawn(
+                async move { acquire_release_lease(&data_dir, "0.0.4", &stop_cancel).await },
+            );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stop_trigger.trigger();
+        let err = cancelled.await.expect("joins").expect_err("interrupted");
+        assert!(matches!(err, CliError::Interrupted), "{err}");
+
+        // A waiter waiting on a lock that a pruner unlinks before releasing
+        // retries cleanly onto a fresh lock file.
+        let data_dir = data.path().to_path_buf();
+        let retry_cancel = cancel.clone();
+        let waiter =
+            tokio::spawn(
+                async move { acquire_release_lease(&data_dir, "0.0.4", &retry_cancel).await },
+            );
+        tokio::time::sleep(Duration::from_millis(10)).await;
         fs::remove_file(&raced_lock).expect("unlinks while locked");
         pruner.unlock().expect("unlocks");
-        let lease = waiter.join().expect("joins").expect("retried lease");
+        let lease = waiter.await.expect("joins").expect("retried lease");
         assert!(same_file(&lease.lock, &raced_lock));
     }
 
