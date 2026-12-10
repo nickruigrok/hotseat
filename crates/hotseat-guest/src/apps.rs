@@ -77,8 +77,8 @@ const EXECUTABLE: u32 = 0o111;
 const MAX_ICON_BYTES: u64 = 512 * 1024;
 const MAX_ICON_SIDE: u32 = 512;
 /// The `hicolor` sizes looked in, the one nearest the icons' drawn sizes
-/// first.
-const ICON_SIZES: &[&str] = &["64x64", "48x48", "128x128", "256x256", "32x32"];
+/// on a 2x screen first.
+const ICON_SIZES: &[&str] = &["128x128", "256x256", "64x64", "48x48", "32x32"];
 /// What every PNG file starts with, and its first chunk's type.
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const PNG_HEADER: &[u8] = b"IHDR";
@@ -1463,7 +1463,7 @@ mod tests {
         }
         fs::write(small.join("chromium.png"), png(48, 48)).expect("writes");
         fs::write(pixmaps.join("chromium.png"), png(32, 32)).expect("writes");
-        fs::write(pixmaps.join("gimp.png"), png(256, 128)).expect("writes");
+        fs::write(pixmaps.join("gimp.png"), png(512, 256)).expect("writes");
         fs::write(dir.0.join("own.png"), png(16, 16)).expect("writes");
         let own = dir.0.join("own.png").display().to_string();
         let apps_dir = dir.0.join("applications");
@@ -1493,7 +1493,7 @@ mod tests {
                 // `pixmaps`.
                 ("chromium", Some((48, 48))),
                 // A large icon is kept small, its shape kept.
-                ("gimp", Some((64, 32))),
+                ("gimp", Some((128, 64))),
                 ("missing", None),
                 ("own", Some((16, 16))),
             ]

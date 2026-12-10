@@ -101,6 +101,12 @@ const MAX_CURSOR_SIDE: u32 = 128;
 pub const MAX_SCREEN_SIDE: u16 = 4096;
 /// The largest device pixel ratio a viewer may report.
 pub const MAX_DPR: f32 = 4.0;
+/// The most pixels a screen drawn at 2x may have: 1440 by 900 at 2x, 2880
+/// by 1800, is 5.18 million. A larger screen is drawn at 1x, where drawing
+/// and encoding it keep up.
+const MAX_HIDPI_PIXELS: u64 = 5_250_000;
+/// The widest and tallest screen drawn at 2x, as the video takes it.
+const MAX_HIDPI_SIDES: (u64, u64) = (3840, 2160);
 /// The most surfaces one app may hold, and all apps together.
 const MAX_SURFACES_PER_CLIENT: usize = 1024;
 const MAX_SURFACES: usize = 4096;
@@ -175,6 +181,32 @@ pub fn viewport_is_valid(viewport: Viewport) -> bool {
         && viewport.dpr.is_finite()
         && viewport.dpr > 0.0
         && viewport.dpr <= MAX_DPR
+}
+
+/// The buffer pixels the compositor draws to each of `viewport`'s pixels:
+/// 2 for a viewer of density 1.5 and up whose screen at 2x stays within
+/// [`MAX_HIDPI_SIDES`] and [`MAX_HIDPI_PIXELS`], else 1. Layout, input and
+/// windows stay in the viewport's pixels; frames, video and tiles are in
+/// buffer pixels.
+#[must_use]
+pub(crate) fn effective_scale(viewport: Viewport) -> i32 {
+    let (width, height) = (
+        u64::from(viewport.width) * 2,
+        u64::from(viewport.height) * 2,
+    );
+    let fits = width <= MAX_HIDPI_SIDES.0
+        && height <= MAX_HIDPI_SIDES.1
+        && width * height <= MAX_HIDPI_PIXELS;
+    if viewport.dpr >= 1.5 && fits { 2 } else { 1 }
+}
+
+/// `viewport` with its device pixel ratio set to the scale it is drawn at
+/// ([`effective_scale`]), as viewers are told it.
+fn drawn_viewport(viewport: Viewport) -> Viewport {
+    Viewport {
+        dpr: crate::shell::to_f32(effective_scale(viewport)),
+        ..viewport
+    }
 }
 
 /// Messages the compositor sends to the host.
@@ -260,18 +292,15 @@ impl Compositor {
         if !viewport_is_valid(desktop.viewport) {
             return Err(CompositorError::InvalidScreen);
         }
+        let viewport = drawn_viewport(desktop.viewport);
         let display = Display::<State>::new()?;
         let socket = ListeningSocket::bind_absolute(socket_path.to_path_buf())?;
         let dh = display.handle();
         protocol::create_globals(&dh);
-        let wm = WindowManager::new(
-            desktop.viewport.width,
-            desktop.viewport.height,
-            desktop.theme,
-            desktop.mode,
-        );
-        let renderer = ShellRenderer::new(&wm).ok_or(CompositorError::InvalidScreen)?;
-        let state = State::new(dh, wm, desktop.viewport)?;
+        let wm = WindowManager::new(viewport.width, viewport.height, desktop.theme, desktop.mode);
+        let mut renderer = ShellRenderer::new(&wm).ok_or(CompositorError::InvalidScreen)?;
+        renderer.set_scale(effective_scale(viewport));
+        let state = State::new(dh, wm, viewport)?;
         let mut compositor = Self {
             display,
             socket,
@@ -922,9 +951,11 @@ impl Compositor {
             self.renderer.render(&self.state.wm, &damage)
         };
         if !damage.is_empty() {
+            // The frame is in buffer pixels, the screen's times its scale.
+            let scale = self.state.scale();
             let _ = self.encoder.try_submit(VideoFrame {
                 pixmap: self.renderer.shared_frame(),
-                damage,
+                damage: damage.iter().map(|rect| rect.scale(scale)).collect(),
                 at: now,
                 restart: std::mem::take(&mut self.restart_stream),
             });
@@ -955,7 +986,8 @@ impl Compositor {
 
     // ---- The desktop, for the host -------------------------------------
 
-    /// The virtual screen.
+    /// The virtual screen, its device pixel ratio the scale it is drawn
+    /// at ([`effective_scale`]).
     #[must_use]
     pub const fn viewport(&self) -> Viewport {
         self.state.viewport
@@ -1116,22 +1148,36 @@ impl Compositor {
         self.state.sync_windows_inner(restyled);
     }
 
-    /// Resizes the virtual screen; apps and outputs follow. Returns
+    /// Resizes the virtual screen, drawn at the scale its device pixel
+    /// ratio sets ([`effective_scale`]); apps and outputs follow. Returns
     /// `false`, changing nothing, for a screen the compositor can't show
     /// ([`viewport_is_valid`]).
     pub fn resize(&mut self, viewport: Viewport) -> bool {
         if !viewport_is_valid(viewport) {
             return false;
         }
+        let viewport = drawn_viewport(viewport);
         if viewport == self.state.viewport {
             return true;
         }
+        let rescaled = effective_scale(viewport) != self.state.scale();
         self.state.viewport = viewport;
         self.state
             .wm
             .resize_viewport(viewport.width, viewport.height);
         self.state.wm_has_damage = true;
         self.state.send_output_modes();
+        if rescaled {
+            // Every window's pixels are drawn again at the new scale until
+            // its app commits a buffer at it, and the whole screen with them.
+            self.renderer.set_scale(self.state.scale());
+            let windows: Vec<WindowId> = self.state.windows.keys().copied().collect();
+            for window in windows {
+                self.state.present(window, &[]);
+            }
+            let (width, height) = self.state.wm.size();
+            self.damage.push(Rect::new_clamped(0, 0, width, height));
+        }
         true
     }
 
@@ -1215,8 +1261,10 @@ impl Compositor {
         focused
     }
 
-    /// The screen as it is now, as a lossless WebP image: settled, with
-    /// any animation, such as a window opening, ended where it was going.
+    /// The screen as it is now, as a lossless WebP image in the screen's
+    /// pixels, where input lands, whatever scale it is drawn at: settled,
+    /// with any animation, such as a window opening, ended where it was
+    /// going.
     ///
     /// # Errors
     ///
@@ -1234,7 +1282,22 @@ impl Compositor {
             self.renderer.finish_animations();
             self.draw(Instant::now());
         }
+        let viewport = self.state.viewport;
         let frame = self.renderer.frame();
+        // Halved, each pixel blends the four drawn for it.
+        let halved;
+        let frame = if self.state.scale() == 1 {
+            frame
+        } else {
+            halved = draw::resample(
+                frame,
+                u32::from(viewport.width),
+                u32::from(viewport.height),
+                tiny_skia::FilterQuality::Bilinear,
+            )
+            .ok_or(EncodeError::ScreenTooLarge)?;
+            &halved
+        };
         let side = |value: u32| u16::try_from(value).map_err(|_| EncodeError::ScreenTooLarge);
         Ok(ActionData::Screenshot {
             width: side(frame.width())?,
@@ -1540,6 +1603,11 @@ impl State {
         self.serial
     }
 
+    /// The buffer pixels drawn to each screen pixel ([`effective_scale`]).
+    fn scale(&self) -> i32 {
+        effective_scale(self.viewport)
+    }
+
     /// A serial for an input event to `surface`'s app, remembered so the
     /// app may name it when it copies.
     fn input_serial(&mut self, surface: &WlSurface) -> u32 {
@@ -1760,9 +1828,10 @@ impl State {
         surfaces
     }
 
-    /// Draws a window's surfaces into one image of its client area and
-    /// hands it to the shell. `damage` is in the client area; empty means
-    /// all of it.
+    /// Draws a window's surfaces into one image of its client area, in
+    /// buffer pixels at the screen's scale, and hands it to the shell.
+    /// `damage` is in the client area's screen pixels; empty means all of
+    /// it.
     fn present(&mut self, window: WindowId, damage: &[Rect]) {
         let Some(root) = self.windows.get(&window).cloned() else {
             return;
@@ -1782,21 +1851,26 @@ impl State {
         let Some(client) = self.wm.client_area(window) else {
             return;
         };
+        let scale = self.scale();
         let (Ok(width), Ok(height)) = (
-            u32::try_from(client.width()),
-            u32::try_from(client.height()),
+            u32::try_from(client.width().saturating_mul(scale)),
+            u32::try_from(client.height().saturating_mul(scale)),
         ) else {
             return;
         };
         let area = Rect::new_clamped(0, 0, client.width(), client.height());
         let surfaces = self.window_surfaces(&root);
-        // One plain surface exactly over the client area, as most apps
-        // are, onto pixels of the same size: only its damage is copied,
-        // into those pixels.
+        // One plain surface exactly over the client area at the screen's
+        // scale, as most apps are, onto pixels of the same size: only its
+        // damage is copied, into those pixels.
+        let plain = Mapping {
+            scale,
+            ..Mapping::default()
+        };
         if let [(id, (0, 0))] = surfaces.as_slice()
             && let Some(surface) = self.surfaces.get(id)
             && let Some(pixels) = &surface.pixels
-            && surface.mapping == Mapping::default()
+            && surface.mapping == plain
             && (pixels.width(), pixels.height()) == (width, height)
             && let Some(buffer) = self.wm.client_buffer_mut(window)
             && (buffer.width(), buffer.height()) == (width, height)
@@ -1808,7 +1882,7 @@ impl State {
                 damage
             } {
                 if let Some(rect) = rect.intersect(area) {
-                    draw::copy_rect(pixels, buffer, rect);
+                    draw::copy_rect(pixels, buffer, rect.scale(scale));
                 }
             }
             self.wm.damage_client_buffer(window, damage);
@@ -1831,7 +1905,7 @@ impl State {
                 .intersect(area)
                 .is_some()
             {
-                surface.mapping.draw(&mut canvas, pixels, x, y);
+                surface.mapping.draw(&mut canvas, pixels, (x, y), scale);
             }
         }
         self.wm.commit_client_buffer(window, canvas, damage);
@@ -2378,7 +2452,7 @@ impl State {
         let Some(mut image) = Pixmap::new(u32::from(width), u32::from(height)) else {
             return css("default");
         };
-        surface.mapping.draw(&mut image, pixels, 0, 0);
+        surface.mapping.draw(&mut image, pixels, (0, 0), 1);
         let pixels = &image;
         let mut rgba = Vec::with_capacity(pixels.data().len());
         for pixel in pixels.pixels() {
@@ -2396,9 +2470,15 @@ impl State {
         }
     }
 
+    /// Tells every output the screen's mode and scale, and every surface
+    /// the scale to draw at.
     fn send_output_modes(&self) {
+        let scale = self.scale();
         for output in &self.outputs {
-            protocol::send_output_mode(output, self.viewport);
+            protocol::send_output_mode(output, self.viewport, scale);
+        }
+        for surface in self.surfaces.values() {
+            protocol::send_preferred_scale(&surface.resource, scale);
         }
     }
 }
@@ -2454,6 +2534,22 @@ fn write_some(file: &mut File, data: &[u8], written: &mut usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_is_drawn_at_2x_when_asked_and_small_enough() {
+        let scale = |width, height, dpr| effective_scale(Viewport { width, height, dpr });
+        assert_eq!(scale(1440, 900, 1.0), 1);
+        assert_eq!(scale(1440, 900, 1.25), 1);
+        assert_eq!(scale(1440, 900, 1.5), 2);
+        assert_eq!(scale(1440, 900, 2.0), 2);
+        assert_eq!(scale(1280, 800, 2.0), 2);
+        assert_eq!(scale(1440, 900, 3.0), 2, "never more than 2x");
+        // 2x of a screen past 5.25 million pixels, or past 3840 by 2160,
+        // is more than the video takes.
+        assert_eq!(scale(1680, 1050, 2.0), 1);
+        assert_eq!(scale(1920, 1080, 2.0), 1);
+        assert_eq!(scale(2000, 600, 2.0), 1);
+    }
 
     #[test]
     fn the_clock_shows_utc_hours_and_minutes_until_the_next_minute() {

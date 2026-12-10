@@ -69,6 +69,9 @@ pub(crate) struct App {
     pub(crate) keys: Vec<(u32, bool)>,
     pub(crate) modifiers: u32,
     pub(crate) output: Option<(i32, i32)>,
+    /// The output's scale, and the buffer scale a surface was told to use.
+    pub(crate) output_scale: Option<i32>,
+    pub(crate) preferred_scale: Option<i32>,
     pub(crate) selection: Option<wl_data_offer::WlDataOffer>,
     pub(crate) offered: Vec<String>,
     /// The drag over the app: what it saw, its offer and its enter serial.
@@ -273,8 +276,25 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Mode { width, height, .. } = event {
-            app.output = Some((width, height));
+        match event {
+            wl_output::Event::Mode { width, height, .. } => app.output = Some((width, height)),
+            wl_output::Event::Scale { factor } => app.output_scale = Some(factor),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event {
+            app.preferred_scale = Some(factor);
         }
     }
 }
@@ -381,7 +401,6 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
 
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
-delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_seat::WlSeat);

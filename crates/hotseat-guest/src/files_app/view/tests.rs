@@ -1124,3 +1124,24 @@ fn undo_updates_earlier_identity_when_cross_fs_move_changes_inode() {
     );
     assert!(!home.files().join("b.txt").exists());
 }
+
+/// At 2x the window is the 1x window in twice the pixels, its list layer
+/// too, with its click targets where they were.
+#[test]
+fn a_2x_window_is_the_1x_window_in_twice_the_pixels() {
+    let home = Home::new();
+    let made = ["Projects/", "notes.md", "photo.png", "archive.zip"];
+    let (width, height) = super::super::WINDOW_SIZE;
+    let render = |scale: u32| {
+        let mut view = home.view(&made);
+        let mut pixmap = Pixmap::new(width * scale, height * scale).expect("pixmap");
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        labels.set_scale(i32::try_from(scale).expect("scale"));
+        view.render(&mut pixmap, &mut labels, width, height);
+        (pixmap, view.hits)
+    };
+    let (once, once_hits) = render(1);
+    let (twice, twice_hits) = render(2);
+    assert_eq!(twice_hits, once_hits);
+    draw::assert_2x_shows_1x(&twice, &once);
+}

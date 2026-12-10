@@ -147,6 +147,19 @@ impl Rect {
         }
     }
 
+    /// Multiplied by `factor`, at least 1: screen pixels as buffer pixels
+    /// at that scale.
+    #[must_use]
+    pub const fn scale(self, factor: i32) -> Self {
+        let factor = if factor > 1 { factor } else { 1 };
+        Self {
+            x: self.x.saturating_mul(factor),
+            y: self.y.saturating_mul(factor),
+            width: self.width.saturating_mul(factor),
+            height: self.height.saturating_mul(factor),
+        }
+    }
+
     /// Whether the rectangles overlap or share an edge, so their union
     /// covers nothing that neither covers along that edge.
     const fn touches(self, other: Self) -> bool {

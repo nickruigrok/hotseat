@@ -130,6 +130,7 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
                     surface.enter(output);
                 }
             }
+            super::protocol::send_preferred_scale(&surface, state.scale());
         }
         XdgKind::Popup(popup) => {
             if first {

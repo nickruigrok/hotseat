@@ -533,7 +533,8 @@ pub struct Viewport {
     pub width: u16,
     /// Height in CSS pixels.
     pub height: u16,
-    /// Device pixel ratio.
+    /// Device pixel ratio: the viewer's, when it asks for a screen; the
+    /// scale the Seat draws at, 1 or 2, when it says what it shows.
     #[serde(default = "default_dpr")]
     pub dpr: f32,
 }

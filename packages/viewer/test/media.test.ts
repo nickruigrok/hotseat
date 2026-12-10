@@ -286,7 +286,7 @@ describe("a Seat's media", () => {
 
       expect(canvas2d.drawImage.mock.calls).toStrictEqual([
         [picture, 0, 0, 2560, 1600],
-        [bitmap, 6, 8, 4, 2],
+        [bitmap, 3, 4],
       ]);
       expect(bitmap.close).toHaveBeenCalledOnce();
     });
@@ -334,7 +334,7 @@ describe("a Seat's media", () => {
 
         expect(canvas2d.drawImage.mock.calls).toStrictEqual([
           [picture, 0, 0, 2560, 1600],
-          [bitmap, 6, 8, 4, 2],
+          [bitmap, 3, 4],
         ]);
         expect(bitmap.close).toHaveBeenCalledOnce();
         // Its picture, late after all, is closed unpainted.

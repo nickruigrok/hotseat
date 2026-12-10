@@ -907,23 +907,32 @@ impl GlobalDispatch<WlOutput, ()> for State {
             output.name("HOTSEAT-1".to_owned());
             output.description("Hotseat virtual screen".to_owned());
         }
-        send_output_mode(&output, state.viewport);
+        send_output_mode(&output, state.viewport, state.scale());
         state.outputs.push(output);
     }
 }
 
-/// Sends the output's size: the screen's pixels at scale 1, since the
-/// shell draws the viewport's CSS pixels one to one.
-pub(super) fn send_output_mode(output: &WlOutput, viewport: Viewport) {
+/// Sends the output's mode, the screen in hardware pixels as `wl_output`
+/// counts them: the screen's pixels times `scale`, the buffer pixels apps
+/// draw to each of its pixels.
+pub(super) fn send_output_mode(output: &WlOutput, viewport: Viewport, scale: i32) {
     output.mode(
         wl_output::Mode::Current | wl_output::Mode::Preferred,
-        i32::from(viewport.width),
-        i32::from(viewport.height),
+        i32::from(viewport.width) * scale,
+        i32::from(viewport.height) * scale,
         60_000,
     );
     if output.version() >= 2 {
-        output.scale(1);
+        output.scale(scale);
         output.done();
+    }
+}
+
+/// Tells `surface`'s app to draw its buffers at `scale`, where its
+/// `wl_surface` is new enough to hear it.
+pub(super) fn send_preferred_scale(surface: &WlSurface, scale: i32) {
+    if surface.version() >= 6 {
+        surface.preferred_buffer_scale(scale);
     }
 }
 

@@ -89,10 +89,22 @@ impl Mapping {
         Some(turn(scaled, invert(self.transform), width, height))
     }
 
-    /// Draws `buffer` onto `canvas` as the surface it maps to, its top-left
-    /// corner at `x`, `y`.
-    pub(super) fn draw(self, canvas: &mut Pixmap, buffer: &Pixmap, x: i32, y: i32) {
-        if self == Self::default() {
+    /// Draws `buffer` onto `canvas`, whose pixels are `output` to a surface
+    /// pixel, as the surface it maps to, its top-left corner at surface
+    /// point `x`, `y`. A buffer at the output's scale, unturned, is copied
+    /// pixel for pixel; one at another scale, such as a 1x app's on a 2x
+    /// screen, is smoothly resampled.
+    pub(super) fn draw(
+        self,
+        canvas: &mut Pixmap,
+        buffer: &Pixmap,
+        (x, y): (i32, i32),
+        output: i32,
+    ) {
+        let output = output.max(1);
+        let (x, y) = (x.saturating_mul(output), y.saturating_mul(output));
+        let scale = self.scale.max(1);
+        if scale == output && self.transform == BufferTransform::Normal {
             canvas.draw_pixmap(
                 x,
                 y,
@@ -103,8 +115,8 @@ impl Mapping {
             );
             return;
         }
-        // Turning alone moves whole pixels; scaling down blends them.
-        let quality = if self.scale == 1 {
+        // Turning alone moves whole pixels; scaling blends them.
+        let quality = if scale == output {
             FilterQuality::Nearest
         } else {
             FilterQuality::Bilinear
@@ -113,10 +125,10 @@ impl Mapping {
             quality,
             ..PixmapPaint::default()
         };
-        let scale = 1.0 / to_f32(self.scale);
+        let ratio = to_f32(output) / to_f32(scale);
         let matrix = self
             .matrix(buffer.width(), buffer.height())
-            .post_scale(scale, scale)
+            .post_scale(ratio, ratio)
             .post_translate(to_f32(x), to_f32(y));
         canvas.draw_pixmap(0, 0, buffer.as_ref(), &paint, matrix, None);
     }
@@ -302,7 +314,7 @@ mod tests {
         };
 
         let mut canvas = Pixmap::new(4, 4).expect("canvas");
-        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, 1, 1);
+        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, (1, 1), 1);
         assert_eq!(at(&canvas, 1, 1), (255, 0, 255));
         assert_eq!(at(&canvas, 2, 1), (0, 255, 255));
         assert_eq!(at(&canvas, 3, 1), (0, 0, 0), "a 2 by 1 surface");
@@ -310,10 +322,27 @@ mod tests {
 
         // Turned a quarter: 1 by 2, the buffer's left half on top.
         let mut canvas = Pixmap::new(4, 4).expect("canvas");
-        mapping(2, BufferTransform::_90).draw(&mut canvas, &buffer, 1, 1);
+        mapping(2, BufferTransform::_90).draw(&mut canvas, &buffer, (1, 1), 1);
         assert_eq!(at(&canvas, 1, 1), (255, 0, 255));
         assert_eq!(at(&canvas, 1, 2), (0, 255, 255));
         assert_eq!(at(&canvas, 2, 1), (0, 0, 0), "a 1 by 2 surface");
         assert_eq!(at(&canvas, 1, 3), (0, 0, 0));
+
+        // On a 2x screen, every buffer pixel lands on one of the screen's
+        // own, at its surface position doubled.
+        let mut canvas = Pixmap::new(8, 8).expect("canvas");
+        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, (1, 1), 2);
+        for (x, color) in [(2, (255, 0, 255)), (3, (255, 0, 255)), (4, (0, 255, 255))] {
+            assert_eq!(at(&canvas, x, 2), color, "column {x}");
+        }
+        assert_eq!(at(&canvas, 6, 2), (0, 0, 0), "4 by 2 on the screen");
+        assert_eq!(at(&canvas, 2, 4), (0, 0, 0));
+
+        // A 1x buffer on a 2x screen covers twice its size.
+        let mut canvas = Pixmap::new(8, 8).expect("canvas");
+        mapping(1, BufferTransform::Normal).draw(&mut canvas, &buffer, (0, 0), 2);
+        assert_eq!(at(&canvas, 0, 0), (255, 0, 255));
+        assert_eq!(at(&canvas, 7, 3), (0, 255, 255));
+        assert_eq!(at(&canvas, 0, 4), (0, 0, 0), "8 by 4 on the screen");
     }
 }

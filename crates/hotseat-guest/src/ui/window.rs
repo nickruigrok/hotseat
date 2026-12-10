@@ -41,8 +41,11 @@ use crate::wayland::keys::{CAPS_LOCK, CONTROL, KEY_V};
 const BUTTON_LEFT: u32 = 0x110;
 const BUTTON_RIGHT: u32 = 0x111;
 /// The largest window drawn, either way round, so a configure can't ask
-/// for a huge buffer.
+/// for a huge buffer; a window whose buffer would be larger at the
+/// screen's scale is drawn at 1x.
 const MAX_SIDE: u32 = 8192;
+/// The largest buffer scale taken from the compositor.
+const MAX_SCALE: u32 = 4;
 /// How far one notch of a mouse wheel scrolls, in pixels; a touchpad
 /// scrolls pixel for pixel.
 const WHEEL_NOTCH: f32 = 48.0;
@@ -95,7 +98,8 @@ pub trait AppView {
     fn font(&self) -> Option<&str> {
         None
     }
-    /// Draws the whole window, `width` by `height`, into `pixmap`.
+    /// Draws the whole window, `width` by `height` screen pixels, into
+    /// `pixmap`, which has `labels.scale()` pixels to each of them.
     fn render(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache, width: u32, height: u32);
     /// The pointer moved, pressed or left.
     fn on_pointer(&mut self, event: PointerEvent) -> bool;
@@ -225,6 +229,7 @@ pub fn run_on<V: AppView + 'static>(
         buffers: None,
         generation: 0,
         size,
+        scale: 1,
         pending: None,
         configured: false,
         dirty: true,
@@ -288,6 +293,8 @@ struct State<V> {
     /// Counts the buffers made, so a release of a replaced one is ignored.
     generation: u32,
     size: (u32, u32),
+    /// The buffer scale the compositor prefers for the window.
+    scale: u32,
     /// The size the last toplevel configure asked for.
     pending: Option<(i32, i32)>,
     configured: bool,
@@ -324,14 +331,16 @@ impl<V: AppView + 'static> State<V> {
     /// waits for one to come back.
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<(), WindowError> {
         let (width, height) = self.size;
+        let scale = self.buffer_scale();
+        let physical = (width * scale, height * scale);
         if self
             .buffers
             .as_ref()
-            .is_none_or(|buffers| buffers.size != self.size)
+            .is_none_or(|buffers| buffers.size != physical)
         {
             self.buffers = None;
             self.generation = self.generation.wrapping_add(1);
-            self.buffers = Some(self.make_buffers(qh)?);
+            self.buffers = Some(self.make_buffers(qh, physical)?);
         }
         let Some(buffers) = &mut self.buffers else {
             return Ok(());
@@ -342,9 +351,9 @@ impl<V: AppView + 'static> State<V> {
         if self
             .frame
             .as_ref()
-            .is_none_or(|frame| (frame.width(), frame.height()) != (width, height))
+            .is_none_or(|frame| (frame.width(), frame.height()) != physical)
         {
-            self.frame = Pixmap::new(width, height);
+            self.frame = Pixmap::new(physical.0, physical.1);
         }
         let Some(frame) = &mut self.frame else {
             return Ok(());
@@ -353,6 +362,7 @@ impl<V: AppView + 'static> State<V> {
             self.font = self.view.font().map(str::to_owned);
             self.labels = LabelCache::new(TextRenderer::new(self.font.as_deref()));
         }
+        self.labels.set_scale(i32::try_from(scale).unwrap_or(1));
         frame.fill(tiny_skia::Color::TRANSPARENT);
         self.view.render(frame, &mut self.labels, width, height);
         // Premultiplied RGBA to the little-endian ARGB words `wl_shm` takes.
@@ -369,7 +379,9 @@ impl<V: AppView + 'static> State<V> {
         buffers.file.write_all_at(&self.bytes, offset)?;
         let side = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
         self.surface.attach(Some(&buffers.handles[free]), 0, 0);
-        self.surface.damage_buffer(0, 0, side(width), side(height));
+        self.surface.set_buffer_scale(side(scale));
+        self.surface
+            .damage_buffer(0, 0, side(physical.0), side(physical.1));
         if self.view.animating() && self.frame_callback.is_none() {
             self.frame_callback = Some(self.surface.frame(qh, ()));
         }
@@ -433,8 +445,23 @@ impl<V: AppView + 'static> State<V> {
         }
     }
 
-    fn make_buffers(&self, qh: &QueueHandle<Self>) -> Result<Buffers, WindowError> {
+    /// The scale the window is drawn at: the compositor's, unless that
+    /// would make its buffer larger than [`MAX_SIDE`].
+    fn buffer_scale(&self) -> u32 {
         let (width, height) = self.size;
+        if width.max(height).saturating_mul(self.scale) <= MAX_SIDE {
+            self.scale
+        } else {
+            1
+        }
+    }
+
+    /// Two buffers of `size` pixels.
+    fn make_buffers(
+        &self,
+        qh: &QueueHandle<Self>,
+        (width, height): (u32, u32),
+    ) -> Result<Buffers, WindowError> {
         if width == 0 || height == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "window has no size").into());
         }
@@ -470,7 +497,7 @@ impl<V: AppView + 'static> State<V> {
             pool,
             handles,
             busy: [false; 2],
-            size: self.size,
+            size: (width, height),
         })
     }
 }
@@ -573,6 +600,27 @@ impl<V: AppView + 'static> Dispatch<wl_registry::WlRegistry, GlobalListContents>
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl<V: AppView + 'static> Dispatch<wl_surface::WlSurface, ()> for State<V> {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event
+            && let Ok(factor) = u32::try_from(factor)
+        {
+            let scale = factor.clamp(1, MAX_SCALE);
+            if scale != state.scale {
+                state.scale = scale;
+                state.dirty = true;
+            }
+        }
     }
 }
 
@@ -928,7 +976,6 @@ fn write_text(fd: OwnedFd, text: &str) -> io::Result<()> {
 }
 
 delegate_noop!(@<V: AppView + 'static> State<V>: ignore wl_compositor::WlCompositor);
-delegate_noop!(@<V: AppView + 'static> State<V>: ignore wl_surface::WlSurface);
 delegate_noop!(@<V: AppView + 'static> State<V>: ignore wl_shm::WlShm);
 delegate_noop!(@<V: AppView + 'static> State<V>: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(@<V: AppView + 'static> State<V>: ignore wl_seat::WlSeat);

@@ -15,7 +15,7 @@ use crate::shell::wm::{
     WindowManager,
 };
 use crate::shell::{to_f32, to_u8};
-use crate::ui::draw::{LabelCache, WHITE, pixmap_height, pixmap_width, rgb, with_alpha};
+use crate::ui::draw::{Label, LabelCache, WHITE, pixmap_height, rgb, with_alpha};
 use crate::ui::icons::AppIcon;
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS};
@@ -55,7 +55,7 @@ struct WrappedLabel {
     /// The room it was wrapped to.
     room: i32,
     /// Its lines, with the drop shadow each casts at rest.
-    lines: Vec<(Arc<Pixmap>, Option<Pixmap>)>,
+    lines: Vec<(Label, Option<Pixmap>)>,
 }
 
 impl DesktopLabels {
@@ -65,12 +65,13 @@ impl DesktopLabels {
             return Arc::clone(label);
         }
         let (first, second) = wrap(labels, text, room);
+        let scale = labels.scale();
         let lines = [Some(first), second]
             .into_iter()
             .flatten()
             .filter_map(|line| labels.get(line, LABEL, WHITE, room).cloned())
             .map(|line| {
-                let shadow = soft_label_shadow(&line);
+                let shadow = soft_label_shadow(line.pixmap(), scale);
                 (line, shadow)
             })
             .collect();
@@ -185,7 +186,7 @@ fn draw_label(
         let widest = label
             .lines
             .iter()
-            .map(|(line, _)| pixmap_width(line))
+            .map(|(line, _)| line.width())
             .max()
             .unwrap_or(0);
         let pill_w = (widest + 2 * LABEL_PILL_PAD_X).min(tile.width() - 2);
@@ -208,10 +209,16 @@ fn draw_label(
     for (index, (line, shadow)) in label.lines.iter().enumerate() {
         let center_y =
             tile.y() + DESKTOP_LABEL_TOP + 8 + i32::try_from(index).unwrap_or(0) * DESKTOP_LINE;
-        let x = center_x - pixmap_width(line) / 2;
+        let x = center_x - line.width() / 2;
         if !selected && let Some(shadow) = shadow {
-            let y = center_y - pixmap_height(line) / 2;
-            canvas.image(shadow, x - SHADOW_PAD, y - SHADOW_PAD + SHADOW_OFFSET_Y);
+            // Placed in the frame's pixels, as the label itself.
+            let scale = canvas.scale;
+            let y = center_y * scale - pixmap_height(line.pixmap()) / 2;
+            let at = (
+                (x - SHADOW_PAD) * scale,
+                y + (SHADOW_OFFSET_Y - SHADOW_PAD) * scale,
+            );
+            canvas.image_at(shadow, at);
         }
         canvas.label_centered(line, x, center_y);
     }
@@ -219,9 +226,10 @@ fn draw_label(
 
 /// A soft Gaussian-like drop shadow built from a rendered label's alpha
 /// mask: a wide 3-pass blur for smooth legibility over bright wallpapers
-/// combined with a subtle tight contact shadow.
-fn soft_label_shadow(label: &Pixmap) -> Option<Pixmap> {
-    let pad = usize::try_from(SHADOW_PAD).ok()?;
+/// combined with a subtle tight contact shadow, at the label's `scale`.
+fn soft_label_shadow(label: &Pixmap, scale: i32) -> Option<Pixmap> {
+    let scale = usize::try_from(scale.max(1)).ok()?;
+    let pad = usize::try_from(SHADOW_PAD).ok()? * scale;
     let src_w = usize::try_from(label.width()).ok()?;
     let src_h = usize::try_from(label.height()).ok()?;
     let width = src_w.checked_add(2 * pad)?;
@@ -237,9 +245,21 @@ fn soft_label_shadow(label: &Pixmap) -> Option<Pixmap> {
     let mut tight = wide.clone();
     let mut scratch = vec![0.0_f32; width.max(height)];
     for _ in 0..3 {
-        box_blur_2d(&mut wide, width, height, SHADOW_WIDE_RADIUS, &mut scratch);
+        box_blur_2d(
+            &mut wide,
+            width,
+            height,
+            SHADOW_WIDE_RADIUS * scale,
+            &mut scratch,
+        );
     }
-    box_blur_2d(&mut tight, width, height, SHADOW_TIGHT_RADIUS, &mut scratch);
+    box_blur_2d(
+        &mut tight,
+        width,
+        height,
+        SHADOW_TIGHT_RADIUS * scale,
+        &mut scratch,
+    );
     let mut shadow = Pixmap::new(u32::try_from(width).ok()?, u32::try_from(height).ok()?)?;
     for ((pixel, &w), &t) in shadow.pixels_mut().iter_mut().zip(&wide).zip(&tight) {
         let alpha = (w * 0.62 + t * 0.34).min(1.0);

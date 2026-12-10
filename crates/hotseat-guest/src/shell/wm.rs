@@ -385,7 +385,8 @@ impl Window {
         self.titlebar_height() + MIN_CLIENT_HEIGHT
     }
 
-    /// The app's last committed pixels, premultiplied RGBA.
+    /// The app's last committed pixels, premultiplied RGBA at the screen's
+    /// scale.
     #[must_use]
     pub const fn buffer(&self) -> Option<&Pixmap> {
         self.buffer.as_ref()
@@ -415,7 +416,8 @@ impl Overlay {
         self.rect
     }
 
-    /// The app's last committed pixels, premultiplied RGBA.
+    /// The app's last committed pixels, premultiplied RGBA at the screen's
+    /// scale.
     #[must_use]
     pub const fn buffer(&self) -> Option<&Pixmap> {
         self.buffer.as_ref()
@@ -1776,10 +1778,10 @@ impl WindowManager {
         }
     }
 
-    /// Takes a window's new pixels: premultiplied RGBA, drawn from the
-    /// client area's top-left corner. `damage` is what changed, in buffer
-    /// pixels; empty means all of it. Only the visible part of that is
-    /// damaged on the screen.
+    /// Takes a window's new pixels: premultiplied RGBA at the screen's
+    /// scale, drawn from the client area's top-left corner. `damage` is
+    /// what changed, in the client area's screen pixels; empty means all of
+    /// it. Only the visible part of that is damaged on the screen.
     pub fn commit_client_buffer(&mut self, id: WindowId, buffer: Pixmap, damage: &[Rect]) -> bool {
         let Some(index) = self.index(id) else {
             return self.commit_overlay_buffer(id, buffer, damage);
@@ -1802,8 +1804,8 @@ impl WindowManager {
         self.windows[index].buffer.as_mut()
     }
 
-    /// Damages what of `damage`, in buffer pixels, of a window's pixels
-    /// shows on the screen; empty means all of it.
+    /// Damages what of `damage`, in the client area's screen pixels, of a
+    /// window's pixels shows on the screen; empty means all of it.
     pub fn damage_client_buffer(&mut self, id: WindowId, damage: &[Rect]) {
         let Some(index) = self.index(id) else {
             return;

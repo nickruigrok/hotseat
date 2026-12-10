@@ -39,9 +39,10 @@ export class FakeSocket extends EventTarget {
     this.sent.push(bytes);
   }
 
-  close(): void {
+  /** Closes the connection, from either end, with `reason`. */
+  close(code = 1000, reason = ""): void {
     this.readyState = FakeSocket.CLOSED;
-    this.dispatchEvent(new Event("close"));
+    this.dispatchEvent(new CloseEvent("close", { code, reason }));
   }
 }
 

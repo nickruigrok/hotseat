@@ -109,6 +109,10 @@ opt-level = 3
 [profile.dev.package.tiny-skia-path]
 opt-level = 3
 
+# Unoptimized, encoding a 2x screen's lossless tiles takes seconds.
+[profile.dev.package.image-webp]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

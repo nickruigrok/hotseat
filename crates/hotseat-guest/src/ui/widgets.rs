@@ -5,8 +5,8 @@
 use tiny_skia::{ColorU8, LineCap, LineJoin, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::draw::{
-    self, BADGE, BODY, CAPTION, HEADING, LabelCache, PAGE_TITLE, STRONG, WHITE, mix, pixmap_height,
-    pixmap_width, rgb, with_alpha,
+    self, BADGE, BODY, CAPTION, HEADING, Label, LabelCache, PAGE_TITLE, STRONG, WHITE, mix, rgb,
+    with_alpha,
 };
 use super::icons::{self, Glyph};
 #[cfg(unix)]
@@ -328,9 +328,28 @@ impl<'a, A: Copy> Ui<'a, A> {
         }
     }
 
-    /// The pixmap being drawn.
+    /// The pixmap being drawn, at [`Ui::scale`] pixels to a screen pixel.
     pub fn pixmap(&mut self) -> &mut Pixmap {
         self.pixmap
+    }
+
+    /// The screen's scale: the pixmap's pixels to one of the screen's.
+    #[must_use]
+    pub fn scale(&self) -> i32 {
+        self.labels.scale()
+    }
+
+    /// Maps screen pixels to the pixmap's.
+    #[must_use]
+    pub fn transform(&self) -> Transform {
+        let scale = to_f32(self.scale());
+        Transform::from_scale(scale, scale)
+    }
+
+    /// Draws `kind` centered at `center`.
+    pub fn glyph(&mut self, kind: Glyph, center: (i32, i32), color: ColorU8) {
+        let scale = self.scale();
+        icons::glyph(self.pixmap, kind, center, color, scale);
     }
 
     /// Records `rect` as a click target for `action`, and whether the
@@ -348,19 +367,14 @@ impl<'a, A: Copy> Ui<'a, A> {
 
     /// Fills `rect` with rounded corners.
     pub fn fill(&mut self, rect: Rect, radius: f32, color: ColorU8) {
-        draw::fill_rounded(self.pixmap, rect, [radius; 4], color, Transform::identity());
+        let transform = self.transform();
+        draw::fill_rounded(self.pixmap, rect, [radius; 4], color, transform);
     }
 
     /// A one pixel line just inside `rect`'s rounded edge.
     pub fn outline(&mut self, rect: Rect, radius: f32, color: ColorU8) {
-        draw::stroke_rounded(
-            self.pixmap,
-            rect,
-            [radius; 4],
-            1.0,
-            color,
-            Transform::identity(),
-        );
+        let transform = self.transform();
+        draw::stroke_rounded(self.pixmap, rect, [radius; 4], 1.0, color, transform);
     }
 
     /// `text` with its top-left corner at `x`, `y`, cut to `max_width`;
@@ -375,8 +389,8 @@ impl<'a, A: Copy> Ui<'a, A> {
     ) -> (i32, i32) {
         match self.labels.get(text, style, color, max_width) {
             Some(label) => {
-                draw::blit(self.pixmap, label, x, y);
-                (pixmap_width(label), pixmap_height(label))
+                label.draw(self.pixmap, x, y);
+                (label.width(), label.height())
             }
             None => (0, 0),
         }
@@ -394,8 +408,8 @@ impl<'a, A: Copy> Ui<'a, A> {
     ) -> i32 {
         match self.labels.get(text, style, color, max_width) {
             Some(label) => {
-                draw::blit(self.pixmap, label, x, center_y - pixmap_height(label) / 2);
-                pixmap_width(label)
+                label.draw_centered(self.pixmap, x, center_y);
+                label.width()
             }
             None => 0,
         }
@@ -415,19 +429,19 @@ impl<'a, A: Copy> Ui<'a, A> {
             return;
         };
         let x = if center {
-            rect.x() + (rect.width() - pixmap_width(label)) / 2
+            rect.x() + (rect.width() - label.width()) / 2
         } else {
             rect.x()
         };
-        let y = rect.y() + (rect.height() - pixmap_height(label)) / 2;
-        draw::blit(self.pixmap, label, x, y);
+        let y = rect.y() + (rect.height() - label.height()) / 2;
+        label.draw(self.pixmap, x, y);
     }
 
     /// The width `text` takes in `style`.
     pub fn text_width(&mut self, text: &str, style: TextStyle) -> i32 {
         self.labels
             .get(text, style, self.palette.text, i32::MAX)
-            .map_or(0, |label| pixmap_width(label))
+            .map_or(0, Label::width)
     }
 
     /// A sidebar entry, `NAV_ITEM_HEIGHT` tall: lit when hovered, and when
@@ -490,7 +504,7 @@ impl<'a, A: Copy> Ui<'a, A> {
             let rect = Rect::new_clamped(8, y, width - 16, NAV_ITEM_HEIGHT);
             let color = self.nav_item(rect, text, index == selected, action);
             let center = (rect.x() + 20, rect.y() + NAV_ITEM_HEIGHT / 2);
-            icons::glyph(self.pixmap, glyph, center, color);
+            self.glyph(glyph, center, color);
             y += NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
         }
         y
@@ -594,12 +608,13 @@ impl<'a, A: Copy> Ui<'a, A> {
 
     /// A hairline between rows of a card.
     pub fn divider(&mut self, x: i32, y: i32, width: i32) {
+        let transform = self.transform();
         let color = self.palette.border;
         draw::fill_rect(
             self.pixmap,
             Rect::new_clamped(x, y, width, 1),
             color,
-            Transform::identity(),
+            transform,
         );
     }
 
@@ -623,17 +638,17 @@ impl<'a, A: Copy> Ui<'a, A> {
             to_f32(rect.x()) + 2.0 + knob + travel * position,
             to_f32(rect.y()) + half,
         );
-        let identity = Transform::identity();
+        let transform = self.transform();
         draw::fill_circle(
             self.pixmap,
             (center.0, center.1 + 1.0),
             knob + 0.5,
             ColorU8::from_rgba(0, 0, 0, 36),
-            identity,
+            transform,
         );
-        draw::fill_circle(self.pixmap, center, knob, WHITE, identity);
+        draw::fill_circle(self.pixmap, center, knob, WHITE, transform);
         if !palette.dark {
-            draw::stroke_circle(self.pixmap, center, knob - 0.5, 1.0, LIGHT_EDGE, identity);
+            draw::stroke_circle(self.pixmap, center, knob - 0.5, 1.0, LIGHT_EDGE, transform);
         }
     }
 
@@ -740,14 +755,14 @@ impl<'a, A: Copy> Ui<'a, A> {
         let Some(label) = self.labels.get(option, style, color, room) else {
             return;
         };
-        let label_width = pixmap_width(label);
-        let label_height = pixmap_height(label);
+        let label = label.clone();
+        let label_width = label.width();
         let x = segment.x() + (segment.width() - lead - label_width) / 2;
         let center_y = segment.y() + segment.height() / 2;
         if let Some(glyph) = glyph {
-            icons::glyph(self.pixmap, glyph, (x + SEGMENT_GLYPH / 2, center_y), color);
+            self.glyph(glyph, (x + SEGMENT_GLYPH / 2, center_y), color);
         }
-        draw::blit(self.pixmap, label, x + lead, center_y - label_height / 2);
+        label.draw_centered(self.pixmap, x + lead, center_y);
     }
 
     /// A color swatch of `radius` around `center`, ringed in its color
@@ -768,6 +783,7 @@ impl<'a, A: Copy> Ui<'a, A> {
         );
         let hovered = self.hit(rect, action);
         let (x, y) = (to_f32(center.0), to_f32(center.1));
+        let transform = self.transform();
         let radius = to_f32(radius);
         let ring = match (selected, hovered) {
             (true, _) => Some(color),
@@ -775,25 +791,11 @@ impl<'a, A: Copy> Ui<'a, A> {
             (false, false) => None,
         };
         if let Some(ring) = ring {
-            draw::stroke_circle(
-                self.pixmap,
-                (x, y),
-                radius + 4.0,
-                2.0,
-                ring,
-                Transform::identity(),
-            );
+            draw::stroke_circle(self.pixmap, (x, y), radius + 4.0, 2.0, ring, transform);
         }
-        draw::fill_circle(self.pixmap, (x, y), radius, color, Transform::identity());
+        draw::fill_circle(self.pixmap, (x, y), radius, color, transform);
         let edge = ColorU8::from_rgba(0, 0, 0, 31);
-        draw::stroke_circle(
-            self.pixmap,
-            (x, y),
-            radius - 0.5,
-            1.0,
-            edge,
-            Transform::identity(),
-        );
+        draw::stroke_circle(self.pixmap, (x, y), radius - 0.5, 1.0, edge, transform);
     }
 
     /// A check mark `size` pixels across around `center`.
@@ -827,6 +829,7 @@ impl<'a, A: Copy> Ui<'a, A> {
     /// Strokes the line through `points` of a mark `size` pixels across,
     /// rounded, as wide as a check mark of that size.
     fn mark(&mut self, points: [(f32, f32); 3], size: f32, color: ColorU8) {
+        let transform = self.transform();
         let [(x0, y0), (x1, y1), (x2, y2)] = points;
         let mut path = PathBuilder::new();
         path.move_to(x0, y0);
@@ -839,13 +842,8 @@ impl<'a, A: Copy> Ui<'a, A> {
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             };
-            self.pixmap.stroke_path(
-                &path,
-                &draw::solid(color),
-                &stroke,
-                Transform::identity(),
-                None,
-            );
+            self.pixmap
+                .stroke_path(&path, &draw::solid(color), &stroke, transform, None);
         }
     }
 
@@ -900,12 +898,13 @@ impl<'a, A: Copy> Ui<'a, A> {
             (true, false) => with_alpha(palette.text, 200),
         };
         let center = (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2);
-        icons::glyph(self.pixmap, glyph, center, color);
+        self.glyph(glyph, center, color);
     }
 
     /// A text field's frame: a quiet well at rest, and when `focused` a
     /// card with a 2 pixel accent ring inside its edge.
     pub fn field(&mut self, rect: Rect, radius: i32, focused: bool) {
+        let transform = self.transform();
         let palette = self.palette;
         let radius = to_f32(radius);
         if focused {
@@ -916,7 +915,7 @@ impl<'a, A: Copy> Ui<'a, A> {
                 [radius; 4],
                 2.0,
                 palette.accent,
-                Transform::identity(),
+                transform,
             );
         } else {
             self.fill(rect, radius, palette.hover);
@@ -957,8 +956,13 @@ impl<'a, A: Copy> Ui<'a, A> {
         placeholder: &str,
     ) {
         let palette = self.palette;
-        let (Ok(width), Ok(height)) = (u32::try_from(inner.width()), u32::try_from(inner.height()))
-        else {
+        let scale = self.scale();
+        let transform = self.transform();
+        let shown_inner = inner.scale(scale);
+        let (Ok(width), Ok(height)) = (
+            u32::try_from(shown_inner.width()),
+            u32::try_from(shown_inner.height()),
+        ) else {
             return;
         };
         let Some(mut layer) = Pixmap::new(width, height) else {
@@ -975,7 +979,7 @@ impl<'a, A: Copy> Ui<'a, A> {
             let band =
                 Rect::new_clamped(start, center_y - band_height / 2, end - start, band_height);
             let color = with_alpha(palette.accent, 64);
-            draw::fill_rounded(&mut layer, band, [2.0; 4], color, Transform::identity());
+            draw::fill_rounded(&mut layer, band, [2.0; 4], color, transform);
         }
         let (shown, color) = if text.is_empty() {
             (placeholder, palette.text_muted)
@@ -985,8 +989,8 @@ impl<'a, A: Copy> Ui<'a, A> {
         let x = if text.is_empty() { 0 } else { -offset };
         if let Some(label) = self.labels.get(shown, style, color, i32::MAX) {
             // The label already centers its cap height in its line box.
-            let y = (inner.height() - pixmap_height(label)) / 2;
-            draw::blit(&mut layer, label, x, y);
+            let y = (inner.height() - label.height()) / 2;
+            label.draw(&mut layer, x, y);
         }
         if focused && selection.is_empty() {
             let caret_x = (self.labels.cursor_x(text, field.caret(), style) - offset)
@@ -994,9 +998,9 @@ impl<'a, A: Copy> Ui<'a, A> {
             let caret_height = CARET.1.min(inner.height());
             let caret =
                 Rect::new_clamped(caret_x, center_y - caret_height / 2, CARET.0, caret_height);
-            draw::fill_rect(&mut layer, caret, palette.accent, Transform::identity());
+            draw::fill_rect(&mut layer, caret, palette.accent, transform);
         }
-        draw::blit(self.pixmap, &layer, inner.x(), inner.y());
+        draw::blit(self.pixmap, &layer, shown_inner.x(), shown_inner.y());
     }
 
     /// How far a field's line in `style` is scrolled left to keep its
@@ -1135,10 +1139,9 @@ impl<'a, A: Copy> Ui<'a, A> {
             card.width() - 2 * MENU_PADDING,
             card.height() - 2 * MENU_PADDING,
         );
-        let (Ok(width), Ok(height)) = (
-            u32::try_from(viewport.width()),
-            u32::try_from(viewport.height()),
-        ) else {
+        let shown = viewport.scale(self.scale());
+        let (Ok(width), Ok(height)) = (u32::try_from(shown.width()), u32::try_from(shown.height()))
+        else {
             return;
         };
         let Some(mut layer) = Pixmap::new(width, height) else {
@@ -1163,7 +1166,7 @@ impl<'a, A: Copy> Ui<'a, A> {
             );
             inner.menu_rows(inner_card, &heights, entries, highlight, scroll);
         }
-        draw::blit(self.pixmap, &layer, viewport.x(), viewport.y());
+        draw::blit(self.pixmap, &layer, shown.x(), shown.y());
         self.scrollbar(card, scroll, content);
     }
 

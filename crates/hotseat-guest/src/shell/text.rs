@@ -223,7 +223,9 @@ impl TextRenderer {
         }
         if let Some(loaded) = face(&self.faces, style.weight) {
             let mut pen = 0.0;
-            for (start, _, advance) in clusters_of(&mut self.shape, loaded.as_ref(), text, style) {
+            for (start, _, advance) in
+                clusters_of(&mut self.shape, loaded.as_ref(), text, style, 1.0)
+            {
                 if usize::try_from(start).unwrap_or(usize::MAX) >= bytes {
                     break;
                 }
@@ -240,34 +242,38 @@ impl TextRenderer {
     }
 
     /// `text` set in `style` in `color`, cut with an ellipsis to fit
-    /// `max_width`. The pixmap is one line tall, with capital letters
-    /// centered in it and the baseline at the same place for every label
-    /// of that size: a label centered in a row looks centered, and labels
-    /// in the same bar line up. Only the first [`MAX_LABEL_BYTES`] of
-    /// `text` are drawn. `None` when nothing fits, `text` is empty or the
-    /// size isn't a label size.
+    /// `max_width`, drawn `scale` pixels to each of the style's pixels:
+    /// `style` and `max_width` are in screen pixels, the pixmap in buffer
+    /// pixels. The pixmap is one line tall, with capital letters centered
+    /// in it and the baseline at the same place for every label of that
+    /// size: a label centered in a row looks centered, and labels in the
+    /// same bar line up. Only the first [`MAX_LABEL_BYTES`] of `text` are
+    /// drawn. `None` when nothing fits, `text` is empty or the size isn't
+    /// a label size.
     pub fn rasterize(
         &mut self,
         text: &str,
         style: TextStyle,
         color: ColorU8,
         max_width: i32,
+        scale: i32,
     ) -> Option<Pixmap> {
         let text = clip_label(text);
         let size = style.size;
         if text.is_empty() || max_width <= 0 || !(size > 0.0 && size <= MAX_FONT_SIZE) {
             return None;
         }
+        let scale = scale.max(1);
         let line = match face(&self.faces, style.weight) {
             Some(font) => outline_line(
                 font,
-                &mut self.shape,
-                &mut self.scale,
+                (&mut self.shape, &mut self.scale),
                 text,
                 style,
                 max_width,
+                to_f32(scale),
             ),
-            None => bitmap_line(text, size, max_width),
+            None => bitmap_line(text, size, max_width, scale),
         }?;
         line.into_pixmap(color)
     }
@@ -356,20 +362,22 @@ struct Placed {
     x: f32,
 }
 
+/// `text`'s line in `loaded`, set at `style`'s size times `ratio`, the
+/// buffer pixels to each of its pixels, within `max_width` screen pixels.
 fn outline_line(
     loaded: &LoadedFont,
-    shape: &mut ShapeContext,
-    scale: &mut ScaleContext,
+    (shape, scale): (&mut ShapeContext, &mut ScaleContext),
     text: &str,
     style: TextStyle,
     max_width: i32,
+    ratio: f32,
 ) -> Option<Coverage> {
     let font = loaded.as_ref();
-    let size = style.size;
-    let max_width = to_f32(max_width);
-    let clusters = clusters_of(shape, font, text, style);
+    let size = style.size * ratio;
+    let max_width = to_f32(max_width) * ratio;
+    let clusters = clusters_of(shape, font, text, style, ratio);
     let ellipsis = (clusters.iter().map(|(_, _, advance)| advance).sum::<f32>() > max_width)
-        .then(|| clusters_of(shape, font, ELLIPSIS, style));
+        .then(|| clusters_of(shape, font, ELLIPSIS, style, ratio));
     let ellipsis_width: f32 = ellipsis
         .iter()
         .flatten()
@@ -462,17 +470,20 @@ fn outline_line(
 }
 
 /// Shapes `text` into clusters, each with its starting byte offset in `text`,
-/// its glyphs (positioned from the cluster's origin) and its advance.
+/// its glyphs (positioned from the cluster's origin) and its advance, at
+/// `style`'s size times `ratio`. Its tracking is the style's, scaled the
+/// same: a label is spaced alike at every scale.
 fn clusters_of(
     shape: &mut ShapeContext,
     font: FontRef<'_>,
     text: &str,
     style: TextStyle,
+    ratio: f32,
 ) -> Vec<(u32, Vec<Placed>, f32)> {
-    let tracking = style.tracking();
+    let tracking = style.tracking() * ratio;
     let mut shaper = shape
         .builder(font)
-        .size(style.size)
+        .size(style.size * ratio)
         .variations(style.variations())
         .features(style.features())
         .build();
@@ -511,11 +522,14 @@ const BITMAP_COLUMNS: i32 = 5;
 const BITMAP_ROWS: i32 = 7;
 const BITMAP_ADVANCE: i32 = 6;
 
-fn bitmap_line(text: &str, size: f32, max_width: i32) -> Option<Coverage> {
+/// `text`'s line in the bitmap font at `size`, within `max_width` screen
+/// pixels, drawn `ratio` buffer pixels to each screen pixel.
+fn bitmap_line(text: &str, size: f32, max_width: i32, ratio: i32) -> Option<Coverage> {
     // Whole-pixel scaling keeps every stroke crisp: 13 px labels draw
-    // each font pixel as 2 by 2.
-    let scale = to_i32((size / 8.0).round()).max(1);
+    // each font pixel as 2 by 2, and as 4 by 4 at 2x.
+    let scale = to_i32((size / 8.0).round()).max(1) * ratio;
     let advance = BITMAP_ADVANCE * scale;
+    let max_width = max_width.saturating_mul(ratio);
     let mut chars: Vec<char> = text.chars().collect();
     let fits = |count: usize| {
         i32::try_from(count).map_or(i32::MAX, |count| count.saturating_mul(advance)) <= max_width
@@ -727,17 +741,37 @@ mod tests {
     #[test]
     fn the_bitmap_font_draws_legible_labels_and_truncates() {
         let mut text = TextRenderer::bitmap();
-        let label = text.rasterize("Inbox", BODY, INK, 400).expect("label");
+        let label = text.rasterize("Inbox", BODY, INK, 400, 1).expect("label");
         // 5 glyphs at 2x scale, 12 px apart.
         assert_eq!((label.width(), label.height()), (60, 18));
         assert!(inked_columns(&label) > 20);
 
         let cut = text
-            .rasterize("A very long window title", BODY, INK, 100)
+            .rasterize("A very long window title", BODY, INK, 100, 1)
             .expect("label");
         assert!(cut.width() <= 100);
-        assert!(text.rasterize("Inbox", BODY, INK, 10).is_none());
-        assert!(text.rasterize("", BODY, INK, 100).is_none());
+        assert!(text.rasterize("Inbox", BODY, INK, 10, 1).is_none());
+        assert!(text.rasterize("", BODY, INK, 100, 1).is_none());
+    }
+
+    /// At 2x a label has twice the pixels each way, cut at twice the
+    /// width, so it lays out as at 1x.
+    #[test]
+    fn a_2x_label_has_twice_the_pixels_of_a_1x_one() {
+        for mut text in [TextRenderer::bitmap(), TextRenderer::new(None)] {
+            let once = text.rasterize("Inbox", BODY, INK, 400, 1).expect("1x");
+            let twice = text.rasterize("Inbox", BODY, INK, 800, 2).expect("2x");
+            assert!(
+                twice.width().abs_diff(2 * once.width()) <= 2,
+                "{} vs {}",
+                twice.width(),
+                once.width()
+            );
+            assert_eq!(twice.height(), 2 * once.height());
+            let long = "A very long window title";
+            let cut = text.rasterize(long, BODY, INK, 100, 2).expect("cut");
+            assert!(cut.width() <= 200, "{}", cut.width());
+        }
     }
 
     #[test]
@@ -747,12 +781,14 @@ mod tests {
         assert_eq!(clip_label(&long).len(), MAX_LABEL_BYTES);
         // Never inside a character.
         assert_eq!(clip_label(&format!("a{long}")).len(), MAX_LABEL_BYTES - 1);
-        let label = text.rasterize(&long, BODY, INK, i32::MAX).expect("label");
+        let label = text
+            .rasterize(&long, BODY, INK, i32::MAX, 1)
+            .expect("label");
         // 128 glyphs at 2x scale, 12 px apart.
         assert_eq!(label.width(), 128 * 12);
         for size in [f32::NAN, f32::INFINITY, -1.0, 0.0, 1e9] {
             assert!(
-                text.rasterize("Inbox", TextStyle::new(size, 400), INK, 400)
+                text.rasterize("Inbox", TextStyle::new(size, 400), INK, 400, 1)
                     .is_none(),
                 "{size}"
             );
@@ -773,7 +809,7 @@ mod tests {
         assert_eq!(read_font(Path::new("/")), None);
         // Refused, the theme falls back to a system font.
         let mut text = TextRenderer::new(Some("/dev/zero"));
-        assert!(text.rasterize("Inbox", BODY, INK, 400).is_some());
+        assert!(text.rasterize("Inbox", BODY, INK, 400, 1).is_some());
     }
 
     #[test]
@@ -808,14 +844,14 @@ mod tests {
     fn a_system_font_when_present_draws_within_the_width() {
         let mut text = TextRenderer::new(None);
         let long = "Quarterly report - final draft (2) - Browser";
-        let label = text.rasterize(long, BODY, INK, 120).expect("label");
+        let label = text.rasterize(long, BODY, INK, 120, 1).expect("label");
         assert!(label.width() <= 121);
         assert!(inked_columns(&label) > 0);
 
         // Capitals sit in the middle of the line, at every weight.
         for weight in [400, 600] {
             let style = TextStyle::new(22.0, weight).tabular();
-            let label = text.rasterize("HEH 10", style, INK, 400).expect("label");
+            let label = text.rasterize("HEH 10", style, INK, 400, 1).expect("label");
             let width = usize::try_from(label.width()).expect("width");
             let inked: Vec<usize> = label
                 .pixels()
