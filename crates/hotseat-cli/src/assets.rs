@@ -1228,6 +1228,13 @@ impl Scratch {
         Ok(Self { path, keep: false })
     }
 
+    /// A hard-linked backup of `source` in `dir`, removed on drop unless kept.
+    pub(crate) fn hard_link(source: &Path, dir: &Path, name: &str) -> io::Result<Self> {
+        let path = Self::name(dir, name, "bak");
+        fs::hard_link(source, &path)?;
+        Ok(Self { path, keep: false })
+    }
+
     /// Leaves what is at the path there: it was moved into place.
     pub(crate) fn keep(mut self) {
         self.keep = true;

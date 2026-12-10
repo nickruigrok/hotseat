@@ -14,9 +14,9 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
@@ -38,10 +38,14 @@ const NO_CHECK_ENV: &str = "HOTSEAT_NO_UPDATE_CHECK";
 const CI_ENV: &str = "CI";
 /// The once-a-day check's record, in the data directory.
 const CACHE_FILE: &str = "update-check.json";
+/// Lock held while staging and committing an update, in the data directory.
+const UPDATE_LOCK: &str = "update.lock";
 /// The largest record read.
 const MAX_CACHE_LEN: u64 = 4 * 1024;
 /// How long a check's answer holds.
 const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// How long to wait before retrying after a failed or timed-out check.
+const FAILED_RETRY_SECS: u64 = 60 * 60;
 /// How long the once-a-day check may take, in all.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a short command waits, once done, for a check still running.
@@ -456,6 +460,7 @@ impl Updater {
     ) -> Result<bool, CliError> {
         let binary_dir = self.binary_dir()?;
         fs::create_dir_all(&self.data_dir)?;
+        let _lock = UpdateLock::acquire(&self.data_dir)?;
         let name = format!("hotseat-{target}.tar.gz");
         let sums_url = format!("{base}/{}", assets::CHECKSUMS);
         let sums = assets::or_cancel(
@@ -673,6 +678,122 @@ fn for_each_file(
     Ok(())
 }
 
+/// Exclusive advisory lock on `<data_dir>/update.lock` so concurrent
+/// `hotseat update` invocations never interleave libraries and binaries
+/// from different releases.
+#[derive(Debug)]
+struct UpdateLock {
+    lock: File,
+}
+
+impl UpdateLock {
+    fn acquire(data_dir: &Path) -> Result<Self, CliError> {
+        let path = data_dir.join(UPDATE_LOCK);
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_dir())
+        {
+            return Err(CliError::Assets(format!(
+                "{} is not a regular file; remove it, or choose another --data-dir",
+                path.display()
+            )));
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Self { lock }),
+            Err(TryLockError::WouldBlock) => Err(CliError::Assets(
+                "another hotseat update is already in progress; wait for it to finish and try \
+                 again"
+                    .to_owned(),
+            )),
+            Err(TryLockError::Error(error)) => Err(CliError::Io(error)),
+        }
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
+}
+
+/// How to undo one completed replacement if a later move fails.
+#[derive(Debug)]
+enum Rollback {
+    /// Put the backed-up regular file back at `target`.
+    RestoreFile { backup: Scratch, target: PathBuf },
+    /// Put the original symbolic link back at `target`.
+    RestoreSymlink {
+        link_target: PathBuf,
+        target: PathBuf,
+    },
+    /// Remove a newly created file that did not exist before the update.
+    Remove(PathBuf),
+}
+
+impl Rollback {
+    fn undo(self) {
+        match self {
+            Self::RestoreFile { backup, target } => {
+                if fs::rename(&backup.path, &target).is_ok() {
+                    backup.keep();
+                }
+            }
+            Self::RestoreSymlink {
+                link_target,
+                target,
+            } => {
+                let _ = fs::remove_file(&target);
+                let _ = symlink(&link_target, &target);
+            }
+            Self::Remove(target) => {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+}
+
+/// Captures a rollback entry for `target` before replacing it, without
+/// removing `target` from disk.
+fn backup_for(target: &Path) -> io::Result<Rollback> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Rollback::Remove(target.to_owned()));
+        }
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(Rollback::RestoreSymlink {
+            link_target: fs::read_link(target)?,
+            target: target.to_owned(),
+        });
+    }
+    let dir = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target.file_name().and_then(OsStr::to_str).unwrap_or(BINARY);
+    let backup = if let Ok(backup) = Scratch::hard_link(target, dir, name) {
+        backup
+    } else {
+        let (backup, mut dst) = Scratch::file(dir, &format!("{name}.bak"))?;
+        let mut src = File::open(target)?;
+        io::copy(&mut src, &mut dst)?;
+        dst.set_permissions(meta.permissions())?;
+        dst.sync_all()?;
+        backup
+    };
+    Ok(Rollback::RestoreFile {
+        backup,
+        target: target.to_owned(),
+    })
+}
+
 /// A release's files, each in a temporary file beside where it goes.
 #[derive(Debug)]
 struct Staged {
@@ -684,12 +805,37 @@ struct Staged {
 
 impl Staged {
     /// Moves each file into place, `hotseat` last, so it never runs
-    /// without the libraries it came with.
+    /// without the libraries it came with. On any failure, restores every
+    /// file already replaced so no mixed installation is left behind.
     fn commit(self, binary: &Path) -> Result<(), CliError> {
-        for (part, target) in self.files {
-            place(part, &target)?;
+        let mut applied: Vec<Rollback> = Vec::with_capacity(self.files.len() + 1);
+        let moves = self
+            .files
+            .into_iter()
+            .chain(std::iter::once((self.binary, binary.to_owned())));
+        for (part, target) in moves {
+            let rollback = match backup_for(&target) {
+                Ok(rollback) => rollback,
+                Err(error) => {
+                    for entry in applied.into_iter().rev() {
+                        entry.undo();
+                    }
+                    return Err(CliError::Assets(format!(
+                        "couldn't back up {} before replacing it: {error}",
+                        target.display()
+                    )));
+                }
+            };
+            if let Err(error) = place(part, &target) {
+                for entry in applied.into_iter().rev() {
+                    entry.undo();
+                }
+                return Err(error);
+            }
+            applied.push(rollback);
         }
-        place(self.binary, binary)
+        // All moves succeeded: dropping `applied` removes backup hard links.
+        Ok(())
     }
 }
 
@@ -790,9 +936,18 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// When the check last ran and the latest release it found, from
-/// `data_dir`'s record.
-fn read_cache(data_dir: &Path) -> Option<(u64, Version)> {
+/// What `<data_dir>/update-check.json` stores: the last successful check's
+/// timestamp and answer, and the last attempt's timestamp so offline runs
+/// back off instead of retrying on every command.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CacheRecord {
+    checked_at: Option<u64>,
+    attempted_at: Option<u64>,
+    latest: Option<Version>,
+}
+
+/// Reads `<data_dir>/update-check.json` when it is a regular JSON file.
+fn read_cache(data_dir: &Path) -> Option<CacheRecord> {
     let path = data_dir.join(CACHE_FILE);
     if !fs::symlink_metadata(&path).ok()?.is_file() {
         return None;
@@ -804,27 +959,70 @@ fn read_cache(data_dir: &Path) -> Option<(u64, Version)> {
         .read_to_string(&mut text)
         .ok()?;
     let record: serde_json::Value = serde_json::from_str(&text).ok()?;
-    Some((
-        record.get("checked_at")?.as_u64()?,
-        Version::parse(record.get("latest")?.as_str()?)?,
-    ))
+    let object = record.as_object()?;
+    let checked_at = match object.get("checked_at") {
+        Some(value) => Some(value.as_u64()?),
+        None => None,
+    };
+    let attempted_at = match object.get("attempted_at") {
+        Some(value) => Some(value.as_u64()?),
+        None => None,
+    };
+    let latest = match object.get("latest") {
+        Some(value) => Some(Version::parse(value.as_str()?)?),
+        None => None,
+    };
+    if checked_at.is_none() && attempted_at.is_none() && latest.is_none() {
+        return None;
+    }
+    Some(CacheRecord {
+        checked_at,
+        attempted_at,
+        latest,
+    })
 }
 
 /// Records in `data_dir` that the latest release was `latest` at `now`.
 /// Best effort: a record that can't be written is asked again next time.
 fn write_cache(data_dir: &Path, now: u64, latest: &Version) {
-    let _ = try_write_cache(data_dir, now, latest);
+    let record = CacheRecord {
+        checked_at: Some(now),
+        attempted_at: Some(now),
+        latest: Some(latest.clone()),
+    };
+    let _ = try_write_cache(data_dir, &record);
 }
 
-fn try_write_cache(data_dir: &Path, now: u64, latest: &Version) -> io::Result<()> {
+/// Records that an update check attempt started at `now`, preserving any
+/// previous successful answer so offline or aborted commands back off.
+fn write_attempt(data_dir: &Path, now: u64, previous: Option<&CacheRecord>) {
+    let record = CacheRecord {
+        checked_at: previous.and_then(|record| record.checked_at),
+        attempted_at: Some(now),
+        latest: previous.and_then(|record| record.latest.clone()),
+    };
+    let _ = try_write_cache(data_dir, &record);
+}
+
+fn try_write_cache(data_dir: &Path, record: &CacheRecord) -> io::Result<()> {
     let path = data_dir.join(CACHE_FILE);
     if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
         return Err(assets::invalid(format!("{} is not a file", path.display())));
     }
     fs::create_dir_all(data_dir)?;
-    let record = serde_json::json!({ "checked_at": now, "latest": format!("v{latest}") });
+    let mut map = serde_json::Map::new();
+    if let Some(checked_at) = record.checked_at {
+        map.insert("checked_at".to_owned(), serde_json::json!(checked_at));
+    }
+    if let Some(attempted_at) = record.attempted_at {
+        map.insert("attempted_at".to_owned(), serde_json::json!(attempted_at));
+    }
+    if let Some(latest) = &record.latest {
+        map.insert("latest".to_owned(), serde_json::json!(format!("v{latest}")));
+    }
+    let body = serde_json::Value::Object(map).to_string();
     let (part, mut file) = Scratch::file(data_dir, CACHE_FILE)?;
-    file.write_all(record.to_string().as_bytes())?;
+    file.write_all(body.as_bytes())?;
     fs::rename(&part.path, &path)?;
     part.keep();
     Ok(())
@@ -879,27 +1077,37 @@ async fn check_for_update(
     if !env.allows_check() || current.is_dev() {
         return None;
     }
-    let latest = match read_cache(data_dir) {
-        Some((checked_at, latest))
-            if checked_at <= now && now - checked_at < CHECK_INTERVAL_SECS =>
+    let cached = read_cache(data_dir);
+    if let Some(record) = &cached {
+        if let (Some(checked_at), Some(latest)) = (record.checked_at, &record.latest)
+            && checked_at <= now
+            && now - checked_at < CHECK_INTERVAL_SECS
         {
-            latest
+            return (latest > current).then(|| notice(latest, current));
         }
-        _ => {
-            let sources =
-                Sources::from_vars(env.releases_url.as_deref(), env.release_base_url.as_deref())
-                    .ok()?;
-            let releases = sources.releases().ok()?;
-            let max_time = CHECK_TIMEOUT.as_secs().to_string();
-            let latest =
-                tokio::time::timeout(CHECK_TIMEOUT, latest(releases, &["--max-time", &max_time]))
-                    .await
-                    .ok()?
-                    .ok()?;
-            write_cache(data_dir, now, &latest);
-            latest
+        if let Some(attempted_at) = record.attempted_at
+            && attempted_at <= now
+            && now - attempted_at < FAILED_RETRY_SECS
+        {
+            return record
+                .latest
+                .as_ref()
+                .filter(|latest| *latest > current)
+                .map(|latest| notice(latest, current));
         }
-    };
+    }
+    let sources =
+        Sources::from_vars(env.releases_url.as_deref(), env.release_base_url.as_deref()).ok()?;
+    let releases = sources.releases().ok()?;
+    // Record the attempt before calling curl so offline or aborted checks back
+    // off instead of stalling every subsequent short command.
+    write_attempt(data_dir, now, cached.as_ref());
+    let max_time = CHECK_TIMEOUT.as_secs().to_string();
+    let latest = tokio::time::timeout(CHECK_TIMEOUT, latest(releases, &["--max-time", &max_time]))
+        .await
+        .ok()?
+        .ok()?;
+    write_cache(data_dir, now, &latest);
     (latest > *current).then(|| notice(&latest, current))
 }
 
@@ -1097,11 +1305,13 @@ mod tests {
         fn assert_untouched(&self) {
             assert_eq!(self.binary(), b"old");
             assert_eq!(names(&self.dir.path().join("bin")), ["hotseat"]);
-            // At most the check's record: no libraries, no scratch files.
+            // At most the check's record and lock file: no libraries, no scratch files.
             let data = &self.updater.data_dir;
             if data.exists() {
                 assert!(
-                    names(data).iter().all(|name| name == CACHE_FILE),
+                    names(data)
+                        .iter()
+                        .all(|name| name == CACHE_FILE || name == UPDATE_LOCK),
                     "{:?}",
                     names(data)
                 );
@@ -1264,10 +1474,17 @@ mod tests {
         assert_eq!(mode(&data.join("lib/libkrunfw.5.dylib")), 0o644);
         assert_eq!(fs::read(data.join(LICENSES)).expect("reads"), b"GPL");
         assert_eq!(mode(&data.join(LICENSES)), 0o644);
-        assert_eq!(read_cache(&data), Some((1_000_000, version("0.2.0"))));
+        assert_eq!(
+            read_cache(&data),
+            Some(CacheRecord {
+                checked_at: Some(1_000_000),
+                attempted_at: Some(1_000_000),
+                latest: Some(version("0.2.0")),
+            })
+        );
         // Nothing temporary is left.
         assert_eq!(names(&install.dir.path().join("bin")), ["hotseat"]);
-        assert_eq!(names(&data), [LICENSES, "lib", CACHE_FILE]);
+        assert_eq!(names(&data), [LICENSES, "lib", CACHE_FILE, UPDATE_LOCK]);
         assert_eq!(server.hits("/latest"), 1);
         assert_eq!(server.hits("/download/v0.2.0/SHA256SUMS.txt"), 1);
         assert_eq!(server.hits(&format!("GET /download/v0.2.0/{ARCHIVE}")), 1);
@@ -1307,7 +1524,11 @@ mod tests {
         install.assert_untouched();
         assert_eq!(
             read_cache(&install.updater.data_dir),
-            Some((1_000_000, version("0.2.0")))
+            Some(CacheRecord {
+                checked_at: Some(1_000_000),
+                attempted_at: Some(1_000_000),
+                latest: Some(version("0.2.0")),
+            })
         );
 
         let install = installed("0.2.0", &server.base);
@@ -1333,7 +1554,11 @@ mod tests {
         // Installing a pinned version never overwrites the cached latest release.
         assert_eq!(
             read_cache(&install.updater.data_dir),
-            Some((900_000, version("0.2.0")))
+            Some(CacheRecord {
+                checked_at: Some(900_000),
+                attempted_at: Some(900_000),
+                latest: Some(version("0.2.0")),
+            })
         );
         assert_eq!(server.hits("/latest"), 0);
         assert_eq!(server.hits(&format!("GET /download/v0.1.5/{ARCHIVE}")), 1);
@@ -1532,8 +1757,7 @@ mod tests {
         let outside = TempDir::new();
         let install = installed("0.1.0", &server.base);
         fs::create_dir_all(&install.updater.data_dir).expect("mkdir data");
-        std::os::unix::fs::symlink(outside.path(), install.updater.data_dir.join("lib"))
-            .expect("links");
+        symlink(outside.path(), install.updater.data_dir.join("lib")).expect("links");
         let error = install.run(None, false).await.expect_err("refused");
         assert!(error.to_string().contains("is not a directory"), "{error}");
         assert_eq!(install.binary(), b"old");
@@ -1573,7 +1797,14 @@ mod tests {
         let shown = check_for_update(&terminal(&server.base), &current, data.path(), NOW).await;
         assert_eq!(shown.as_deref(), Some(expected.as_str()));
         assert_eq!(server.requests(), ["HEAD /latest"]);
-        assert_eq!(read_cache(data.path()), Some((NOW, version("0.2.0"))));
+        assert_eq!(
+            read_cache(data.path()),
+            Some(CacheRecord {
+                checked_at: Some(NOW),
+                attempted_at: Some(NOW),
+                latest: Some(version("0.2.0")),
+            })
+        );
         assert_eq!(names(data.path()), [CACHE_FILE]);
 
         // So is one from the future, or one that can't be read.
@@ -1594,7 +1825,7 @@ mod tests {
         let link_dir = TempDir::new();
         let target = link_dir.path().join("elsewhere");
         fs::write(&target, b"mine").expect("writes");
-        std::os::unix::fs::symlink(&target, link_dir.path().join(CACHE_FILE)).expect("links");
+        symlink(&target, link_dir.path().join(CACHE_FILE)).expect("links");
         let shown = check_for_update(&terminal(&server.base), &current, link_dir.path(), NOW).await;
         assert_eq!(shown.as_deref(), Some(expected.as_str()));
         assert_eq!(fs::read(&target).expect("reads"), b"mine");
@@ -1643,13 +1874,8 @@ mod tests {
         }
         assert!(opted_out(CI_ENV, "").allows_check());
 
-        // A host that isn't there, or a mirror with no latest, shows
-        // nothing and records nothing.
-        let unreachable = terminal("http://127.0.0.1:1");
-        assert_eq!(
-            check_for_update(&unreachable, &current, data.path(), NOW).await,
-            None
-        );
+        // A mirror with no latest or an invalid address shows nothing and
+        // records nothing.
         let mirror = CheckEnv {
             tty: true,
             release_base_url: Some(server.base.clone().into()),
@@ -1666,5 +1892,115 @@ mod tests {
         );
         assert_eq!(names(data.path()), Vec::<String>::new());
         assert_eq!(server.requests(), Vec::<String>::new());
+
+        // An offline/unreachable attempt records `attempted_at` so subsequent
+        // commands back off for FAILED_RETRY_SECS instead of waiting again.
+        let unreachable = terminal("http://127.0.0.1:1");
+        assert_eq!(
+            check_for_update(&unreachable, &current, data.path(), NOW).await,
+            None
+        );
+        assert_eq!(
+            read_cache(data.path()),
+            Some(CacheRecord {
+                checked_at: None,
+                attempted_at: Some(NOW),
+                latest: None,
+            })
+        );
+        // Even if the server is reachable right afterwards, backoff skips it.
+        assert_eq!(
+            check_for_update(
+                &terminal(&server.base),
+                &current,
+                data.path(),
+                NOW + FAILED_RETRY_SECS - 1
+            )
+            .await,
+            None
+        );
+        assert_eq!(server.requests(), Vec::<String>::new());
+        // Once the retry window elapses, it tries again and succeeds.
+        assert_eq!(
+            check_for_update(
+                &terminal(&server.base),
+                &current,
+                data.path(),
+                NOW + FAILED_RETRY_SECS
+            )
+            .await
+            .as_deref(),
+            Some(notice(&version("0.2.0"), &current).as_str())
+        );
+        assert_eq!(server.hits("/latest"), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_update_is_rejected_while_lock_is_held() {
+        let server = releases("v0.2.0", published("v0.2.0", &release_archive())).await;
+        let install = installed("0.1.0", &server.base);
+        fs::create_dir_all(&install.updater.data_dir).expect("mkdir data");
+        let lock = UpdateLock::acquire(&install.updater.data_dir).expect("acquires lock");
+        let error = install.run(None, false).await.expect_err("blocked by lock");
+        assert!(error.to_string().contains("already in progress"), "{error}");
+        assert_eq!(server.hits(ARCHIVE), 0);
+        install.assert_untouched();
+        drop(lock);
+        // Once released, the update succeeds.
+        install
+            .run(None, false)
+            .await
+            .expect("updates after unlock");
+        assert_eq!(install.binary(), b"new");
+    }
+
+    #[test]
+    fn failed_commit_restores_replaced_files_and_removes_new_ones() {
+        let dir = TempDir::new();
+        let bin_dir = dir.path().join("bin");
+        let data_dir = dir.path().join("data");
+        let lib_dir = data_dir.join(LIB_DIR);
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&lib_dir).expect("mkdir lib");
+
+        // Pre-existing library and binary; licenses file is newly added.
+        let lib_path = lib_dir.join("libkrun.dylib");
+        fs::write(&lib_path, b"old-krun").expect("write old lib");
+        let licenses_path = data_dir.join(LICENSES);
+
+        // Stage a replacement library, a new licenses file, and a new binary.
+        let (library, mut f) = Scratch::file(&lib_dir, "libkrun.dylib").expect("stage lib");
+        f.write_all(b"new-krun").expect("write lib");
+        drop(f);
+        let (license, mut f) = Scratch::file(&data_dir, LICENSES).expect("stage lic");
+        f.write_all(b"new-lic").expect("write lic");
+        drop(f);
+        let (binary, mut f) = Scratch::file(&bin_dir, BINARY).expect("stage bin");
+        f.write_all(b"new-bin").expect("write bin");
+        drop(f);
+
+        // Point the final binary at a missing subdirectory so backup succeeds
+        // and the final `place()` rename fails AFTER `libkrun.dylib` and
+        // `THIRD_PARTY_LICENSES.txt` have already been moved into place.
+        let missing_bin = bin_dir.join("missing/hotseat");
+
+        let staged = Staged {
+            files: vec![
+                (library, lib_path.clone()),
+                (license, licenses_path.clone()),
+            ],
+            binary,
+            libraries: true,
+        };
+        let error = staged.commit(&missing_bin).expect_err("commit fails");
+        assert!(error.to_string().contains("couldn't put"), "{error}");
+
+        // Prior library restored, newly added licenses file removed, and no
+        // backup or staging files left behind.
+        assert_eq!(fs::read(&lib_path).expect("read lib"), b"old-krun");
+        assert!(!licenses_path.exists(), "new file was rolled back");
+        assert_eq!(names(&lib_dir), ["libkrun.dylib"]);
+        assert_eq!(names(&data_dir), ["lib"]);
+        assert_eq!(names(&bin_dir), Vec::<String>::new());
     }
 }
