@@ -21,8 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hotseat_proto::MAX_FILE_SEGMENT_LEN;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, mkdirat, openat,
-    renameat_with, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, fchmod, flock, fstat,
+    mkdirat, openat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
 
@@ -90,6 +90,7 @@ pub fn move_to_trash(home: &Path, path: &Path) -> io::Result<TrashEntry> {
     statat(&parent, *name, AtFlags::SYMLINK_NOFOLLOW)?;
     let owner = owner(&home_fd)?;
     let trash = walk(&home_fd, &TRASH.map(OsStr::new), true, owner)?;
+    lock_trash(&trash, FlockOperation::LockExclusive)?;
     let files = walk(&trash, &[OsStr::new(FILES)], true, owner)?;
     let info = walk(&trash, &[OsStr::new(INFO)], true, owner)?;
     let original: PathBuf = std::iter::once(home.as_os_str())
@@ -152,7 +153,10 @@ pub fn move_to_trash(home: &Path, path: &Path) -> io::Result<TrashEntry> {
 ///
 /// When the Trash is there but can't be read.
 pub fn list_trash(home: &Path) -> io::Result<Vec<TrashEntry>> {
-    let Some((files, info)) = existing(home)? else {
+    let Some(TrashDirs {
+        _lock, files, info, ..
+    }) = existing(home, FlockOperation::LockShared)?
+    else {
         return Ok(Vec::new());
     };
     let mut entries = Vec::new();
@@ -195,7 +199,9 @@ pub fn list_trash(home: &Path) -> io::Result<Vec<TrashEntry>> {
 pub fn restore_from_trash(home: &Path, name: &OsStr) -> io::Result<PathBuf> {
     let name = plain(name)?;
     let home_fd = open_dir(CWD, home)?;
-    let (files, info) = existing_in(&home_fd)?.ok_or(io::ErrorKind::NotFound)?;
+    let TrashDirs {
+        _lock, files, info, ..
+    } = existing_in(&home_fd, FlockOperation::LockExclusive)?.ok_or(io::ErrorKind::NotFound)?;
     let info_name = info_name(name);
     let (original, _) =
         read_info(&info, info_name.as_os_str()).ok_or_else(|| invalid("no trash info"))?;
@@ -225,7 +231,9 @@ pub fn restore_from_trash(home: &Path, name: &OsStr) -> io::Result<PathBuf> {
 /// couldn't be deleted.
 pub fn delete_permanently(home: &Path, name: &OsStr) -> io::Result<()> {
     let name = plain(name)?;
-    let (files, info) = existing(home)?.ok_or(io::ErrorKind::NotFound)?;
+    let TrashDirs {
+        _lock, files, info, ..
+    } = existing(home, FlockOperation::LockExclusive)?.ok_or(io::ErrorKind::NotFound)?;
     remove_at(&files, &CString::new(name.as_bytes())?, 0)?;
     match unlinkat(&info, info_name(name).as_os_str(), AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
@@ -239,7 +247,10 @@ pub fn delete_permanently(home: &Path, name: &OsStr) -> io::Result<()> {
 ///
 /// Why something couldn't be deleted.
 pub fn empty_trash(home: &Path) -> io::Result<()> {
-    let Some((files, info)) = existing(home)? else {
+    let Some(TrashDirs {
+        _lock, files, info, ..
+    }) = existing(home, FlockOperation::LockExclusive)?
+    else {
         return Ok(());
     };
     for dir in [&files, &info] {
@@ -333,22 +344,47 @@ fn children(dir: &OwnedFd) -> io::Result<Vec<CString>> {
         .collect())
 }
 
-/// The Trash's `files` and `info` in `home`, or `None` while there is no
-/// Trash.
-fn existing(home: &Path) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
+/// Open Trash folders, keeping the `flock` on `.local/share/Trash` held
+/// until dropped so concurrent moves, restores and empties never split a
+/// file from its `.trashinfo`.
+struct TrashDirs {
+    _lock: OwnedFd,
+    files: OwnedFd,
+    info: OwnedFd,
+}
+
+fn lock_trash(trash: &OwnedFd, op: FlockOperation) -> io::Result<()> {
+    loop {
+        match flock(trash, op) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+}
+
+/// The Trash's `files` and `info` in `home`, locked with `op`, or `None`
+/// while there is no Trash.
+fn existing(home: &Path, op: FlockOperation) -> io::Result<Option<TrashDirs>> {
     match open_dir(CWD, home) {
-        Ok(home) => existing_in(&home),
+        Ok(home) => existing_in(&home, op),
         Err(Errno::NOENT) => Ok(None),
         Err(errno) => Err(errno.into()),
     }
 }
 
-/// The Trash's `files` and `info` in the home `home`, or `None` while
-/// there is no Trash.
-fn existing_in(home: &OwnedFd) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
+/// The Trash's `files` and `info` in the home `home`, locked with `op`, or
+/// `None` while there is no Trash.
+fn existing_in(home: &OwnedFd, op: FlockOperation) -> io::Result<Option<TrashDirs>> {
     let opened = walk(home, &TRASH.map(OsStr::new), false, None).and_then(|trash| {
+        lock_trash(&trash, op)?;
         let files = open_dir(&trash, FILES)?;
-        Ok((files, open_dir(&trash, INFO)?))
+        let info = open_dir(&trash, INFO)?;
+        Ok(TrashDirs {
+            _lock: trash,
+            files,
+            info,
+        })
     });
     match opened {
         Ok(trash) => Ok(Some(trash)),
@@ -804,5 +840,39 @@ mod tests {
 
         empty_trash(&home.home()).expect("emptied");
         assert!(is_empty(&home.home()));
+    }
+
+    #[test]
+    fn concurrent_trash_and_empty_never_leave_unrestorable_files() {
+        let home = Home::new("concurrent");
+        let root = home.home();
+        let files: Vec<PathBuf> = (0..30)
+            .map(|i| {
+                let path = root.join(format!("item-{i}.txt"));
+                fs::write(&path, format!("data-{i}")).expect("write");
+                path
+            })
+            .collect();
+        let root_empty = root.clone();
+        let emptier = std::thread::spawn(move || {
+            for _ in 0..30 {
+                empty_trash(&root_empty).expect("empty");
+            }
+        });
+        for path in files {
+            move_to_trash(&root, &path).expect("trash");
+        }
+        emptier.join().expect("joined");
+        let listed = list_trash(&root).expect("listed");
+        let in_files: Vec<_> = fs::read_dir(files_dir(&root))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            in_files.len(),
+            listed.len(),
+            "every remaining file in Trash/files must have its .trashinfo"
+        );
     }
 }
