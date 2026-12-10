@@ -87,7 +87,7 @@ impl DesktopItem {
 /// it did without listing and re-parsing everything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
-    modified: (i64, i64),
+    modified: (i128, i128),
     inode: u64,
     device: i128,
     shortcuts: u64,
@@ -623,7 +623,7 @@ fn mix_stat(hash: &mut u64, stat: &rustix::fs::Stat) {
 
 fn make_stamp(stat: &rustix::fs::Stat, shortcuts: u64) -> Stamp {
     Stamp {
-        modified: (stat.st_mtime, stat.st_mtime_nsec),
+        modified: (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec)),
         inode: stat.st_ino,
         device: i128::from(stat.st_dev),
         shortcuts,
