@@ -38,11 +38,16 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release --locked -p hotseat-guest
+        with:
+          # A cache from before nasm holds an OpenH264 built without SIMD.
+          key: nasm-v1
+      # nasm before the guest: without it, OpenH264 quietly leaves out its
+      # x86 SIMD code and encodes several times slower on amd64.
       - run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            debootstrap debian-archive-keyring squashfs-tools
+            debootstrap debian-archive-keyring squashfs-tools nasm
+      - run: cargo build --release --locked -p hotseat-guest
       - run: mkdir -p dist && cp target/release/hotseat-guest dist/hotseat-guest
       # The image's timestamps are the last commit's; sudo drops the
       # environment but what it is told to keep.

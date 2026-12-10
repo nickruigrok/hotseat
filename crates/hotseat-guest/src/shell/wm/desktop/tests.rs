@@ -1109,6 +1109,7 @@ fn arrow_keys_and_wheel_scroll_offscreen_desktop_columns_into_view() {
                 y: 300,
                 dx: 0,
                 dy,
+                continuous: false,
             },
             at,
         );

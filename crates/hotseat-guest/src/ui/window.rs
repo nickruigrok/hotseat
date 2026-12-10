@@ -43,6 +43,9 @@ const BUTTON_RIGHT: u32 = 0x111;
 /// The largest window drawn, either way round, so a configure can't ask
 /// for a huge buffer.
 const MAX_SIDE: u32 = 8192;
+/// How far one notch of a mouse wheel scrolls, in pixels; a touchpad
+/// scrolls pixel for pixel.
+const WHEEL_NOTCH: f32 = 48.0;
 /// The types text is put on the clipboard as.
 const TEXT_MIMES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 /// The types text is pasted from, the best first.
@@ -181,7 +184,7 @@ pub fn run_on<V: AppView + 'static>(
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=3, ())?;
-    let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=7, ())?;
+    let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=8, ())?;
     seat.get_pointer(&qh, ());
     seat.get_keyboard(&qh, ());
     // The clipboard and drops: a compositor without them still shows the
@@ -227,7 +230,7 @@ pub fn run_on<V: AppView + 'static>(
         dirty: true,
         frame_callback: None,
         closed: false,
-        pointer: (0, 0),
+        pointer: Pointer::default(),
         modifiers: 0,
         serial: 0,
         data,
@@ -266,6 +269,15 @@ impl Drop for Buffers {
     }
 }
 
+/// Where the pointer is, and how its current frame scrolls.
+#[derive(Default)]
+struct Pointer {
+    at: (i32, i32),
+    /// Whether this frame scrolled by wheel notches, which set how far it
+    /// scrolls in place of its axis event.
+    notched: bool,
+}
+
 struct State<V> {
     view: V,
     font: Option<String>,
@@ -284,7 +296,7 @@ struct State<V> {
     /// before it is doesn't ask for another.
     frame_callback: Option<wl_callback::WlCallback>,
     closed: bool,
-    pointer: (i32, i32),
+    pointer: Pointer,
     modifiers: u32,
     /// The last input event's serial, which a copy must name.
     serial: u32,
@@ -677,7 +689,7 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let (x, y) = state.pointer;
+        let (x, y) = state.pointer.at;
         let redraw = match event {
             wl_pointer::Event::Enter {
                 surface_x,
@@ -690,7 +702,7 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
                 ..
             } => {
                 let (x, y) = at(surface_x, surface_y);
-                state.pointer = (x, y);
+                state.pointer.at = (x, y);
                 state.view.on_pointer(PointerEvent::Motion { x, y })
             }
             wl_pointer::Event::Leave { .. } => state.view.on_pointer(PointerEvent::Leave),
@@ -716,17 +728,30 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
                 };
                 event.is_some_and(|event| state.view.on_pointer(event))
             }
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value120,
+            } => {
+                state.pointer.notched = true;
+                #[expect(clippy::cast_precision_loss, reason = "a wheel turn is a few notches")]
+                let notches = value120 as f32 / 120.0;
+                state.view.on_scroll(x, y, notches * WHEEL_NOTCH)
+            }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 value,
                 ..
-            } => {
+            } if !state.pointer.notched => {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "a wheel step is a few pixels"
                 )]
                 let delta = value as f32;
                 state.view.on_scroll(x, y, delta)
+            }
+            wl_pointer::Event::Frame => {
+                state.pointer.notched = false;
+                false
             }
             _ => false,
         };

@@ -250,11 +250,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-      - run: cargo build --release --locked -p hotseat-guest
+      # nasm before the guest: without it, OpenH264 quietly leaves out its
+      # x86 SIMD code and encodes several times slower on amd64.
       - run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            debootstrap debian-archive-keyring squashfs-tools zstd
+            debootstrap debian-archive-keyring squashfs-tools zstd nasm
+      - run: cargo build --release --locked -p hotseat-guest
       # The image's timestamps are the last commit's; sudo drops the
       # environment but what it is told to keep.
       - run: |

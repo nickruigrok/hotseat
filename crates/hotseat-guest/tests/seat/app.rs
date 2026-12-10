@@ -29,6 +29,10 @@ pub(crate) enum PointerEvent {
     Motion(f64, f64),
     Button(u32, bool),
     Axis(f64),
+    /// Where the scroll comes from: a wheel, or fingers on a touchpad.
+    Source(wl_pointer::AxisSource),
+    Value120(i32),
+    AxisStop,
 }
 
 /// What an app saw of a drag over it.
@@ -58,6 +62,8 @@ pub(crate) struct App {
     pub(crate) closed: bool,
     pub(crate) decoration: Option<zxdg_toplevel_decoration_v1::Mode>,
     pub(crate) pointer: Vec<PointerEvent>,
+    /// How many of `pointer` had come at each `wl_pointer.frame`.
+    pub(crate) pointer_frame_ends: Vec<usize>,
     pub(crate) keymap: Option<String>,
     pub(crate) keyboard_focus: bool,
     pub(crate) keys: Vec<(u32, bool)>,
@@ -206,6 +212,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 )
             }
             wl_pointer::Event::Axis { value, .. } => PointerEvent::Axis(value),
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(source),
+            } => PointerEvent::Source(source),
+            wl_pointer::Event::AxisValue120 { value120, .. } => PointerEvent::Value120(value120),
+            wl_pointer::Event::AxisStop { .. } => PointerEvent::AxisStop,
+            wl_pointer::Event::Frame => {
+                app.pointer_frame_ends.push(app.pointer.len());
+                return;
+            }
             _ => return,
         };
         app.pointer.push(event);
@@ -403,7 +418,7 @@ impl Client {
         let shm = globals.bind(&qh, 1..=1, ()).expect("wl_shm");
         let wm_base = globals.bind(&qh, 1..=3, ()).expect("xdg_wm_base");
         let decorations = globals.bind(&qh, 1..=1, ()).expect("decorations");
-        let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=7, ()).expect("wl_seat");
+        let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=8, ()).expect("wl_seat");
         let _output: wl_output::WlOutput = globals.bind(&qh, 2..=4, ()).expect("wl_output");
         seat.get_pointer(&qh, ());
         seat.get_keyboard(&qh, ());

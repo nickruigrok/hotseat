@@ -22,9 +22,9 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use hotseat_proto::{
     ActionOutcome, BudgetedReceiver, BudgetedSender, ByteBudget, CdpTarget, ControlAction,
-    FileOutcome, GuestMessage, HostMessage, MAX_CDP_QUEUED_BYTES, Received, RpcError, SeatEvent,
-    SeatMode, SeatStatus, StreamFrame, Viewport, budgeted_queue, charge_evicting,
-    decode_guest_message, encode_host_message, largest_queue,
+    FileOutcome, FrameTag, GuestMessage, HostMessage, MAX_CDP_QUEUED_BYTES, MAX_MESSAGE_LEN,
+    Received, RpcError, SeatEvent, SeatMode, SeatStatus, StreamFrame, Viewport, budgeted_queue,
+    charge_evicting, decode_guest_message, encode_host_message, largest_queue, rpc::CHANNEL_STREAM,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -40,14 +40,18 @@ use crate::{HostError, Result};
 /// A stream message's payload is the frame byte for byte, header included,
 /// so viewers get it without re-encoding.
 const MESSAGE_HEADER_LEN: usize = 5;
+/// The header before every frame's payload, `[u8 tag][u32 length]`.
+const FRAME_HEADER_LEN: usize = 5;
 /// How long to wait between attempts to reach a guest still booting.
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// Bytes read from the guest at a time, at least.
 const READ_CHUNK: usize = 64 * 1024;
 /// Messages waiting for the writer; past this, senders wait.
 const OUTGOING_QUEUE: usize = 256;
-/// Stream frames a viewer may fall behind by before it skips ahead.
-const FRAME_BUFFER: usize = 256;
+/// Stream frames a viewer may fall behind by before it skips ahead: a few
+/// seconds of motion at most, as a viewer far behind is better off taking a
+/// fresh screen than replaying a stale backlog.
+const FRAME_BUFFER: usize = 16;
 /// Events a listener may fall behind by before it misses some.
 const EVENT_BUFFER: usize = 256;
 /// How long an agent action or a file transfer may take.
@@ -271,6 +275,22 @@ impl Shared {
         self.agent_activity.send_modify(|tick| {
             *tick = tick.wrapping_add(1);
         });
+    }
+
+    /// Hands the picture or sound frame at the front of `buffer` to viewers
+    /// unread, when no replay records it: nothing in it concerns the host,
+    /// and it is most of the bytes. True when it took one.
+    fn pass_on(&self, buffer: &mut BytesMut) -> bool {
+        if self.tap.is_some() {
+            return false;
+        }
+        let Some(used) = media_message(buffer) else {
+            return false;
+        };
+        let raw = buffer.split_to(used).freeze();
+        // No viewer is no error.
+        let _ = self.frames.send(raw.slice(MESSAGE_HEADER_LEN..));
+        true
     }
 
     fn dispatch(&self, message: GuestMessage, raw: &Bytes) {
@@ -963,9 +983,35 @@ async fn read_ready(stream: &mut UnixStream) -> Result<Option<(GuestReady, Bytes
     }
 }
 
+/// The length of the complete stream message at the front of `buffer`
+/// when it carries a tile, video or audio frame whose own length agrees
+/// with the message's and whose fixed fields `StreamFrame::decode` would
+/// take, so it reaches a viewer framed as it would decoded. Any other
+/// message is decoded, and a bad one closes the guest as ever.
+fn media_message(buffer: &[u8]) -> Option<usize> {
+    let (&[channel, len @ ..], rest) = buffer.split_first_chunk::<MESSAGE_HEADER_LEN>()?;
+    let len = usize::try_from(u32::from_be_bytes(len)).ok()?;
+    if channel != CHANNEL_STREAM || len > MAX_MESSAGE_LEN {
+        return None;
+    }
+    let (&[tag, inner @ ..], payload) = rest.get(..len)?.split_first_chunk::<FRAME_HEADER_LEN>()?;
+    let inner = usize::try_from(u32::from_be_bytes(inner)).ok()?;
+    // A tile's position and size, a video's timestamp and keyframe flag,
+    // an audio frame's timestamp.
+    let fixed = match FrameTag::try_from(tag).ok()? {
+        FrameTag::Tile | FrameTag::Audio => payload.len() >= 8,
+        FrameTag::Video => matches!(payload.get(8), Some(0 | 1)),
+        _ => false,
+    };
+    (fixed && inner.checked_add(FRAME_HEADER_LEN) == Some(len)).then_some(MESSAGE_HEADER_LEN + len)
+}
+
 async fn read_guest(mut read: OwnedReadHalf, mut buffer: BytesMut, shared: Arc<Shared>) {
     loop {
         loop {
+            if shared.pass_on(&mut buffer) {
+                continue;
+            }
             match decode_guest_message(&buffer) {
                 Ok((message, used)) => {
                     let raw = buffer.split_to(used).freeze();
@@ -1690,6 +1736,81 @@ mod tests {
         drop(draining);
         assert_eq!(conn.shared.cdp_budget.used(), 0);
         drop(live);
+    }
+
+    /// A stream message carrying a frame of `tag` with `payload`, framed
+    /// as the guest frames it however malformed the payload.
+    fn media(tag: FrameTag, payload: &[u8]) -> Vec<u8> {
+        let inner = u32::try_from(payload.len()).expect("fits");
+        let mut frame = vec![tag as u8];
+        frame.extend_from_slice(&inner.to_be_bytes());
+        frame.extend_from_slice(payload);
+        let len = u32::try_from(frame.len()).expect("fits");
+        let mut message = vec![CHANNEL_STREAM];
+        message.extend_from_slice(&len.to_be_bytes());
+        message.extend_from_slice(&frame);
+        message
+    }
+
+    #[tokio::test]
+    async fn a_malformed_picture_or_sound_frame_closes_the_guest_as_any_bad_message() {
+        let tile = StreamFrame::Tile {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+            webp: vec![9],
+        };
+        let mut video = vec![0; 8];
+        video.push(2);
+        for bad in [
+            media(FrameTag::Tile, &[0; 7]),
+            media(FrameTag::Video, &[0; 8]),
+            media(FrameTag::Video, &video),
+            media(FrameTag::Audio, &[0; 7]),
+        ] {
+            let dir = Dir::new();
+            let path = dir.0.join("vsock.sock");
+            let listener = UnixListener::bind(&path).expect("binds");
+            let sent = tile.clone();
+            let guest = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accepts");
+                let mut request = [0; "CONNECT 7\n".len()];
+                stream.read_exact(&mut request).await.expect("reads");
+                stream.write_all(b"OK 5\n").await.expect("writes");
+                write_guest(
+                    &mut stream,
+                    &GuestMessage::Ready {
+                        viewport: Viewport::default(),
+                        mode: SeatMode::Agent,
+                    },
+                )
+                .await;
+                write_guest(&mut stream, &GuestMessage::Stream(sent)).await;
+                stream.write_all(&bad).await.expect("writes");
+                let mut rest = Vec::new();
+                let _ = stream.read_to_end(&mut rest).await;
+            });
+            let transport = GuestTransport::VsockUds { path, port: 7 };
+            let (conn, _) = GuestConn::connect(&transport, TIMEOUT)
+                .await
+                .expect("connects");
+            let mut frames = conn.subscribe_stream().frames;
+            let shown = tokio::time::timeout(TIMEOUT, frames.recv())
+                .await
+                .expect("in time")
+                .expect("a frame");
+            assert_eq!(
+                StreamFrame::decode(&shown).expect("decodes").0,
+                tile,
+                "a good frame passes"
+            );
+            tokio::time::timeout(TIMEOUT, conn.closed())
+                .await
+                .expect("the bad frame closes the guest");
+            assert!(conn.is_lost());
+            guest.abort();
+        }
     }
 
     #[tokio::test]

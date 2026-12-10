@@ -41,6 +41,27 @@ pub const SHADOW_EXTENT: i32 = 36;
 
 /// Resize handles reach this far outside a window's frame...
 const RESIZE_OUTSIDE: i32 = 6;
+/// The steps a touchpad's `delta` pixels scroll the shell by, one per
+/// [`SCROLL_STEP`] pixels, with what falls short `carried` to the next; a
+/// turn the other way starts afresh.
+fn scroll_steps(carried: &mut i32, delta: i32) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    if delta.signum() != carried.signum() {
+        *carried = 0;
+    }
+    *carried = carried.saturating_add(delta);
+    let steps = *carried / SCROLL_STEP;
+    *carried -= steps * SCROLL_STEP;
+    steps
+}
+
+/// How many pixels a touchpad scrolls the desktop's columns or the Start
+/// menu's rows by one; a wheel steps by one a notch.
+const SCROLL_STEP: i32 = 40;
+/// The most steps one scroll takes, past which every list is at its end.
+const MAX_SCROLL_STEPS: u32 = 64;
 /// ...and this far inside it.
 const RESIZE_INSIDE: i32 = 4;
 /// Near a corner, this much of each edge resizes both ways.
@@ -789,6 +810,9 @@ pub struct WindowManager {
     next_id: u32,
     damage: DamageTracker,
     pointer: (i32, i32),
+    /// The pixels a touchpad scrolled the shell short of a step, signed,
+    /// across and down.
+    scrolled: (i32, i32),
     drag: Option<Drag>,
     hover: Option<Hover>,
     cursor: &'static str,
@@ -843,6 +867,7 @@ impl WindowManager {
             next_id: 1,
             damage,
             pointer: (0, 0),
+            scrolled: (0, 0),
             drag: None,
             hover: None,
             cursor: DEFAULT_CURSOR,
@@ -1753,21 +1778,38 @@ impl WindowManager {
         let Some(index) = self.index(id) else {
             return self.commit_overlay_buffer(id, buffer, damage);
         };
-        let visible = self.visible_windows().any(|window| window.id == id);
-        let client = self.client_rect(&self.windows[index]);
         let window = &mut self.windows[index];
         let resized = window
             .buffer
             .as_ref()
             .is_none_or(|old| old.width() != buffer.width() || old.height() != buffer.height());
         window.buffer = Some(buffer);
+        self.damage_client_buffer(id, if resized { &[] } else { damage });
+        true
+    }
+
+    /// A window's pixels, to change in place; then
+    /// [`Self::damage_client_buffer`] shows what changed. `None` for a
+    /// window without pixels, or an overlay.
+    pub fn client_buffer_mut(&mut self, id: WindowId) -> Option<&mut Pixmap> {
+        let index = self.index(id)?;
+        self.windows[index].buffer.as_mut()
+    }
+
+    /// Damages what of `damage`, in buffer pixels, of a window's pixels
+    /// shows on the screen; empty means all of it.
+    pub fn damage_client_buffer(&mut self, id: WindowId, damage: &[Rect]) {
+        let Some(index) = self.index(id) else {
+            return;
+        };
         if self.switcher.is_some() {
             self.damage_switcher();
         }
-        if !visible {
-            return true;
+        if !self.visible_windows().any(|window| window.id == id) {
+            return;
         }
-        if resized || damage.is_empty() {
+        let client = self.client_rect(&self.windows[index]);
+        if damage.is_empty() {
             self.damage.add(client);
         } else {
             for rect in damage {
@@ -1776,7 +1818,6 @@ impl WindowManager {
                 }
             }
         }
-        true
     }
 
     /// Drops a window's pixels after its app took them away, keeping its
@@ -1995,6 +2036,7 @@ impl WindowManager {
             _ => {}
         }
         self.drag = None;
+        self.scrolled = (0, 0);
         self.set_snap_preview(None);
         self.clear_hover();
         self.modifiers = Modifiers::default();
@@ -2057,9 +2099,13 @@ impl WindowManager {
             InputEvent::PointerUp { x, y, button } => {
                 self.pointer_up(i32::from(*x), i32::from(*y), *button)
             }
-            InputEvent::Wheel { x, y, dx, dy } => {
-                self.wheel(i32::from(*x), i32::from(*y), *dx, *dy)
-            }
+            InputEvent::Wheel {
+                x,
+                y,
+                dx,
+                dy,
+                continuous,
+            } => self.wheel(i32::from(*x), i32::from(*y), (*dx, *dy), *continuous),
             InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym),
             InputEvent::KeyUp { code, .. } => self.key_up(code),
         }
@@ -2279,10 +2325,17 @@ impl WindowManager {
         action
     }
 
-    /// A wheel turned at `x`, `y`: over the open Start menu it scrolls its
-    /// apps by a row; over the desktop it scrolls off-screen icon columns;
+    /// A wheel turned, or a touchpad scrolled, at `x`, `y`, by `dx` and
+    /// `dy`, across and down: over the open Start menu it scrolls its apps
+    /// by rows; over the desktop it scrolls off-screen icon columns;
     /// elsewhere it goes to the app under it.
-    fn wheel(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Option<ShellAction> {
+    fn wheel(
+        &mut self,
+        x: i32,
+        y: i32,
+        (dx, dy): (i32, i32),
+        continuous: bool,
+    ) -> Option<ShellAction> {
         if self.drag.is_none() {
             if self.context_menu().is_some() {
                 if dy != 0 {
@@ -2292,15 +2345,17 @@ impl WindowManager {
             }
             match self.hit_test(x, y) {
                 Hit::Menu => {
-                    if dy != 0 {
-                        self.scroll_menu(dy > 0);
+                    let (_, step_y) = self.scroll_steps((dx, dy), continuous);
+                    for _ in 0..step_y.unsigned_abs().min(MAX_SCROLL_STEPS) {
+                        self.scroll_menu(step_y > 0);
                     }
                     return None;
                 }
                 Hit::Desktop | Hit::DesktopIcon(_) => {
-                    let delta = if dx != 0 { dx } else { dy };
-                    if delta != 0 {
-                        self.scroll_desktop(delta > 0);
+                    let (step_x, step_y) = self.scroll_steps((dx, dy), continuous);
+                    let steps = if step_x != 0 { step_x } else { step_y };
+                    for _ in 0..steps.unsigned_abs().min(MAX_SCROLL_STEPS) {
+                        self.scroll_desktop(steps > 0);
                     }
                     return None;
                 }
@@ -2308,6 +2363,19 @@ impl WindowManager {
             }
         }
         self.forward_pointer(x, y)
+    }
+
+    /// The shell's rows or columns a scroll steps by, across and down: a
+    /// wheel's one a notch, a touchpad's one per [`SCROLL_STEP`] pixels.
+    fn scroll_steps(&mut self, (dx, dy): (i32, i32), continuous: bool) -> (i32, i32) {
+        if continuous {
+            (
+                scroll_steps(&mut self.scrolled.0, dx),
+                scroll_steps(&mut self.scrolled.1, dy),
+            )
+        } else {
+            (dx.signum(), dy.signum())
+        }
     }
 
     fn forward_pointer(&self, x: i32, y: i32) -> Option<ShellAction> {
@@ -4407,7 +4475,15 @@ mod tests {
         desk.open_menu();
         let body = desk.menu().body;
         let (x, y) = Desk::point(body.x() + 10, body.y() + 10);
-        let wheel = |desk: &mut Desk, dy| desk.input(&InputEvent::Wheel { x, y, dx: 0, dy });
+        let wheel = |desk: &mut Desk, dy| {
+            desk.input(&InputEvent::Wheel {
+                x,
+                y,
+                dx: 0,
+                dy,
+                continuous: false,
+            })
+        };
         assert_eq!(wheel(&mut desk, 120), None);
         assert_eq!(desk.menu().items().next().map(|(index, _)| index), Some(4));
         for _ in 0..5 {
@@ -4421,6 +4497,35 @@ mod tests {
         desk.type_keysyms("app");
         wheel(&mut desk, 120);
         assert_eq!(desk.menu().items().next().map(|(index, _)| index), Some(1));
+    }
+
+    #[test]
+    fn a_touchpad_scrolls_the_start_menu_a_row_per_forty_pixels() {
+        let mut desk = desk_with_many_apps();
+        desk.open_menu();
+        let body = desk.menu().body;
+        let (x, y) = Desk::point(body.x() + 10, body.y() + 10);
+        let first = |desk: &Desk| desk.menu().items().next().map(|(index, _)| index);
+        let scroll = |desk: &mut Desk, dy| {
+            desk.input(&InputEvent::Wheel {
+                x,
+                y,
+                dx: 0,
+                dy,
+                continuous: true,
+            })
+        };
+        for _ in 0..3 {
+            scroll(&mut desk, 13);
+        }
+        assert_eq!(first(&desk), Some(0), "39 pixels are short of a row");
+        scroll(&mut desk, 1);
+        assert_eq!(first(&desk), Some(4), "the 40th scrolls one");
+        // Turning back starts afresh, with nothing carried.
+        scroll(&mut desk, -39);
+        assert_eq!(first(&desk), Some(4));
+        scroll(&mut desk, -81);
+        assert_eq!(first(&desk), Some(0));
     }
 
     /// A desk offering twenty apps, all matching `a`.

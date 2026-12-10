@@ -1,3 +1,5 @@
+import { setTimeout } from "node:timers/promises";
+
 import {
   afterEach,
   beforeEach,
@@ -201,6 +203,53 @@ describe(HotseatViewer, () => {
 
       expect(canvas2d.drawImage.mock.calls).toStrictEqual([[bitmaps[1], 3, 4]]);
       expect(bitmaps[0].close).toHaveBeenCalledOnce();
+    } finally {
+      canvas2d.restore();
+    }
+  });
+
+  it("paints tiles in the order they arrived, though they decode out of order", async () => {
+    const canvas2d = stub2dContext();
+    const bitmaps = [
+      { close: vi.fn<() => void>() },
+      { close: vi.fn<() => void>() },
+    ] as const;
+    const slow = Promise.withResolvers<(typeof bitmaps)[0]>();
+    const quick = Promise.withResolvers<(typeof bitmaps)[1]>();
+    const decoding = [slow, quick];
+    vi.stubGlobal(
+      "createImageBitmap",
+      async () => await decoding.shift()?.promise
+    );
+    try {
+      const { socket } = connectedSeat("agent");
+      socket.receive(
+        encodeFrame(config("agent", { dpr: 1, height: 600, width: 800 }))
+      );
+      for (const x of [1, 2]) {
+        socket.receive(
+          encodeFrame({
+            height: 1,
+            type: "tile",
+            webp: new Uint8Array([1]),
+            width: 1,
+            x,
+            y: 0,
+          })
+        );
+      }
+      quick.resolve(bitmaps[1]);
+      await setTimeout(0);
+      expect(canvas2d.drawImage).not.toHaveBeenCalled();
+      slow.resolve(bitmaps[0]);
+      await vi.waitFor(() => {
+        expect(bitmaps[1].close).toHaveBeenCalledOnce();
+      });
+
+      expect(canvas2d.drawImage.mock.calls).toStrictEqual([
+        [bitmaps[0], 1, 0],
+        [bitmaps[1], 2, 0],
+      ]);
     } finally {
       canvas2d.restore();
     }

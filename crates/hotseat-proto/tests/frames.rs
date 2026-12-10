@@ -93,7 +93,7 @@ fn server_frames() -> [(&'static str, StreamFrame); 8] {
 }
 
 /// Frames the viewer sends (mode goes both ways).
-fn client_frames() -> [(&'static str, StreamFrame); 10] {
+fn client_frames() -> [(&'static str, StreamFrame); 11] {
     [
         (
             "input_pointer_move",
@@ -122,8 +122,10 @@ fn client_frames() -> [(&'static str, StreamFrame); 10] {
                 y: 1,
                 dx: -120,
                 dy: i32::MAX,
+                continuous: true,
             }),
         ),
+        ("request_keyframe", StreamFrame::RequestKeyframe),
         (
             "input_key_down",
             StreamFrame::Input(InputEvent::KeyDown {

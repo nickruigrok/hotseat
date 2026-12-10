@@ -123,7 +123,7 @@ export interface SeatSpec {
   viewport: Viewport;
   /** Desktop theme, light/dark palettes, and chrome layout; `light`. */
   theme: Theme;
-  /** 2 vCPUs and 1024 MiB. */
+  /** 2 vCPUs and 2048 MiB. */
   resources: Resources;
   /** `deny`. */
   egress: EgressPolicy;

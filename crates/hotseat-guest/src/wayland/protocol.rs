@@ -74,7 +74,8 @@ pub(super) fn create_globals(dh: &DisplayHandle) {
     dh.create_global::<State, WlSubcompositor, ()>(1, ());
     dh.create_global::<State, WlShm, ()>(1, ());
     dh.create_global::<State, WlOutput, ()>(4, ());
-    dh.create_global::<State, WlSeat, ()>(7, ());
+    // 8 for `wl_pointer.axis_value120`: wheel notches apart from pixels.
+    dh.create_global::<State, WlSeat, ()>(8, ());
     super::data::create_globals(dh);
     super::xdg::create_globals(dh);
 }

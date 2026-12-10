@@ -135,25 +135,46 @@ describe("input from a viewer", () => {
     ]);
   });
 
-  it("sends the wheel in pixels and keeps the page from scrolling", () => {
+  it("sends a touchpad's scroll at once in the Seat's pixels, keeping the page still", () => {
     const { canvas, inputs } = seatOnPage("human");
-    const pixels = wheel({ clientX: 330, clientY: 220, deltaY: 53.4 });
+    const pixels = wheel({ clientX: 330, clientY: 220, deltaY: 53.25 });
     canvas.dispatchEvent(pixels);
-    nextFrame();
-    canvas.dispatchEvent(
-      wheel({
-        clientX: 330,
-        clientY: 220,
-        deltaMode: WheelEvent.DOM_DELTA_LINE,
-        deltaX: -3,
-      })
-    );
-    nextFrame();
+    // The canvas is at half size: the Seat's page moves with the fingers.
+    expect(inputs()).toStrictEqual([
+      { continuous: true, dx: 0, dy: 106, kind: "wheel", x: 640, y: 400 },
+    ]);
+    // Fractions of a pixel add up, the half left over included.
+    for (const deltaY of [0.125, 0.125]) {
+      canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY }));
+    }
 
     expect(pixels.defaultPrevented).toBeTruthy();
+    expect(inputs().slice(1)).toStrictEqual([
+      { continuous: true, dx: 0, dy: 1, kind: "wheel", x: 640, y: 400 },
+    ]);
+  });
+
+  it("sends a wheel's turn in 120ths of a notch, by lines or by pages", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    canvas.dispatchEvent(
+      wheel({ clientX: 330, clientY: 220, deltaX: 0.5, deltaY: 0.25 })
+    );
+    for (const [deltaMode, deltaY] of [
+      [WheelEvent.DOM_DELTA_LINE, 3],
+      [WheelEvent.DOM_DELTA_LINE, -1],
+      [WheelEvent.DOM_DELTA_PAGE, 1],
+    ] as const) {
+      canvas.dispatchEvent(
+        wheel({ clientX: 330, clientY: 220, deltaMode, deltaY })
+      );
+    }
+
+    // The touchpad's leftover half pixel is no part of the wheel's turn.
     expect(inputs()).toStrictEqual([
-      { dx: 0, dy: 53, kind: "wheel", x: 640, y: 400 },
-      { dx: -48, dy: 0, kind: "wheel", x: 640, y: 400 },
+      { continuous: true, dx: 1, dy: 0, kind: "wheel", x: 640, y: 400 },
+      { continuous: false, dx: 0, dy: 120, kind: "wheel", x: 640, y: 400 },
+      { continuous: false, dx: 0, dy: -40, kind: "wheel", x: 640, y: 400 },
+      { continuous: false, dx: 0, dy: 120, kind: "wheel", x: 640, y: 400 },
     ]);
   });
 
@@ -235,7 +256,7 @@ describe("input from a viewer", () => {
     nextFrame();
 
     expect(inputs()).toStrictEqual([
-      { dx: 0, dy: 10, kind: "wheel", x: 640, y: 400 },
+      { continuous: true, dx: 0, dy: 20, kind: "wheel", x: 640, y: 400 },
     ]);
   });
 
@@ -339,26 +360,27 @@ describe("input from a viewer", () => {
     expect(inputs()).toStrictEqual([{ kind: "pointer_move", x: 4, y: 4 }]);
   });
 
-  it("sends the latest move and the wheel's sum once a frame", () => {
+  it("sends the latest move once a frame and every scroll at once", () => {
     const { canvas, inputs } = seatOnPage("human");
     for (const clientX of [12, 14, 16]) {
       pointer(canvas, "pointermove", { clientX, clientY: 20 });
     }
     expect(inputs()).toStrictEqual([]);
     nextFrame();
-    for (const deltaY of [10, 20, 30]) {
+    // A scroll sends the move queued before it first.
+    pointer(canvas, "pointermove", { clientX: 18, clientY: 20 });
+    for (const deltaY of [10, 20]) {
       canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY }));
     }
-    canvas.dispatchEvent(wheel({ clientX: 332, clientY: 222, deltaX: 5 }));
-    // A move after the wheel goes after it.
-    pointer(canvas, "pointermove", { clientX: 18, clientY: 20 });
-    nextFrame();
+    pointer(canvas, "pointermove", { clientX: 20, clientY: 20 });
     nextFrame();
 
     expect(inputs()).toStrictEqual([
       { kind: "pointer_move", x: 12, y: 0 },
-      { dx: 5, dy: 60, kind: "wheel", x: 644, y: 404 },
       { kind: "pointer_move", x: 16, y: 0 },
+      { continuous: true, dx: 0, dy: 20, kind: "wheel", x: 640, y: 400 },
+      { continuous: true, dx: 0, dy: 40, kind: "wheel", x: 640, y: 400 },
+      { kind: "pointer_move", x: 20, y: 0 },
     ]);
   });
 
@@ -378,7 +400,7 @@ describe("input from a viewer", () => {
       { button: "left", kind: "pointer_down", x: 4, y: 4 },
       { kind: "pointer_move", x: 8, y: 8 },
       { button: "left", kind: "pointer_up", x: 8, y: 8 },
-      { dx: 0, dy: 10, kind: "wheel", x: 8, y: 8 },
+      { continuous: true, dx: 0, dy: 20, kind: "wheel", x: 8, y: 8 },
       { code: "KeyA", keysym: 0x61, kind: "key_down" },
       { kind: "pointer_move", x: 12, y: 12 },
       { code: "KeyA", keysym: 0x61, kind: "key_up" },

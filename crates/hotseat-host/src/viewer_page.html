@@ -385,7 +385,11 @@
         const stage = document.querySelector(".stage");
         const fullscreen = document.getElementById("fullscreen");
         const canvas = document.getElementById("screen");
-        const context = canvas.getContext("2d");
+        // Opaque and drawn straight to the screen where the browser can,
+        // which spares it blending the page under the canvas.
+        const context =
+          canvas.getContext("2d", { alpha: false, desynchronized: true }) ??
+          canvas.getContext("2d");
         const seatId = decodeURIComponent(
           location.pathname.split("/").pop() || ""
         );
@@ -437,7 +441,6 @@
         let viewport = null;
         let mode = "observe";
         let connected = false;
-        let generation = 0;
         let decoder = null;
         let codec = "avc1.42001f";
         // Why the host closed the stream, once it has.
@@ -619,9 +622,9 @@
         const sendInput = (kind, fill) =>
           send(frame(0x10, (w) => (w.u8(kind), fill(w))));
 
-        // Pointer moves and wheel turns go at most once an animation frame,
-        // the latest move or the wheel's sum, so a fast trackpad can't flood
-        // the Seat. Any other input sends them first, keeping the order.
+        // Pointer moves go at most once an animation frame, the latest one,
+        // so a fast pointer can't flood the Seat. Any other input sends it
+        // first, keeping the order.
         let queued = null;
         let queuedFrame = 0;
         const dropQueued = () => {
@@ -632,31 +635,10 @@
         const flush = () => {
           const q = queued;
           dropQueued();
-          if (q === null) return;
-          if (q.dx === undefined) {
-            sendInput(0x01, (w) => (w.u16(q.x), w.u16(q.y)));
-          } else if (q.dx !== 0 || q.dy !== 0) {
-            sendInput(
-              0x04,
-              (w) => (w.u16(q.x), w.u16(q.y), w.u32(q.dx), w.u32(q.dy))
-            );
-          }
+          if (q !== null) sendInput(0x01, (w) => (w.u16(q.x), w.u16(q.y)));
         };
-        // Queues a move, `{ x, y }`, or a wheel turn, `{ x, y, dx, dy }`: a
-        // move replaces the one before it, a turn adds to the one before
-        // it, and either sends the other kind first.
+        // Queues a move, `{ x, y }`, in place of the one before it.
         const enqueue = (next) => {
-          const wheel = next.dx !== undefined;
-          if (wheel && queued?.dx !== undefined) {
-            const sum = (a, b) => Math.max(-I32_MAX, Math.min(I32_MAX, a + b));
-            next = {
-              ...next,
-              dx: sum(queued.dx, next.dx),
-              dy: sum(queued.dy, next.dy),
-            };
-          } else if (queued !== null && (queued.dx !== undefined) !== wheel) {
-            flush();
-          }
           queued = next;
           if (queuedFrame === 0) queuedFrame = requestAnimationFrame(flush);
         };
@@ -670,14 +652,14 @@
         let room = null;
         let stageSize = null;
         let asked = null;
-        // Lays the canvas out at one Seat pixel to a CSS pixel: sharp at 1x,
-        // scaled by whole pixels on a 2x screen. A Seat larger than the
-        // stage, until it follows it, is shown whole, smaller.
+        // Lays the canvas out as large as the stage holds it whole: at one
+        // Seat pixel to a CSS pixel once the Seat follows a stage within
+        // its budget, and scaled, by CSS alone, while it doesn't, past its
+        // budget, or for someone only watching.
         const place = () => {
           if (!viewport) return;
           const scale = room
             ? Math.min(
-                1,
                 room.width / viewport.width,
                 room.height / viewport.height
               )
@@ -685,14 +667,21 @@
           canvas.style.width = `${viewport.width * scale}px`;
           canvas.style.height = `${viewport.height * scale}px`;
         };
-        // The largest side the Seat's compositor accepts.
-        const MAX_SCREEN_SIDE = 4096;
+        // The most the Seat follows the stage to, at 1x: a larger screen
+        // costs the Seat more to draw and encode than it shows.
+        const MAX_FIT = { width: 1920, height: 1200 };
         // Asks the Seat for the stage's settled CSS size at one Seat pixel to
-        // a CSS pixel, unless it has it or was just asked for it.
+        // a CSS pixel, within its budget with the stage's shape, unless it
+        // has it or was just asked for it.
         const fit = () => {
           if (!stageSize || !viewport || !connected || !canDrive) return;
-          const width = Math.min(stageSize.width, MAX_SCREEN_SIDE);
-          const height = Math.min(stageSize.height, MAX_SCREEN_SIDE);
+          const budget = Math.min(
+            1,
+            MAX_FIT.width / stageSize.width,
+            MAX_FIT.height / stageSize.height
+          );
+          const width = Math.floor(stageSize.width * budget);
+          const height = Math.floor(stageSize.height * budget);
           const same = (v) =>
             v?.width === width && v.height === height && v.dpr === 1;
           if (width === 0 || height === 0 || same(viewport) || same(asked)) {
@@ -718,29 +707,143 @@
           }, RESIZE_SETTLE_MS);
         }).observe(stage);
 
+        // ---- Painting ----
+        // Tiles and video pictures decode at once and finish in any order,
+        // so each frame holds its place in line as it arrives and is
+        // painted in turn: a quick tile never shows under an older one.
+        // Once a picture of the whole screen is ready, every one before it
+        // is dropped unpainted, even those still decoding.
+        let line = [];
+        // Holds the place of a frame that just arrived; fill it with its
+        // picture, `{ whole, draw, close }`, or null when it didn't decode.
+        const hold = () => {
+          const place = { open: true, picture: undefined };
+          line.push(place);
+          return (picture) => {
+            if (!place.open || place.picture !== undefined) {
+              picture?.close();
+              return;
+            }
+            place.picture = picture;
+            paint();
+          };
+        };
+        const paint = () => {
+          const whole = line.findLastIndex((p) => p.picture?.whole);
+          for (const place of line.splice(0, Math.max(whole, 0))) {
+            place.open = false;
+            place.picture?.close();
+          }
+          const waiting = line.findIndex((p) => p.picture === undefined);
+          const ready = line.splice(0, waiting === -1 ? line.length : waiting);
+          ready.forEach((place) => {
+            place.open = false;
+            try {
+              if (place.picture) place.picture.draw();
+            } catch {
+              // A picture that fails to paint is skipped; the next one over
+              // its area repaints it.
+            } finally {
+              place.picture?.close();
+            }
+          });
+        };
+        const clearLine = () => {
+          const dropped = line;
+          line = [];
+          for (const place of dropped) {
+            place.open = false;
+            place.picture?.close();
+          }
+        };
+
         // ---- Video ----
+        // A decoder never drops frames to catch up, as each needs the ones
+        // before it; one that fails starts over at a keyframe, asked of the
+        // Seat at once, and decodes in software from then on, in case the
+        // hardware was the fault.
+        let decoding = [];
+        let software = false;
+        let keyframeAsked = null;
+        // Asks the Seat for a keyframe, at most once a second.
+        const requestKeyframe = () => {
+          const now = performance.now();
+          if (typeof VideoDecoder === "undefined") return;
+          if (keyframeAsked !== null && now - keyframeAsked < 1000) return;
+          keyframeAsked = now;
+          send(frame(0x13, () => {}));
+        };
+        // Gives up, after 200 ms, on the frames sent so far that the
+        // decoder has given nothing for, as for a tile after them: a frame
+        // it drops without a word must not hold up the tiles behind it.
+        // Not `flush()`, after which the decoder takes only a keyframe,
+        // while the stream's next video frame may well be a delta.
+        const settleDecoding = () => {
+          const last = decoding.at(-1);
+          if (!last || last.timer !== undefined) return;
+          last.timer = setTimeout(() => {
+            last.timer = undefined;
+            const index = decoding.indexOf(last);
+            if (index === -1) return;
+            for (const entry of decoding.splice(0, index + 1)) {
+              clearTimeout(entry.timer);
+              entry.fill(null);
+            }
+          }, 200);
+        };
         const resetDecoder = () => {
           if (decoder && decoder.state !== "closed") decoder.close();
           decoder = null;
+          const dropped = decoding;
+          decoding = [];
+          for (const entry of dropped) {
+            clearTimeout(entry.timer);
+            entry.fill(null);
+          }
         };
         const startDecoder = () => {
           if (decoder && decoder.state === "configured") return decoder;
           resetDecoder();
           if (typeof VideoDecoder === "undefined") return null;
           const made = new VideoDecoder({
+            // Fills the place of the frame `picture` decodes, and empties
+            // those of any before it the decoder gave nothing for.
             output: (picture) => {
-              if (decoder === made)
-                context.drawImage(picture, 0, 0, canvas.width, canvas.height);
-              picture.close();
+              const index =
+                decoder === made
+                  ? decoding.findIndex((d) => d.timestamp === picture.timestamp)
+                  : -1;
+              if (index === -1) {
+                picture.close();
+                return;
+              }
+              const skipped = decoding.splice(0, index + 1);
+              const decoded = skipped.pop();
+              clearTimeout(decoded.timer);
+              for (const entry of skipped) {
+                clearTimeout(entry.timer);
+                entry.fill(null);
+              }
+              decoded.fill({
+                whole: true,
+                draw: () =>
+                  context.drawImage(picture, 0, 0, canvas.width, canvas.height),
+                close: () => picture.close(),
+              });
             },
             error: () => {
-              if (decoder === made) decoder = null;
+              if (decoder !== made) return;
+              software = true;
+              resetDecoder();
+              requestKeyframe();
             },
           });
           try {
             made.configure({
               codec,
-              hardwareAcceleration: "prefer-hardware",
+              hardwareAcceleration: software
+                ? "prefer-software"
+                : "no-preference",
               optimizeForLatency: true,
             });
           } catch {
@@ -755,16 +858,22 @@
           switch (f.type) {
             case "config": {
               viewport = f.viewport;
-              canvas.width = Math.min(
+              const width = Math.min(
                 Math.round(viewport.width * viewport.dpr),
                 16384
               );
-              canvas.height = Math.min(
+              const height = Math.min(
                 Math.round(viewport.height * viewport.dpr),
                 16384
               );
+              // Sizing a canvas blanks it, even to the size it has: a
+              // reconnect to the same screen keeps showing it meanwhile.
+              if (width !== canvas.width || height !== canvas.height) {
+                canvas.width = width;
+                canvas.height = height;
+              }
               place();
-              generation += 1;
+              clearLine();
               codec = /^avc[13]\.[\da-f]{6}$/i.test(f.videoCodec)
                 ? f.videoCodec
                 : "avc1.42001f";
@@ -779,42 +888,57 @@
               show();
               break;
             case "tile": {
-              const drawn = generation;
+              const seat = viewport;
+              if (!seat) break;
+              const fill = hold();
               createImageBitmap(new Blob([f.webp], { type: "image/webp" }))
-                .then((bitmap) => {
-                  // Tiles are in the Seat's screen pixels, as the video's
-                  // pictures are, which cover the whole canvas.
-                  if (drawn === generation && viewport) {
-                    const scaleX = canvas.width / viewport.width;
-                    const scaleY = canvas.height / viewport.height;
-                    context.drawImage(
-                      bitmap,
-                      f.x * scaleX,
-                      f.y * scaleY,
-                      bitmap.width * scaleX,
-                      bitmap.height * scaleY
-                    );
-                  }
-                  bitmap.close();
-                })
-                .catch(() => {});
+                .then((bitmap) =>
+                  fill({
+                    whole: false,
+                    // Tiles are in the Seat's screen pixels, as the video's
+                    // pictures are, which cover the whole canvas.
+                    draw: () => {
+                      const scaleX = canvas.width / seat.width;
+                      const scaleY = canvas.height / seat.height;
+                      context.drawImage(
+                        bitmap,
+                        f.x * scaleX,
+                        f.y * scaleY,
+                        bitmap.width * scaleX,
+                        bitmap.height * scaleY
+                      );
+                    },
+                    close: () => bitmap.close(),
+                  })
+                )
+                .catch(() => fill(null));
+              settleDecoding();
               break;
             }
             case "video": {
-              if (decoder && decoder.decodeQueueSize >= 4) resetDecoder();
+              // Delta frames need the pictures before them: one joining
+              // mid-stream, or after an error, waits for the next keyframe,
+              // and asks for it.
               const active = f.keyframe ? startDecoder() : decoder;
-              if (!active || active.state !== "configured") break;
+              if (!active || active.state !== "configured") {
+                requestKeyframe();
+                break;
+              }
+              const timestamp = Number(f.ts);
               try {
                 active.decode(
                   new EncodedVideoChunk({
                     type: f.keyframe ? "key" : "delta",
-                    timestamp: Number(f.ts),
+                    timestamp,
                     data: f.h264,
                   })
                 );
               } catch {
                 resetDecoder();
+                requestKeyframe();
+                break;
               }
+              decoding.push({ timestamp, fill: hold() });
               break;
             }
             case "cursor":
@@ -855,10 +979,10 @@
           made.addEventListener("close", (event) => {
             if (socket !== made) return;
             connected = false;
-            generation += 1;
             dropQueued();
             setMode("observe");
             resetDecoder();
+            clearLine();
             canvas.style.cursor = "default";
             // The host says why it closed: idle, or the token expired.
             const reason = event.reason.trim();
@@ -987,6 +1111,8 @@
         canvas.addEventListener("contextmenu", (event) => {
           if (driving()) event.preventDefault();
         });
+        // What a scroll has moved and not yet sent, in its own units.
+        let scrolled = { continuous: false, x: 0, y: 0 };
         canvas.addEventListener(
           "wheel",
           (event) => {
@@ -994,16 +1120,41 @@
             event.preventDefault();
             const p = point(event);
             if (!p) return;
-            const scale = [1, 16, viewport.height][event.deltaMode] || 1;
-            const pixels = (v) => {
-              const scaled = Math.round(v * scale);
-              return Number.isFinite(scaled)
-                ? Math.max(-I32_MAX, Math.min(I32_MAX, scaled))
-                : 0;
+            // A touchpad scrolls in pixels, scaled to the Seat's screen so
+            // its page moves with the fingers; a wheel in 120ths of a notch,
+            // three lines or one page to a notch. Each goes at once.
+            const continuous = event.deltaMode === 0;
+            if (continuous !== scrolled.continuous) {
+              scrolled = { continuous, x: 0, y: 0 };
+            }
+            const scale = continuous
+              ? viewport.width / canvas.getBoundingClientRect().width
+              : ([0, 40, 120][event.deltaMode] ?? 0);
+            // Fractions add up to whole units, sent once they do.
+            const whole = (axis, delta) => {
+              const total =
+                scrolled[axis] +
+                (Number.isFinite(delta * scale) ? delta * scale : 0);
+              const units = Math.max(
+                -I32_MAX,
+                Math.min(I32_MAX, Math.trunc(total))
+              );
+              scrolled[axis] = total - units;
+              return units;
             };
-            const dx = pixels(event.deltaX);
-            const dy = pixels(event.deltaY);
-            if (dx !== 0 || dy !== 0) enqueue({ ...p, dx, dy });
+            const dx = whole("x", event.deltaX);
+            const dy = whole("y", event.deltaY);
+            if (dx === 0 && dy === 0) return;
+            input(
+              0x04,
+              (w) => (
+                w.u16(p.x),
+                w.u16(p.y),
+                w.u32(dx),
+                w.u32(dy),
+                w.u8(continuous ? 1 : 0)
+              )
+            );
           },
           { passive: false }
         );
@@ -1303,6 +1454,7 @@
           if (mode === "human" && next !== "human") {
             held.clear();
             pressed.clear();
+            scrolled = { ...scrolled, x: 0, y: 0 };
             dropQueued();
           }
           mode = next;

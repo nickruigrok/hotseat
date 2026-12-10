@@ -25,8 +25,8 @@ use hotseat_proto::{
     StreamFrame, Theme, Viewport, WindowInfo,
 };
 use wayland_client::protocol::{
-    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output, wl_shm,
-    wl_subcompositor, wl_surface,
+    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output, wl_pointer,
+    wl_shm, wl_subcompositor, wl_surface,
 };
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::{xdg_positioner, xdg_surface, xdg_toplevel};
@@ -378,6 +378,7 @@ fn pointer_and_keys_reach_the_app_in_surface_coordinates() {
         y,
         dx: 0,
         dy: 120,
+        continuous: false,
     });
     // Over the titlebar the shell has the pointer; the app sees it leave.
     let (tx, ty) = (
@@ -395,27 +396,26 @@ fn pointer_and_keys_reach_the_app_in_surface_coordinates() {
             PointerEvent::Button(0x110, true),
             PointerEvent::Motion(30.0, 40.0),
             PointerEvent::Button(0x110, false),
-            PointerEvent::Axis(120.0),
+            // A notch: 120, and 15 pixels.
+            PointerEvent::Source(wl_pointer::AxisSource::Wheel),
+            PointerEvent::Value120(120),
+            PointerEvent::Axis(15.0),
             PointerEvent::Leave,
         ]
     );
 
     assert!(client.app.keyboard_focus);
-    for event in [
-        InputEvent::KeyDown {
-            keysym: 0xffe1,
-            code: "ShiftLeft".to_owned(),
-        },
-        InputEvent::KeyDown {
-            keysym: 0x41,
-            code: "KeyA".to_owned(),
-        },
-        InputEvent::KeyUp {
-            keysym: 0x41,
-            code: "KeyA".to_owned(),
-        },
+    for (keysym, code, down) in [
+        (0xffe1, "ShiftLeft", true),
+        (0x41, "KeyA", true),
+        (0x41, "KeyA", false),
     ] {
-        seat.input(event);
+        let code = code.to_owned();
+        seat.input(if down {
+            InputEvent::KeyDown { keysym, code }
+        } else {
+            InputEvent::KeyUp { keysym, code }
+        });
     }
     client.roundtrip();
     assert_eq!(client.app.keys, [(42, true), (30, true), (30, false)]);
@@ -448,6 +448,212 @@ fn pointer_and_keys_reach_the_app_in_surface_coordinates() {
             (28, true),
             (28, false),
             (29, false),
+        ]
+    );
+}
+
+#[test]
+fn a_touchpad_scrolls_pixel_for_pixel_and_lifts_once_still() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let window = only_window(&seat);
+    let (x, y) = at(&window, 30, 40);
+    seat.input(InputEvent::PointerMove { x, y });
+    for dy in [3, 7, 1] {
+        seat.input(InputEvent::Wheel {
+            x,
+            y,
+            dx: 0,
+            dy,
+            continuous: true,
+        });
+    }
+    client.roundtrip();
+    let scrolled: Vec<PointerEvent> = client
+        .app
+        .pointer
+        .iter()
+        .filter(|event| !matches!(event, PointerEvent::Enter(..) | PointerEvent::Motion(..)))
+        .cloned()
+        .collect();
+    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
+    assert_eq!(
+        scrolled,
+        [
+            finger.clone(),
+            PointerEvent::Axis(3.0),
+            finger.clone(),
+            PointerEvent::Axis(7.0),
+            finger.clone(),
+            PointerEvent::Axis(1.0),
+        ],
+        "no notches, and the fingers still down"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !client.app.pointer.contains(&PointerEvent::AxisStop) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        client.roundtrip();
+    }
+    assert!(
+        client
+            .app
+            .pointer
+            .ends_with(&[finger, PointerEvent::AxisStop]),
+        "lifted once still, down only: {:?}",
+        client.app.pointer
+    );
+}
+
+/// The pointer events an app got, one group per `wl_pointer.frame`.
+fn pointer_frames(client: &Client) -> Vec<Vec<PointerEvent>> {
+    let mut start = 0;
+    client
+        .app
+        .pointer_frame_ends
+        .iter()
+        .map(|&end| {
+            let frame = client.app.pointer[start..end].to_vec();
+            start = end;
+            frame
+        })
+        .collect()
+}
+
+fn touchpad(x: u16, y: u16, dy: i32) -> InputEvent {
+    InputEvent::Wheel {
+        x,
+        y,
+        dx: 0,
+        dy,
+        continuous: true,
+    }
+}
+
+#[test]
+fn a_touchpad_scroll_lifts_in_its_own_frame_before_the_pointer_leaves() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let window = only_window(&seat);
+    let (x, y) = at(&window, 30, 40);
+    seat.input(touchpad(x, y, 3));
+    // Over the titlebar the shell has the pointer.
+    let (tx, ty) = (
+        u16::try_from(window.x + 40).expect("x"),
+        u16::try_from(window.y + 10).expect("y"),
+    );
+    seat.input(InputEvent::PointerMove { x: tx, y: ty });
+    client.roundtrip();
+    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
+    assert_eq!(
+        pointer_frames(&client),
+        [
+            vec![PointerEvent::Enter(30.0, 40.0)],
+            vec![finger.clone(), PointerEvent::Axis(3.0)],
+            vec![finger, PointerEvent::AxisStop],
+            vec![PointerEvent::Leave],
+        ]
+    );
+}
+
+#[test]
+fn a_touchpad_scroll_lifts_on_one_surface_before_another_of_the_app_scrolls() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let parent = open_red_window(&mut client);
+    let window = only_window(&seat);
+    // A 100 by 100 subsurface over the window's top-left corner.
+    mapped_subsurface(
+        &mut client,
+        &parent,
+        (100, 100, &[0, 255, 0, 255].repeat(100 * 100)),
+        1,
+        wl_output::Transform::Normal,
+    );
+    let (x, y) = at(&window, 10, 10);
+    seat.input(touchpad(x, y, 3));
+    let (x, y) = at(&window, 150, 150);
+    seat.input(touchpad(x, y, 5));
+    client.roundtrip();
+    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
+    assert_eq!(
+        pointer_frames(&client),
+        [
+            vec![PointerEvent::Enter(10.0, 10.0)],
+            vec![finger.clone(), PointerEvent::Axis(3.0)],
+            vec![finger.clone(), PointerEvent::AxisStop],
+            vec![PointerEvent::Leave],
+            vec![PointerEvent::Enter(150.0, 150.0)],
+            vec![finger, PointerEvent::Axis(5.0)],
+        ]
+    );
+}
+
+#[test]
+fn a_wheel_lifts_a_touchpad_scroll_first_and_an_empty_scroll_sends_nothing() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let window = only_window(&seat);
+    let (x, y) = at(&window, 30, 40);
+    seat.input(InputEvent::PointerMove { x, y });
+    seat.input(touchpad(x, y, 0));
+    seat.input(touchpad(x, y, 3));
+    seat.input(InputEvent::Wheel {
+        x,
+        y,
+        dx: 0,
+        dy: 120,
+        continuous: false,
+    });
+    seat.input(InputEvent::Wheel {
+        x,
+        y,
+        dx: 0,
+        dy: 0,
+        continuous: false,
+    });
+    client.roundtrip();
+    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
+    assert_eq!(
+        pointer_frames(&client),
+        [
+            vec![PointerEvent::Enter(30.0, 40.0)],
+            vec![PointerEvent::Motion(30.0, 40.0)],
+            vec![finger.clone(), PointerEvent::Axis(3.0)],
+            vec![finger, PointerEvent::AxisStop],
+            vec![
+                PointerEvent::Source(wl_pointer::AxisSource::Wheel),
+                PointerEvent::Value120(120),
+                PointerEvent::Axis(15.0),
+            ],
+        ]
+    );
+    // Nothing is left to lift once a touchpad would have.
+    thread::sleep(Duration::from_millis(200));
+    seat.with(|_| ());
+    client.roundtrip();
+    assert_eq!(pointer_frames(&client).len(), 5, "{:?}", client.app.pointer);
+}
+
+#[test]
+fn a_takeover_lifts_a_touchpad_scroll() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let window = only_window(&seat);
+    let (x, y) = at(&window, 30, 40);
+    seat.input(touchpad(x, y, 3));
+    seat.with(|compositor| compositor.set_mode(SeatMode::Human));
+    client.roundtrip();
+    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
+    assert_eq!(
+        pointer_frames(&client),
+        [
+            vec![PointerEvent::Enter(30.0, 40.0)],
+            vec![finger.clone(), PointerEvent::Axis(3.0)],
+            vec![finger, PointerEvent::AxisStop],
         ]
     );
 }
@@ -1113,6 +1319,42 @@ fn a_turned_buffer_is_drawn_turned_with_its_damage_in_place() {
     );
 }
 
+#[test]
+fn an_apps_damage_alone_is_redrawn_and_the_rest_keeps_its_pixels() {
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let surface = open_red_window(&mut client);
+    let window = only_window(&seat);
+    let (width, height) = client.app.configured.expect("configured");
+    let shown = |seat: &Seat, x, y| {
+        let (screen_width, rgba) = screen(seat);
+        let (x, y) = at(&window, x, y);
+        pixel(&rgba, screen_width, x.into(), y.into())
+    };
+    // The left half turns white, damaged alone; then a corner of it red
+    // again, twice, as an app's caret or scroll redraws a part.
+    let buffer = client.buffer_of(width, height, &halves(width, height, 40, WHITE, RED));
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, 40, height);
+    surface.commit();
+    client.roundtrip();
+    assert_eq!(shown(&seat, 10, 10), [255, 255, 255, 255]);
+    assert_eq!(shown(&seat, 60, 10), [255, 0, 0, 255]);
+    for _ in 0..2 {
+        let buffer = client.buffer_of(width, height, &halves(width, height, 20, RED, WHITE));
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 20, 20);
+        surface.commit();
+        client.roundtrip();
+    }
+    assert_eq!(shown(&seat, 10, 10), [255, 0, 0, 255], "the damage");
+    assert_eq!(shown(&seat, 30, 10), [255, 255, 255, 255], "beside it");
+    assert_eq!(shown(&seat, 10, 30), [255, 255, 255, 255], "below it");
+    assert_eq!(shown(&seat, 60, 10), [255, 0, 0, 255], "the untouched half");
+}
+
 /// The screen as RGBA, with its width.
 fn screen(seat: &Seat) -> (u32, Vec<u8>) {
     let ActionData::Screenshot { data, .. } =
@@ -1266,7 +1508,13 @@ fn geometry_at_the_ends_of_the_integers_never_overflows() {
             y,
             button: MouseButton::Left,
         });
-        seat.input(InputEvent::Wheel { x, y, dx: 1, dy: 1 });
+        seat.input(InputEvent::Wheel {
+            x,
+            y,
+            dx: 1,
+            dy: 1,
+            continuous: true,
+        });
         seat.input(InputEvent::PointerUp {
             x,
             y,

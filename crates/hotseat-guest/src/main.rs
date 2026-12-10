@@ -41,11 +41,13 @@ mod guest {
     use hotseat_proto::Viewport;
 
     /// The browser's arguments before the page: draw on Wayland, in
-    /// software, as a Seat has no GPU, and open straight to the page, with
-    /// no first-run dialogs.
+    /// software, as a Seat has no GPU, scroll as the viewer's touchpad or
+    /// wheel does with no easing of its own on top, and open straight to
+    /// the page, with no first-run dialogs.
     const BROWSER_ARGS: &[&str] = &[
         "--ozone-platform=wayland",
         "--disable-gpu",
+        "--disable-smooth-scrolling",
         "--no-first-run",
         "--no-default-browser-check",
     ];
@@ -390,9 +392,10 @@ mod guest {
 
         #[test]
         fn the_browser_drops_its_own_sandbox_only_where_the_kernel_lacks_it() {
-            const ALWAYS: [&str; 4] = [
+            const ALWAYS: [&str; 5] = [
                 "--ozone-platform=wayland",
                 "--disable-gpu",
+                "--disable-smooth-scrolling",
                 "--no-first-run",
                 "--no-default-browser-check",
             ];

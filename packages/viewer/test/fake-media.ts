@@ -17,13 +17,19 @@ interface Closable {
   close: () => void;
 }
 
-/** A decoded picture; tests check that the viewer closes it. */
-export const decodedFrame = (): Closable => {
-  const frame: Closable = {
+/**
+ * A decoded picture of the chunk at `timestamp`; tests check that the
+ * viewer closes it.
+ */
+export const decodedFrame = (
+  timestamp = 0
+): Closable & { timestamp: number } => {
+  const frame = {
     close: () => {
       frame.closed = true;
     },
     closed: false,
+    timestamp,
   };
   return frame;
 };

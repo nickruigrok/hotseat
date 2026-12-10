@@ -1513,13 +1513,15 @@ impl Session {
                 reason.clone(),
                 reason,
             ),
-            // Frames only the guest sends.
+            // Frames only the guest sends, and a keyframe request, which
+            // the host answers with a refresh.
             StreamFrame::Config { .. }
             | StreamFrame::Tile { .. }
             | StreamFrame::Video { .. }
             | StreamFrame::Cursor { .. }
             | StreamFrame::Audio { .. }
-            | StreamFrame::FileDownload { .. } => {}
+            | StreamFrame::FileDownload { .. }
+            | StreamFrame::RequestKeyframe => {}
         }
     }
 
@@ -1784,7 +1786,13 @@ fn run_action(
             compositor,
             &[
                 InputEvent::PointerMove { x, y },
-                InputEvent::Wheel { x, y, dx, dy },
+                InputEvent::Wheel {
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    continuous: false,
+                },
             ],
         ),
         ControlAction::Screenshot => match compositor.screenshot() {

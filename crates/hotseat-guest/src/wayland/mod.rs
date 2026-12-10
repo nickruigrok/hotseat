@@ -73,8 +73,10 @@ use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
 use crate::file_uri;
 use crate::mime;
 use crate::shell::desktop::Stamp;
+use crate::shell::theme::ShellStyle;
 use crate::shell::wm::DesktopDrop;
 use crate::shell::{DesktopDir, ShellAction, ShellRenderer, WindowId, WindowManager};
+use crate::ui::draw;
 use crate::xwayland::{Server, XWayland};
 
 /// Frames and frame callbacks run at most this often: 60 a second.
@@ -86,6 +88,11 @@ const DESKTOP_POLL: Duration = Duration::from_secs(1);
 /// apps installed or removed, as in the app container: a few `stat`
 /// calls, and a fresh read only when one changed.
 const APPS_POLL: Duration = Duration::from_secs(2);
+/// How long after a touchpad's last scroll its fingers count as lifted:
+/// apps then end the scroll, as `wl_pointer.axis_stop` tells them.
+const SCROLL_STOP: Duration = Duration::from_millis(60);
+/// A wheel notch's `wl_pointer.axis` distance, as libinput reports it.
+const NOTCH_PIXELS: f64 = 15.0;
 /// How deep popups and subsurfaces may nest before the rest are ignored.
 const MAX_TREE_DEPTH: usize = 16;
 /// The largest client cursor image sent to viewers.
@@ -656,6 +663,7 @@ impl Compositor {
             .into_iter()
             .chain(self.state.clipboard_deadline())
             .chain(self.state.drop_deadline())
+            .chain(self.state.scroll_deadline())
             .chain(self.x11_server.as_ref().and_then(Server::deadline))
             .chain(self.desktop.as_ref().map(|_| self.desktop_due))
             .chain(self.app_sources.as_ref().map(|_| self.apps_due))
@@ -720,6 +728,7 @@ impl Compositor {
             self.state.pump_clipboard();
         }
         self.state.pump_drop(Instant::now());
+        self.state.pump_scroll(Instant::now());
         self.settle();
         Ok(extra_ready)
     }
@@ -1071,11 +1080,20 @@ impl Compositor {
         self.encoder.set_recording(on);
     }
 
-    /// Switches the shell's theme live.
+    /// Switches the shell's theme live. Apps are configured again so
+    /// built-in ones restyle, unless only the wallpaper changed, which no
+    /// app draws.
     pub fn set_theme(&mut self, theme: Theme) {
+        let before = self.state.wm.style().clone();
         self.state.wm.set_theme(theme);
         self.state.wm_has_damage = true;
-        self.state.sync_windows_inner(true);
+        let after = self.state.wm.style();
+        let restyled = *after
+            != ShellStyle {
+                wallpaper: after.wallpaper.clone(),
+                ..before
+            };
+        self.state.sync_windows_inner(restyled);
     }
 
     /// Resizes the virtual screen; apps and outputs follow. Returns
@@ -1383,6 +1401,9 @@ struct PointerState {
     enter_serial: u32,
     /// The cursor the focused app set: its surface and hotspot.
     cursor: Option<(Option<ObjectId>, i32, i32)>,
+    /// A touchpad scroll still going: where it went, when its fingers
+    /// count as lifted, and whether it scrolled across and down.
+    scrolling: Option<(WlSurface, Instant, (bool, bool))>,
 }
 
 #[derive(Debug, Default)]
@@ -1747,11 +1768,37 @@ impl State {
         ) else {
             return;
         };
+        let area = Rect::new_clamped(0, 0, client.width(), client.height());
+        let surfaces = self.window_surfaces(&root);
+        // One plain surface exactly over the client area, as most apps
+        // are, onto pixels of the same size: only its damage is copied,
+        // into those pixels.
+        if let [(id, (0, 0))] = surfaces.as_slice()
+            && let Some(surface) = self.surfaces.get(id)
+            && let Some(pixels) = &surface.pixels
+            && surface.mapping == Mapping::default()
+            && (pixels.width(), pixels.height()) == (width, height)
+            && let Some(buffer) = self.wm.client_buffer_mut(window)
+            && (buffer.width(), buffer.height()) == (width, height)
+        {
+            let whole = [area];
+            for &rect in if damage.is_empty() {
+                &whole[..]
+            } else {
+                damage
+            } {
+                if let Some(rect) = rect.intersect(area) {
+                    draw::copy_rect(pixels, buffer, rect);
+                }
+            }
+            self.wm.damage_client_buffer(window, damage);
+            self.wm_has_damage = true;
+            return;
+        }
         let Some(mut canvas) = Pixmap::new(width, height) else {
             return;
         };
-        let area = Rect::new_clamped(0, 0, client.width(), client.height());
-        for (id, (x, y)) in self.window_surfaces(&root).into_iter().rev() {
+        for (id, (x, y)) in surfaces.into_iter().rev() {
             let Some(surface) = self.surfaces.get(&id) else {
                 continue;
             };
@@ -1972,18 +2019,13 @@ impl State {
                     pointer.button(serial, time, code, state);
                 }
             }
-            InputEvent::Wheel { dx, dy, .. } => {
-                for pointer in &pointers {
-                    if pointer.version() >= 5 {
-                        pointer.axis_source(wl_pointer::AxisSource::Wheel);
-                    }
-                    if *dy != 0 {
-                        pointer.axis(time, wl_pointer::Axis::VerticalScroll, f64::from(*dy));
-                    }
-                    if *dx != 0 {
-                        pointer.axis(time, wl_pointer::Axis::HorizontalScroll, f64::from(*dx));
-                    }
+            InputEvent::Wheel {
+                dx, dy, continuous, ..
+            } => {
+                if *dx == 0 && *dy == 0 {
+                    return;
                 }
+                self.scroll(surface, &pointers, time, (*dx, *dy), *continuous);
             }
             InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. } => {}
         }
@@ -1991,6 +2033,103 @@ impl State {
             if pointer.version() >= 5 {
                 pointer.frame();
             }
+        }
+    }
+
+    /// Scrolls `surface`'s app by `dx`, `dy`, as a touchpad when
+    /// `continuous`, else as a wheel, by something either way.
+    fn scroll(
+        &mut self,
+        surface: WlSurface,
+        pointers: &[WlPointer],
+        time: u32,
+        (dx, dy): (i32, i32),
+        continuous: bool,
+    ) {
+        // A touchpad's scroll ends, in its own frame, before a
+        // wheel's or another surface's starts.
+        if !continuous
+            || self
+                .pointer
+                .scrolling
+                .as_ref()
+                .is_some_and(|(before, ..)| *before != surface)
+        {
+            let scrolling = self.pointer.scrolling.take();
+            self.stop_scrolling(scrolling);
+        }
+        // A touchpad scrolls pixel for pixel, its fingers lifting
+        // once it stops; a wheel by notches, 120 each.
+        let source = if continuous {
+            wl_pointer::AxisSource::Finger
+        } else {
+            wl_pointer::AxisSource::Wheel
+        };
+        let axes = [
+            (wl_pointer::Axis::VerticalScroll, dy),
+            (wl_pointer::Axis::HorizontalScroll, dx),
+        ];
+        for pointer in pointers {
+            if pointer.version() >= 5 {
+                pointer.axis_source(source);
+            }
+            for (axis, delta) in axes.into_iter().filter(|(_, delta)| *delta != 0) {
+                if continuous {
+                    pointer.axis(time, axis, f64::from(delta));
+                    continue;
+                }
+                if pointer.version() >= 8 {
+                    pointer.axis_value120(axis, delta);
+                }
+                pointer.axis(time, axis, f64::from(delta) * NOTCH_PIXELS / 120.0);
+            }
+        }
+        if continuous {
+            let (across, down) = self
+                .pointer
+                .scrolling
+                .take()
+                .map_or((false, false), |(_, _, moved)| moved);
+            let moved = (across || dx != 0, down || dy != 0);
+            self.pointer.scrolling = Some((surface, Instant::now() + SCROLL_STOP, moved));
+        }
+    }
+
+    /// When a touchpad's scroll ends, if one is going.
+    pub(super) fn scroll_deadline(&self) -> Option<Instant> {
+        self.pointer.scrolling.as_ref().map(|(_, at, _)| *at)
+    }
+
+    /// Ends a touchpad's scroll once it has been still for [`SCROLL_STOP`].
+    pub(super) fn pump_scroll(&mut self, now: Instant) {
+        if self.scroll_deadline().is_some_and(|at| at <= now) {
+            let scrolling = self.pointer.scrolling.take();
+            self.stop_scrolling(scrolling);
+        }
+    }
+
+    /// Tells the app a touchpad scrolled that its fingers lifted, on each
+    /// axis it scrolled.
+    fn stop_scrolling(&self, scrolling: Option<(WlSurface, Instant, (bool, bool))>) {
+        let Some((surface, _, (across, down))) =
+            scrolling.filter(|(surface, ..)| surface.is_alive())
+        else {
+            return;
+        };
+        let time = self.time();
+        let axes = [
+            (wl_pointer::Axis::HorizontalScroll, across),
+            (wl_pointer::Axis::VerticalScroll, down),
+        ];
+        for pointer in self.client_pointers(&surface) {
+            if pointer.version() < 5 {
+                continue;
+            }
+            pointer.axis_source(wl_pointer::AxisSource::Finger);
+            for (axis, _) in axes.iter().filter(|(_, moved)| *moved) {
+                pointer.axis_stop(time, *axis);
+            }
+            pointer.frame();
         }
     }
 
@@ -2032,6 +2171,12 @@ impl State {
         }
         if self.pointer.cursor.take().is_some() {
             self.cursor_dirty = true;
+        }
+        if self.pointer.scrolling.as_ref().map(|(surface, ..)| surface)
+            == self.pointer.focus.as_ref()
+        {
+            let scrolling = self.pointer.scrolling.take();
+            self.stop_scrolling(scrolling);
         }
         let Some(surface) = self.pointer.focus.take() else {
             return;
@@ -2142,6 +2287,8 @@ impl State {
 
     /// Releases held keys and buttons in the apps that got their presses.
     fn release_input(&mut self) {
+        let scrolling = self.pointer.scrolling.take();
+        self.stop_scrolling(scrolling);
         let time = self.time();
         if let Some(surface) = self.keyboard.focus.clone().filter(Resource::is_alive) {
             let keyboards = self.client_keyboards(&surface);
