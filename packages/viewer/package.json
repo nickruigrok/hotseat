@@ -1,6 +1,6 @@
 {
   "name": "@hotseat/viewer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency live viewer for Hotseat Seats: stream decoding, canvas rendering and takeover",
   "keywords": [
     "hotseat",
