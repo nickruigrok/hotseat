@@ -1,7 +1,8 @@
 //! The built-in Files app (`hotseat-guest files`): the Seat user's folders
 //! listed, sorted and searched, with files opened in the browser, handed
-//! to the person's computer, and copied, moved, renamed and deleted. It
-//! runs as the apps' user, so it can reach only what that user can.
+//! to the person's computer, and copied, moved, renamed, moved to the
+//! Trash and deleted. It runs as the apps' user, so it can reach only what
+//! that user can.
 
 mod view;
 
@@ -22,6 +23,7 @@ use thiserror::Error;
 pub use view::FilesView;
 
 use crate::shell_ipc::{self, ShellClient, ShellRequest};
+use crate::trash;
 use crate::ui::icons::Glyph;
 use crate::ui::window::{self, WindowError};
 
@@ -62,18 +64,20 @@ pub enum FilesError {
     Window(#[from] WindowError),
 }
 
-/// Opens the Files window on `dir`, or the files folder, and runs it
-/// until it is closed.
+/// Opens the Files window on `dir`, the Trash when `trash`, or else the
+/// files folder, and runs it until it is closed.
 ///
 /// # Errors
 ///
 /// When the desktop or its compositor can't be reached.
-pub fn run(dir: Option<PathBuf>) -> Result<(), FilesError> {
+pub fn run(dir: Option<PathBuf>, trash: bool) -> Result<(), FilesError> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or(FilesError::NoRuntimeDir)?;
     let mut client = ShellClient::connect(&shell_ipc::socket_path(Path::new(&runtime_dir)))?;
     let info = client.request(&ShellRequest::GetInfo)?;
     let mut view = FilesView::new(info, crate::init::seat_home(None));
-    if let Some(dir) = dir {
+    if trash {
+        view = view.trash();
+    } else if let Some(dir) = dir {
         view = view.at(dir);
     }
     let view = view.with_client(client);
@@ -203,16 +207,40 @@ fn list(dir: &Path) -> io::Result<Vec<Entry>> {
         let Ok(item) = item else {
             continue;
         };
-        let own = item.file_type().ok();
-        let metadata = if own.is_some_and(|own| own.is_symlink()) {
-            fs::metadata(item.path()).ok()
-        } else {
-            item.metadata().ok()
-        };
-        let regular = own.is_some_and(|own| own.is_file());
-        entries.push(Entry::new(item.file_name(), regular, metadata.as_ref()));
+        entries.push(entry_at(item.file_name(), &item.path()));
     }
     Ok(entries)
+}
+
+/// What is in the Trash of `home`, unsorted: each item by its name there,
+/// shown as what it was called.
+fn list_trash(home: &Path) -> io::Result<Vec<Entry>> {
+    let files = trash::files_dir(home);
+    Ok(trash::list_trash(home)?
+        .into_iter()
+        .map(|item| {
+            let shown = item
+                .original
+                .file_name()
+                .map_or_else(|| item.name.clone(), OsStr::to_owned);
+            Entry {
+                name: item.name.clone(),
+                ..entry_at(shown, &files.join(&item.name))
+            }
+        })
+        .collect())
+}
+
+/// The item called `name` at `path`; a link is shown as what it points at.
+fn entry_at(name: OsString, path: &Path) -> Entry {
+    let own = fs::symlink_metadata(path).ok();
+    let metadata = if own.as_ref().is_some_and(Metadata::is_symlink) {
+        fs::metadata(path).ok()
+    } else {
+        own.clone()
+    };
+    let regular = own.is_some_and(|own| own.is_file());
+    Entry::new(name, regular, metadata.as_ref())
 }
 
 /// A column the list sorts by.
@@ -256,6 +284,7 @@ fn sort(entries: &mut [Entry], column: Column, descending: bool) {
             .cmp(&a.is_folder())
             .then(by_column)
             .then_with(|| natural(&a.label, &b.label))
+            .then_with(|| a.name.cmp(&b.name))
     });
 }
 
@@ -349,7 +378,7 @@ fn modified_label(modified: SystemTime, now: SystemTime) -> String {
 
 /// The proleptic Gregorian date `days` after 1 January 1970, as year,
 /// month and day (Howard Hinnant's `civil_from_days`).
-const fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) const fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days.saturating_add(719_468);
     let era = z.div_euclid(146_097);
     let day_of_era = z.rem_euclid(146_097);
@@ -482,6 +511,12 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 /// Across file systems it is copied, then removed.
 fn move_into(from: &Path, dir: &Path) -> io::Result<PathBuf> {
     let name = from.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    move_into_as(from, dir, name)
+}
+
+/// Moves `from` into `dir` as `name`, numbered if taken, never over
+/// anything; returns where it went.
+fn move_into_as(from: &Path, dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
     let folder = fs::symlink_metadata(from)?.is_dir();
     if folder && is_into_itself(from, dir) {
         return Err(io::Error::new(

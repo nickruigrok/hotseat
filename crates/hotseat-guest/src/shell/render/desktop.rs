@@ -142,6 +142,9 @@ pub(super) fn draw_desktop(
                 canvas.icon(&AppIcon::for_app(app), icon, palette.dark, labels);
             }
             DesktopKind::Folder => canvas.icon(&AppIcon::Files, icon, palette.dark, labels),
+            DesktopKind::Trash { full } => {
+                canvas.icon(&AppIcon::Trash { full: *full }, icon, palette.dark, labels);
+            }
             DesktopKind::File(glyph) => {
                 let page = match wm.desktop_handler_icon(index) {
                     Some(app) => AppIcon::Document(Box::new(app.clone())),

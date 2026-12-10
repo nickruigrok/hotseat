@@ -383,7 +383,17 @@ fn arrows_move_the_selection_through_the_grid_and_stop_at_its_edges() {
 fn delete_and_f2_act_on_the_selected_icon_and_a_rename_commits_with_enter() {
     let mut desk = Desk::new(Theme::default(), items());
     desk.click(desk.icon(2));
-    assert_eq!(desk.key("Delete"), None, "Delete asks first");
+    assert_eq!(
+        desk.key("Delete"),
+        Some(ShellAction::DesktopTrash("notes.md".to_owned())),
+        "Delete moves it to the Trash at once"
+    );
+    assert!(desk.wm.context_menu().is_none());
+    assert_eq!(
+        desk.chord(&["ShiftLeft"], "Delete"),
+        None,
+        "Shift+Delete asks first"
+    );
     assert_eq!(
         desk.key("Enter"),
         Some(ShellAction::DesktopDelete("notes.md".to_owned()))
@@ -521,7 +531,7 @@ fn an_icons_context_menu_opens_renames_and_deletes_it() {
             MenuLine::Item(MenuCommand::Open),
             MenuLine::Divider,
             MenuLine::Item(MenuCommand::Rename),
-            MenuLine::Item(MenuCommand::Delete),
+            MenuLine::Item(MenuCommand::MoveToTrash),
         ]
     );
     assert_eq!(
@@ -529,10 +539,10 @@ fn an_icons_context_menu_opens_renames_and_deletes_it() {
         Some(ShellAction::OpenDesktopFile(path("photo.png")))
     );
     desk.right_click(desk.icon(3));
-    assert_eq!(desk.pick(MenuCommand::Delete), None, "Delete asks first");
     assert_eq!(
-        desk.pick(MenuCommand::ConfirmDelete),
-        Some(ShellAction::DesktopDelete("photo.png".to_owned()))
+        desk.pick(MenuCommand::MoveToTrash),
+        Some(ShellAction::DesktopTrash("photo.png".to_owned())),
+        "at once, as it can be restored"
     );
     desk.right_click(desk.icon(3));
     assert_eq!(desk.pick(MenuCommand::Rename), None);
@@ -545,7 +555,7 @@ fn an_icons_context_menu_opens_renames_and_deletes_it() {
         [
             MenuLine::Item(MenuCommand::Open),
             MenuLine::Divider,
-            MenuLine::Item(MenuCommand::Delete),
+            MenuLine::Item(MenuCommand::MoveToTrash),
         ]
     );
     assert_eq!(
@@ -662,7 +672,7 @@ fn a_files_apps_open_it_from_a_submenu_and_its_page_shows_its_default_app() {
             MenuLine::Item(MenuCommand::OpenWith),
             MenuLine::Divider,
             MenuLine::Item(MenuCommand::Rename),
-            MenuLine::Item(MenuCommand::Delete),
+            MenuLine::Item(MenuCommand::MoveToTrash),
         ]
     );
     assert!(!desk.open_with().is_open(), "shut until pointed at");
@@ -864,7 +874,7 @@ fn menus_are_as_wide_as_their_text_within_the_menus_widths() {
     let mut desk = Desk::new(Theme::default(), items());
     let width = |desk: &Desk| desk.wm.context_menu().expect("open").rect.width();
     desk.right_click(desk.icon(3));
-    assert_eq!(width(&desk), MENU_WIDTH.0, "Open, Rename and Delete");
+    assert_eq!(width(&desk), MENU_WIDTH.0, "Open, Rename and Move to Trash");
     desk.right_click(EMPTY);
     let desktop = width(&desk);
     assert!(
@@ -876,26 +886,22 @@ fn menus_are_as_wide_as_their_text_within_the_menus_widths() {
     let named = |name: &str| vec![item(name, DesktopKind::File(Glyph::Text))];
     let mut short = Desk::new(Theme::default(), named("a.md"));
     short.click(short.icon(0));
-    short.key("Delete");
+    short.chord(&["ShiftLeft"], "Delete");
     let mut long = Desk::new(Theme::default(), named("dashboard.png"));
     long.click(long.icon(0));
-    long.key("Delete");
+    long.chord(&["ShiftLeft"], "Delete");
     assert!(width(&long) > width(&short));
     let mut huge = Desk::new(Theme::default(), named(&"x".repeat(120)));
     huge.click(huge.icon(0));
-    huge.key("Delete");
+    huge.chord(&["ShiftLeft"], "Delete");
     assert_eq!(width(&huge), MENU_WIDTH.1);
 }
 
 #[test]
-fn delete_asks_first_with_delete_lit_and_cancel_or_escape_keep_the_icon() {
+fn shift_delete_asks_first_with_delete_lit_and_cancel_or_escape_keep_the_icon() {
     let mut desk = Desk::new(Theme::default(), items());
-    // From the icon's menu: Delete reopens it as a question in its place.
-    desk.right_click(desk.icon(3));
-    let at = desk.wm.context_menu().expect("open").rect;
-    assert_eq!(desk.pick(MenuCommand::Delete), None);
-    let question = desk.wm.context_menu().expect("asks").rect;
-    assert_eq!((question.x(), question.y()), (at.x(), at.y()));
+    desk.click(desk.icon(3));
+    assert_eq!(desk.chord(&["ShiftLeft"], "Delete"), None);
     assert_eq!(
         desk.lines(),
         [
@@ -906,7 +912,7 @@ fn delete_asks_first_with_delete_lit_and_cancel_or_escape_keep_the_icon() {
         ]
     );
     assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::ConfirmDelete)));
-    assert!(MenuCommand::ConfirmDelete.danger() && MenuCommand::Delete.danger());
+    assert!(MenuCommand::ConfirmDelete.danger() && !MenuCommand::MoveToTrash.danger());
     assert!(!MenuCommand::Cancel.danger());
     assert_eq!(MenuCommand::ConfirmDelete.shortcut(), Some("Enter"));
     assert_eq!(MenuCommand::Cancel.shortcut(), Some("Esc"));
@@ -921,9 +927,9 @@ fn delete_asks_first_with_delete_lit_and_cancel_or_escape_keep_the_icon() {
     assert_eq!(desk.pick(MenuCommand::Cancel), None);
     assert!(desk.wm.context_menu().is_none());
 
-    // From the Delete key: the arrows stay on the question's items.
+    // The arrows stay on the question's items.
     desk.click(desk.icon(2));
-    assert_eq!(desk.key("Delete"), None);
+    assert_eq!(desk.chord(&["ShiftLeft"], "Delete"), None);
     let tile = desk.wm.desktop_tile(2).expect("a tile");
     let question = desk.wm.context_menu().expect("asks").rect;
     assert!(question.x() >= tile.right(), "beside the tile");
@@ -934,12 +940,12 @@ fn delete_asks_first_with_delete_lit_and_cancel_or_escape_keep_the_icon() {
     assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::Cancel)));
     assert_eq!(desk.key("Enter"), None, "Cancel");
     assert!(desk.wm.context_menu().is_none());
-    desk.key("Delete");
+    desk.chord(&["ShiftLeft"], "Delete");
     assert_eq!(desk.key("Escape"), None);
     assert!(desk.wm.context_menu().is_none());
     assert_eq!(desk.selected(), Some("notes.md"), "still there");
     // A click outside closes it too.
-    desk.key("Delete");
+    desk.chord(&["ShiftLeft"], "Delete");
     assert_eq!(desk.click(EMPTY), None);
     assert!(desk.wm.context_menu().is_none());
 }
@@ -1225,4 +1231,73 @@ fn desktop_focus_tracks_window_lifecycle_and_damages_selected_tile() {
         damage.iter().any(|rect| rect.intersect(tile) == Some(tile)),
         "closing the last window damages the selected tile: {damage:?}"
     );
+}
+
+/// The Trash, `full` or not, first, then a file.
+fn trash_items(full: bool) -> Vec<DesktopItem> {
+    vec![
+        DesktopItem::trash(full),
+        item("notes.md", DesktopKind::File(Glyph::Text)),
+    ]
+}
+
+#[test]
+fn the_trash_sits_top_left_opens_in_files_and_keeps_its_name() {
+    let mut desk = Desk::new(Theme::default(), trash_items(false));
+    let tile = desk.wm.desktop_tile(0).expect("a tile");
+    let work = desk.wm.work_area();
+    assert_eq!(
+        (tile.x(), tile.y()),
+        (work.x() + DESKTOP_MARGIN, work.y() + DESKTOP_MARGIN)
+    );
+    assert_eq!(desk.wm.desktop_items()[0].label(), "Trash");
+    assert_eq!(
+        desk.double_click(desk.icon(0)),
+        Some(ShellAction::OpenTrash)
+    );
+    desk.click(desk.icon(0));
+    assert_eq!(desk.key("Enter"), Some(ShellAction::OpenTrash));
+    assert_eq!(desk.key("F2"), None);
+    assert!(desk.wm.desktop_rename().is_none(), "it keeps its name");
+    assert_eq!(desk.key("Delete"), None);
+    assert_eq!(desk.chord(&["ShiftLeft"], "Delete"), None);
+    assert!(desk.wm.context_menu().is_none(), "and is never deleted");
+    // An empty Trash's menu only opens it.
+    desk.right_click(desk.icon(0));
+    assert_eq!(desk.lines(), [MenuLine::Item(MenuCommand::Open)]);
+    assert_eq!(desk.pick(MenuCommand::Open), Some(ShellAction::OpenTrash));
+}
+
+#[test]
+fn a_full_trash_empties_once_asked() {
+    let mut desk = Desk::new(Theme::default(), trash_items(true));
+    desk.right_click(desk.icon(0));
+    assert_eq!(
+        desk.lines(),
+        [
+            MenuLine::Item(MenuCommand::Open),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::EmptyTrash),
+        ]
+    );
+    assert!(MenuCommand::EmptyTrash.danger());
+    assert_eq!(desk.pick(MenuCommand::EmptyTrash), None, "asks first");
+    assert_eq!(
+        desk.lines(),
+        [
+            MenuLine::Caption("Permanently delete everything in the Trash?".to_owned()),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::ConfirmEmptyTrash),
+            MenuLine::Item(MenuCommand::Cancel),
+        ]
+    );
+    assert_eq!(
+        desk.lit(),
+        Some(MenuLine::Item(MenuCommand::ConfirmEmptyTrash))
+    );
+    assert_eq!(desk.pick(MenuCommand::Cancel), None);
+    assert!(desk.wm.context_menu().is_none());
+    desk.right_click(desk.icon(0));
+    desk.pick(MenuCommand::EmptyTrash);
+    assert_eq!(desk.key("Enter"), Some(ShellAction::EmptyTrash));
 }

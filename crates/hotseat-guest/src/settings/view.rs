@@ -981,7 +981,7 @@ mod tests {
             scheme: ColorScheme::Light,
             viewport: Viewport::default(),
             xwayland_active: false,
-            files_dir: PathBuf::from("/home/seat/files"),
+            files_dir: PathBuf::from("/home/seat/Files"),
             apps_count: 3,
             version: "0.0.0".to_owned(),
         }

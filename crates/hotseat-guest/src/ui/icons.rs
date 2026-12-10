@@ -69,6 +69,18 @@ const TERMINAL: (ColorU8, ColorU8) = (rgb(0x23, 0x28, 0x33), rgb(0x13, 0x16, 0x1
 const TERMINAL_PROMPT: ColorU8 = rgb(0x34, 0xD3, 0x99);
 const TERMINAL_CURSOR: ColorU8 = rgb(0xF1, 0xF5, 0xF9);
 
+/// Trash: the bin and its lid from top to bottom, light and dark, and the
+/// grooves down the bin.
+const BIN: [(ColorU8, ColorU8); 2] = [
+    (rgb(0xA8, 0xB4, 0xC4), rgb(0x6B, 0x7A, 0x90)),
+    (rgb(0x8A, 0x98, 0xAC), rgb(0x52, 0x5E, 0x70)),
+];
+const BIN_LID: [(ColorU8, ColorU8); 2] = [
+    (rgb(0x94, 0xA3, 0xB8), rgb(0x64, 0x74, 0x8B)),
+    (rgb(0xA3, 0xB0, 0xC2), rgb(0x71, 0x80, 0x96)),
+];
+const BIN_GROOVE: [ColorU8; 2] = [with_alpha(BLACK, 46), with_alpha(BLACK, 64)];
+
 /// A file: its page's inset from the grid's sides and top, corners and
 /// folded corner, in grid units.
 const PAGE_INSET: (f32, f32) = (6.0, 2.0);
@@ -110,6 +122,11 @@ pub enum AppIcon {
     Settings,
     /// A prompt on a dark tile.
     Terminal,
+    /// A bin, with paper heaped under its lifted lid when `full`.
+    Trash {
+        /// Whether anything is in it.
+        full: bool,
+    },
     /// A file: a page with its corner folded and its kind's glyph on it.
     File(Glyph),
     /// A file its default app opens: the same page, that app's icon on it.
@@ -260,6 +277,7 @@ impl AppIcon {
                 let cursor = round_rect(21.0, 24.5, 9.0, 3.0, 1.5);
                 icon.fill(cursor, TERMINAL_CURSOR);
             }
+            Self::Trash { full } => icon.trash(*full, scheme, stroke(1.75)),
             Self::File(kind) => {
                 icon.page(scheme);
                 icon.kind(*kind, scheme);
@@ -449,6 +467,57 @@ impl Icon<'_> {
         self.fill(corner.finish(), PAGE_FOLD_FILL[scheme]);
     }
 
+    /// A bin, lit from above, under its lid; when `full`, two sheets of
+    /// paper heaped over its rim, the lid tipped up on them.
+    fn trash(&mut self, full: bool, scheme: usize, handle: f32) {
+        let base = self.grid;
+        if full {
+            for (x, y, angle) in [(11.0, 4.0, -10.0), (20.0, 2.0, 16.0)] {
+                self.grid = base.pre_concat(Transform::from_rotate_at(angle, x + 5.5, y + 6.0));
+                let sheet = round_rect(x, y, 11.0, 12.0, 1.5);
+                self.fill(sheet.clone(), FOLDER_SHEET);
+                if let Some(sheet) = sheet {
+                    let edge = PAGE_EDGE[scheme];
+                    draw::stroke_path(self.pixmap, &sheet, self.pixel, edge, self.grid);
+                }
+            }
+            self.grid = base;
+        }
+        let mut body = PathBuilder::new();
+        body.move_to(9.0, 13.0);
+        body.line_to(31.0, 13.0);
+        body.line_to(28.9, 33.6);
+        body.quad_to(28.6, 36.5, 25.7, 36.5);
+        body.line_to(14.3, 36.5);
+        body.quad_to(11.4, 36.5, 11.1, 33.6);
+        body.close();
+        let body = body.finish();
+        self.gradient(body.clone(), BIN[scheme], (13.0, 36.5));
+        let rim = (with_alpha(WHITE, 90), with_alpha(WHITE, 0));
+        let pixel = self.pixel;
+        self.stroke_lit(body, rim, (13.0, 13.0 + 4.0 * pixel));
+        for (top, bottom) in [(15.25, 16.1), (20.0, 20.0), (24.75, 23.9)] {
+            let mut groove = PathBuilder::new();
+            groove.move_to(top, 17.0);
+            groove.line_to(bottom, 32.5);
+            self.stroke(groove.finish(), handle * 0.85, BIN_GROOVE[scheme]);
+        }
+        if full {
+            self.grid = base.pre_concat(Transform::from_rotate_at(-16.0, 7.5, 12.0));
+        }
+        let mut grip = PathBuilder::new();
+        grip.move_to(15.5, 9.0);
+        grip.line_to(15.5, 6.75);
+        grip.quad_to(15.5, 5.25, 17.0, 5.25);
+        grip.line_to(23.0, 5.25);
+        grip.quad_to(24.5, 5.25, 24.5, 6.75);
+        grip.line_to(24.5, 9.0);
+        let lid = BIN_LID[scheme];
+        self.stroke(grip.finish(), handle, lid.0);
+        self.gradient(round_rect(7.0, 8.5, 26.0, 4.5, 2.25), lid, (8.5, 13.0));
+        self.grid = base;
+    }
+
     /// `kind`'s glyph on the page, in its color in the `scheme`, a little
     /// below the page's middle.
     fn kind(&mut self, kind: Glyph, scheme: usize) {
@@ -602,6 +671,8 @@ pub enum Glyph {
     Eye,
     /// A cross.
     Close,
+    /// A bin under its lid.
+    Trash,
 }
 
 /// The way a chevron points.
@@ -720,7 +791,8 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
         | Glyph::Chevron(_)
         | Glyph::SmallChevron(_)
         | Glyph::Eye
-        | Glyph::Close => paint_line_glyph(pixmap, kind, (x, y), color),
+        | Glyph::Close
+        | Glyph::Trash => paint_line_glyph(pixmap, kind, (x, y), color),
     }
 }
 
@@ -807,6 +879,17 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
             let cross: [&[(f32, f32)]; 2] =
                 [&[(-3.5, -3.5), (3.5, 3.5)], &[(3.5, -3.5), (-3.5, 3.5)]];
             lines(pixmap, (x, y), &cross, STROKE, color);
+        }
+        Glyph::Trash => {
+            let bin: [&[(f32, f32)]; 3] = [
+                &[(-6.5, -4.25), (6.5, -4.25)],
+                &[(-2.25, -4.25), (-2.25, -6.25), (2.25, -6.25), (2.25, -4.25)],
+                &[(-5.0, -2.0), (-4.25, 6.25), (4.25, 6.25), (5.0, -2.0)],
+            ];
+            lines(pixmap, (x, y), &bin, STROKE, color);
+            let grooves: [&[(f32, f32)]; 2] =
+                [&[(-1.75, 0.25), (-1.5, 3.75)], &[(1.75, 0.25), (1.5, 3.75)]];
+            lines(pixmap, (x, y), &grooves, SMALL_STROKE, color);
         }
         _ => {}
     }
@@ -1139,6 +1222,8 @@ mod tests {
                 AppIcon::Files,
                 AppIcon::Settings,
                 AppIcon::Terminal,
+                AppIcon::Trash { full: false },
+                AppIcon::Trash { full: true },
                 AppIcon::for_window("", "Notes"),
             ] {
                 let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
@@ -1159,6 +1244,8 @@ mod tests {
                 (AppIcon::Files, (20, 17), (20, 33)),
                 (AppIcon::Settings, (20, 5), (20, 35)),
                 (AppIcon::Terminal, (20, 5), (20, 35)),
+                (AppIcon::Trash { full: false }, (18, 15), (18, 35)),
+                (AppIcon::Trash { full: true }, (18, 15), (18, 35)),
                 (AppIcon::for_window("", "Notes"), (8, 8), (8, 32)),
             ] {
                 let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
@@ -1170,6 +1257,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_full_trash_shows_paper_over_its_rim_and_an_empty_one_none() {
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        let draw = |full: bool, labels: &mut LabelCache| {
+            let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
+            let rect = Rect::new_clamped(0, 0, 40, 40);
+            AppIcon::Trash { full }.draw(&mut pixmap, labels, rect, false, Transform::identity());
+            pixmap
+        };
+        let (empty, full) = (draw(false, &mut labels), draw(true, &mut labels));
+        // Over the lid's right end, where a full bin's lid tips up.
+        let at = |pixmap: &Pixmap| pixmap.pixel(29, 5).expect("pixel");
+        assert_eq!(at(&empty).alpha(), 0, "nothing over an empty bin's lid");
+        assert!(at(&full).alpha() > 0, "a full one's heap and lid");
     }
 
     #[test]

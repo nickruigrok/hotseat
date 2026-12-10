@@ -30,7 +30,7 @@ use crate::file_uri;
 use crate::init::{SeatUser, seat_home};
 
 /// The files directory under the apps' home.
-const FILES_DIR: &str = "files";
+const FILES_DIR: &str = "Files";
 /// What a file being written is called until it is renamed into place.
 const TEMP_PREFIX: &str = ".hotseat-upload-";
 /// Temporary names tried before giving up, should something hold them.
@@ -104,7 +104,7 @@ fn outcome(result: Result<FileOutcome, Failure>) -> FileOutcome {
 }
 
 /// Opens the directory `path` names in `dir`, refusing a symbolic link.
-fn open_dir(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_dir(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<OwnedFd, Errno> {
     openat(
         dir,
         path,
@@ -120,7 +120,7 @@ impl FilesRoot {
         Self { dir, owner }
     }
 
-    /// `files` in the apps' home.
+    /// `Files` in the apps' home.
     #[must_use]
     pub fn default_dir(user: Option<SeatUser>) -> PathBuf {
         seat_home(user).join(FILES_DIR)

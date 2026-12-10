@@ -43,7 +43,7 @@ fn info(scheme: ColorScheme) -> ShellInfo {
         scheme,
         viewport: Viewport::default(),
         xwayland_active: false,
-        files_dir: PathBuf::from("/home/seat/files"),
+        files_dir: PathBuf::from("/home/seat/Files"),
         apps_count: 4,
         version: "0.0.0".to_owned(),
     }
@@ -250,7 +250,7 @@ impl SampleHome {
         let home =
             std::env::temp_dir().join(format!("hotseat-files-preview-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let files = home.join("files");
+        let files = home.join("Files");
         let minutes = |count: u64| Duration::from_secs(60 * count);
         for (folder, age) in [
             ("Reports", minutes(2 * 24 * 60)),
@@ -277,7 +277,7 @@ impl SampleHome {
 
     fn info(&self, scheme: ColorScheme) -> ShellInfo {
         ShellInfo {
-            files_dir: self.0.join("files"),
+            files_dir: self.0.join("Files"),
             ..info(scheme)
         }
     }
@@ -402,8 +402,8 @@ fn desktop_files(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
     renderer.frame().clone()
 }
 
-/// The desktop, 1280 by 800, with folders, app shortcuts and files of
-/// each kind on it, each a page showing its default app's icon or, when
+/// The desktop, 1280 by 800, with the full Trash first, then folders, app
+/// shortcuts and files of each kind on it, each a page showing its default app's icon or, when
 /// only the browser opens it, its kind's glyph; the summary PDF
 /// right-clicked for its menu with the pointer on `Open with`, its
 /// submenu of the apps that open it beside it; and a browser open on the
@@ -448,6 +448,7 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     wm.set_desktop(
         PathBuf::from("/home/seat/Desktop"),
         vec![
+            DesktopItem::trash(true),
             item("Projects", DesktopKind::Folder),
             item("Screenshots", DesktopKind::Folder),
             item(
@@ -479,14 +480,14 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
         let (code, keysym) = (code.to_owned(), 0);
         wm.handle_input(&InputEvent::KeyUp { keysym, code }, Instant::now());
     }
-    for index in [5, 6, 7, 8] {
+    for index in [6, 7, 8, 9] {
         assert!(
             wm.desktop_handler_icon(index).is_some(),
             "file {index} shows its app"
         );
     }
     assert!(
-        wm.desktop_handler_icon(4).is_none(),
+        wm.desktop_handler_icon(5).is_none(),
         "nothing but the browser opens it"
     );
     let point = |wm: &mut WindowManager, rect: Rect| {
@@ -495,7 +496,7 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
         wm.handle_input(&InputEvent::PointerMove { x, y }, Instant::now());
         (x, y)
     };
-    let summary = wm.desktop_tile(8).expect("the summary");
+    let summary = wm.desktop_tile(9).expect("the summary");
     let (x, y) = point(&mut wm, summary);
     let button = MouseButton::Right;
     wm.handle_input(&InputEvent::PointerDown { x, y, button }, Instant::now());

@@ -2144,7 +2144,7 @@ pub struct GuestConfig {
     pub contain_apps: bool,
     /// Run X11 apps through Xwayland, started when the first connects.
     pub xwayland: Option<XWaylandConfig>,
-    /// Where files go to and come from: by default `files` in the apps'
+    /// Where files go to and come from: by default `Files` in the apps'
     /// home.
     pub files_dir: Option<PathBuf>,
     /// The apps' home, where the desktop settings a person chooses are

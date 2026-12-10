@@ -21,6 +21,8 @@
 //! - [`shell_ipc`]: the desktop's local socket for the built-in apps.
 //! - [`settings`]: the built-in Settings app.
 //! - [`files_app`]: the built-in Files app.
+//! - [`trash`]: the apps' user's Trash, kept as the Trash specification
+//!   says.
 //! - [`cdp`]: the browser's `DevTools` protocol, on the Seat's loopback.
 //! - [`profile`]: the browser's profile, readied to open only the page
 //!   a cold start asks for.
@@ -62,6 +64,8 @@ pub mod settings;
 pub mod shell;
 #[cfg(unix)]
 pub mod shell_ipc;
+#[cfg(unix)]
+pub mod trash;
 pub mod ui;
 #[cfg(target_os = "linux")]
 mod vsock;
