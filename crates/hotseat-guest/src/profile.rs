@@ -242,10 +242,9 @@ mod tests {
     }
 
     fn me() -> SeatUser {
-        let meta = fs::metadata(std::env::temp_dir()).expect("stat");
         SeatUser {
             uid: rustix::process::getuid().as_raw(),
-            gid: meta.gid(),
+            gid: rustix::process::getgid().as_raw(),
         }
     }
 
