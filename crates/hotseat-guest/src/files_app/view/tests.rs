@@ -1048,3 +1048,41 @@ fn the_trash_shows_hidden_items_and_ties_by_their_names_in_it() {
     assert_eq!(names, [".env", "a.txt", "a.txt (2)"]);
     assert_eq!(view.empty_state(), None);
 }
+
+#[test]
+fn undo_tracks_renamed_file_when_restore_picks_a_numbered_name() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "Inbox/placeholder.txt"]);
+    std::fs::write(home.files().join("a.txt"), "original").expect("write");
+    // 1. Rename a.txt -> b.txt.
+    click_row(&mut view, "a.txt", 0);
+    key(&mut view, KEY_F2, 0);
+    type_text(&mut view, "b");
+    key(&mut view, KEY_ENTER, 0);
+    assert!(home.files().join("b.txt").is_file());
+    // 2. Move b.txt -> Inbox/b.txt.
+    let inbox = row(&view, "Inbox");
+    drag(&mut view, "b.txt", inbox);
+    assert!(home.files().join("Inbox/b.txt").is_file());
+    // 3. Place a different b.txt in the original folder.
+    std::fs::write(home.files().join("b.txt"), "replacement").expect("write");
+    // 4. First Ctrl+Z brings original back as b 2.txt; second Ctrl+Z renames
+    //    b 2.txt -> a.txt while leaving replacement b.txt untouched.
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert_eq!(
+        std::fs::read_to_string(home.files().join("b 2.txt")).expect("read"),
+        "original"
+    );
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert_eq!(
+        std::fs::read_to_string(home.files().join("a.txt")).expect("read"),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.files().join("b.txt")).expect("read"),
+        "replacement"
+    );
+    assert!(!home.files().join("b 2.txt").exists());
+}

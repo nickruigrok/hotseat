@@ -279,16 +279,49 @@ pub(crate) fn remove_at(dir: &OwnedFd, name: &CStr, depth: usize) -> io::Result<
     if depth == MAX_DEPTH {
         return Err(io::Error::other("the folder is nested too deeply"));
     }
-    let folder = open_dir(dir, name)?;
+    let folder = open_removable_dir(dir, name, Mode::from_raw_mode(stat.st_mode & 0o7777))?;
+    for child in children(&folder)? {
+        remove_at(&folder, &child, depth + 1)?;
+    }
+    Ok(unlinkat(dir, name, AtFlags::REMOVEDIR)?)
+}
+
+/// Opens `name` in `dir` for removal, granting `u+rwx` without following
+/// symlinks when an owned folder is unreadable (`0o000`/`0o300`) or read-only.
+fn open_removable_dir(dir: &OwnedFd, name: &CStr, mode: Mode) -> io::Result<OwnedFd> {
+    let folder = match open_dir(dir, name) {
+        Ok(folder) => folder,
+        Err(Errno::ACCESS) if !mode.contains(Mode::RWXU) => {
+            unlock_dir(dir, name, mode | Mode::RWXU)?;
+            open_dir(dir, name)?
+        }
+        Err(errno) => return Err(errno.into()),
+    };
     let mode = Mode::from_raw_mode(fstat(&folder)?.st_mode & 0o7777);
     if !mode.contains(Mode::RWXU) {
         // Should this fail, deleting what is in it says why.
         let _ = fchmod(&folder, mode | Mode::RWXU);
     }
-    for child in children(&folder)? {
-        remove_at(&folder, &child, depth + 1)?;
-    }
-    Ok(unlinkat(dir, name, AtFlags::REMOVEDIR)?)
+    Ok(folder)
+}
+
+#[cfg(target_os = "linux")]
+fn unlock_dir(dir: &OwnedFd, name: &CStr, mode: Mode) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let pinned = openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::fs::chmod(format!("/proc/self/fd/{}", pinned.as_raw_fd()), mode)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unlock_dir(dir: &OwnedFd, name: &CStr, mode: Mode) -> io::Result<()> {
+    rustix::fs::chmodat(dir, name, mode, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(())
 }
 
 /// The names in `dir`, but `.` and `..`.
@@ -747,5 +780,29 @@ mod tests {
         let at = UNIX_EPOCH + Duration::from_secs(1_773_300_001);
         assert_eq!(deletion_date(at), "2026-03-12T07:20:01");
         assert_eq!(deletion_date(UNIX_EPOCH), "1970-01-01T00:00:00");
+    }
+
+    #[test]
+    fn unreadable_owned_folders_empty_from_trash() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Home::new("unreadable");
+        // Top-level unreadable folder (mode 0300: movable across directories,
+        // but open_dir fails with EACCES before unlock_dir grants u+rwx).
+        let locked300 = home.home().join("locked300");
+        fs::create_dir(&locked300).expect("mkdir");
+        fs::write(locked300.join("inner.txt"), "secret").expect("write");
+        fs::set_permissions(&locked300, fs::Permissions::from_mode(0o300)).expect("chmod");
+        move_to_trash(&home.home(), &locked300).expect("trashed 0300");
+
+        // Nested 0000 folder inside a movable parent (zero permissions at all).
+        let parent = home.home().join("parent");
+        let locked000 = parent.join("locked000");
+        fs::create_dir_all(&locked000).expect("mkdir");
+        fs::write(locked000.join("inner.txt"), "secret").expect("write");
+        fs::set_permissions(&locked000, fs::Permissions::from_mode(0o000)).expect("chmod");
+        move_to_trash(&home.home(), &parent).expect("trashed 0000 parent");
+
+        empty_trash(&home.home()).expect("emptied");
+        assert!(is_empty(&home.home()));
     }
 }
