@@ -2516,11 +2516,11 @@ impl FreshBrowser {
         *lock(&self.last_launch) = Some(Instant::now());
     }
 
-    fn profile_in_use(&self, home: &Path) -> bool {
+    fn profile_in_use(&self, home: &Path, browser_name: Option<&std::ffi::OsStr>) -> bool {
         if self.recently_launched() || browser_running(self.cdp_port) {
             return true;
         }
-        match profile::is_locked(home, self.user) {
+        match profile::is_locked(home, self.user, browser_name) {
             Ok(locked) => locked,
             Err(error) => {
                 tracing::warn!(%error, "couldn't check browser profile lock; leaving last session alone");
@@ -2542,7 +2542,7 @@ fn start_app(
         LaunchRequest::Browser(url) => {
             if url.is_some()
                 && let Some(home) = &fresh.home
-                && !fresh.profile_in_use(home)
+                && !fresh.profile_in_use(home, launcher.browser_name())
                 && let Err(error) = profile::forget_last_session(home, fresh.user)
             {
                 tracing::warn!(%error, "the browser's last session stays; it may reopen its tabs");

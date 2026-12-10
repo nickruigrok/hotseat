@@ -13,12 +13,15 @@
 //! replacement is written to a file of its own, given to them, then
 //! renamed over it.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
+#[cfg(any(target_os = "linux", test))]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, renameat, statat, unlinkat};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, readlinkat, renameat, unlinkat};
 use rustix::io::Errno;
 use serde_json::{Map, Value};
 
@@ -55,23 +58,138 @@ pub fn user_data_dir(home: &Path) -> PathBuf {
         .fold(home.to_path_buf(), |dir, name| dir.join(name))
 }
 
-/// Whether Chromium's profile lock (`SingletonLock`) is present in the
-/// browser's user data folder in `home`, refusing symlinks and foreign
-/// owners along the path.
+/// Whether a live browser process holds Chromium's profile lock
+/// (`SingletonLock`) in `home`, refusing symlinks and foreign owners along
+/// the path. Stale locks left behind by a killed browser or a saved profile
+/// from another Seat return `Ok(false)`.
+///
+/// When `program` is given (e.g. the browser's binary name), Linux checks
+/// that the matching PID is actually that program rather than an unrelated
+/// process that reused the same container PID.
 ///
 /// # Errors
 ///
 /// When a link or another user's folder is in the way, or the folder can't
 /// be read.
-pub fn is_locked(home: &Path, user: Option<SeatUser>) -> io::Result<bool> {
+pub fn is_locked(home: &Path, user: Option<SeatUser>, program: Option<&OsStr>) -> io::Result<bool> {
     let Some(user_data) = open_user_data(home, user)? else {
         return Ok(false);
     };
-    match statat(&user_data, SINGLETON_LOCK, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => Ok(true),
-        Err(Errno::NOENT) => Ok(false),
-        Err(error) => Err(error.into()),
+    let target = match readlinkat(&user_data, SINGLETON_LOCK, Vec::new()) {
+        Ok(target) => target,
+        Err(Errno::NOENT | Errno::INVAL) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let Some((host, pid)) = parse_singleton_lock(target.as_bytes()) else {
+        return Ok(false);
+    };
+    if host != local_hostname().as_slice() {
+        return Ok(false);
     }
+    Ok(lock_owner_alive(pid, user, program))
+}
+
+/// Parses Chromium's `SingletonLock` symlink target (`<hostname>-<pid>`).
+fn parse_singleton_lock(target: &[u8]) -> Option<(&[u8], u32)> {
+    let dash = target.iter().rposition(|&byte| byte == b'-')?;
+    let (host, rest) = target.split_at(dash);
+    let pid_bytes = rest.get(1..)?;
+    if host.is_empty() || pid_bytes.is_empty() {
+        return None;
+    }
+    let pid = std::str::from_utf8(pid_bytes).ok()?.parse::<u32>().ok()?;
+    (pid > 0).then_some((host, pid))
+}
+
+fn local_hostname() -> Vec<u8> {
+    rustix::system::uname().nodename().to_bytes().to_vec()
+}
+
+/// Matches a `/proc/<p>/status` snapshot against the lock's `pid` (either
+/// root PID or innermost container `NSpid`) and `user`, rejecting zombies.
+#[cfg(any(target_os = "linux", test))]
+fn status_matches_lock(status: &str, pid: u32, user: Option<SeatUser>) -> bool {
+    let mut alive = false;
+    let mut uid_ok = user.is_none();
+    let mut pid_ok = false;
+    for line in status.lines() {
+        if let Some(state) = line.strip_prefix("State:") {
+            let code = state.trim_start().as_bytes().first().copied();
+            alive = !matches!(code, None | Some(b'Z' | b'X'));
+        } else if let Some(uids) = line.strip_prefix("Uid:") {
+            if let Some(expected) = user {
+                uid_ok = uids
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<u32>().ok())
+                    == Some(expected.uid);
+            }
+        } else if let Some(nspids) = line.strip_prefix("NSpid:") {
+            let mut ids = nspids
+                .split_whitespace()
+                .filter_map(|value| value.parse::<u32>().ok());
+            let first = ids.next();
+            let last = ids.next_back().or(first);
+            pid_ok = first == Some(pid) || last == Some(pid);
+        }
+    }
+    alive && uid_ok && pid_ok
+}
+
+/// Whether a `/proc/<p>/cmdline` NUL-delimited buffer's `argv[0]` basename
+/// matches `program`.
+#[cfg(any(target_os = "linux", test))]
+fn cmdline_matches_program(cmdline: &[u8], program: &OsStr) -> bool {
+    let argv0 = cmdline.split(|&byte| byte == 0).next().unwrap_or_default();
+    let base = argv0
+        .rsplit(|&byte| byte == b'/')
+        .next()
+        .unwrap_or_default();
+    !base.is_empty() && base == program.as_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn lock_owner_alive(pid: u32, user: Option<SeatUser>, program: Option<&OsStr>) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.as_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(status) = std::fs::read_to_string(proc_dir.join("status")) else {
+            continue;
+        };
+        if !status_matches_lock(&status, pid, user) {
+            continue;
+        }
+        if let Some(program) = program {
+            let Ok(cmdline) = std::fs::read(proc_dir.join("cmdline")) else {
+                continue;
+            };
+            if !cmdline_matches_program(&cmdline, program) {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lock_owner_alive(pid: u32, _user: Option<SeatUser>, _program: Option<&OsStr>) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    matches!(
+        rustix::process::test_kill_process(pid),
+        Ok(()) | Err(Errno::PERM)
+    )
 }
 
 /// Removes the last session from the browser's profile in the apps'
@@ -391,10 +509,56 @@ mod tests {
     }
 
     #[test]
-    fn singleton_lock_reports_whether_a_browser_holds_the_profile() {
+    fn singleton_lock_distinguishes_live_and_stale_owners() {
         let dir = crashed_profile();
-        assert!(!is_locked(&dir, Some(me())).expect("unlocked"));
-        symlink("seat-1234", user_data_dir(&dir).join(SINGLETON_LOCK)).expect("locked");
-        assert!(is_locked(&dir, Some(me())).expect("locked"));
+        let lock = user_data_dir(&dir).join(SINGLETON_LOCK);
+        let host = String::from_utf8(local_hostname()).expect("hostname");
+        let self_pid = std::process::id();
+
+        assert!(!is_locked(&dir, Some(me()), None).expect("unlocked"));
+
+        // Live lock on this host with a live PID reports locked.
+        symlink(format!("{host}-{self_pid}"), &lock).expect("live lock");
+        assert!(is_locked(&dir, Some(me()), None).expect("live"));
+
+        // Stale lock from a dead PID reports unlocked.
+        fs::remove_file(&lock).expect("rm");
+        symlink(format!("{host}-999999999"), &lock).expect("stale pid");
+        assert!(!is_locked(&dir, Some(me()), None).expect("stale pid"));
+
+        // Stale lock from another Seat / host reports unlocked even if the
+        // numeric PID happens to be alive here.
+        fs::remove_file(&lock).expect("rm");
+        symlink(format!("other-{host}-{self_pid}"), &lock).expect("foreign host");
+        assert!(!is_locked(&dir, Some(me()), None).expect("foreign host"));
+
+        // Verify Linux `/proc/<p>/status` and `cmdline` container NSpid matching.
+        let status =
+            "Name:\tchromium\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\nNSpid:\t412\t7\n";
+        let seat_user = Some(SeatUser {
+            uid: 1000,
+            gid: 1000,
+        });
+        assert!(status_matches_lock(status, 7, seat_user));
+        assert!(status_matches_lock(status, 412, seat_user));
+        assert!(!status_matches_lock(status, 8, seat_user));
+        assert!(!status_matches_lock(
+            status,
+            7,
+            Some(SeatUser {
+                uid: 1001,
+                gid: 1001
+            })
+        ));
+        let zombie = status.replace("State:\tS (sleeping)", "State:\tZ (zombie)");
+        assert!(!status_matches_lock(&zombie, 7, seat_user));
+        assert!(cmdline_matches_program(
+            b"/usr/bin/chromium\0--ozone-platform=wayland\0",
+            OsStr::new("chromium"),
+        ));
+        assert!(!cmdline_matches_program(
+            b"/usr/bin/dbus-daemon\0--session\0",
+            OsStr::new("chromium"),
+        ));
     }
 }
