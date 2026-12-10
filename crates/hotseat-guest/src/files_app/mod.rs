@@ -419,8 +419,9 @@ fn copy_into(from: &Path, dir: &Path) -> io::Result<PathBuf> {
 }
 
 /// Copies `from` to the new path `to`: folders and their contents, files
-/// with their permissions, and links as links. Other kinds of file, such
-/// as sockets, are left out.
+/// with their permissions, and links as links. Any other kind of file, such
+/// as a socket or FIFO, fails the whole copy, so a move never removes what
+/// it couldn't copy.
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(from)?;
     let kind = metadata.file_type();
@@ -449,6 +450,11 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         }
     } else if kind.is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "can't copy a special file",
+        ));
     }
     Ok(())
 }
@@ -631,6 +637,31 @@ mod tests {
         std::os::unix::fs::symlink(&folder, &link).expect("symlink");
         assert!(copy_into(&folder, &link).is_err());
         assert!(move_into(&folder, &link).is_err());
+        fs::remove_dir_all(&root).expect("cleans up");
+    }
+
+    #[test]
+    fn a_folder_holding_a_special_file_is_never_copied_in_part() {
+        let root = std::env::temp_dir().join(format!("hotseat-copy-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("source");
+        fs::create_dir_all(&source).expect("source");
+        fs::write(source.join("a.txt"), "a").expect("file");
+        let made = std::process::Command::new("mkfifo")
+            .arg(source.join("pipe"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        let target = root.join("target");
+        fs::create_dir_all(&target).expect("target");
+
+        let error = copy_tree(&source, &target.join("source")).expect_err("a FIFO");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(copy_into(&source, &target).is_err());
+        // Nothing half-copied, and the source, which a move across file
+        // systems removes only once copied, whole.
+        assert_eq!(fs::read_dir(&target).expect("target").count(), 0);
+        assert!(source.join("pipe").exists() && source.join("a.txt").exists());
         fs::remove_dir_all(&root).expect("cleans up");
     }
 

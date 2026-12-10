@@ -140,8 +140,11 @@ export class HotseatViewer extends EventTarget {
     socket.binaryType = "arraybuffer";
     const listeners = new AbortController();
     const { signal } = listeners;
-    const driving = (): boolean => this.#driving();
-    const forgetInput = forwardInput(canvas, {
+    // What this connection sends, it sends only while it is the viewer's.
+    const current = (): boolean =>
+      !signal.aborted && this.#connection?.listeners === listeners;
+    const driving = (): boolean => current() && this.#driving();
+    const input = forwardInput(canvas, {
       driving,
       send: (event) => {
         this.#send({ event, type: "input" });
@@ -151,11 +154,14 @@ export class HotseatViewer extends EventTarget {
     });
     const files = filesUrl(url);
     forwardTransfers(canvas, {
+      controlHeld: input.controlHeld,
       driving,
       files,
       seatPoint: (event) => seatPoint(canvas, this.#state.viewport, event),
       send: (frame) => {
-        this.#send(frame);
+        if (current()) {
+          this.#send(frame);
+        }
       },
       signal,
       token,
@@ -165,7 +171,7 @@ export class HotseatViewer extends EventTarget {
       audio: new AudioPlayer(),
       canvas,
       files,
-      forgetInput,
+      forgetInput: input.forget,
       generation: 0,
       listeners,
       size: null,

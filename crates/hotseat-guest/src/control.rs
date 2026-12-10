@@ -746,9 +746,16 @@ async fn read_host(
                 Ok((message, len)) => {
                     used += len;
                     match message {
-                        HostMessage::FilePut { id, path, data } => {
+                        HostMessage::FilePut {
+                            id,
+                            path,
+                            data,
+                            no_replace,
+                        } => {
                             in_flight.admit().await;
-                            transfer(serving, id, move |files| files.put(&path, &data));
+                            transfer(serving, id, move |files| {
+                                files.put(&path, &data, no_replace)
+                            });
                         }
                         HostMessage::FileGet { id, path } => {
                             in_flight.admit().await;

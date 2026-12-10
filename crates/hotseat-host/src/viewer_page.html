@@ -914,44 +914,51 @@
             );
           });
         };
-        // Each name unique: a repeat gets ` (2)`, ` (3)`… before its
-        // extension, trimming the stem so the suffix is never cut off.
-        const uniqueNames = (names) => {
-          const taken = new Set();
-          return names.map((name) => {
-            const [, stem, extension = ""] = /^(.+?)(\.[^.]*)?$/.exec(name);
-            let unique = name;
-            for (let n = 2; taken.has(unique); n += 1) {
-              const suffix = ` (${n})`;
-              const suffixBytes = utf8.encode(suffix).length;
-              const extBytes = utf8.encode(extension).length;
-              const keptExt = extBytes + suffixBytes < 255 ? extension : "";
-              const keptStem = truncateUtf8(
-                stem,
-                Math.max(0, 255 - suffixBytes - (keptExt ? extBytes : 0))
-              );
-              unique = `${keptStem}${suffix}${keptExt}`;
-            }
-            taken.add(unique);
-            return unique;
-          });
+        // `name` numbered `n`: ` (2)`, ` (3)`… before its extension,
+        // trimming the stem so the suffix is never cut off.
+        const numbered = (name, n) => {
+          if (n < 2) return name;
+          const [, stem = name, extension = ""] =
+            /^(.+?)(\.[^.]*)?$/s.exec(name) ?? [];
+          const suffix = ` (${n})`;
+          const suffixBytes = utf8.encode(suffix).length;
+          const extBytes = utf8.encode(extension).length;
+          const keptExt = extBytes + suffixBytes < 255 ? extension : "";
+          const keptStem = truncateUtf8(
+            stem,
+            Math.max(0, 255 - suffixBytes - (keptExt ? extBytes : 0))
+          );
+          return `${keptStem}${suffix}${keptExt}`;
         };
-        // Uploads `files` and returns the names the host took.
+        // Uploads `file` as `name` numbered from `n`, never over a file
+        // already there: a taken name (412) moves on to the next number.
+        const uploadFile = async (file, name, n) => {
+          for (const end = n + 64; n < end; n += 1) {
+            const candidate = numbered(name, n);
+            const response = await fetch(`${filesBase}/${urlPath(candidate)}`, {
+              method: "PUT",
+              headers: { ...bearer, "if-none-match": "*" },
+              body: file,
+            });
+            if (response.status !== 412) return response.ok ? [candidate] : [];
+          }
+          return [];
+        };
+        // Uploads `files`, each unique among them, and returns the names
+        // the host took.
         const upload = async (files) => {
           const fitting = files
             .filter((file) => file.size <= MAX_FILE_BYTES)
             .slice(0, MAX_DROP_PATHS);
-          const names = uniqueNames(fitting.map((file) => safeName(file.name)));
+          const taken = new Set();
           const done = await Promise.all(
-            fitting.map((file, i) =>
-              fetch(`${filesBase}/${urlPath(names[i])}`, {
-                method: "PUT",
-                headers: bearer,
-                body: file,
-              })
-                .then((response) => (response.ok ? [names[i]] : []))
-                .catch(() => [])
-            )
+            fitting.map((file) => {
+              const name = safeName(file.name);
+              let n = 1;
+              while (taken.has(numbered(name, n))) n += 1;
+              taken.add(numbered(name, n));
+              return uploadFile(file, name, n).catch(() => []);
+            })
           );
           return done.flat();
         };
@@ -1003,16 +1010,20 @@
           send(frame(0x05, (w) => (w.str(mime), w.bytes(data))));
         const key = (kind, code, sym) =>
           input(kind, (w) => (w.u32(sym), w.str(code)));
-        // Puts a clipboard on the Seat's, then presses Control+V there.
+        // Puts a clipboard on the Seat's, then presses Control+V there. A
+        // Control the person holds stays down: only one pressed here is
+        // released.
         const paste = (clip) => {
           if (!driving()) return;
           if (clip && clip.data.length <= MAX_CLIPBOARD_BYTES) {
             sendClipboard(clip.mime, clip.data);
           }
-          key(0x10, "ControlLeft", 0xffe3);
+          const pressControl =
+            !held.has("ControlLeft") && !held.has("ControlRight");
+          if (pressControl) key(0x10, "ControlLeft", 0xffe3);
           key(0x10, "KeyV", 0x76);
           key(0x11, "KeyV", 0x76);
-          key(0x11, "ControlLeft", 0xffe3);
+          if (pressControl) key(0x11, "ControlLeft", 0xffe3);
         };
         const textClip = (text) => ({
           mime: TEXT_MIME,

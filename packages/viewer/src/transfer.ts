@@ -10,6 +10,10 @@ const MAX_NAME_BYTES = 255;
 const MAX_PATH_BYTES = 4096;
 /** How long a downloaded file's object URL lives before revocation. */
 const REVOKE_DELAY_MS = 60_000;
+/** How many numbered names an upload tries before it gives up. */
+const MAX_NAME_ATTEMPTS = 64;
+/** What the host answers a PUT whose name is taken (`If-None-Match: *`). */
+const PRECONDITION_FAILED = 412;
 const PNG = "image/png";
 const TEXT_MIME = "text/plain;charset=utf-8";
 const CONTROL_LEFT = 0xff_e3;
@@ -83,26 +87,37 @@ export const safeName = (name: string): string => {
   return safe === "" || safe === "." || safe === ".." ? "file" : safe;
 };
 
-/** `names`, each made unique: a repeat gets ` (2)`, ` (3)`… before its extension. */
-const uniqueNames = (names: readonly string[]): string[] => {
+/**
+ * `name` numbered `count`: ` (2)`, ` (3)`… before its extension, kept
+ * within 255 bytes. The first is the name as it is.
+ */
+const numbered = (name: string, count: number): string => {
+  if (count < 2) {
+    return name;
+  }
+  const { stem = name, extension = "" } = EXTENSION.exec(name)?.groups ?? {};
+  const suffix = ` (${count})`;
+  const suffixBytes = utf8.encode(suffix).length;
+  const extBytes = utf8.encode(extension).length;
+  const keptExt = extBytes + suffixBytes < MAX_NAME_BYTES ? extension : "";
+  const keptExtBytes = keptExt === "" ? 0 : extBytes;
+  const keptStem = truncateUtf8(
+    stem,
+    Math.max(0, MAX_NAME_BYTES - suffixBytes - keptExtBytes)
+  );
+  return `${keptStem}${suffix}${keptExt}`;
+};
+
+/** The first number that makes each of `names` unique among them. */
+const firstCounts = (names: readonly string[]): number[] => {
   const taken = new Set<string>();
   return names.map((name) => {
-    const { stem = name, extension = "" } = EXTENSION.exec(name)?.groups ?? {};
-    let unique = name;
-    for (let count = 2; taken.has(unique); count += 1) {
-      const suffix = ` (${count})`;
-      const suffixBytes = utf8.encode(suffix).length;
-      const extBytes = utf8.encode(extension).length;
-      const keptExt = extBytes + suffixBytes < MAX_NAME_BYTES ? extension : "";
-      const keptExtBytes = keptExt === "" ? 0 : extBytes;
-      const keptStem = truncateUtf8(
-        stem,
-        Math.max(0, MAX_NAME_BYTES - suffixBytes - keptExtBytes)
-      );
-      unique = `${keptStem}${suffix}${keptExt}`;
+    let count = 1;
+    while (taken.has(numbered(name, count))) {
+      count += 1;
     }
-    taken.add(unique);
-    return unique;
+    taken.add(numbered(name, count));
+    return count;
   });
 };
 
@@ -110,40 +125,65 @@ const uniqueNames = (names: readonly string[]): string[] => {
 const urlPath = (path: string): string =>
   path.split("/").map(encodeURIComponent).join("/");
 
-const bearer = (token: string): HeadersInit => ({
+const bearer = (token: string): Record<string, string> => ({
   authorization: `Bearer ${token}`,
 });
 
 /**
+ * Uploads `file` as `name` numbered from `first`, never over a file already
+ * there: a taken name moves on to the next number. Returns the name it took.
+ */
+const uploadFile = async (
+  base: string,
+  token: string,
+  file: File,
+  { name, first, signal }: { name: string; first: number; signal: AbortSignal }
+): Promise<string | null> => {
+  for (let count = first; count < first + MAX_NAME_ATTEMPTS; count += 1) {
+    const candidate = numbered(name, count);
+    // oxlint-disable-next-line no-await-in-loop -- each name waits on the last
+    const response = await fetch(`${base}/${urlPath(candidate)}`, {
+      body: file,
+      headers: { ...bearer(token), "if-none-match": "*" },
+      method: "PUT",
+      signal,
+    });
+    if (response.status !== PRECONDITION_FAILED) {
+      return response.ok ? candidate : null;
+    }
+  }
+  return null;
+};
+
+/**
  * Uploads `files` to the Seat's files at `base`, each under a safe name
- * unique among them, and returns the paths uploaded: none over
- * {@link MAX_FILE_BYTES}, and no more than one drop carries.
+ * unique among them and never over a file already there, and returns the
+ * paths uploaded: none over {@link MAX_FILE_BYTES}, and no more than one
+ * drop carries.
  */
 export const uploadFiles = async (
   base: string,
   token: string,
-  files: readonly File[]
+  files: readonly File[],
+  signal: AbortSignal
 ): Promise<string[]> => {
   const fitting = files
     .filter((file) => file.size <= MAX_FILE_BYTES)
     .slice(0, MAX_DROP_PATHS);
-  const names = uniqueNames(fitting.map((file) => safeName(file.name)));
+  const names = fitting.map((file) => safeName(file.name));
+  const counts = firstCounts(names);
   const uploaded = await Promise.all(
     fitting.map(async (file, index) => {
-      const name = names[index] ?? "file";
       try {
-        const response = await fetch(`${base}/${urlPath(name)}`, {
-          body: file,
-          headers: bearer(token),
-          method: "PUT",
-        });
-        return response.ok ? [name] : [];
+        const name = names[index] ?? "file";
+        const first = counts[index] ?? 1;
+        return await uploadFile(base, token, file, { first, name, signal });
       } catch {
-        return [];
+        return null;
       }
     })
   );
-  return uploaded.flat();
+  return uploaded.filter((path) => path !== null);
 };
 
 /**
@@ -280,6 +320,8 @@ const pngOf = async (image: File): Promise<Uint8Array | null> => {
 export interface TransferOptions {
   /** Whether a person drives the Seat. */
   driving: () => boolean;
+  /** Whether the person holds Control down on the Seat. */
+  controlHeld: () => boolean;
   /** Where a pointer event is on the Seat's screen. */
   seatPoint: (event: MouseEvent) => SeatPoint | null;
   send: (frame: StreamFrame) => void;
@@ -287,7 +329,10 @@ export interface TransferOptions {
   files: string;
   /** The viewer token, the uploads' bearer. */
   token: string;
-  /** Removes every listener when aborted. */
+  /**
+   * Removes every listener when aborted, and drops what a paste or upload
+   * still in flight would send: it belongs to this connection alone.
+   */
   signal: AbortSignal;
 }
 
@@ -299,9 +344,19 @@ export interface TransferOptions {
  */
 export const forwardTransfers = (
   canvas: HTMLCanvasElement,
-  { driving, seatPoint, send, files, token, signal }: TransferOptions
+  {
+    controlHeld,
+    driving: drives,
+    seatPoint,
+    send,
+    files,
+    token,
+    signal,
+  }: TransferOptions
 ): void => {
   const options = { signal };
+  // Checked again after every wait: the viewer may have moved to another Seat.
+  const driving = (): boolean => !signal.aborted && drives();
   /** Where the pointer last was on the Seat, where pasted files drop. */
   let last: SeatPoint = { x: 0, y: 0 };
 
@@ -321,12 +376,20 @@ export const forwardTransfers = (
       send({ event: { code, keysym, kind }, type: "input" });
     }
   };
-  /** Pastes in the Seat's focused app. */
+  /**
+   * Pastes in the Seat's focused app. A Control the person holds stays
+   * down: only one the viewer pressed itself is released.
+   */
   const pressPaste = (): void => {
-    key("key_down", "ControlLeft", CONTROL_LEFT);
+    const pressControl = !controlHeld();
+    if (pressControl) {
+      key("key_down", "ControlLeft", CONTROL_LEFT);
+    }
     key("key_down", "KeyV", LOWER_V);
     key("key_up", "KeyV", LOWER_V);
-    key("key_up", "ControlLeft", CONTROL_LEFT);
+    if (pressControl) {
+      key("key_up", "ControlLeft", CONTROL_LEFT);
+    }
   };
   /** Puts a clipboard on the Seat's and pastes it there. */
   const paste = (clip: { mime: string; data: Uint8Array } | null): void => {
@@ -348,7 +411,7 @@ export const forwardTransfers = (
     paste(await readClipboard());
   };
   const drop = async (at: SeatPoint, dropped: File[]): Promise<void> => {
-    const paths = await uploadFiles(files, token, dropped);
+    const paths = await uploadFiles(files, token, dropped, signal);
     if (paths.length > 0 && driving()) {
       send({ paths, type: "file_drop", ...at });
     }

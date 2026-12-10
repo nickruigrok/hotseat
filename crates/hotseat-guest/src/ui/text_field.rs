@@ -4,8 +4,8 @@
 use std::ops::Range;
 
 use crate::wayland::keys::{
-    ALT, CONTROL, KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, SHIFT,
-    evdev_char,
+    ALT, CAPS_LOCK, CONTROL, KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFT,
+    KEY_RIGHT, SHIFT, evdev_char,
 };
 
 /// A line of text with a caret and a selection, in byte offsets on
@@ -70,6 +70,30 @@ impl TextField {
         *self = Self::default();
     }
 
+    /// Puts `text` in place of the selection, as a paste: one line, so
+    /// control characters and line breaks are left out, and only as much
+    /// as fits in [`TextField::MAX_BYTES`]. Returns whether anything
+    /// changed.
+    pub fn insert(&mut self, text: &str) -> bool {
+        let selection = self.selection();
+        let mut room = Self::MAX_BYTES.saturating_sub(self.text.len() - selection.len());
+        let mut pasted = String::new();
+        for c in text.chars().filter(|c| !c.is_control()) {
+            let Some(left) = room.checked_sub(c.len_utf8()) else {
+                break;
+            };
+            room = left;
+            pasted.push(c);
+        }
+        if pasted.is_empty() && selection.is_empty() {
+            return false;
+        }
+        self.text.replace_range(selection.clone(), &pasted);
+        let caret = selection.start + pasted.len();
+        self.select(caret..caret);
+        true
+    }
+
     /// Places the caret at window x `window_x` when the field is next
     /// drawn: only drawing can measure the text.
     pub fn click_at(&mut self, window_x: i32) {
@@ -85,8 +109,9 @@ impl TextField {
     /// Backspace and Delete remove the selection or one character,
     /// Left and Right move or, with Shift, extend, Home and End jump, and a
     /// printable key replaces the selection (refused past
-    /// [`TextField::MAX_BYTES`]). Returns whether the field took the key:
-    /// Enter, Esc, Tab, Up, Down and other chords are left to the app.
+    /// [`TextField::MAX_BYTES`]), its letter's case turned by Caps Lock.
+    /// Returns whether the field took the key: Enter, Esc, Tab, Up, Down
+    /// and other chords are left to the app.
     pub fn edit(&mut self, key: u32, modifiers: u32) -> bool {
         let shift = modifiers & SHIFT != 0;
         if modifiers & CONTROL != 0 {
@@ -113,9 +138,17 @@ impl TextField {
             KEY_END => self.move_caret(self.text.len(), shift),
             _ if modifiers & ALT != 0 => return false,
             _ => {
-                let Some(typed) = evdev_char(key, shift) else {
+                let Some(mut typed) = evdev_char(key, shift) else {
                     return false;
                 };
+                // Caps Lock turns letters alone, and Shift turns them back.
+                if modifiers & CAPS_LOCK != 0 && typed.is_ascii_alphabetic() {
+                    typed = if shift {
+                        typed.to_ascii_lowercase()
+                    } else {
+                        typed.to_ascii_uppercase()
+                    };
+                }
                 let selection = self.selection();
                 if self.text.len() - selection.len() + typed.len_utf8() <= Self::MAX_BYTES {
                     self.text
@@ -169,6 +202,9 @@ impl TextField {
 mod tests {
     use super::*;
     use crate::wayland::keys::{KEY_C, KEY_ENTER, KEY_ESC, KEY_TAB, KEY_UP, KEY_X};
+
+    /// The 1 key's evdev code.
+    const KEY_1: u32 = 2;
 
     /// Types `text` key by key, as a US keyboard would.
     fn type_text(field: &mut TextField, text: &str) {
@@ -224,6 +260,44 @@ mod tests {
         assert_eq!(field.caret(), 1, "inside a character, the caret steps back");
         assert!(field.edit(KEY_DELETE, 0));
         assert_eq!(field.text(), "a");
+    }
+
+    #[test]
+    fn caps_lock_turns_letters_and_nothing_else() {
+        let mut field = TextField::default();
+        for (key, modifiers) in [
+            (KEY_A, CAPS_LOCK),
+            (KEY_A, CAPS_LOCK | SHIFT),
+            (KEY_1, CAPS_LOCK),
+            (KEY_1, CAPS_LOCK | SHIFT),
+            (KEY_A, 0),
+        ] {
+            assert!(field.edit(key, modifiers));
+        }
+        assert_eq!(field.text(), "Aa1!a");
+    }
+
+    #[test]
+    fn a_paste_replaces_the_selection_on_one_line_within_the_limit() {
+        let mut field = TextField::new("report.pdf");
+        field.select(0..6);
+        assert!(field.insert("Q1\tSales\r\n"));
+        assert_eq!(field.text(), "Q1Sales.pdf");
+        assert_eq!(field.selection(), 7..7);
+        assert!(!field.insert("\n"), "nothing to put in or take out");
+
+        let mut field = TextField::new(&"x".repeat(TextField::MAX_BYTES - 2));
+        assert!(field.insert("aü€"));
+        assert_eq!(
+            field.text(),
+            format!("{}a", "x".repeat(TextField::MAX_BYTES - 2)),
+            "whole characters, only as many as fit"
+        );
+
+        let over = "x".repeat(TextField::MAX_BYTES + 10);
+        let mut field = TextField::new(&over);
+        assert!(!field.insert("more"), "over-limit field never underflows");
+        assert_eq!(field.text(), over);
     }
 
     #[test]

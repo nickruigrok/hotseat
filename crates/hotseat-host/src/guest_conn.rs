@@ -536,14 +536,25 @@ impl GuestConn {
         }
     }
 
-    /// Writes the file at `path` under the Seat's files directory.
+    /// Writes the file at `path` under the Seat's files directory, never
+    /// over one already there when `no_replace`.
     ///
     /// # Errors
     ///
     /// As [`GuestConn::act`].
-    pub async fn put_file(&self, path: String, data: Vec<u8>) -> Result<FileOutcome> {
+    pub async fn put_file(
+        &self,
+        path: String,
+        data: Vec<u8>,
+        no_replace: bool,
+    ) -> Result<FileOutcome> {
         match self
-            .request(|id| HostMessage::FilePut { id, path, data })
+            .request(|id| HostMessage::FilePut {
+                id,
+                path,
+                data,
+                no_replace,
+            })
             .await?
         {
             Reply::File(outcome) => Ok(outcome),

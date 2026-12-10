@@ -15,7 +15,7 @@ pub(super) const KEYMAP: &str = "xkb_keymap {\n\
 
 /// Modifier bits of the keymap's real modifiers.
 pub(crate) const SHIFT: u32 = 1 << 0;
-pub(super) const CAPS_LOCK: u32 = 1 << 1;
+pub(crate) const CAPS_LOCK: u32 = 1 << 1;
 pub(crate) const CONTROL: u32 = 1 << 2;
 pub(crate) const ALT: u32 = 1 << 3;
 pub(super) const LOGO: u32 = 1 << 6;

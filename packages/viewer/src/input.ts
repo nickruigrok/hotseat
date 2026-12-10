@@ -61,6 +61,14 @@ export interface InputOptions {
   signal: AbortSignal;
 }
 
+/** What {@link forwardInput} gives back about the input it forwards. */
+export interface ForwardedInput {
+  /** Forgets the keys and buttons held, once the person stops driving. */
+  forget: () => void;
+  /** Whether the person holds Control down on the Seat. */
+  controlHeld: () => boolean;
+}
+
 /** The buttons the Seat holds down for a pointer, and where it last was. */
 interface Press {
   buttons: ReadonlySet<MouseButton>;
@@ -70,14 +78,14 @@ interface Press {
 
 /**
  * Forwards the canvas's pointer, wheel and keyboard events to the Seat while
- * a person drives it, and leaves them to the page otherwise. Returns what
- * forgets the keys and buttons held, for when the person stops driving: the
- * Seat releases them itself then.
+ * a person drives it, and leaves them to the page otherwise. Forgetting the
+ * keys and buttons held is for when the person stops driving: the Seat
+ * releases them itself then.
  */
 export const forwardInput = (
   canvas: HTMLCanvasElement,
   { driving, viewport, send, signal }: InputOptions
-): (() => void) => {
+): ForwardedInput => {
   if (!canvas.hasAttribute("tabindex")) {
     // Keyboard events need focus.
     canvas.tabIndex = 0;
@@ -266,8 +274,11 @@ export const forwardInput = (
     },
     options
   );
-  return () => {
-    held.clear();
-    pressed.clear();
+  return {
+    controlHeld: () => held.has("ControlLeft") || held.has("ControlRight"),
+    forget: () => {
+      held.clear();
+      pressed.clear();
+    },
   };
 };

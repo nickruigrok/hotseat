@@ -292,6 +292,48 @@ fn copies_never_overwrite_moves_move_and_folders_never_paste_into_themselves() {
 }
 
 #[test]
+fn text_pastes_into_the_search_and_a_rename_and_files_paste_into_the_list() {
+    let home = Home::new();
+    let mut view = home.view(&["alpha.txt", "beta.md"]);
+    click_row(&mut view, "alpha.txt", 0);
+    key(&mut view, KEY_C, CONTROL);
+
+    // In the search, Ctrl+V is left to the window, which pastes its text.
+    key(&mut view, KEY_F, CONTROL);
+    assert!(!view.on_key(KEY_V, true, CONTROL));
+    assert!(view.on_paste("BET\n"));
+    assert_eq!(view.search.text(), "BET");
+    assert_eq!(shown(&view), ["beta.md"]);
+    key(&mut view, KEY_ESC, 0);
+    key(&mut view, KEY_ESC, 0);
+
+    click_row(&mut view, "beta.md", 0);
+    key(&mut view, KEY_F2, 0);
+    assert!(!view.on_key(KEY_V, true, CONTROL));
+    assert!(view.on_paste("gamma"));
+    key(&mut view, KEY_ENTER, 0);
+    assert!(home.files().join("gamma.md").is_file());
+    assert!(!home.files().join("alpha 2.txt").exists(), "no file pasted");
+
+    // In the list, Ctrl+V pastes the files copied, and text goes nowhere.
+    key(&mut view, KEY_V, CONTROL);
+    assert!(home.files().join("alpha 2.txt").is_file());
+    assert!(!view.on_paste("text"));
+}
+
+#[test]
+fn a_files_folder_not_made_yet_is_made_on_opening() {
+    let home = Home::new();
+    std::fs::remove_dir(home.files()).expect("no files folder");
+    let mut view = home.view(&[]);
+    assert!(home.files().is_dir());
+    assert_eq!(view.notice, None);
+    click(&mut view, Action::NewFolder);
+    key(&mut view, KEY_ENTER, 0);
+    assert!(home.files().join("New folder").is_dir());
+}
+
+#[test]
 fn delete_asks_first() {
     let home = Home::new();
     let mut view = home.view(&["old.log"]);

@@ -431,15 +431,27 @@ impl SeatManager {
     }
 
     /// Writes `data` to `path` under the running Seat's files directory,
-    /// in any mode; the bytes written.
+    /// in any mode, never over a file already there when `no_replace`; the
+    /// bytes written.
     ///
     /// # Errors
     ///
     /// [`HostError::File`] with `invalid_path` for a path that leaves the
-    /// directory, or the guest's code, and as [`SeatManager::act`].
-    pub async fn put_file(&self, id: &SeatId, path: &str, data: Vec<u8>) -> Result<u64> {
+    /// directory, `file_exists` for a taken path when `no_replace`, or the
+    /// guest's code, and as [`SeatManager::act`].
+    pub async fn put_file(
+        &self,
+        id: &SeatId,
+        path: &str,
+        data: Vec<u8>,
+        no_replace: bool,
+    ) -> Result<u64> {
         check_file_path(path)?;
-        match self.guest(id)?.put_file(path.to_owned(), data).await? {
+        match self
+            .guest(id)?
+            .put_file(path.to_owned(), data, no_replace)
+            .await?
+        {
             FileOutcome::PutOk { bytes } => Ok(bytes),
             FileOutcome::Err { code, message } => Err(HostError::File { code, message }),
             FileOutcome::GetOk { .. } => Err(HostError::GuestProtocol(

@@ -411,12 +411,14 @@ pub struct FilesView {
 
 impl FilesView {
     /// Files on a desktop described by `info`, for the user whose home is
-    /// `home`, open at the files folder. Without a client, files neither
-    /// open nor download.
+    /// `home`, open at the files folder, made if it isn't there yet.
+    /// Without a client, files neither open nor download.
     #[must_use]
     pub fn new(info: ShellInfo, home: PathBuf) -> Self {
         let (width, height) = super::WINDOW_SIZE;
         let dir = info.files_dir.clone();
+        // A folder that can't be made says so when it is listed.
+        let _ = std::fs::create_dir_all(&dir);
         let mut view = Self {
             style: ShellStyle::resolve(&info.theme),
             info,
@@ -1497,13 +1499,34 @@ impl AppView for FilesView {
         if self.menu.is_some() {
             return self.menu_key(key);
         }
+        // In a field, Ctrl+V pastes text there (`on_paste`), not files.
+        let paste = key == KEY_V && modifiers & CONTROL != 0;
         if self.rename.is_some() {
-            return self.rename_key(key, modifiers);
+            return !paste && self.rename_key(key, modifiers);
         }
-        if self.focus == Focus::Search && self.search_key(key, modifiers) {
-            return true;
+        if self.focus == Focus::Search {
+            if paste {
+                return false;
+            }
+            if self.search_key(key, modifiers) {
+                return true;
+            }
         }
         self.list_key(key, modifiers)
+    }
+
+    fn on_paste(&mut self, text: &str) -> bool {
+        if self.menu.is_some() {
+            return false;
+        }
+        if let Some(rename) = &mut self.rename {
+            return rename.field.insert(text);
+        }
+        if self.focus == Focus::Search && self.search.insert(text) {
+            self.filter();
+            return true;
+        }
+        false
     }
 
     fn on_resize(&mut self, width: u32, height: u32) {

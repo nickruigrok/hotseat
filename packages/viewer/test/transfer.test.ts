@@ -11,6 +11,7 @@ import { SeatFileDownloadEvent } from "../src/file-download-event.ts";
 import { encodeFrame } from "../src/frames.ts";
 import { MAX_FILE_BYTES } from "../src/transfer.ts";
 import type { SeatMode, StreamFrame } from "../src/types.ts";
+import type { HotseatViewer } from "../src/viewer.ts";
 import { FakeSocket } from "./fake-socket.ts";
 import { connectedSeat, sentFrames } from "./seat.ts";
 
@@ -18,13 +19,23 @@ const FILES = "https://hotseat.test/v1/seats/seat_1/files";
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
 
 /** The Seat is 1280×800; the page lays its canvas out at half that size. */
-const seatOnPage = (mode: SeatMode): ReturnType<typeof connectedSeat> => {
+const seatOnPage = (
+  mode: SeatMode,
+  viewer?: HotseatViewer
+): ReturnType<typeof connectedSeat> => {
   const canvas = document.createElement("canvas");
   document.body.append(canvas);
   vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(
     new DOMRect(0, 0, 640, 400)
   );
-  return connectedSeat(mode, canvas);
+  return connectedSeat(mode, canvas, viewer);
+};
+
+/** Lets every pending promise and task run. */
+const settle = async (): Promise<void> => {
+  const { promise, resolve } = Promise.withResolvers<undefined>();
+  setTimeout(resolve, 0);
+  await promise;
 };
 
 type Fetch = typeof globalThis.fetch;
@@ -47,12 +58,21 @@ const fakeFetch = (statuses = [200], body = "{}"): FakeFetch => {
 
 const calls = (
   fetch: FakeFetch
-): { url: string; method: string; authorization: string | null }[] =>
-  fetch.mock.calls.map(([input, init]) => ({
-    authorization: new Headers(init?.headers).get("authorization"),
-    method: init?.method ?? "GET",
-    url: input instanceof Request ? input.url : input.toString(),
-  }));
+): {
+  url: string;
+  method: string;
+  authorization: string | null;
+  ifNoneMatch: string | null;
+}[] =>
+  fetch.mock.calls.map(([input, init]) => {
+    const headers = new Headers(init?.headers);
+    return {
+      authorization: headers.get("authorization"),
+      ifNoneMatch: headers.get("if-none-match"),
+      method: init?.method ?? "GET",
+      url: input instanceof Request ? input.url : input.toString(),
+    };
+  });
 
 /** The frames the viewer sent but its screen size. */
 const sent = (socket: FakeSocket): StreamFrame[] =>
@@ -139,6 +159,7 @@ describe("files dropped on the canvas", () => {
       ["q1%20report.pdf", "q1%20report%20(2).pdf", ".._etc_passwd"].map(
         (name) => ({
           authorization: "Bearer tok_abc",
+          ifNoneMatch: "*",
           method: "PUT",
           url: `${FILES}/${name}`,
         })
@@ -163,6 +184,52 @@ describe("files dropped on the canvas", () => {
         { paths: ["b.txt"], type: "file_drop", x: 0, y: 0 },
       ]);
     });
+  });
+
+  it("never replace a file on the Seat: a taken name moves to the next number", async () => {
+    const fetch = fakeFetch([412, 412, 200]);
+    const { canvas, socket } = seatOnPage("human");
+    canvas.dispatchEvent(drag("drop", [file("notes.txt")]));
+    await vi.waitFor(() => {
+      expect(sent(socket)).toStrictEqual([
+        { paths: ["notes (3).txt"], type: "file_drop", x: 0, y: 0 },
+      ]);
+    });
+    expect(
+      calls(fetch).map(({ url, ifNoneMatch }) => ({ ifNoneMatch, url }))
+    ).toStrictEqual(
+      ["notes.txt", "notes%20(2).txt", "notes%20(3).txt"].map((name) => ({
+        ifNoneMatch: "*",
+        url: `${FILES}/${name}`,
+      }))
+    );
+  });
+
+  it("gives up on a file once every numbered name is taken", async () => {
+    const fetch = fakeFetch([412]);
+    const { canvas, socket } = seatOnPage("human");
+    canvas.dispatchEvent(drag("drop", [file("notes.txt")]));
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(64);
+    });
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(64);
+    expect(sent(socket)).toStrictEqual([]);
+  });
+
+  it("send nothing to the next Seat the viewer connects to", async () => {
+    const answer = Promise.withResolvers<Response>();
+    const fetch = vi.fn<Fetch>().mockReturnValue(answer.promise);
+    vi.stubGlobal("fetch", fetch);
+    const first = seatOnPage("human");
+    first.canvas.dispatchEvent(drag("drop", [file("a.txt")]));
+    const next = seatOnPage("human", first.viewer);
+    next.socket.sent.length = 0;
+
+    answer.resolve(new Response("{}", { status: 200 }));
+    await settle();
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBeTruthy();
+    expect(sentFrames(next.socket)).toStrictEqual([]);
   });
 
   it("are left to the page while the agent drives", () => {
@@ -225,6 +292,7 @@ describe("a file the Seat offers", () => {
     expect(calls(fetch)).toStrictEqual([
       {
         authorization: "Bearer tok_abc",
+        ifNoneMatch: null,
         method: "GET",
         url: `${FILES}/reports/q1%20final.pdf?download=1`,
       },
@@ -445,6 +513,52 @@ describe("the clipboard, while a person drives", () => {
         ...CONTROL_V,
       ]);
     });
+  });
+
+  it("keeps a Control the person holds down when it pastes", () => {
+    const { canvas, socket } = seatOnPage("human");
+    canvas.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        code: "ControlLeft",
+        ctrlKey: true,
+        key: "Control",
+      })
+    );
+    const data = new DataTransfer();
+    data.setData("text/plain", "held");
+    canvas.dispatchEvent(
+      new ClipboardEvent("paste", { cancelable: true, clipboardData: data })
+    );
+    expect(sent(socket)).toStrictEqual([
+      key("key_down", "ControlLeft", 0xff_e3),
+      {
+        data: new TextEncoder().encode("held"),
+        mime: "text/plain;charset=utf-8",
+        type: "clipboard",
+      },
+      key("key_down", "KeyV", 0x76),
+      key("key_up", "KeyV", 0x76),
+    ]);
+  });
+
+  it("pastes nothing on the next Seat the viewer connects to", async () => {
+    vi.stubGlobal("navigator", { clipboard, platform: "MacIntel" });
+    clipboard.read.mockRejectedValue(new Error("denied"));
+    const text = Promise.withResolvers<string>();
+    clipboard.readText.mockReturnValue(text.promise);
+    const first = seatOnPage("human");
+    first.canvas.dispatchEvent(
+      new KeyboardEvent("keydown", { code: "KeyV", ctrlKey: true, key: "v" })
+    );
+    await vi.waitFor(() => {
+      expect(clipboard.readText).toHaveBeenCalledWith();
+    });
+    const next = seatOnPage("human", first.viewer);
+    next.socket.sent.length = 0;
+
+    text.resolve("for the first Seat");
+    await settle();
+    expect(sentFrames(next.socket)).toStrictEqual([]);
   });
 
   it("puts bytes on the Seat's clipboard as their type", () => {

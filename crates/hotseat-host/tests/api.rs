@@ -2043,6 +2043,48 @@ async fn files_go_to_the_seat_and_come_back_whoever_drives() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_put_that_must_not_replace_keeps_the_file_there() {
+    let host = Host::start_on(Arc::new(ThreadDriver::with_snapshots()), None).await;
+    let id = host.create_seat(json!({})).await;
+    let file = |path: &str| format!("/v1/seats/{id}/files/{path}");
+    let put = host
+        .call_bytes(Method::PUT, &file("reports/2026/q1.bin"), b"short".to_vec())
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+
+    let keep = host
+        .send(
+            Method::PUT,
+            &file("reports/2026/q1.bin"),
+            &[("if-none-match", "*")],
+            Bytes::from_static(b"dropped"),
+        )
+        .await;
+    assert_eq!(
+        keep.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        keep.text()
+    );
+    assert_eq!(keep.error_code(), "precondition_failed");
+    let got = host
+        .call(Method::GET, &file("reports/2026/q1.bin"), None)
+        .await;
+    assert_eq!(got.body, &b"short"[..]);
+    let new = host
+        .send(
+            Method::PUT,
+            &file("reports/2026/q1%20(2).bin"),
+            &[("if-none-match", "*")],
+            Bytes::from_static(b"dropped"),
+        )
+        .await;
+    assert_eq!(new.status, StatusCode::OK, "{}", new.text());
+
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_driving_viewer_token_for_the_seat_moves_files() {
     let host = Host::start(Some("k")).await;
     let id = host.create_seat(json!({})).await;
@@ -2143,6 +2185,156 @@ async fn only_a_driving_viewer_token_for_the_seat_moves_files() {
         )
         .await;
     assert_eq!(read.body, &b"%PDF"[..]);
+    host.stop().await;
+}
+
+/// The value of the header `name` in `answer`, if it has one.
+fn header(answer: &Answer, name: &str) -> Option<String> {
+    answer
+        .headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_file_routes_answer_a_page_from_elsewhere_before_it_calls() {
+    let host = Host::start(None).await;
+    let id = host.create_seat(json!({})).await;
+    let file = format!("/v1/seats/{id}/files/embed.txt");
+    let embed = ("origin", "https://embed.example");
+    let preflight = host
+        .request(
+            Method::OPTIONS,
+            &file,
+            &[
+                embed,
+                ("access-control-request-method", "PUT"),
+                (
+                    "access-control-request-headers",
+                    "authorization, if-none-match",
+                ),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        [
+            "access-control-allow-origin",
+            "access-control-allow-methods",
+            "access-control-allow-headers",
+            "access-control-max-age",
+            "access-control-allow-credentials",
+        ]
+        .map(|name| header(&preflight, name)),
+        [
+            Some("*".to_owned()),
+            Some("GET, PUT, OPTIONS".to_owned()),
+            Some("Authorization, Content-Type, If-None-Match".to_owned()),
+            Some("600".to_owned()),
+            None,
+        ]
+    );
+
+    // No other route answers CORS.
+    let seats = host
+        .request(
+            Method::OPTIONS,
+            "/v1/seats",
+            &[embed, ("access-control-request-method", "POST")],
+            None,
+        )
+        .await;
+    assert_eq!(seats.status, StatusCode::FORBIDDEN);
+    assert_eq!(header(&seats, "access-control-allow-origin"), None);
+    let listed = host.request(Method::GET, "/v1/seats", &[embed], None).await;
+    assert_eq!(listed.status, StatusCode::FORBIDDEN);
+    assert_eq!(header(&listed, "access-control-allow-origin"), None);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_from_elsewhere_moves_files_with_a_driving_token_and_nothing_else() {
+    // Without an API key, the origin and the token are all that guard it.
+    let host = Host::start(None).await;
+    let id = host.create_seat(json!({})).await;
+    let file = format!("/v1/seats/{id}/files/embed.txt");
+    let embed = ("origin", "https://embed.example");
+
+    let human = format!("Bearer {}", host.viewer_token(&id, "human").await);
+    let put = host
+        .send(
+            Method::PUT,
+            &file,
+            &[embed, ("authorization", &human), ("if-none-match", "*")],
+            Bytes::from_static(b"hello"),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(
+        header(&put, "access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+    // A taken name is told apart from a failure the page can't read.
+    let taken = host
+        .send(
+            Method::PUT,
+            &file,
+            &[embed, ("authorization", &human), ("if-none-match", "*")],
+            Bytes::from_static(b"again"),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(
+        header(&taken, "access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+    let got = host
+        .request(
+            Method::GET,
+            &format!("{file}?download=1"),
+            &[embed, ("authorization", &human)],
+            None,
+        )
+        .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    assert_eq!(got.body, &b"hello"[..]);
+    assert_eq!(
+        [
+            "access-control-allow-origin",
+            "access-control-expose-headers",
+            "access-control-allow-credentials",
+        ]
+        .map(|name| header(&got, name)),
+        [
+            Some("*".to_owned()),
+            Some("Content-Disposition".to_owned()),
+            None
+        ]
+    );
+
+    // A host without a key is no open door from elsewhere: a made-up
+    // bearer, or none, moves nothing.
+    for (auth, status) in [
+        (
+            &[embed, ("authorization", "Bearer made-up")][..],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (&[embed], StatusCode::FORBIDDEN),
+    ] {
+        let refused = host.request(Method::PUT, &file, auth, None).await;
+        assert_eq!(refused.status, status, "{}", refused.text());
+    }
+    let got = host
+        .request(
+            Method::GET,
+            &file,
+            &[embed, ("authorization", &human)],
+            None,
+        )
+        .await;
+    assert_eq!(got.body, &b"hello"[..]);
     host.stop().await;
 }
 
