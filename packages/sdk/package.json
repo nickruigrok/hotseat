@@ -1,6 +1,6 @@
 {
   "name": "@hotseat/sdk",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "TypeScript client for the Hotseat Seat API: create, drive and hand over AI agent desktops",
   "keywords": [
     "ai-agents",

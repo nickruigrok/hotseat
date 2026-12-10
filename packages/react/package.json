@@ -1,6 +1,6 @@
 {
   "name": "@hotseat/react",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Headless React bindings for the Hotseat viewer: <HotseatView /> and useHotseat",
   "keywords": [
     "hotseat",
