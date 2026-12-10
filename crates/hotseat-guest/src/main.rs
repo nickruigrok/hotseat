@@ -50,6 +50,9 @@ mod guest {
         "--disable-smooth-scrolling",
         "--no-first-run",
         "--no-default-browser-check",
+        // A browser stopped mid-run starts without offering its last tabs.
+        "--hide-crash-restore-bubble",
+        "--disable-session-crashed-bubble",
     ];
     /// Names the sandbox the host runs the Seat in, when it isn't
     /// Firecracker: `gvisor` or `libkrun`.
@@ -261,6 +264,7 @@ mod guest {
             apps_dirs: apps::default_dirs(&seat_home(user)),
             icon_dirs: apps::default_icon_dirs(&seat_home(user)),
             dbus_daemon: Some(args.dbus_daemon),
+            a11y: None,
         })
         .map_err(|error| error.to_string())
     }
@@ -392,12 +396,14 @@ mod guest {
 
         #[test]
         fn the_browser_drops_its_own_sandbox_only_where_the_kernel_lacks_it() {
-            const ALWAYS: [&str; 5] = [
+            const ALWAYS: [&str; 7] = [
                 "--ozone-platform=wayland",
                 "--disable-gpu",
                 "--disable-smooth-scrolling",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--hide-crash-restore-bubble",
+                "--disable-session-crashed-bubble",
             ];
             for sandbox in ["gvisor", "libkrun"] {
                 let mut expected: Vec<&str> = ALWAYS.to_vec();

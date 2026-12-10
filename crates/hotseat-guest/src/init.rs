@@ -441,8 +441,15 @@ impl AppLauncher {
     }
 
     /// Whether `program` is the browser, by its file name.
-    fn is_browser(&self, program: &OsStr) -> bool {
-        Path::new(program).file_name() == Path::new(&self.program).file_name()
+    #[must_use]
+    pub fn is_browser(&self, program: &OsStr) -> bool {
+        Path::new(program).file_name() == self.browser_name()
+    }
+
+    /// The browser binary's file name, if any.
+    #[must_use]
+    pub fn browser_name(&self) -> Option<&OsStr> {
+        Path::new(&self.program).file_name()
     }
 
     /// Spawns `program` on its own, with only the Seat's environment, as

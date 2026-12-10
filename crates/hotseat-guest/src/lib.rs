@@ -22,6 +22,8 @@
 //! - [`settings`]: the built-in Settings app.
 //! - [`files_app`]: the built-in Files app.
 //! - [`cdp`]: the browser's `DevTools` protocol, on the Seat's loopback.
+//! - [`profile`]: the browser's profile, readied to open only the page
+//!   a cold start asks for.
 //! - [`egress`]: the apps' way out, through the host's egress proxy.
 //! - [`init`]: PID 1's duties and starting apps.
 //! - [`xwayland`]: X11 apps, through Xwayland started when one connects.
@@ -53,6 +55,8 @@ pub mod init;
 pub mod mime;
 #[cfg(target_os = "linux")]
 mod netdev;
+#[cfg(unix)]
+pub mod profile;
 #[cfg(unix)]
 pub mod settings;
 pub mod shell;

@@ -776,6 +776,9 @@ fn action_error(code: &str, message: String) -> ApiError {
         // desktop moved on from what the agent saw.
         "window_focus_mismatch" => (StatusCode::CONFLICT, "window_focus_mismatch"),
         "stale_ref" => (StatusCode::CONFLICT, "stale_ref"),
+        // The element is outside its window's visible area, and couldn't
+        // be scrolled into it.
+        "element_offscreen" => (StatusCode::CONFLICT, "element_offscreen"),
         "element_not_found" => (StatusCode::NOT_FOUND, "element_not_found"),
         "launch_failed" => (StatusCode::BAD_GATEWAY, "launch_failed"),
         "a11y_unavailable" => (StatusCode::BAD_GATEWAY, "a11y_unavailable"),
