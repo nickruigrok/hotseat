@@ -714,7 +714,6 @@ mod sys {
 
     /// [`super::APP_HOST`]: starts the container, its socket to the guest
     /// on standard input, and runs it until the guest closes the socket.
-    #[must_use]
     pub fn run_app_host() -> ExitCode {
         let stdin = io::stdin();
         let socket = stdin.as_fd();
