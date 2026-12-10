@@ -1,0 +1,370 @@
+# Builds a release: `hotseat` for Linux and macOS (with libkrun bundled
+# and signed), the Seat root file systems and guest kernels, each with its
+# SHA-256. A `v*` tag publishes them as a GitHub release, then the npm
+# packages; run by hand, it only builds. Actions are pinned by commit, with
+# the release as a comment; nothing is restored from a cache.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is_tag: ${{ steps.version.outputs.is_tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A tag must name the version every package carries.
+      - id: version
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::Cargo.toml has no workspace version"; exit 1; }
+          is_tag=false
+          is_prerelease=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=${GITHUB_REF_NAME#v}
+            [ "$tag" != "0.0.0" ] || { echo "::error::refusing to release 0.0.0"; exit 1; }
+            [ "$version" = "$tag" ] ||
+              { echo "::error::Cargo.toml is $version, the tag $GITHUB_REF_NAME"; exit 1; }
+            for package in sdk viewer react; do
+              actual=$(jq -r .version "packages/$package/package.json")
+              [ "$actual" = "$tag" ] ||
+                { echo "::error::packages/$package is $actual, the tag $GITHUB_REF_NAME"; exit 1; }
+            done
+            case $tag in
+              *-*) is_prerelease=true ;;
+            esac
+            is_tag=true
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "is_tag=$is_tag" >>"$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >>"$GITHUB_OUTPUT"
+
+  cli-linux:
+    needs: verify-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - run: cargo build --release --locked -p hotseat-cli
+      - run: |
+          mkdir -p stage dist
+          cp target/release/hotseat stage/hotseat
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C stage -cf - . \
+            | gzip -n >"dist/hotseat-$TARGET.tar.gz"
+          (cd dist && sha256sum "hotseat-$TARGET.tar.gz" >"hotseat-$TARGET.tar.gz.sha256")
+        env:
+          TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  cli-macos:
+    needs: verify-version
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      TARGET: aarch64-apple-darwin
+      LIBKRUN_TAG: v1.19.8
+      LIBKRUN_COMMIT: c4d283c233bc0ae1993c289ec2a1b4da2242f1f8
+      LIBKRUNFW_TAG: v5.6.4
+      LIBKRUNFW_SHA256: db126ed9775e0f92fc910a90a8b7ff52bdf55644b5edc75977115f81603e48c9
+      LINUX_VERSION: 6.12.115
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - run: cargo build --release --locked -p hotseat-cli
+      # Hypervisor.framework starts VMs only for a binary signed with the
+      # hypervisor entitlement.
+      - name: Sign hotseat
+        run: |
+          mkdir -p stage/lib
+          cp target/release/hotseat stage/hotseat
+          codesign --force --sign - --entitlements packaging/macos/hotseat.entitlements stage/hotseat
+          codesign --verify --strict --verbose=2 stage/hotseat
+          codesign --display --entitlements - stage/hotseat | grep -q com.apple.security.hypervisor
+      # libkrunfw's prebuilt kernel source, checked against its pinned
+      # SHA-256, compiled into the library libkrun loads. Built first, so
+      # libkrun's build finds it.
+      - name: Build libkrunfw
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o libkrunfw.tgz \
+            "https://github.com/libkrun/libkrunfw/releases/download/$LIBKRUNFW_TAG/libkrunfw-prebuilt-aarch64.tgz"
+          echo "$LIBKRUNFW_SHA256  libkrunfw.tgz" | shasum -a 256 -c -
+          tar -xzf libkrunfw.tgz
+          make -C libkrunfw libkrunfw.5.dylib
+          cp libkrunfw/libkrunfw.5.dylib "$GITHUB_WORKSPACE/stage/lib/libkrunfw.5.dylib"
+          cd "$GITHUB_WORKSPACE"
+          install_name_tool -id @rpath/libkrunfw.5.dylib stage/lib/libkrunfw.5.dylib
+          codesign --force --sign - stage/lib/libkrunfw.5.dylib
+          codesign --verify --strict --verbose=2 stage/lib/libkrunfw.5.dylib
+      # libkrun at its pinned tag and commit; its guest init builds with
+      # clang, linked by lld, from a sysroot unpacked with xz.
+      - name: Build libkrun
+        run: |
+          brew install lld xz
+          PATH="$(brew --prefix lld)/bin:$PATH"
+          export PATH
+          git clone --depth 1 --branch "$LIBKRUN_TAG" https://github.com/libkrun/libkrun.git "$RUNNER_TEMP/libkrun"
+          actual=$(git -C "$RUNNER_TEMP/libkrun" rev-parse HEAD)
+          [ "$actual" = "$LIBKRUN_COMMIT" ] ||
+            { echo "::error::libkrun $LIBKRUN_TAG is $actual, not $LIBKRUN_COMMIT"; exit 1; }
+          LIBRARY_PATH="$GITHUB_WORKSPACE/stage/lib" make -C "$RUNNER_TEMP/libkrun"
+          cp "$RUNNER_TEMP/libkrun/target/release/libkrun.dylib" stage/lib/libkrun.dylib
+          install_name_tool -id @rpath/libkrun.dylib stage/lib/libkrun.dylib
+          install_name_tool -add_rpath @loader_path stage/lib/libkrun.dylib
+          codesign --force --sign - stage/lib/libkrun.dylib
+          codesign --verify --strict --verbose=2 stage/lib/libkrun.dylib
+      - name: Check the libraries load from the bundle alone
+        run: |
+          otool -L stage/lib/libkrun.dylib stage/lib/libkrunfw.5.dylib
+          bad=$(
+            otool -L stage/lib/libkrun.dylib stage/lib/libkrunfw.5.dylib \
+              | awk '/:$/ { next } { print $1 }' \
+              | grep -Ev '^(/usr/lib/|/System/Library/|@rpath/|@loader_path/)' || true
+          )
+          if [ -n "$bad" ]; then
+            echo "::error::a bundled library links outside macOS system libraries and the bundle:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+      - name: Write THIRD_PARTY_LICENSES.txt
+        run: |
+          licenses=stage/THIRD_PARTY_LICENSES.txt
+          {
+            echo "Hotseat for macOS bundles these components in lib/, built from their"
+            echo "unmodified upstream source."
+            echo
+            echo "libkrun $LIBKRUN_TAG (commit $LIBKRUN_COMMIT)"
+            echo "  License: Apache-2.0"
+            echo "  Source: https://github.com/libkrun/libkrun/tree/$LIBKRUN_TAG"
+            echo
+            echo "libkrunfw $LIBKRUNFW_TAG (LGPL-2.1-only), which embeds Linux $LINUX_VERSION (GPL-2.0-only)"
+            echo "  Source: https://github.com/libkrun/libkrunfw/tree/$LIBKRUNFW_TAG"
+            echo "  Linux source: https://github.com/libkrun/linux/tree/$LIBKRUNFW_TAG-$LINUX_VERSION"
+            echo
+            echo "The complete corresponding source of libkrunfw and the Linux kernel it"
+            echo "embeds is at the addresses above. For three years from the release that"
+            echo "included this file, the Hotseat maintainers will also provide it on"
+            echo "request through https://github.com/nickruigrok/hotseat/issues."
+            echo
+            echo "==== libkrun: LICENSE ===="
+            echo
+            cat "$RUNNER_TEMP/libkrun/LICENSE"
+            echo
+            echo "==== libkrunfw: LICENSE-LGPL-2.1-only ===="
+            echo
+            cat "$RUNNER_TEMP/libkrunfw/LICENSE-LGPL-2.1-only"
+            echo
+            echo "==== libkrunfw: LICENSE-GPL-2.0-only ===="
+            echo
+            cat "$RUNNER_TEMP/libkrunfw/LICENSE-GPL-2.0-only"
+          } >"$licenses"
+      # The executable finds the libkrun beside it, as an unpacked release.
+      - name: Smoke-test hotseat doctor
+        run: |
+          ./stage/hotseat doctor --data-dir "$RUNNER_TEMP/doctor-data" | tee "$RUNNER_TEMP/doctor.txt"
+          grep -q 'stage/lib/libkrun.dylib' "$RUNNER_TEMP/doctor.txt"
+      - run: |
+          mkdir -p dist
+          tar --uid 0 --gid 0 --uname root --gname wheel -C stage -czf "dist/hotseat-$TARGET.tar.gz" .
+          (cd dist && shasum -a 256 "hotseat-$TARGET.tar.gz" >"hotseat-$TARGET.tar.gz.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-aarch64-apple-darwin
+          path: dist/
+          if-no-files-found: error
+
+  rootfs:
+    needs: verify-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - run: cargo build --release --locked -p hotseat-guest
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            debootstrap debian-archive-keyring squashfs-tools
+      # The image's timestamps are the last commit's; sudo drops the
+      # environment but what it is told to keep.
+      - run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          sudo --preserve-env=SOURCE_DATE_EPOCH image/rootfs/build.sh \
+            --arch "$ARCH" --guest target/release/hotseat-guest --format release --out build
+        env:
+          ARCH: ${{ matrix.arch }}
+      # Renamed for the architecture, each with a .sha256 naming its new name.
+      - run: |
+          mkdir -p dist
+          for format in squashfs tar.gz; do
+            sudo mv "build/rootfs.$format" "dist/rootfs-$ARCH.$format"
+          done
+          sudo chown -R "$(id -u):$(id -g)" dist
+          cd dist
+          sha256sum "rootfs-$ARCH.squashfs" >"rootfs-$ARCH.squashfs.sha256"
+          sha256sum "rootfs-$ARCH.tar.gz" >"rootfs-$ARCH.tar.gz.sha256"
+        env:
+          ARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rootfs-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  kernel:
+    needs: verify-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends make flex bison bc xz-utils gcc
+      - run: image/kernel/build.sh --arch "$ARCH" --out build
+        env:
+          ARCH: ${{ matrix.arch }}
+      - run: |
+          mkdir -p dist
+          mv build/vmlinux "dist/vmlinux-$ARCH"
+          (cd dist && sha256sum "vmlinux-$ARCH" >"vmlinux-$ARCH.sha256")
+        env:
+          ARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  publish-github:
+    needs: [verify-version, cli-linux, cli-macos, rootfs, kernel]
+    if: needs.verify-version.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release
+          merge-multiple: true
+      - run: |
+          cd release
+          sha256sum -c --strict ./*.sha256
+          sha256sum hotseat-*.tar.gz rootfs-*.squashfs rootfs-*.tar.gz vmlinux-arm64 vmlinux-amd64 \
+            >SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - run: |
+          args=(--repo "$GITHUB_REPOSITORY" --generate-notes)
+          if [ "$IS_PRERELEASE" = true ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" release/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PRERELEASE: ${{ needs.verify-version.outputs.is_prerelease }}
+
+  publish-npm:
+    needs: [verify-version, publish-github]
+    if: needs.verify-version.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec vp check
+      - run: pnpm exec vp test
+      - run: pnpm exec vp run -r build
+      # @hotseat/viewer, @hotseat/react and @hotseat/sdk, with provenance.
+      - run: |
+          args=(--access public --provenance --no-git-checks)
+          if [ "$IS_PRERELEASE" = true ]; then
+            args+=(--tag next)
+          fi
+          pnpm -r publish "${args[@]}"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ needs.verify-version.outputs.is_prerelease }}

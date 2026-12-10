@@ -55,7 +55,19 @@ The host (`hotseat`) runs on your server or laptop. Inside each Seat, `hotseat-g
 
 ## Quickstart
 
-Hotseat currently builds from source. Prerequisites: Rust (stable), Node.js 24, and pnpm 12.
+On a Mac with Apple silicon, or on Linux (in WSL 2 on Windows):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nickruigrok/hotseat/main/install.sh | sh
+hotseat doctor       # Check this machine can run Seats
+hotseat up           # Boot a Seat and open it in your browser
+```
+
+The installer puts `hotseat` in `~/.local/bin`, checked against the release's SHA-256; on macOS it bundles libkrun, so there is nothing else to install. The first `hotseat up` downloads the Seat image for your machine and verifies it the same way. On Linux, Seats run in Firecracker when `/dev/kvm` is available and in gVisor otherwise; `hotseat doctor` names what is missing.
+
+### Build from source
+
+Prerequisites: Rust (stable), Node.js 24, and pnpm 12.
 
 ```sh
 git clone https://github.com/nickruigrok/hotseat.git
@@ -63,13 +75,6 @@ cd hotseat
 cargo test --workspace              # Rust workspace
 pnpm install && pnpm exec vp test   # TypeScript packages
 cargo run -p hotseat-cli -- --help  # `hotseat` CLI
-```
-
-Once the runtime is complete, starting a Seat will be a single command:
-
-```sh
-hotseat serve        # Start the Seat API on 127.0.0.1:7420
-hotseat up           # Boot a Seat and open it in your browser
 ```
 
 ## Drive a Seat: `@hotseat/sdk`

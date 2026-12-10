@@ -41,7 +41,7 @@ use tokio::sync::Mutex;
 
 use crate::driver::{
     DriverKind, GUEST_PATH, GUEST_VSOCK_PORT, GuestTransport, RunningSeat, SeatDir, SeatDriver,
-    clone_path, remove_all_blocking, stop_child,
+    clone_path, default_data_dir, remove_all_blocking, stop_child,
 };
 use crate::network::EgressGuard;
 use crate::profiles::ProfileLease;
@@ -73,20 +73,28 @@ const LIBRARY_SEARCH_DEFAULTS: &[&str] = &["/usr/local/lib", "/usr/lib"];
 #[cfg(not(target_os = "macos"))]
 const LIBRARY_SEARCH_DEFAULTS: &[&str] = &[];
 
-/// Where `libkrun` is looked for, after [`LIBRARY_ENV`].
+/// The file name `libkrun` is bundled under, in a data directory's or an
+/// unpacked release's `lib`.
 #[cfg(target_os = "macos")]
-const LIBRARY_CANDIDATES: &[&str] = &[
-    "/opt/homebrew/lib/libkrun.dylib",
+const LIBRARY_NAME: &str = "libkrun.dylib";
+#[cfg(not(target_os = "macos"))]
+const LIBRARY_NAME: &str = "libkrun.so.1";
+
+/// Where `libkrun` is looked for on the system, after the bundled copies.
+#[cfg(target_os = "macos")]
+const SYSTEM_CANDIDATES: &[&str] = &[
     "/usr/local/lib/libkrun.dylib",
+    "/opt/homebrew/lib/libkrun.dylib",
     "libkrun.dylib",
 ];
 #[cfg(not(target_os = "macos"))]
-const LIBRARY_CANDIDATES: &[&str] = &["libkrun.so.1", "libkrun.so"];
+const SYSTEM_CANDIDATES: &[&str] = &["libkrun.so.1", "libkrun.so"];
 
 /// How to install `libkrun` here.
 #[cfg(target_os = "macos")]
-pub const INSTALL_GUIDANCE: &str = "install it with `brew tap slp/krun && brew install libkrun`, \
-     or set HOTSEAT_LIBKRUN_PATH to libkrun.dylib; `hotseat` needs the \
+pub const INSTALL_GUIDANCE: &str = "install Hotseat with `curl -fsSL \
+     https://raw.githubusercontent.com/nickruigrok/hotseat/main/install.sh | sh` (which bundles \
+     libkrun), or set HOTSEAT_LIBKRUN_PATH to libkrun.dylib; `hotseat` needs the \
      com.apple.security.hypervisor entitlement to start VMs";
 /// How to install `libkrun` here.
 #[cfg(not(target_os = "macos"))]
@@ -105,26 +113,63 @@ pub enum LibkrunStatus {
     },
 }
 
-/// The paths `libkrun` is loaded from, in order.
-fn candidates() -> Vec<PathBuf> {
-    std::env::var_os(LIBRARY_ENV)
+/// The paths `libkrun` is loaded from, in order, each once: `env`, the
+/// value of [`LIBRARY_ENV`]; the copy the installer put in `data_dir`; the
+/// copy beside `exe`, the running `hotseat`, as a release unpacks or an
+/// install prefix lays it out; then the system's.
+fn candidate_paths(env: Option<&OsStr>, data_dir: &Path, exe: Option<&Path>) -> Vec<PathBuf> {
+    let exe_dir = exe.and_then(Path::parent);
+    let bundled = exe_dir.into_iter().flat_map(|dir| {
+        [
+            dir.join("lib").join(LIBRARY_NAME),
+            dir.join("../share/hotseat/lib").join(LIBRARY_NAME),
+        ]
+    });
+    let all = env
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .into_iter()
-        .chain(LIBRARY_CANDIDATES.iter().map(PathBuf::from))
-        .collect()
+        .chain([data_dir.join("lib").join(LIBRARY_NAME)])
+        .chain(bundled)
+        .chain(SYSTEM_CANDIDATES.iter().map(PathBuf::from));
+    let mut paths = Vec::new();
+    for path in all {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
-/// Looks for a `libkrun` that loads.
+/// Looks for a `libkrun` that loads, with the default data directory.
 #[must_use]
 pub fn probe() -> LibkrunStatus {
-    let tried = candidates();
+    probe_in(None)
+}
+
+/// Looks for a `libkrun` that loads, the installer's copy in `data_dir`
+/// (the default data directory when `None`) included.
+#[must_use]
+pub fn probe_in(data_dir: Option<&Path>) -> LibkrunStatus {
+    let tried = candidates_in(data_dir);
     for path in &tried {
         if ffi::Krun::load(path).is_ok() {
             return LibkrunStatus::Available(path.clone());
         }
     }
     LibkrunStatus::Missing { tried }
+}
+
+/// [`candidate_paths`] for this process, with `data_dir`, or the default
+/// data directory when `None`.
+fn candidates_in(data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let data_dir = data_dir.map_or_else(default_data_dir, Path::to_path_buf);
+    let exe = std::env::current_exe().ok();
+    candidate_paths(
+        std::env::var_os(LIBRARY_ENV).as_deref(),
+        &data_dir,
+        exe.as_deref(),
+    )
 }
 
 /// The loader search path a VM process needs to find what `library`, a
@@ -162,7 +207,17 @@ impl LibkrunDriver {
     /// system has no guest, or this executable can't be found to start VMs
     /// with.
     pub fn new(rootfs: &Path) -> Result<Self> {
-        let LibkrunStatus::Available(library) = probe() else {
+        Self::new_in(rootfs, None)
+    }
+
+    /// [`LibkrunDriver::new`], loading the installer's `libkrun` from
+    /// `data_dir` (the default data directory when `None`) too.
+    ///
+    /// # Errors
+    ///
+    /// As [`LibkrunDriver::new`].
+    pub fn new_in(rootfs: &Path, data_dir: Option<&Path>) -> Result<Self> {
+        let LibkrunStatus::Available(library) = probe_in(data_dir) else {
             return Err(HostError::Driver(format!(
                 "libkrun is not installed: {INSTALL_GUIDANCE}"
             )));
@@ -345,7 +400,8 @@ pub struct KrunVm {
 ///
 /// [`HostError::Driver`] when `libkrun` doesn't load or refuses the VM.
 pub fn enter_vm(vm: &KrunVm) -> Result<Infallible> {
-    let krun = candidates()
+    // The driver names the library it probed in LIBRARY_ENV, tried first.
+    let krun = candidates_in(None)
         .iter()
         .find_map(|path| ffi::Krun::load(path).ok())
         .ok_or_else(|| {
@@ -446,8 +502,9 @@ mod ffi {
         pub(super) fn load(path: &Path) -> Result<Self, libloading::Error> {
             // SAFETY: loading runs the library's initializers. `libkrun`'s
             // have no preconditions on the loading process, and the paths
-            // tried are the operator's own (`HOTSEAT_LIBKRUN_PATH`) or the
-            // system's library directories.
+            // tried are the operator's own (`HOTSEAT_LIBKRUN_PATH`), the
+            // copy installed with `hotseat` (its data directory, or beside
+            // the executable), or the system's library directories.
             let library = unsafe { Library::new(path.as_os_str()) }?;
             Ok(Self { library })
         }
@@ -552,6 +609,31 @@ mod tests {
         fs::create_dir(template.path().join("etc")).expect("mkdir");
         fs::write(template.path().join("etc/hostname"), "template").expect("writes");
         template
+    }
+
+    #[test]
+    fn libkrun_is_looked_for_in_order_each_path_once() {
+        let data = Path::new("/data/hotseat");
+        let exe = Path::new("/opt/hotseat/bin/hotseat");
+        let paths = candidate_paths(Some(OsStr::new("/custom/libkrun")), data, Some(exe));
+        let bundled: Vec<PathBuf> = vec![
+            PathBuf::from("/custom/libkrun"),
+            data.join("lib").join(LIBRARY_NAME),
+            Path::new("/opt/hotseat/bin/lib").join(LIBRARY_NAME),
+            Path::new("/opt/hotseat/bin/../share/hotseat/lib").join(LIBRARY_NAME),
+        ];
+        let system: Vec<PathBuf> = SYSTEM_CANDIDATES.iter().map(PathBuf::from).collect();
+        assert_eq!(paths, [bundled, system.clone()].concat());
+
+        // An empty override is none; a path given twice is tried once, first.
+        let twice = data.join("lib").join(LIBRARY_NAME);
+        let paths = candidate_paths(Some(twice.as_os_str()), data, None);
+        assert_eq!(paths, [vec![twice], system.clone()].concat());
+        let paths = candidate_paths(Some(OsStr::new("")), data, None);
+        assert_eq!(
+            paths,
+            [vec![data.join("lib").join(LIBRARY_NAME)], system].concat()
+        );
     }
 
     #[test]

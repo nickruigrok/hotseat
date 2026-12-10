@@ -3,6 +3,8 @@
 // The CLI's output is its interface; libraries log through `tracing`.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod assets;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,7 +16,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hotseat_host::api::{self, ApiConfig};
 use hotseat_host::driver::libkrun::{self, KrunVm, LibkrunStatus};
-use hotseat_host::driver::{GUEST_PATH, firecracker, gvisor, open_driver};
+use hotseat_host::driver::{GUEST_PATH, default_data_dir, firecracker, gvisor, open_driver};
 use hotseat_host::guest_conn::GuestConn;
 use hotseat_host::tokens::DEFAULT_TTL_SECONDS;
 use hotseat_host::{
@@ -277,6 +279,8 @@ enum CliError {
         code: String,
         message: String,
     },
+    #[error("{0}")]
+    Assets(String),
     #[error("this machine can't run Seats yet; see the checks above")]
     NotReady,
     #[error("stopped by a signal")]
@@ -287,21 +291,6 @@ enum CliError {
 /// Resolved before anything else, so a host no driver runs on hears so first.
 fn resolve_driver(driver: Option<DriverKind>) -> Result<DriverKind, HostError> {
     driver.map_or_else(DriverKind::detect, Ok)
-}
-
-/// Hotseat's data directory: `hotseat` in the XDG data directory.
-fn default_data_dir() -> PathBuf {
-    // An empty variable is unset, as the XDG Base Directory spec has it.
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .map(|home| Path::new(&home).join(".local/share"))
-        })
-        .unwrap_or_default()
-        .join("hotseat")
 }
 
 /// The sandbox flags given on `up`'s command line itself, not taken from
@@ -463,6 +452,7 @@ async fn start_host(
     let api_key = checked_api_key(api_key)?;
     let kind = resolve_driver(driver)?;
     let config = sandbox.config(kind);
+    assets::ensure_assets(kind, sandbox, &config).await?;
     let driver = open_driver(kind, &config)?;
     let manager = Arc::new(SeatManager::new_with_snapshots_dir(
         driver,
@@ -718,10 +708,9 @@ async fn open_seat(host: &LocalHost, no_open: bool) -> Result<(), CliError> {
 /// included.
 async fn build_snapshot(out: &Path, sandbox: &SandboxArgs) -> Result<(), CliError> {
     init_logging();
-    let driver = open_driver(
-        DriverKind::Firecracker,
-        &sandbox.config(DriverKind::Firecracker),
-    )?;
+    let config = sandbox.config(DriverKind::Firecracker);
+    assets::ensure_assets(DriverKind::Firecracker, sandbox, &config).await?;
+    let driver = open_driver(DriverKind::Firecracker, &config)?;
     let egress = Arc::new(EgressGuard::new(EgressRules::deny()));
     let spec = SeatSpec::default();
     // A boot cut short is dropped, which kills its VM and deletes its
@@ -1077,8 +1066,18 @@ fn check_program(what: &str, program: &Path) -> bool {
     found.is_some()
 }
 
-/// Checks the root file system the `kind` driver boots.
-fn check_rootfs(kind: DriverKind, rootfs: &Path) -> bool {
+/// What `doctor` says of a default path the first `hotseat up` downloads.
+fn will_download(path: &Path) -> String {
+    format!("will download on first `hotseat up` ({})", path.display())
+}
+
+/// Checks the root file system the `kind` driver boots: `given` with
+/// `--rootfs`, or the default `rootfs`, downloaded when it isn't there.
+fn check_rootfs(kind: DriverKind, given: Option<&Path>, rootfs: &Path) -> bool {
+    if assets::will_download(given, rootfs) {
+        check(true, "Root file system", &will_download(rootfs));
+        return true;
+    }
     let (ready, build) = match kind {
         DriverKind::Firecracker => (rootfs.is_file(), "--format=squashfs"),
         DriverKind::Libkrun | DriverKind::Gvisor => (
@@ -1096,6 +1095,26 @@ fn check_rootfs(kind: DriverKind, rootfs: &Path) -> bool {
         )
     };
     check(ready, "Root file system", &detail);
+    ready
+}
+
+/// Checks the kernel Firecracker boots: `given` with `--kernel`, or the
+/// default, which the `kind` driver downloads when it is Firecracker's.
+fn check_kernel(kind: DriverKind, given: Option<&Path>, kernel: &Path) -> bool {
+    if kind == DriverKind::Firecracker && assets::will_download(given, kernel) {
+        check(true, "Kernel", &will_download(kernel));
+        return true;
+    }
+    let ready = kernel.is_file();
+    let detail = if ready {
+        kernel.display().to_string()
+    } else {
+        format!(
+            "{} not found; build one with image/kernel/build.sh and pass --kernel",
+            kernel.display()
+        )
+    };
+    check(ready, "Kernel", &detail);
     ready
 }
 
@@ -1133,19 +1152,7 @@ fn doctor(sandbox: &SandboxArgs) -> Result<(), CliError> {
             }
         };
         let firecracker = check_program("firecracker", &config.firecracker_bin);
-        let kernel = config.kernel.is_file();
-        check(
-            kernel,
-            "Kernel",
-            &if kernel {
-                config.kernel.display().to_string()
-            } else {
-                format!(
-                    "{} not found; build one with image/kernel/build.sh and pass --kernel",
-                    config.kernel.display()
-                )
-            },
-        );
+        let kernel = check_kernel(kind, sandbox.kernel.as_deref(), &config.kernel);
         // Firecracker formats each Seat's home disk with it.
         let mkfs = kind != DriverKind::Firecracker
             || check_program(
@@ -1155,7 +1162,7 @@ fn doctor(sandbox: &SandboxArgs) -> Result<(), CliError> {
         firecracker_ready = kvm_ready && firecracker && kernel && mkfs;
         gvisor_ready = check_program("runsc", &config.runsc_bin);
     }
-    let libkrun = libkrun::probe();
+    let libkrun = libkrun::probe_in(Some(&config.data_dir));
     match &libkrun {
         LibkrunStatus::Available(path) => check(true, "libkrun", &path.display().to_string()),
         LibkrunStatus::Missing { .. } => check(
@@ -1164,8 +1171,13 @@ fn doctor(sandbox: &SandboxArgs) -> Result<(), CliError> {
             &format!("not found; {}", libkrun::INSTALL_GUIDANCE),
         ),
     }
-    let rootfs = check_rootfs(kind, &config.rootfs);
+    let rootfs = check_rootfs(kind, sandbox.rootfs.as_deref(), &config.rootfs);
+    let needs_download = assets::will_download(sandbox.rootfs.as_deref(), &config.rootfs)
+        || (kind == DriverKind::Firecracker
+            && assets::will_download(sandbox.kernel.as_deref(), &config.kernel));
+    let downloader = !needs_download || check_program("curl", Path::new("curl"));
     let ready = rootfs
+        && downloader
         && match kind {
             DriverKind::Firecracker => firecracker_ready,
             DriverKind::Gvisor => gvisor_ready,

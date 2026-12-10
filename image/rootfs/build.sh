@@ -4,10 +4,14 @@
 # hotseat-guest at /sbin/hotseat-guest.
 #
 #   sudo image/rootfs/build.sh --guest target/release/hotseat-guest \
-#     [--arch arm64|amd64] [--format squashfs|dir] [--out dist] [--mirror URL]
+#     [--arch arm64|amd64] [--format squashfs|dir|tar.gz|release] [--out dist] \
+#     [--mirror URL]
 #
 # --format squashfs (the default) writes rootfs.squashfs and its .sha256;
-# --format dir writes the tree as rootfs/, which libkrun boots as is.
+# --format dir writes the tree as rootfs/, which libkrun boots as is;
+# --format tar.gz writes that tree as rootfs.tar.gz and its .sha256, as
+# `hotseat` downloads it for libkrun and gVisor; --format release writes
+# both rootfs.squashfs and rootfs.tar.gz from the same tree.
 # Runs as root on a Debian or Ubuntu host of the same architecture, with
 # debootstrap, debian-archive-keyring and, for squashfs, squashfs-tools.
 # SOURCE_DATE_EPOCH (the last commit's time by default) pins every
@@ -54,7 +58,7 @@ while (($# > 0)); do
     --mirror=*) mirror=${1#*=}; shift ;;
     --guest) guest=${2:?}; shift 2 ;;
     --guest=*) guest=${1#*=}; shift ;;
-    -h | --help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -64,8 +68,8 @@ case $arch in
   *) die "--arch must be arm64 or amd64, not '$arch'" ;;
 esac
 case $format in
-  squashfs | dir) ;;
-  *) die "--format must be squashfs or dir, not '$format'" ;;
+  squashfs | dir | tar.gz | release) ;;
+  *) die "--format must be squashfs, dir, tar.gz or release, not '$format'" ;;
 esac
 [[ -n $guest && -f $guest ]] || die "--guest must name the hotseat-guest binary"
 # An empty --out would put the image, and its `rm -rf`, at the root.
@@ -74,7 +78,7 @@ esac
 [[ $(dpkg --print-architecture) == "$arch" ]] ||
   die "build $arch on a $arch host; this one is $(dpkg --print-architecture)"
 command -v debootstrap >/dev/null || die "install debootstrap"
-if [[ $format == squashfs ]]; then
+if [[ $format == squashfs || $format == release ]]; then
   command -v mksquashfs >/dev/null || die "install squashfs-tools"
 fi
 
@@ -233,24 +237,51 @@ fi
 find "$root" -newermt "@$SOURCE_DATE_EPOCH" -print0 |
   xargs -0r touch --no-dereference --date="@$SOURCE_DATE_EPOCH"
 
-mkdir -p "$out"
-if [[ $format == squashfs ]]; then
-  image=$out/rootfs.squashfs
-  # mksquashfs 4.6+ refuses -mkfs-time/-all-time when SOURCE_DATE_EPOCH is also set.
-  env -u SOURCE_DATE_EPOCH mksquashfs "$root" "$image" -noappend -comp zstd -no-xattrs \
-    -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH"
-  (cd "$out" && sha256sum rootfs.squashfs >rootfs.squashfs.sha256)
-  echo "Built $image"
-else
-  # hotseat copies the tree for each Seat as the user running it, who must
-  # read every file: Debian's root-only ones (/root, /etc/shadow) would fail
-  # the copy. The user who ran sudo owns the tree, so it is theirs to copy
-  # and delete; a copy keeps no other owner anyway.
+# hotseat copies a tree for each Seat as the user running it, who must read
+# every file: Debian's root-only ones (/root, /etc/shadow) would fail the
+# copy. A squashfs image keeps the modes it was built with.
+readable_tree() {
   chmod -R u+rwX,go+rX "$root"
-  if [[ -n ${SUDO_UID:-} && -n ${SUDO_GID:-} ]]; then
-    chown -hR "$SUDO_UID:$SUDO_GID" "$root"
-  fi
-  rm -rf "$out/rootfs"
-  mv "$root" "$out/rootfs"
-  echo "Built $out/rootfs"
-fi
+}
+
+build_squashfs() {
+  # mksquashfs 4.6+ refuses -mkfs-time/-all-time when SOURCE_DATE_EPOCH is also set.
+  env -u SOURCE_DATE_EPOCH mksquashfs "$root" "$out/rootfs.squashfs" -noappend -comp zstd \
+    -no-xattrs -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH"
+  (cd "$out" && sha256sum rootfs.squashfs >rootfs.squashfs.sha256)
+  echo "Built $out/rootfs.squashfs"
+}
+
+build_tar_gz() {
+  # Sorted, root-owned and dated SOURCE_DATE_EPOCH, gzip without a name or
+  # time: the same tree always gives the same archive.
+  tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+    -C "$root" -cf - . | gzip -n >"$out/rootfs.tar.gz"
+  (cd "$out" && sha256sum rootfs.tar.gz >rootfs.tar.gz.sha256)
+  echo "Built $out/rootfs.tar.gz"
+}
+
+mkdir -p "$out"
+case $format in
+  squashfs) build_squashfs ;;
+  tar.gz)
+    readable_tree
+    build_tar_gz
+    ;;
+  release)
+    build_squashfs
+    readable_tree
+    build_tar_gz
+    ;;
+  dir)
+    readable_tree
+    # The user who ran sudo owns the tree, so it is theirs to copy and
+    # delete; a copy keeps no other owner anyway.
+    if [[ -n ${SUDO_UID:-} && -n ${SUDO_GID:-} ]]; then
+      chown -hR "$SUDO_UID:$SUDO_GID" "$root"
+    fi
+    rm -rf "$out/rootfs"
+    mv "$root" "$out/rootfs"
+    echo "Built $out/rootfs"
+    ;;
+esac

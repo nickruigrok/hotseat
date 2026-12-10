@@ -1,12 +1,11 @@
 # Builds hotseat-guest and the Seat root file system for arm64 and amd64,
-# by hand or for a release tag. Kept out of CI: it takes minutes and needs
-# root. Actions are pinned by commit, with the release as a comment.
+# by hand; a release tag builds them in release.yml. Kept out of CI: it
+# takes minutes and needs root. Actions are pinned by commit, with the
+# release as a comment.
 name: Rootfs
 
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
 
 permissions:
   contents: read

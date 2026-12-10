@@ -74,11 +74,31 @@ pub fn open_driver(kind: DriverKind, config: &DriverConfig) -> Result<Arc<dyn Se
         DriverKind::Firecracker => Arc::new(firecracker::FirecrackerDriver::new(
             firecracker::FirecrackerConfig::new(config),
         )?),
-        DriverKind::Libkrun => Arc::new(libkrun::LibkrunDriver::new(&config.rootfs)?),
+        DriverKind::Libkrun => Arc::new(libkrun::LibkrunDriver::new_in(
+            &config.rootfs,
+            Some(&config.data_dir),
+        )?),
         DriverKind::Gvisor => Arc::new(gvisor::GvisorDriver::new(gvisor::GvisorConfig::new(
             config,
         ))?),
     })
+}
+
+/// Hotseat's default data directory: `hotseat` in the XDG data directory,
+/// `$XDG_DATA_HOME`, else `$HOME/.local/share`.
+#[must_use]
+pub fn default_data_dir() -> PathBuf {
+    // An empty variable is unset, as the XDG Base Directory spec has it.
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| Path::new(&home).join(".local/share"))
+        })
+        .unwrap_or_default()
+        .join("hotseat")
 }
 
 /// Boots Seats in one kind of sandbox.
@@ -365,8 +385,10 @@ impl DriverKind {
     }
 }
 
-/// Firecracker opens `/dev/kvm` for reading and writing.
-fn kvm_available() -> bool {
+/// Whether `/dev/kvm` opens for reading and writing, as Firecracker opens
+/// it.
+#[must_use]
+pub fn kvm_available() -> bool {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
