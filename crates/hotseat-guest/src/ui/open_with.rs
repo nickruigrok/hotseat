@@ -133,7 +133,7 @@ impl OpenWith {
     /// opened from the `keyboard`, so the keys go to it, and else nothing,
     /// as the pointer is on its menu's item.
     pub fn open(&mut self, keyboard: bool) {
-        if !self.open {
+        if !self.open || keyboard {
             self.scroll = 0;
         }
         self.open = true;
@@ -383,7 +383,15 @@ mod tests {
         assert_eq!(open_with.scroll_offset(), 0);
         assert!(open_with.scroll(10_000, card_height));
         assert!(open_with.scroll_offset() > 0);
+        // Moving back onto the parent item (`open(false)`) and then focusing
+        // the submenu with the keyboard (`open(true)`) brings item 0 back into view.
+        open_with.open(false);
+        assert!(open_with.scroll_offset() > 0);
+        open_with.open(true);
+        assert_eq!(open_with.hovered(), Some(0));
+        assert_eq!(open_with.scroll_offset(), 0);
         // Entering default-picker mode resets scroll to the top.
+        assert!(open_with.scroll(10_000, card_height));
         assert_eq!(open_with.choose(change_default), None);
         assert!(open_with.is_picking());
         assert_eq!(open_with.scroll_offset(), 0);
