@@ -453,7 +453,7 @@ pub enum Glyph {
     Search,
     /// A circle, half filled: light and dark.
     Appearance,
-    /// A screen with a taskbar.
+    /// A monitor on a stand.
     Desktop,
     /// An `i` in a circle.
     About,
@@ -520,26 +520,14 @@ impl Direction {
 
 /// The 16 pixel glyphs' stroke.
 const STROKE: f32 = 1.5;
-/// A folder's silhouette: its tab rising on the left.
-const FOLDER: [(f32, f32); 6] = [
-    (-7.0, -5.5),
-    (-2.5, -5.5),
-    (-1.0, -4.0),
-    (7.0, -4.0),
-    (7.0, 5.5),
-    (-7.0, 5.5),
-];
-/// How far back along its sides a folder's corner is rounded.
-const CORNER: f32 = 1.5;
-/// A page's outline, its top-right corner cut, and the fold.
+/// A page's outline, its top-right corner cut.
 const PAGE: [(f32, f32); 5] = [
-    (-5.0, -7.0),
-    (1.5, -7.0),
-    (5.0, -3.5),
-    (5.0, 7.0),
-    (-5.0, 7.0),
+    (-5.25, -6.75),
+    (1.25, -6.75),
+    (5.25, -2.75),
+    (5.25, 6.75),
+    (-5.25, 6.75),
 ];
-const FOLD: [(f32, f32); 3] = [(1.5, -7.0), (1.5, -3.5), (5.0, -3.5)];
 
 /// Draws `kind` centered at `center`, in pixmap coordinates.
 pub fn glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: ColorU8) {
@@ -555,51 +543,42 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
     let identity = Transform::identity();
     match kind {
         Glyph::Search => {
-            draw::stroke_circle(pixmap, (x - 1.25, y - 1.0), 4.75, 1.5, color, identity);
-            draw::line(
+            draw::stroke_circle(pixmap, (x - 1.0, y - 1.0), 4.85, STROKE, color, identity);
+            lines(
                 pixmap,
-                [(x + 2.1, y + 2.35), (x + 5.75, y + 6.0)],
-                1.5,
+                (x, y),
+                &[&[(2.55, 2.55), (5.75, 5.75)]],
+                STROKE,
                 color,
-                identity,
             );
         }
         Glyph::Appearance => {
-            draw::stroke_circle(pixmap, (x, y), 7.0, 1.5, color, identity);
+            draw::stroke_circle(pixmap, (x, y), 6.5, STROKE, color, identity);
             let mut half = PathBuilder::new();
-            half.move_to(x, y - 7.0);
-            half.cubic_to(x - 3.9, y - 7.0, x - 7.0, y - 3.9, x - 7.0, y);
-            half.cubic_to(x - 7.0, y + 3.9, x - 3.9, y + 7.0, x, y + 7.0);
+            half.move_to(x, y - 6.5);
+            half.cubic_to(x - 3.6, y - 6.5, x - 6.5, y - 3.6, x - 6.5, y);
+            half.cubic_to(x - 6.5, y + 3.6, x - 3.6, y + 6.5, x, y + 6.5);
             half.close();
             if let Some(path) = half.finish() {
                 draw::fill_path(pixmap, &path, color, identity);
             }
         }
         Glyph::Desktop => {
-            let screen = Rect::new_clamped(center.0 - 8, center.1 - 6, 16, 12);
-            draw::stroke_rounded(pixmap, screen, [2.5; 4], 1.5, color, identity);
-            let bar = Rect::new_clamped(center.0 - 8, center.1 + 2, 16, 4);
-            draw::fill_rect(pixmap, bar, color, identity);
+            if let Some(screen) =
+                draw::rounded_path((x - 6.5, y - 5.75), (x + 6.5, y + 2.75), [2.25; 4])
+            {
+                stroke_round(pixmap, &screen, STROKE, color);
+            }
+            let stand: [&[(f32, f32)]; 2] =
+                [&[(0.0, 2.75), (0.0, 5.75)], &[(-3.25, 5.75), (3.25, 5.75)]];
+            lines(pixmap, (x, y), &stand, STROKE, color);
         }
         Glyph::About => {
-            draw::stroke_circle(pixmap, (x, y), 7.0, 1.5, color, identity);
-            draw::fill_circle(pixmap, (x, y - 3.5), 1.1, color, identity);
-            draw::line(pixmap, [(x, y - 1.0), (x, y + 4.0)], 1.6, color, identity);
+            draw::stroke_circle(pixmap, (x, y), 6.5, STROKE, color, identity);
+            draw::fill_circle(pixmap, (x, y - 3.0), 1.0, color, identity);
+            lines(pixmap, (x, y), &[&[(0.0, -0.5), (0.0, 3.5)]], STROKE, color);
         }
-        Glyph::Image => {
-            let frame = Rect::new_clamped(center.0 - 7, center.1 - 6, 14, 12);
-            draw::stroke_rounded(pixmap, frame, [2.5; 4], 1.5, color, identity);
-            draw::fill_circle(pixmap, (x - 2.5, y - 2.0), 1.4, color, identity);
-            let mut hill = PathBuilder::new();
-            hill.move_to(x - 6.0, y + 4.5);
-            hill.line_to(x - 1.0, y);
-            hill.line_to(x + 2.0, y + 2.5);
-            hill.line_to(x + 3.5, y + 1.0);
-            hill.line_to(x + 6.0, y + 3.5);
-            if let Some(path) = hill.finish() {
-                draw::stroke_path(pixmap, &path, 1.5, color, identity);
-            }
-        }
+        Glyph::Image => image_glyph(pixmap, (x, y), color),
         Glyph::Sun => {
             draw::stroke_circle(pixmap, (x, y), 2.75, SMALL_STROKE, color, identity);
             for step in 0_u8..8 {
@@ -613,25 +592,7 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
             }
         }
         Glyph::Moon => {
-            // A disc with a bite: three quarters of its edge, then the
-            // bite's half circle back across it.
-            let mut moon = PathBuilder::new();
-            let (radius, bite) = (5.75, 4.07);
-            let bite_center = (x + 2.875, y - 2.875);
-            moon.move_to(x + radius, y);
-            for step in 1_u8..=36 {
-                let angle = f32::from(step) / 36.0 * 1.5 * std::f32::consts::PI;
-                moon.line_to(x + radius * angle.cos(), y + radius * angle.sin());
-            }
-            for step in 1_u8..=24 {
-                let angle = (225.0 - 180.0 * f32::from(step) / 24.0).to_radians();
-                moon.line_to(
-                    bite_center.0 + bite * angle.cos(),
-                    bite_center.1 + bite * angle.sin(),
-                );
-            }
-            moon.close();
-            if let Some(path) = moon.finish() {
+            if let Some(path) = moon_path((x, y)) {
                 draw::stroke_path(pixmap, &path, SMALL_STROKE, color, identity);
             }
         }
@@ -658,70 +619,75 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
     let identity = Transform::identity();
     match kind {
         Glyph::Folder => {
-            if let Some(folder) = rounded_polygon((x, y), &FOLDER, CORNER) {
-                let tint = with_alpha(color, color.alpha() / 4);
+            if let Some(folder) = folder_path((x, y)) {
+                let tint = with_alpha(color, color.alpha() / 6);
                 draw::fill_path(pixmap, &folder, tint, identity);
                 stroke_round(pixmap, &folder, STROKE, color);
             }
-            lines(
-                pixmap,
-                (x, y),
-                &[&[(-7.0, -1.5), (7.0, -1.5)]],
-                STROKE,
-                color,
-            );
         }
         Glyph::NewFolder => {
-            if let Some(folder) = rounded_polygon((x, y), &FOLDER, CORNER) {
+            if let Some(folder) = folder_path((x, y)) {
                 stroke_round(pixmap, &folder, STROKE, color);
             }
-            // Centered on the folder's body, below its tab, on whole
-            // pixels where the stroke allows.
+            // Centered optically on the folder's body, below its tab.
             let plus: [&[(f32, f32)]; 2] =
-                [&[(-2.5, 0.75), (2.5, 0.75)], &[(0.0, -1.75), (0.0, 3.25)]];
+                [&[(-2.25, 0.75), (2.25, 0.75)], &[(0.0, -1.5), (0.0, 3.0)]];
             lines(pixmap, (x, y), &plus, STROKE, color);
         }
         Glyph::File | Glyph::Text | Glyph::Code | Glyph::Pdf | Glyph::Archive => {
             page(pixmap, kind, (x, y), color);
         }
         Glyph::Home => {
-            let house: [&[(f32, f32)]; 3] = [
-                &[(-7.0, -0.5), (0.0, -7.0), (7.0, -0.5)],
-                &[(-5.0, -2.5), (-5.0, 6.5), (5.0, 6.5), (5.0, -2.5)],
-                &[(-1.75, 6.5), (-1.75, 2.25), (1.75, 2.25), (1.75, 6.5)],
-            ];
-            lines(pixmap, (x, y), &house, STROKE, color);
+            if let Some(path) = home_path((x, y)) {
+                stroke_round(pixmap, &path, STROKE, color);
+            }
+            lines(
+                pixmap,
+                (x, y),
+                &[&[(-2.0, 2.75), (2.0, 2.75)]],
+                STROKE,
+                color,
+            );
         }
         Glyph::Download => {
-            let arrow: [&[(f32, f32)]; 3] = [
-                &[(0.0, -7.0), (0.0, 2.0)],
-                &[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)],
-                &[(-7.0, 1.5), (-7.0, 6.5), (7.0, 6.5), (7.0, 1.5)],
-            ];
-            lines(pixmap, (x, y), &arrow, STROKE, color);
+            lines(
+                pixmap,
+                (x, y),
+                &[&[(0.0, -6.25), (0.0, 2.0)]],
+                STROKE,
+                color,
+            );
+            if let Some(head) = soft_chevron((x, y + 2.0), Direction::Down, 3.25) {
+                stroke_round(pixmap, &head, STROKE, color);
+            }
+            if let Some(tray) = download_tray_path((x, y)) {
+                stroke_round(pixmap, &tray, STROKE, color);
+            }
         }
         Glyph::Up => {
-            let arrow: [&[(f32, f32)]; 2] = [
-                &[(0.0, 6.0), (0.0, -5.5)],
-                &[(-4.5, -1.0), (0.0, -5.5), (4.5, -1.0)],
-            ];
-            lines(pixmap, (x, y), &arrow, STROKE, color);
+            lines(
+                pixmap,
+                (x, y),
+                &[&[(0.0, 5.5), (0.0, -5.25)]],
+                STROKE,
+                color,
+            );
+            if let Some(head) = soft_chevron((x, y - 5.25), Direction::Up, 3.75) {
+                stroke_round(pixmap, &head, STROKE, color);
+            }
         }
         Glyph::Chevron(direction) => {
-            let points = [(-2.5, -5.0), (2.5, 0.0), (-2.5, 5.0)].map(|at| direction.turn(at));
-            lines(pixmap, (x, y), &[&points], STROKE, color);
+            let (dx, dy) = direction.turn((2.0, 0.0));
+            if let Some(path) = soft_chevron((x + dx, y + dy), direction, 4.25) {
+                stroke_round(pixmap, &path, STROKE, color);
+            }
         }
         Glyph::SmallChevron(direction) => {
             let points = [(-1.5, -3.0), (1.5, 0.0), (-1.5, 3.0)].map(|at| direction.turn(at));
             lines(pixmap, (x, y), &[&points], SMALL_STROKE, color);
         }
         Glyph::Eye => {
-            let mut eye = PathBuilder::new();
-            eye.move_to(x - 7.0, y);
-            eye.cubic_to(x - 4.0, y - 4.75, x + 4.0, y - 4.75, x + 7.0, y);
-            eye.cubic_to(x + 4.0, y + 4.75, x - 4.0, y + 4.75, x - 7.0, y);
-            eye.close();
-            if let Some(eye) = eye.finish() {
+            if let Some(eye) = eye_path((x, y)) {
                 stroke_round(pixmap, &eye, STROKE, color);
             }
             draw::stroke_circle(pixmap, (x, y), 2.25, STROKE, color, identity);
@@ -735,12 +701,145 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
     }
 }
 
+/// A picture glyph: a rounded frame, a sun, and rolling hills.
+fn image_glyph(pixmap: &mut Pixmap, (x, y): (f32, f32), color: ColorU8) {
+    if let Some(frame) = draw::rounded_path((x - 6.5, y - 5.5), (x + 6.5, y + 5.5), [2.5; 4]) {
+        stroke_round(pixmap, &frame, STROKE, color);
+    }
+    draw::fill_circle(
+        pixmap,
+        (x - 2.5, y - 1.75),
+        1.25,
+        color,
+        Transform::identity(),
+    );
+    let mut hill = PathBuilder::new();
+    hill.move_to(x - 5.75, y + 4.0);
+    hill.cubic_to(x - 3.5, y + 0.5, x - 1.5, y + 0.25, x + 0.5, y + 2.25);
+    hill.cubic_to(x + 2.0, y + 0.5, x + 3.75, y + 0.5, x + 5.75, y + 3.0);
+    if let Some(path) = hill.finish() {
+        stroke_round(pixmap, &path, STROKE, color);
+    }
+}
+
+/// A crescent moon: three quarters of a disc, then the bite's half circle
+/// back across it.
+fn moon_path((x, y): (f32, f32)) -> Option<Path> {
+    let mut moon = PathBuilder::new();
+    let (radius, bite) = (5.75, 4.07);
+    let bite_center = (x + 2.875, y - 2.875);
+    moon.move_to(x + radius, y);
+    for step in 1_u8..=36 {
+        let angle = f32::from(step) / 36.0 * 1.5 * std::f32::consts::PI;
+        moon.line_to(x + radius * angle.cos(), y + radius * angle.sin());
+    }
+    for step in 1_u8..=24 {
+        let angle = (225.0 - 180.0 * f32::from(step) / 24.0).to_radians();
+        moon.line_to(
+            bite_center.0 + bite * angle.cos(),
+            bite_center.1 + bite * angle.sin(),
+        );
+    }
+    moon.close();
+    moon.finish()
+}
+
+/// A continuous house silhouette with a curved roof peak and rounded corners.
+fn home_path((x, y): (f32, f32)) -> Option<Path> {
+    let mut house = PathBuilder::new();
+    house.move_to(x - 6.0, y + 0.25);
+    house.line_to(x - 6.0, y + 3.75);
+    house.cubic_to(x - 6.0, y + 5.4, x - 4.9, y + 6.25, x - 3.25, y + 6.25);
+    house.line_to(x + 3.25, y + 6.25);
+    house.cubic_to(x + 4.9, y + 6.25, x + 6.0, y + 5.4, x + 6.0, y + 3.75);
+    house.line_to(x + 6.0, y + 0.25);
+    house.cubic_to(x + 6.0, y - 1.0, x + 5.5, y - 1.8, x + 4.4, y - 2.75);
+    house.line_to(x + 1.35, y - 5.35);
+    house.cubic_to(x + 0.55, y - 6.05, x - 0.55, y - 6.05, x - 1.35, y - 5.35);
+    house.line_to(x - 4.4, y - 2.75);
+    house.cubic_to(x - 5.5, y - 1.8, x - 6.0, y - 1.0, x - 6.0, y + 0.25);
+    house.close();
+    house.finish()
+}
+
+/// An open download tray with rounded bottom corners.
+fn download_tray_path((x, y): (f32, f32)) -> Option<Path> {
+    let mut tray = PathBuilder::new();
+    tray.move_to(x - 6.25, y + 2.25);
+    tray.line_to(x - 6.25, y + 3.5);
+    tray.cubic_to(x - 6.25, y + 5.25, x - 5.0, y + 6.25, x - 3.25, y + 6.25);
+    tray.line_to(x + 3.25, y + 6.25);
+    tray.cubic_to(x + 5.0, y + 6.25, x + 6.25, y + 5.25, x + 6.25, y + 3.5);
+    tray.line_to(x + 6.25, y + 2.25);
+    tray.finish()
+}
+
+/// A symmetric almond outline for the eye glyph.
+fn eye_path((x, y): (f32, f32)) -> Option<Path> {
+    let mut eye = PathBuilder::new();
+    eye.move_to(x - 6.75, y);
+    eye.cubic_to(x - 5.25, y - 3.3, x - 2.6, y - 4.6, x, y - 4.6);
+    eye.cubic_to(x + 2.6, y - 4.6, x + 5.25, y - 3.3, x + 6.75, y);
+    eye.cubic_to(x + 5.25, y + 3.3, x + 2.6, y + 4.6, x, y + 4.6);
+    eye.cubic_to(x - 2.6, y + 4.6, x - 5.25, y + 3.3, x - 6.75, y);
+    eye.close();
+    eye.finish()
+}
+
+/// A rounded folder silhouette with a curved tab shoulder.
+fn folder_path((x, y): (f32, f32)) -> Option<Path> {
+    let mut path = PathBuilder::new();
+    path.move_to(x - 6.5, y - 3.75);
+    path.cubic_to(x - 6.5, y - 5.0, x - 5.6, y - 5.75, x - 4.35, y - 5.75);
+    path.line_to(x - 2.6, y - 5.75);
+    path.cubic_to(x - 1.25, y - 5.75, x - 1.0, y - 3.75, x + 0.35, y - 3.75);
+    path.line_to(x + 4.25, y - 3.75);
+    path.cubic_to(x + 5.6, y - 3.75, x + 6.5, y - 2.85, x + 6.5, y - 1.5);
+    path.line_to(x + 6.5, y + 3.5);
+    path.cubic_to(x + 6.5, y + 4.85, x + 5.6, y + 5.75, x + 4.25, y + 5.75);
+    path.line_to(x - 4.25, y + 5.75);
+    path.cubic_to(x - 5.6, y + 5.75, x - 6.5, y + 4.85, x - 6.5, y + 3.5);
+    path.close();
+    path.finish()
+}
+
+/// A chevron with a curved apex at `tip` and wings reaching `arm` pixels
+/// back and out in `direction`.
+fn soft_chevron(tip: (f32, f32), direction: Direction, arm: f32) -> Option<Path> {
+    let curve = arm * 0.28;
+    // Place the quadratic control point half of `curve` past `tip` along
+    // `direction` so the curve's midpoint `B(0.5)` lands exactly on `tip`.
+    let (lead_x, lead_y) = direction.turn((curve * 0.5, 0.0));
+    let (cx, cy) = (tip.0 + lead_x, tip.1 + lead_y);
+    let offset = |point: (f32, f32)| {
+        let (dx, dy) = direction.turn(point);
+        (cx + dx, cy + dy)
+    };
+    let (start_x, start_y) = offset((-arm, -arm));
+    let (in_x, in_y) = offset((-curve, -curve));
+    let (out_x, out_y) = offset((-curve, curve));
+    let (end_x, end_y) = offset((-arm, arm));
+    let mut path = PathBuilder::new();
+    path.move_to(start_x, start_y);
+    path.line_to(in_x, in_y);
+    path.quad_to(cx, cy, out_x, out_y);
+    path.line_to(end_x, end_y);
+    path.finish()
+}
+
 /// A page glyph: the page, and what marks its `kind`.
 fn page(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color: ColorU8) {
-    if let Some(outline) = polyline((x, y), &PAGE, true) {
+    if let Some(outline) = rounded_polygon((x, y), &PAGE, 1.75) {
         stroke_round(pixmap, &outline, STROKE, color);
     }
-    lines(pixmap, (x, y), &[&FOLD], STROKE, color);
+    let mut fold = PathBuilder::new();
+    fold.move_to(x + 1.25, y - 6.35);
+    fold.line_to(x + 1.25, y - 3.75);
+    fold.quad_to(x + 1.25, y - 2.75, x + 2.25, y - 2.75);
+    fold.line_to(x + 4.85, y - 2.75);
+    if let Some(fold) = fold.finish() {
+        stroke_round(pixmap, &fold, STROKE, color);
+    }
     let fill =
         |pixmap: &mut Pixmap, (left, top): (f32, f32), (right, bottom): (f32, f32), radius| {
             if let Some(path) =
@@ -752,23 +851,23 @@ fn page(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color: ColorU8) {
     match kind {
         Glyph::Text => {
             let rules: [&[(f32, f32)]; 2] =
-                [&[(-2.5, 0.5), (2.5, 0.5)], &[(-2.5, 3.5), (2.5, 3.5)]];
+                [&[(-2.5, 0.75), (2.5, 0.75)], &[(-2.5, 3.5), (2.5, 3.5)]];
             lines(pixmap, (x, y), &rules, SMALL_STROKE, color);
         }
         Glyph::Code => {
             let brackets: [&[(f32, f32)]; 2] = [
-                &[(-1.0, -0.25), (-3.0, 1.75), (-1.0, 3.75)],
-                &[(1.0, -0.25), (3.0, 1.75), (1.0, 3.75)],
+                &[(-1.0, 0.0), (-3.0, 2.0), (-1.0, 4.0)],
+                &[(1.0, 0.0), (3.0, 2.0), (1.0, 4.0)],
             ];
             lines(pixmap, (x, y), &brackets, SMALL_STROKE, color);
         }
-        Glyph::Pdf => fill(pixmap, (-3.0, 1.0), (3.0, 4.5), 1.0),
+        Glyph::Pdf => fill(pixmap, (-3.0, 1.0), (3.0, 4.25), 1.0),
         Glyph::Archive => {
-            for (left, top) in [(-1.5, -6.25), (0.0, -4.75), (-1.5, -3.25), (0.0, -1.75)] {
+            for (left, top) in [(-3.0, -5.75), (-1.5, -4.25), (-3.0, -2.75), (-1.5, -1.25)] {
                 fill(pixmap, (left, top), (left + 1.5, top + 1.5), 0.0);
             }
             if let Some(pull) =
-                draw::rounded_path((x - 1.75, y + 0.5), (x + 1.75, y + 4.5), [1.0; 4])
+                draw::rounded_path((x - 3.25, y + 0.75), (x + 0.25, y + 4.5), [1.0; 4])
             {
                 stroke_round(pixmap, &pull, SMALL_STROKE, color);
             }
@@ -777,17 +876,13 @@ fn page(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color: ColorU8) {
     }
 }
 
-/// The path through `points` around `center`, closed back to the first
-/// when `closed`.
-fn polyline((x, y): (f32, f32), points: &[(f32, f32)], closed: bool) -> Option<Path> {
+/// The open path through `points` around `center`.
+fn polyline((x, y): (f32, f32), points: &[(f32, f32)]) -> Option<Path> {
     let (&(first_x, first_y), rest) = points.split_first()?;
     let mut path = PathBuilder::new();
     path.move_to(x + first_x, y + first_y);
     for &(point_x, point_y) in rest {
         path.line_to(x + point_x, y + point_y);
-    }
-    if closed {
-        path.close();
     }
     path.finish()
 }
@@ -825,7 +920,7 @@ fn lines(
     color: ColorU8,
 ) {
     for points in strokes {
-        if let Some(path) = polyline(center, points, false) {
+        if let Some(path) = polyline(center, points) {
             stroke_round(pixmap, &path, width, color);
         }
     }
