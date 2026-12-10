@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use hotseat_guest::apps::AppEntry;
 use hotseat_guest::damage::Rect;
 use hotseat_guest::files_app::{self, FilesView};
+use hotseat_guest::mime::MimeApps;
 use hotseat_guest::settings::{Section, SettingsView, WINDOW_SIZE};
 use hotseat_guest::shell::wm::{MenuCommand, MenuLine};
 use hotseat_guest::shell::{
@@ -99,6 +100,15 @@ fn app(id: &str, name: &str, comment: &str) -> AppEntry {
         is_browser: id == "chromium",
         icon: (id == "chromium").then(browser_icon),
         icon_name: None,
+        ..AppEntry::default()
+    }
+}
+
+/// An app that opens files of `types`, drawn with its initial on a tile.
+fn handler(id: &str, name: &str, comment: &str, types: &[&str]) -> AppEntry {
+    AppEntry {
+        mime_types: types.iter().map(|&mime| mime.to_owned()).collect(),
+        ..app(id, name, comment)
     }
 }
 
@@ -393,12 +403,41 @@ fn desktop_files(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
 }
 
 /// The desktop, 1280 by 800, with folders, app shortcuts and files of
-/// each kind on it, one icon right-clicked for its menu with the pointer
-/// on Delete, and a browser open on the right half.
+/// each kind on it, each a page showing its default app's icon or, when
+/// only the browser opens it, its kind's glyph; the summary PDF
+/// right-clicked for its menu with the pointer on `Open with`, its
+/// submenu of the apps that open it beside it; and a browser open on the
+/// right half.
 fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
     wm.set_clock("09:41");
+    wm.set_apps(vec![
+        app("chromium", "Chromium", "Browse the web"),
+        handler(
+            "text-editor",
+            "Text Editor",
+            "Edit text files",
+            &["text/plain", "text/markdown"],
+        ),
+        handler(
+            "document-viewer",
+            "Document Viewer",
+            "Read documents",
+            &["application/pdf"],
+        ),
+        handler("gimp", "GIMP", "Edit images", &["image/png", "image/jpeg"]),
+        handler("image-viewer", "Image Viewer", "View images", &["image/*"]),
+        handler(
+            "markdown-viewer",
+            "Markdown Viewer",
+            "Read Markdown",
+            &["text/markdown"],
+        ),
+    ]);
+    wm.set_mime_apps(MimeApps::parse(
+        "[Default Applications]\ntext/markdown=text-editor.desktop\n",
+    ));
     let item = |name: &str, kind: DesktopKind| DesktopItem {
         name: name.to_owned(),
         kind,
@@ -440,26 +479,42 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
         let (code, keysym) = (code.to_owned(), 0);
         wm.handle_input(&InputEvent::KeyUp { keysym, code }, Instant::now());
     }
-    let tile = wm.desktop_tile(5).expect("dashboard.png");
-    let x = u16::try_from(tile.x() + tile.width() / 2).expect("x");
-    let y = u16::try_from(tile.y() + tile.height() / 2).expect("y");
+    for index in [5, 6, 7, 8] {
+        assert!(
+            wm.desktop_handler_icon(index).is_some(),
+            "file {index} shows its app"
+        );
+    }
+    assert!(
+        wm.desktop_handler_icon(4).is_none(),
+        "nothing but the browser opens it"
+    );
+    let point = |wm: &mut WindowManager, rect: Rect| {
+        let x = u16::try_from(rect.x() + rect.width() / 2).expect("x");
+        let y = u16::try_from(rect.y() + rect.height() / 2).expect("y");
+        wm.handle_input(&InputEvent::PointerMove { x, y }, Instant::now());
+        (x, y)
+    };
+    let summary = wm.desktop_tile(8).expect("the summary");
+    let (x, y) = point(&mut wm, summary);
     let button = MouseButton::Right;
     wm.handle_input(&InputEvent::PointerDown { x, y, button }, Instant::now());
     wm.handle_input(&InputEvent::PointerUp { x, y, button }, Instant::now());
-    // The pointer rests on Delete, lit in the close button's red.
-    let delete = wm
+    // The pointer rests on `Open with`, its submenu open beside it.
+    let open_with = wm
         .context_menu()
         .and_then(|menu| {
             let index = menu
                 .lines
                 .iter()
-                .position(|line| *line == MenuLine::Item(MenuCommand::Delete))?;
+                .position(|line| *line == MenuLine::Item(MenuCommand::OpenWith))?;
             menu.item(index)
         })
-        .expect("the icon's menu is open, with Delete");
-    let x = u16::try_from(delete.x() + delete.width() / 2).expect("x");
-    let y = u16::try_from(delete.y() + delete.height() / 2).expect("y");
-    wm.handle_input(&InputEvent::PointerMove { x, y }, Instant::now());
+        .expect("the file's menu is open, with Open with");
+    point(&mut wm, open_with);
+    let menu = wm.context_menu().expect("still open");
+    let submenu = menu.submenu().expect("the submenu is open");
+    assert!(submenu.x() > menu.rect.x(), "beside the menu, on its right");
     let mut renderer = ShellRenderer::with_text(&wm, text()).expect("renderer");
     renderer.render(&wm, &[Rect::new_clamped(0, 0, width.into(), height.into())]);
     renderer.frame().clone()

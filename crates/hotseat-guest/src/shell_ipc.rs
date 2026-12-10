@@ -9,12 +9,22 @@
 //! - `{"type":"download","path":…}` has the viewer of the person driving
 //!   the Seat save the file at `path` in the files directory, if the host
 //!   could get it, and answers the [`ShellInfo`].
-//! - `{"type":"open","path":…}` opens the file at the absolute `path` in
-//!   the Seat's browser, and answers the [`ShellInfo`].
+//! - `{"type":"open","path":…}` opens the file at the absolute `path`
+//!   with its default app, as the XDG MIME specifications pick it (the
+//!   Seat's browser when nothing else opens it), or, with `"appId":…`,
+//!   with that one of the apps that open it, and answers the
+//!   [`ShellInfo`].
+//! - `{"type":"handlers","path":…}` answers the apps that open the file
+//!   at the absolute `path`, its default first ([`FileHandler`]).
+//! - `{"type":"set_default_handler","path":…,"appId":…}` makes that one
+//!   of the apps that open the file at the absolute `path` in the apps'
+//!   home the default for its type, in the user's `mimeapps.list`, and
+//!   answers the [`ShellInfo`].
 //!
-//! It changes only how the desktop looks, hands the person a file and
-//! opens one: never egress, who drives, other files or secrets. The socket is the apps' user's alone, and a connection that
-//! sits idle is closed; [`ShellClient`] connects again.
+//! It changes only how the desktop looks, hands the person a file, opens
+//! one and remembers which app opens which: never egress, who drives,
+//! other files or secrets. The socket is the apps' user's alone, and a
+//! connection that sits idle is closed; [`ShellClient`] connects again.
 //!
 //! # Precedence
 //!
@@ -46,6 +56,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::init::SeatUser;
+pub use crate::mime::FileHandler;
 
 /// The socket's name in the runtime directory.
 pub const SOCKET_NAME: &str = "hotseat-shell.sock";
@@ -100,10 +111,26 @@ pub enum ShellRequest {
         /// Its path in the files directory.
         path: String,
     },
-    /// Opens a file in the Seat's browser.
+    /// Opens a file with its default app, or the one `app_id` names.
     Open {
         /// Its absolute path.
         path: PathBuf,
+        /// The desktop file id of the app to open it with, one of those
+        /// that open it; its default app when there is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_id: Option<String>,
+    },
+    /// The apps that open a file, its default first.
+    Handlers {
+        /// Its absolute path.
+        path: PathBuf,
+    },
+    /// Makes one of the apps that open a file the default for its type.
+    SetDefaultHandler {
+        /// Its absolute path, in the apps' home.
+        path: PathBuf,
+        /// The app's desktop file id.
+        app_id: String,
     },
 }
 
@@ -113,6 +140,8 @@ pub enum ShellRequest {
 pub enum ShellResponse {
     /// The desktop's state.
     Info(ShellInfo),
+    /// The apps that open a file, its default first.
+    Handlers(Vec<FileHandler>),
     /// Why the request failed.
     Error(String),
 }
@@ -478,6 +507,46 @@ impl ShellClient {
     /// When the connection fails, the desktop takes longer than
     /// [`CLIENT_TIMEOUT`] (`TimedOut`), or it refuses the request.
     pub fn request(&mut self, request: &ShellRequest) -> io::Result<ShellInfo> {
+        match self.ask(request)? {
+            ShellResponse::Info(info) => Ok(info),
+            ShellResponse::Handlers(_) => Err(unexpected()),
+            ShellResponse::Error(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        }
+    }
+
+    /// Opens the file at the absolute `path` with the app `app_id` names,
+    /// one of its [`ShellClient::handlers`], or with its default app.
+    ///
+    /// # Errors
+    ///
+    /// As [`ShellClient::request`].
+    pub fn open_with(&mut self, path: &Path, app_id: Option<&str>) -> io::Result<ShellInfo> {
+        self.request(&ShellRequest::Open {
+            path: path.to_path_buf(),
+            app_id: app_id.map(str::to_owned),
+        })
+    }
+
+    /// The apps that open the file at the absolute `path`, its default
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// As [`ShellClient::request`].
+    pub fn handlers(&mut self, path: &Path) -> io::Result<Vec<FileHandler>> {
+        let request = ShellRequest::Handlers {
+            path: path.to_path_buf(),
+        };
+        match self.ask(&request)? {
+            ShellResponse::Handlers(handlers) => Ok(handlers),
+            ShellResponse::Info(_) => Err(unexpected()),
+            ShellResponse::Error(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        }
+    }
+
+    /// Sends `request` and reads the desktop's answer, as
+    /// [`ShellClient::request`] does.
+    fn ask(&mut self, request: &ShellRequest) -> io::Result<ShellResponse> {
         let mut line = serde_json::to_vec(request)?;
         line.push(b'\n');
         let answer = match self.exchange(&line) {
@@ -487,10 +556,7 @@ impl ShellClient {
             }
             answer => answer?,
         };
-        match serde_json::from_slice(&answer)? {
-            ShellResponse::Info(info) => Ok(info),
-            ShellResponse::Error(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
-        }
+        Ok(serde_json::from_slice(&answer)?)
     }
 
     /// Sends one request `line` and reads the answer's, closing the socket
@@ -536,6 +602,14 @@ fn open(path: &Path) -> io::Result<BufReader<UnixStream>> {
     Ok(BufReader::new(stream))
 }
 
+/// The error for an answer of another kind than the request's.
+fn unexpected() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the desktop answered something else",
+    )
+}
+
 /// Whether `error` means the desktop closed the connection.
 fn closed(error: &io::Error) -> bool {
     matches!(
@@ -572,6 +646,51 @@ mod tests {
         }
         let error = serde_json::to_value(ShellResponse::Error("no".to_owned())).expect("json");
         assert_eq!(error, serde_json::json!({ "error": "no" }));
+
+        let open = |json: &str| serde_json::from_str::<ShellRequest>(json).expect("parses");
+        assert_eq!(
+            open(r#"{"type":"open","path":"/a.pdf"}"#),
+            ShellRequest::Open {
+                path: "/a.pdf".into(),
+                app_id: None
+            }
+        );
+        assert_eq!(
+            open(r#"{"type":"open","path":"/a.pdf","appId":"viewer"}"#),
+            ShellRequest::Open {
+                path: "/a.pdf".into(),
+                app_id: Some("viewer".to_owned())
+            }
+        );
+        assert_eq!(
+            open(r#"{"type":"handlers","path":"/a.pdf"}"#),
+            ShellRequest::Handlers {
+                path: "/a.pdf".into()
+            }
+        );
+        assert_eq!(
+            open(r#"{"type":"set_default_handler","path":"/a.pdf","appId":"viewer"}"#),
+            ShellRequest::SetDefaultHandler {
+                path: "/a.pdf".into(),
+                app_id: "viewer".to_owned()
+            }
+        );
+        let default_open = ShellRequest::Open {
+            path: "/a.pdf".into(),
+            app_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(default_open).expect("json"),
+            serde_json::json!({ "type": "open", "path": "/a.pdf" })
+        );
+        let handlers = ShellResponse::Handlers(vec![FileHandler {
+            id: "viewer".to_owned(),
+            name: "Viewer".to_owned(),
+        }]);
+        assert_eq!(
+            serde_json::to_value(handlers).expect("json"),
+            serde_json::json!({ "handlers": [{ "id": "viewer", "name": "Viewer" }] })
+        );
     }
 
     #[test]

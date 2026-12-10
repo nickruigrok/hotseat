@@ -3,6 +3,8 @@
 //! - [`draw`]: drawing primitives and cached labels.
 //! - [`icons`]: app icons, the launcher's glyph and line glyphs.
 //! - [`motion`]: short eased transitions.
+//! - [`open_with`]: a file's `Open with` submenu, on the desktop and in
+//!   Files alike.
 //! - [`pane`]: a window's sidebar and scrolling content sheet.
 //! - [`text_field`]: a one-line text field's text, caret and selection.
 //! - [`tokens`]: Clarity's radii, spacing and sizes, shared by everything.
@@ -13,6 +15,7 @@
 pub mod draw;
 pub mod icons;
 pub mod motion;
+pub mod open_with;
 pub mod pane;
 #[cfg(unix)]
 pub mod text_field;

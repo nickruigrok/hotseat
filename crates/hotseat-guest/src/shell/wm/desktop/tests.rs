@@ -10,9 +10,11 @@ use super::{
 };
 use crate::apps::AppEntry;
 use crate::damage::Rect;
+use crate::mime::MimeApps;
 use crate::shell::desktop::{DesktopItem, DesktopKind};
-use crate::ui::icons::Glyph;
-use crate::ui::widgets::{MENU_MARGIN, MENU_PADDING, MENU_WIDTH};
+use crate::ui::icons::{AppIcon, Glyph};
+use crate::ui::open_with::OpenWith;
+use crate::ui::widgets::{MENU_MARGIN, MENU_PADDING, MENU_WIDTH, MenuEntry};
 
 const DIR: &str = "/home/seat/Desktop";
 
@@ -26,6 +28,7 @@ fn app(id: &str, name: &str) -> AppEntry {
         is_browser: false,
         icon: None,
         icon_name: None,
+        ..AppEntry::default()
     }
 }
 
@@ -549,6 +552,288 @@ fn an_icons_context_menu_opens_renames_and_deletes_it() {
         desk.pick(MenuCommand::Open),
         Some(ShellAction::LaunchApp(app("editor", "Text Editor")))
     );
+}
+
+/// A desktop whose apps open `notes.md`: an editor declaring Markdown, a
+/// `NoDisplay` viewer declaring it too, and the browser.
+fn handler_desk() -> Desk {
+    let mut desk = Desk::new(Theme::default(), items());
+    let markdown = vec!["text/markdown".to_owned()];
+    let editor = AppEntry {
+        mime_types: markdown.clone(),
+        ..app("editor", "Text Editor")
+    };
+    let viewer = AppEntry {
+        mime_types: markdown,
+        no_display: true,
+        ..app("viewer", "Viewer")
+    };
+    let browser = AppEntry {
+        is_browser: true,
+        ..app("chromium", "Chromium")
+    };
+    desk.wm.set_apps(vec![browser, editor, viewer]);
+    desk
+}
+
+impl Desk {
+    /// The open context menu's `Open with` submenu.
+    fn open_with(&self) -> &OpenWith {
+        let menu = self.wm.context_menu().expect("a menu");
+        menu.open_with.as_ref().expect("an Open with submenu")
+    }
+
+    /// The open submenu's lines as text: each item's label, its mark and
+    /// its check, each caption after `#`, and `---` for a divider.
+    fn submenu_lines(&self) -> Vec<String> {
+        let open_with = self.open_with();
+        assert!(open_with.is_open(), "the submenu is open");
+        open_with
+            .entries(|index| index)
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(item) => {
+                    let mark = item.shortcut.map(|mark| format!(" [{mark}]"));
+                    let check = item.checked.map(|checked| format!(" ({checked})"));
+                    format!(
+                        "{}{}{}",
+                        item.label,
+                        mark.unwrap_or_default(),
+                        check.unwrap_or_default()
+                    )
+                }
+                MenuEntry::Caption(text) => format!("# {text}"),
+                MenuEntry::Divider => "---".to_owned(),
+            })
+            .collect()
+    }
+
+    /// The middle of the open submenu's `index`th line.
+    fn submenu_item(&self, index: usize) -> (i32, i32) {
+        let menu = self.wm.context_menu().expect("a menu");
+        let row = menu.submenu_item(index).expect("an item");
+        (row.x() + 10, row.y() + row.height() / 2)
+    }
+
+    /// The middle of the context menu's item `command`.
+    fn middle(&self, command: MenuCommand) -> (i32, i32) {
+        let row = self.row(command);
+        (row.x() + 10, row.y() + row.height() / 2)
+    }
+}
+
+/// A file's page shows its default app's icon unless that is the browser,
+/// and its menu offers the apps that open it, `NoDisplay` ones too, in
+/// an `Open with` submenu, which opens it once with one of them.
+#[test]
+fn a_files_apps_open_it_from_a_submenu_and_its_page_shows_its_default_app() {
+    let mut desk = handler_desk();
+    let editor = desk
+        .wm
+        .apps()
+        .iter()
+        .find(|app| app.id == "editor")
+        .cloned();
+    assert!(
+        desk.wm.apps().iter().all(|app| app.id != "viewer"),
+        "a NoDisplay app stays out of the Start menu"
+    );
+    assert_eq!(
+        desk.wm.desktop_handler_icon(2),
+        editor.as_ref().map(AppIcon::for_app).as_ref()
+    );
+    assert_eq!(
+        desk.wm.desktop_handler_icon(3),
+        None,
+        "only the browser opens it"
+    );
+    assert_eq!(
+        desk.wm.desktop_handler_icon(1),
+        None,
+        "a shortcut shows none"
+    );
+    assert_eq!(desk.wm.desktop_handler_icon(0), None, "nor a folder");
+
+    desk.right_click(desk.icon(2));
+    assert_eq!(
+        desk.lines(),
+        [
+            MenuLine::Item(MenuCommand::Open),
+            MenuLine::Item(MenuCommand::OpenWith),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Rename),
+            MenuLine::Item(MenuCommand::Delete),
+        ]
+    );
+    assert!(!desk.open_with().is_open(), "shut until pointed at");
+    // Pointing at `Open with` opens its submenu beside the menu, its first
+    // app level with the row.
+    desk.hover(desk.middle(MenuCommand::OpenWith));
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::OpenWith)));
+    assert_eq!(
+        desk.submenu_lines(),
+        [
+            "Text Editor [Default]",
+            "Viewer",
+            "Chromium",
+            "---",
+            "Change default…"
+        ]
+    );
+    let menu = desk.wm.context_menu().expect("a menu");
+    let submenu = menu.submenu().expect("open");
+    let trigger = desk.row(MenuCommand::OpenWith);
+    assert!(submenu.x() < menu.rect.right() && submenu.right() > menu.rect.right());
+    assert_eq!(menu.submenu_item(0).map(Rect::y), Some(trigger.y()));
+    assert_eq!(menu.area(), menu.rect.union(submenu));
+    // The seam between them and the submenu's own padding keep it open.
+    for (x, y) in [
+        (menu.rect.right() - 1, trigger.y() + 4),
+        (submenu.x() + 2, submenu.y() + 1),
+    ] {
+        desk.hover((x, y));
+        assert!(desk.open_with().is_open(), "{x},{y}");
+    }
+    desk.hover(desk.submenu_item(1));
+    assert_eq!(desk.open_with().hovered(), Some(1));
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::OpenWith)));
+    // Any other item shuts it.
+    desk.hover(desk.middle(MenuCommand::Rename));
+    assert!(!desk.open_with().is_open());
+
+    // Clicking an app opens the file once with it, and closes both.
+    desk.hover(desk.middle(MenuCommand::OpenWith));
+    assert_eq!(
+        desk.click(desk.submenu_item(1)),
+        Some(ShellAction::OpenDesktopFileWith {
+            path: path("notes.md"),
+            app_id: "viewer".to_owned(),
+        })
+    );
+    assert_eq!(desk.wm.context_menu(), None);
+
+    // Clicking `Open with` opens it too; one app alone offers no other
+    // default.
+    desk.right_click(desk.icon(3));
+    desk.pick(MenuCommand::OpenWith);
+    assert_eq!(desk.submenu_lines(), ["Chromium [Default]"]);
+    desk.key("Escape");
+
+    // The browser chosen as its default opens anything: its page shows
+    // its kind again.
+    desk.wm.set_mime_apps(MimeApps::parse(
+        "[Default Applications]\ntext/markdown=chromium.desktop\n",
+    ));
+    assert_eq!(desk.wm.desktop_handler_icon(2), None);
+    assert_eq!(
+        desk.double_click(desk.icon(2)),
+        Some(ShellAction::OpenDesktopFile(path("notes.md")))
+    );
+}
+
+/// `Change default…` turns the submenu into a pick of the file's default,
+/// the current one checked, in place: an app chosen there becomes it, and
+/// clicking elsewhere or `Escape` gives the pick up.
+#[test]
+fn change_default_picks_a_files_default_app_in_place() {
+    let mut desk = handler_desk();
+    desk.right_click(desk.icon(2));
+    desk.hover(desk.middle(MenuCommand::OpenWith));
+    assert_eq!(desk.click(desk.submenu_item(4)), None);
+    assert!(desk.open_with().is_picking());
+    assert_eq!(
+        desk.submenu_lines(),
+        [
+            "# Default for .md",
+            "Text Editor (true)",
+            "Viewer (false)",
+            "Chromium (false)"
+        ]
+    );
+    assert_eq!(
+        desk.click(desk.submenu_item(2)),
+        Some(ShellAction::SetDesktopFileDefault {
+            path: path("notes.md"),
+            app_id: "viewer".to_owned(),
+        })
+    );
+    assert_eq!(desk.wm.context_menu(), None);
+
+    // A click elsewhere gives it up.
+    desk.right_click(desk.icon(2));
+    desk.hover(desk.middle(MenuCommand::OpenWith));
+    desk.click(desk.submenu_item(4));
+    let area = desk.wm.context_menu().expect("open").area();
+    let elsewhere = (area.right() + 40, area.bottom() + 40);
+    assert_eq!(desk.click(elsewhere), None);
+    assert_eq!(desk.wm.context_menu(), None);
+    // As does `Escape`.
+    desk.right_click(desk.icon(2));
+    desk.hover(desk.middle(MenuCommand::OpenWith));
+    desk.click(desk.submenu_item(4));
+    assert_eq!(desk.key("Escape"), None);
+    assert_eq!(desk.wm.context_menu(), None);
+}
+
+/// The keys reach the submenu: the right arrow or `Enter` on `Open with`
+/// opens it, the arrows move through it and the left arrow shuts it.
+#[test]
+fn the_keys_open_and_walk_the_open_with_submenu() {
+    let mut desk = handler_desk();
+    desk.right_click(desk.icon(2));
+    desk.key("ArrowDown");
+    desk.key("ArrowDown");
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::OpenWith)));
+    assert!(!desk.open_with().is_open(), "lighting it doesn't open it");
+    desk.key("ArrowRight");
+    assert_eq!(desk.open_with().hovered(), Some(0), "the keys are in it");
+    desk.key("ArrowDown");
+    assert_eq!(desk.open_with().hovered(), Some(1));
+    desk.key("ArrowLeft");
+    assert!(!desk.open_with().is_open());
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::OpenWith)));
+    desk.key("Enter");
+    assert_eq!(desk.open_with().hovered(), Some(0));
+    for _ in 0..4 {
+        desk.key("ArrowDown");
+    }
+    assert_eq!(desk.open_with().hovered(), Some(4), "past the divider");
+    assert_eq!(desk.key("Enter"), None, "Change default…");
+    assert!(desk.open_with().is_picking());
+    assert_eq!(desk.open_with().hovered(), Some(1), "the current default");
+    desk.key("ArrowDown");
+    assert_eq!(
+        desk.key("Enter"),
+        Some(ShellAction::SetDesktopFileDefault {
+            path: path("notes.md"),
+            app_id: "viewer".to_owned(),
+        })
+    );
+
+    // The left arrow gives a pick up; the menu's keys come back.
+    desk.right_click(desk.icon(2));
+    desk.key("ArrowDown");
+    desk.key("ArrowDown");
+    desk.key("Enter");
+    desk.key("ArrowUp");
+    assert_eq!(
+        desk.key("Enter"),
+        Some(ShellAction::OpenDesktopFileWith {
+            path: path("notes.md"),
+            app_id: "editor".to_owned(),
+        }),
+        "Enter opens with the lit app"
+    );
+    desk.right_click(desk.icon(2));
+    desk.key("ArrowDown");
+    desk.key("ArrowDown");
+    desk.key("ArrowRight");
+    desk.key("ArrowUp");
+    desk.key("ArrowLeft");
+    desk.key("ArrowDown");
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::Rename)));
+    desk.key("Escape");
+    assert_eq!(desk.wm.context_menu(), None);
 }
 
 #[test]

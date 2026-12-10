@@ -492,3 +492,225 @@ fn select_all_then_delete_and_external_delete_during_rename_behave_cleanly() {
     view.on_focus(true);
     assert!(view.rename.is_none(), "rename cleared on missing file");
 }
+
+/// A desktop on a socket in `home` that says `apps` open any file, its
+/// default first, answers anything else with its state, and sends each
+/// request it was asked but the apps on `asked`; it stops once Files
+/// closes its connection.
+fn desktop(
+    home: &Home,
+    apps: &[&str],
+) -> (
+    ShellClient,
+    std::sync::mpsc::Receiver<ShellRequest>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+
+    use crate::shell_ipc::ShellResponse;
+
+    let path = home.0.join("shell.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("binds");
+    let handlers: Vec<FileHandler> = apps
+        .iter()
+        .map(|name| FileHandler {
+            id: name.to_lowercase(),
+            name: (*name).to_owned(),
+        })
+        .collect();
+    let info = ShellInfo {
+        theme: Theme::Mode(ColorScheme::Light),
+        scheme: ColorScheme::Light,
+        viewport: Viewport::default(),
+        xwayland_active: false,
+        files_dir: home.files(),
+        apps_count: 3,
+        version: "0.0.0".to_owned(),
+    };
+    let (send, asked) = std::sync::mpsc::channel();
+    let desktop = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).expect("reads") > 0 {
+            let request: ShellRequest = serde_json::from_str(&line).expect("a request");
+            line.clear();
+            let response = if matches!(request, ShellRequest::Handlers { .. }) {
+                ShellResponse::Handlers(handlers.clone())
+            } else {
+                send.send(request).expect("the test listens");
+                ShellResponse::Info(info.clone())
+            };
+            let mut answer = serde_json::to_vec(&response).expect("json");
+            answer.push(b'\n');
+            reader.get_mut().write_all(&answer).expect("answers");
+        }
+    });
+    let client = ShellClient::connect(&path).expect("connects");
+    (client, asked, desktop)
+}
+
+/// The line of the open menu's item `item`, as a click target.
+fn menu_line(view: &FilesView, item: Item) -> Action {
+    let menu = view.menu.as_ref().expect("a menu is open");
+    let line = menu.lines.iter().position(|line| *line == Line::Item(item));
+    Action::Menu(line.expect("in the menu"))
+}
+
+/// Moves the pointer onto `action` as drawn, and draws again.
+fn hover(view: &mut FilesView, action: Action) {
+    let (x, y) = center(view, action);
+    view.on_pointer(PointerEvent::Motion { x, y });
+    draw(view);
+}
+
+/// Moves the pointer onto the open menu's item `item`, and draws again.
+fn hover_item(view: &mut FilesView, item: Item) {
+    let line = menu_line(view, item);
+    hover(view, line);
+}
+
+/// The open menu's `Open with` submenu.
+fn open_with(view: &FilesView) -> &OpenWith {
+    let menu = view.menu.as_ref().expect("a menu is open");
+    menu.open_with.as_ref().expect("an Open with submenu")
+}
+
+/// A file's menu offers the apps that open it in an `Open with` submenu,
+/// shown while the pointer is on its item or on it; an app chosen there
+/// opens the file once, and `Change default…` picks the file's default in
+/// place, which the desktop is asked to keep.
+#[test]
+fn a_files_apps_open_it_from_a_submenu_that_also_changes_its_default() {
+    let home = Home::new();
+    let (client, asked, desktop) = desktop(&home, &["Editor", "Viewer", "Chromium"]);
+    let mut view = home.view(&["notes.md", "Reports/"]).with_client(client);
+    let notes = home.files().join("notes.md");
+
+    let at = center(&view, row(&view, "Reports"));
+    right_click(&mut view, at);
+    assert!(!menu_items(&view).contains(&Item::OpenWith), "a folder");
+    key(&mut view, KEY_ESC, 0);
+
+    let at = center(&view, row(&view, "notes.md"));
+    right_click(&mut view, at);
+    let items = menu_items(&view);
+    assert_eq!(items.get(..2), Some(&[Item::Open, Item::OpenWith][..]));
+    assert!(!open_with(&view).is_open(), "shut until pointed at");
+    hover_item(&mut view, Item::OpenWith);
+    assert!(open_with(&view).is_open());
+    let menu = view.menu.as_ref().expect("a menu");
+    let (card, submenu) = (menu.card.expect("drawn"), menu.submenu.expect("drawn"));
+    // Beside it, overlapping its edge on whichever side has room.
+    let overlaps = |edge: i32| submenu.x() < edge && submenu.right() > edge;
+    assert!(
+        overlaps(card.right()) || overlaps(card.x()),
+        "{card:?} {submenu:?}"
+    );
+    // On the submenu it stays open; on another item it shuts.
+    hover(&mut view, Action::Submenu(1));
+    assert_eq!(open_with(&view).hovered(), Some(1));
+    hover_item(&mut view, Item::Copy);
+    assert!(!open_with(&view).is_open());
+
+    // An app chosen opens the file once with it, and both close.
+    hover_item(&mut view, Item::OpenWith);
+    click(&mut view, Action::Submenu(1));
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::Open {
+            path: notes.clone(),
+            app_id: Some("viewer".to_owned()),
+        })
+    );
+    assert!(view.menu.is_none());
+
+    // `Change default…` turns it into the pick, in place.
+    right_click(&mut view, at);
+    hover_item(&mut view, Item::OpenWith);
+    click(&mut view, Action::Submenu(4));
+    assert!(open_with(&view).is_picking() && view.menu.is_some());
+    click(&mut view, Action::Submenu(3));
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::SetDefaultHandler {
+            path: notes.clone(),
+            app_id: "chromium".to_owned(),
+        })
+    );
+    assert!(view.menu.is_none() && view.notice.is_none());
+
+    // The keys: the right arrow opens it on `Open with`, the arrows walk
+    // it, the left arrow shuts it and `Escape` closes the menu.
+    right_click(&mut view, at);
+    key(&mut view, KEY_DOWN, 0);
+    key(&mut view, KEY_DOWN, 0);
+    assert!(!open_with(&view).is_open(), "lit, not open");
+    key(&mut view, KEY_RIGHT, 0);
+    assert_eq!(open_with(&view).hovered(), Some(0));
+    key(&mut view, KEY_DOWN, 0);
+    key(&mut view, KEY_LEFT, 0);
+    assert!(!open_with(&view).is_open());
+    key(&mut view, KEY_ENTER, 0);
+    assert!(open_with(&view).is_focused(), "Enter opens it too");
+    key(&mut view, KEY_DOWN, 0);
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::Open {
+            path: notes,
+            app_id: Some("viewer".to_owned()),
+        })
+    );
+    right_click(&mut view, at);
+    key(&mut view, KEY_DOWN, 0);
+    key(&mut view, KEY_DOWN, 0);
+    key(&mut view, KEY_RIGHT, 0);
+    key(&mut view, KEY_ESC, 0);
+    assert!(view.menu.is_none());
+
+    drop(view);
+    desktop.join().expect("the desktop ran");
+    assert!(asked.try_recv().is_err(), "nothing else was asked");
+}
+
+/// In a window too narrow for the submenu beside the menu, it covers the
+/// menu's lines; pointing at or clicking its caption, divider or padding
+/// over one of them keeps it open and never runs the line beneath.
+#[test]
+fn a_submenu_over_the_menu_takes_the_pointer_from_the_lines_beneath() {
+    let home = Home::new();
+    let (client, asked, desktop) = desktop(&home, &["Editor", "Viewer", "Chromium"]);
+    let mut view = home.view(&["notes.md"]).with_client(client);
+    // The helpers draw at the usual size; each step is drawn narrow again.
+    let (_, height) = super::super::WINDOW_SIZE;
+    draw_at(&mut view, (360, height));
+    let at = center(&view, row(&view, "notes.md"));
+    right_click(&mut view, at);
+    draw_at(&mut view, (360, height));
+    hover_item(&mut view, Item::OpenWith);
+    draw_at(&mut view, (360, height));
+    let menu = view.menu.as_ref().expect("a menu");
+    let (lines, submenu) = (menu.lines.clone(), menu.submenu.expect("drawn"));
+    // A point of the submenu off its items, over one of the menu's lines.
+    let over = (submenu.y()..submenu.bottom())
+        .flat_map(|y| (submenu.x()..submenu.right()).map(move |x| (x, y)))
+        .find(|&(x, y)| matches!(view.hit_at(x, y), Some(Action::Menu(_))))
+        .expect("the submenu covers a line of the menu");
+
+    let (x, y) = over;
+    view.on_pointer(PointerEvent::Motion { x, y });
+    draw_at(&mut view, (360, height));
+    assert!(open_with(&view).is_open(), "pointing at it keeps it open");
+    view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    view.on_pointer(PointerEvent::Release { x, y });
+    draw_at(&mut view, (360, height));
+    let menu = view.menu.as_ref().expect("clicking it keeps the menu");
+    assert_eq!(menu.lines, lines, "no line beneath ran");
+    assert!(open_with(&view).is_open());
+    assert!(home.files().join("notes.md").exists());
+
+    drop(view);
+    desktop.join().expect("the desktop ran");
+    assert!(asked.try_recv().is_err(), "nothing was asked");
+}

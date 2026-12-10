@@ -54,16 +54,16 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::a11y::atspi::AtSpi;
 use crate::a11y::{self, A11yBackend, A11yRequest, RefMap, WindowsOnly};
-use crate::apps::{AppEntry, discover_apps};
+use crate::apps::AppSources;
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
 use crate::cdp::{self, Browser, DefaultTarget};
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
-use crate::file_uri;
 use crate::files::FilesRoot;
 use crate::init::{self, AppLauncher, SeatUser, seat_home};
+use crate::mime;
 use crate::shell::DesktopDir;
-use crate::shell_ipc::{self, ShellInfo, ShellRequest, ShellResponse};
+use crate::shell_ipc::{self, FileHandler, ShellInfo, ShellRequest, ShellResponse};
 use crate::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
 use crate::xwayland::{X11Socket, XWayland, XWaylandConfig};
 
@@ -1403,13 +1403,36 @@ impl Session {
                 }
                 compositor.emit(GuestMessage::Stream(StreamFrame::FileDownload { path }));
             }
-            // The browser shows images, documents, media and pages, and only
-            // the desktop starts it with the Seat's flags.
-            ShellRequest::Open { path } => {
+            // Only an absolute path, opened with the app the XDG MIME
+            // specifications pick or the one asked for among those; the
+            // browser starts with the Seat's flags, which only the desktop
+            // knows.
+            ShellRequest::Open { path, app_id } => {
                 if !path.is_absolute() {
                     return ShellResponse::Error("only an absolute path can be opened".to_owned());
                 }
-                if let Err(error) = compositor.launch(Some(&file_uri::encode(&path))) {
+                if let Err(error) = compositor.open_file(&path, app_id.as_deref()) {
+                    return ShellResponse::Error(error.to_string());
+                }
+            }
+            ShellRequest::Handlers { path } => {
+                if !path.is_absolute() {
+                    return ShellResponse::Error(
+                        "only an absolute path's apps can be listed".to_owned(),
+                    );
+                }
+                return ShellResponse::Handlers(
+                    compositor
+                        .file_handlers(&path)
+                        .into_iter()
+                        .map(FileHandler::from)
+                        .collect(),
+                );
+            }
+            // Only a file in the apps' home and one of the apps that open
+            // it; the choice is written to the user's own `mimeapps.list`.
+            ShellRequest::SetDefaultHandler { path, app_id } => {
+                if let Err(error) = compositor.set_default_handler(&path, &app_id) {
                     return ShellResponse::Error(error.to_string());
                 }
             }
@@ -1907,9 +1930,18 @@ pub struct GuestConfig {
 }
 
 impl GuestConfig {
-    /// The apps the Start menu offers, with their icons.
-    fn apps(&self) -> Vec<AppEntry> {
-        discover_apps(&self.apps_dirs, &self.icon_dirs, &self.browser)
+    /// Where the Start menu's apps, their icons and what opens which file
+    /// are read from: the `mimeapps.list` files of the user's and the
+    /// system's configuration and of each of `apps_dirs`.
+    fn app_sources(&self) -> AppSources {
+        AppSources {
+            home: self.home.clone(),
+            dirs: self.apps_dirs.clone(),
+            icon_dirs: self.icon_dirs.clone(),
+            browser: self.browser.clone(),
+            mimeapps: mime::mimeapps_paths(&self.home, &self.apps_dirs),
+            mime_types: mime::default_mime_types_paths(),
+        }
     }
 
     /// Where files go to and come from, owned by the apps' user.
@@ -2081,10 +2113,11 @@ fn finish_io(io: thread::JoinHandle<io::Result<()>>) {
     }
 }
 
-/// Fills the Start menu with the apps, and the desktop with the icons of
-/// `Desktop` in the apps' home.
+/// Fills the Start menu with the apps, kept up to date as they are
+/// installed, and the desktop with the icons of `Desktop` in the apps'
+/// home.
 fn show_apps(compositor: &mut Compositor, config: &GuestConfig) {
-    compositor.set_apps(config.apps());
+    compositor.set_app_sources(config.app_sources());
     compositor.set_desktop(DesktopDir::new(
         &config.home,
         config.user,

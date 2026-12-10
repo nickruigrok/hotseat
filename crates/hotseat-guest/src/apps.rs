@@ -11,6 +11,19 @@
 //! `pixmaps`, as the [Icon Theme Specification] orders them, and kept
 //! small; an app without one gets a drawn tile instead.
 //!
+//! An entry's `MimeType` says which files it opens, and its `Exec` takes
+//! the file ([`AppEntry::command_for_file`]); [`crate::mime`] picks the
+//! apps for a file. `NoDisplay` entries are kept for that, out of the
+//! Start menu; `Hidden` ones are as if deleted.
+//!
+//! What root in the app container installs lands in the system
+//! directories' writable layers on the data disk, which the guest, in its
+//! own mount namespace, reads beside the image's directories. Root there,
+//! like the apps' user in their home, may have put a link anywhere, so
+//! neither is trusted ([`Trust`]): nothing below them is reached through a
+//! symbolic link, and the layers' whiteouts hide the image's entries the
+//! container deleted, as they do in its own view.
+//!
 //! [Icon Theme Specification]: https://specifications.freedesktop.org/icon-theme-spec/latest/
 //! [Desktop Entry Specification]: https://specifications.freedesktop.org/desktop-entry-spec/latest/
 
@@ -23,8 +36,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use rustix::fs::{Mode, OFlags, fstat, openat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RawMode, Stat, fstat, openat, statat};
 use tiny_skia::Pixmap;
+
+use crate::init::{DATA_DIR, DATA_LAYERS};
+use crate::mime::{self, MimeApps};
 
 /// The programs apps find, and nothing from the guest's own environment.
 pub(crate) const APP_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -67,8 +83,8 @@ const ICON_SIZES: &[&str] = &["64x64", "48x48", "128x128", "256x256", "32x32"];
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const PNG_HEADER: &[u8] = b"IHDR";
 
-/// One app the Start menu offers.
-#[derive(Debug, Clone, PartialEq)]
+/// One app the Start menu offers, or that opens files.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppEntry {
     /// The desktop file's name without `.desktop`, unique among the apps.
     pub id: String,
@@ -88,17 +104,103 @@ pub struct AppEntry {
     pub icon: Option<Arc<Pixmap>>,
     /// Its entry's `Icon` as written, so a shortcut to it names the same.
     pub icon_name: Option<String>,
+    /// The MIME types its entry's `MimeType` says it opens, lowercase,
+    /// each once ([`mime::parse_mime_types`]).
+    pub mime_types: Vec<String>,
+    /// Its entry's `Exec`, unescaped, its field codes kept for
+    /// [`AppEntry::command_for_file`]; `None` for the browser's made-up
+    /// entry.
+    pub exec_template: Option<String>,
+    /// Whether its entry says `NoDisplay`: the Start menu leaves it out,
+    /// and it still opens the files it handles.
+    pub no_display: bool,
+}
+
+impl AppEntry {
+    /// The program and arguments that open the file at `path` in the app,
+    /// never through a shell: its `Exec` with `%f` or `%F` as the path and
+    /// `%u` or `%U` as its `file:` URI, each one argument, the first of
+    /// them only; an `Exec` with none of them gets the path last. `None`
+    /// when the file would take the program's place.
+    #[must_use]
+    pub fn command_for_file(&self, path: &Path) -> Option<(OsString, Vec<OsString>)> {
+        let (mut command, takes_file) = match &self.exec_template {
+            Some(exec) => expand_exec(exec, &self.name, Some(path))?,
+            None => (
+                std::iter::once(self.program.clone())
+                    .chain(self.args.iter().cloned())
+                    .collect(),
+                false,
+            ),
+        };
+        if *command.first()? != self.program {
+            return None;
+        }
+        if !takes_file {
+            command.push(path.as_os_str().to_owned());
+        }
+        let mut command = command.into_iter();
+        let program = command.next()?;
+        Some((program, command.collect()))
+    }
+}
+
+/// Where the system directories' writable layers are on the data disk.
+fn layers_root() -> PathBuf {
+    Path::new(DATA_DIR).join(DATA_LAYERS)
+}
+
+/// The writable layers, when the Seat has a data disk to keep them on:
+/// a real directory, no link.
+fn layers() -> Option<PathBuf> {
+    let root = layers_root();
+    std::fs::symlink_metadata(&root)
+        .is_ok_and(|metadata| metadata.is_dir())
+        .then_some(root)
+}
+
+/// The system's data directories, most important first: `/usr/local/share`
+/// and `/usr/share`, each after its writable layer's, as the app
+/// container's merged view orders them.
+fn system_data_dirs() -> Vec<PathBuf> {
+    data_dirs_under(layers().as_deref())
+}
+
+/// [`system_data_dirs`] with the writable layers at `layers`, if any.
+fn data_dirs_under(layers: Option<&Path>) -> Vec<PathBuf> {
+    let usr = layers.map(|layers| layers.join("usr/upper"));
+    let mut dirs = Vec::new();
+    for (layer, system) in [("local/share", "/usr/local/share"), ("share", "/usr/share")] {
+        dirs.extend(usr.as_ref().map(|usr| usr.join(layer)));
+        dirs.push(PathBuf::from(system));
+    }
+    dirs
+}
+
+/// The system's configuration directories, most important first:
+/// `/etc/xdg` after its writable layer's.
+pub(crate) fn system_config_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = layers()
+        .map(|layers| layers.join("etc/upper/xdg"))
+        .into_iter()
+        .collect();
+    dirs.push(PathBuf::from("/etc/xdg"));
+    dirs
 }
 
 /// Where desktop entries are, most important first: the user's own, then
-/// the system's, as the XDG Base Directory specification orders them.
+/// the system's, as the XDG Base Directory specification orders them,
+/// with what the app container installed ahead of the image's.
 #[must_use]
 pub fn default_dirs(home: &Path) -> Vec<PathBuf> {
-    vec![
-        home.join(".local/share/applications"),
-        PathBuf::from("/usr/local/share/applications"),
-        PathBuf::from("/usr/share/applications"),
-    ]
+    applications_dirs(home, system_data_dirs())
+}
+
+/// The applications directories of `home` and of the system's `shares`.
+fn applications_dirs(home: &Path, shares: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = vec![home.join(".local/share/applications")];
+    dirs.extend(shares.into_iter().map(|share| share.join("applications")));
+    dirs
 }
 
 /// Where apps' PNG icons are, most important first: the `hicolor` theme's
@@ -106,49 +208,308 @@ pub fn default_dirs(home: &Path) -> Vec<PathBuf> {
 /// then the system's.
 #[must_use]
 pub fn default_icon_dirs(home: &Path) -> Vec<PathBuf> {
+    icon_dirs(home, system_data_dirs())
+}
+
+/// The icon directories of `home` and of the system's `shares`.
+fn icon_dirs(home: &Path, shares: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for share in [
-        home.join(".local/share"),
-        PathBuf::from("/usr/local/share"),
-        PathBuf::from("/usr/share"),
-    ] {
+    for share in std::iter::once(home.join(".local/share")).chain(shares) {
         for size in ICON_SIZES {
             dirs.push(share.join("icons/hicolor").join(size).join("apps"));
         }
         // `/usr/local/share/pixmaps` is no standard place.
-        if share != Path::new("/usr/local/share") {
+        if !share.ends_with("local/share") {
             dirs.push(share.join("pixmaps"));
         }
     }
     dirs
 }
 
+/// How a directory is opened on the way to what is read: never through a
+/// link.
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+/// How a file is opened to be read: without waiting on a FIFO or taking a
+/// terminal.
+const FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::NOCTTY)
+    .union(OFlags::CLOEXEC);
+/// The permission bits another user needs to search a directory, to list
+/// and search it, and to read a file.
+const OTHER_SEARCH: RawMode = 0o001;
+const OTHER_LIST: RawMode = 0o005;
+const OTHER_READ: RawMode = 0o004;
+
+/// Which of the places apps are read from the guest, as root, may trust,
+/// and how it reads the rest.
+///
+/// What is below an untrusted root, the apps' user's home or the writable
+/// layers the app container's root fills, may hold a link to anywhere, so
+/// it is reached one part at a time from that root, each part opened
+/// refusing a link, and read from the directory it was found in: nothing
+/// swapped in on the way leads elsewhere. An entry there never has its
+/// `TryExec` probed or an absolute `Icon` read. The Seat image's own
+/// directories are read-only, so a link in them, as its packages make, is
+/// followed.
+#[derive(Debug, Clone, Default)]
+pub struct Trust {
+    /// The roots below which nothing is trusted, absolute.
+    untrusted: Vec<PathBuf>,
+    /// The user whose permissions what is below them is read with, as the
+    /// root guest would otherwise read what that user may not.
+    owner_uid: Option<u32>,
+}
+
+impl Trust {
+    /// Trusts everything but what is below each of `untrusted`.
+    #[must_use]
+    pub fn new(untrusted: Vec<PathBuf>) -> Self {
+        Self {
+            untrusted,
+            owner_uid: None,
+        }
+    }
+
+    /// Trusts nothing, and reads only what `owner_uid` may, as for a
+    /// desktop shortcut the apps' user made.
+    fn nothing(owner_uid: Option<u32>) -> Self {
+        Self {
+            untrusted: vec![PathBuf::from("/")],
+            owner_uid,
+        }
+    }
+
+    /// The untrusted root `path` is below, if any.
+    fn root(&self, path: &Path) -> Option<&Path> {
+        self.untrusted
+            .iter()
+            .find(|root| root.is_absolute() && path.starts_with(root))
+            .map(PathBuf::as_path)
+    }
+
+    /// Whether `path` is the Seat image's own: absolute, below no
+    /// untrusted root.
+    fn trusts(&self, path: &Path) -> bool {
+        path.is_absolute() && self.root(path).is_none()
+    }
+
+    /// The directory `dir`, open: below an untrusted root, reached from it,
+    /// itself no link, without a link on the way and, for
+    /// [`Trust::owner_uid`], as that user may list it; elsewhere by its
+    /// path.
+    fn open_dir(&self, dir: &Path) -> Option<OwnedFd> {
+        if self.trusts(dir) {
+            return rustix::fs::open(dir, DIR_FLAGS.difference(OFlags::NOFOLLOW), Mode::empty())
+                .ok();
+        }
+        let root = self.root(dir)?;
+        let below = dir.strip_prefix(root).ok()?;
+        let root = rustix::fs::open(root, DIR_FLAGS, Mode::empty()).ok()?;
+        let dir = if below.as_os_str().is_empty() {
+            root
+        } else {
+            self.walk(&root, below, DIR_FLAGS)?
+        };
+        self.may(&dir, OTHER_LIST).then_some(dir)
+    }
+
+    /// `rel` below the directory open as `from`, its last part opened with
+    /// `flags` and every directory on the way refusing a link, as
+    /// [`Trust::owner_uid`] may search it.
+    fn walk(&self, from: &OwnedFd, rel: &Path, flags: OFlags) -> Option<OwnedFd> {
+        let mut at: Option<OwnedFd> = None;
+        let mut parts = rel.components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            let dir = at.as_ref().unwrap_or(from);
+            if !self.may(dir, OTHER_SEARCH) {
+                return None;
+            }
+            let flags = if parts.peek().is_some() {
+                DIR_FLAGS
+            } else {
+                flags
+            };
+            at = Some(openat(dir, name, flags, Mode::empty()).ok()?);
+        }
+        at
+    }
+
+    /// Whether [`Trust::owner_uid`], if any, owns what is open as `fd` or
+    /// has the `other` permission bits on it.
+    fn may(&self, fd: &OwnedFd, other: RawMode) -> bool {
+        self.owner_uid.is_none_or(|uid| {
+            fstat(fd).is_ok_and(|stat| stat.st_uid == uid || stat.st_mode & other == other)
+        })
+    }
+
+    /// The bytes of the regular file `rel` below the directory open as
+    /// `dir`, `trusted` or not, when it holds at most `max`: a link is
+    /// followed only as its last part, in a `trusted` directory.
+    fn read_at(&self, dir: &OwnedFd, rel: &Path, trusted: bool, max: u64) -> Option<Vec<u8>> {
+        let flags = if trusted {
+            FILE_FLAGS
+        } else {
+            FILE_FLAGS | OFlags::NOFOLLOW
+        };
+        let fd = self.walk(dir, rel, flags)?;
+        if !self.may(&fd, OTHER_READ) {
+            return None;
+        }
+        read_limited(File::from(fd), max)
+    }
+
+    /// The bytes of the regular file at `path`, when it holds at most
+    /// `max`, read as [`Trust`] says.
+    fn read(&self, path: &Path, max: u64) -> Option<Vec<u8>> {
+        let (dir, name) = (path.parent()?, path.file_name()?);
+        self.read_at(&self.open_dir(dir)?, Path::new(name), self.trusts(dir), max)
+    }
+
+    /// The text at `path`, when it is a UTF-8 regular file of at most
+    /// `max` bytes.
+    pub(crate) fn read_text(&self, path: &Path, max: u64) -> Option<String> {
+        String::from_utf8(self.read(path, max)?).ok()
+    }
+
+    /// What `path` is, by `stat`, as [`Trust`] reads it: a link below an
+    /// untrusted root is itself what is told, never what it names.
+    fn stat(&self, path: &Path) -> Option<Stat> {
+        let (dir, name) = (path.parent()?, path.file_name()?);
+        let flags = if self.trusts(dir) {
+            AtFlags::empty()
+        } else {
+            AtFlags::SYMLINK_NOFOLLOW
+        };
+        statat(self.open_dir(dir)?, name, flags).ok()
+    }
+}
+
+/// Where the apps and the files they open are read from: desktop entries,
+/// icons, `mimeapps.list` files and `mime.types` tables, each most
+/// important first.
+#[derive(Debug, Clone, Default)]
+pub struct AppSources {
+    /// The apps' user's home, whose `.config/mimeapps.list` a default the
+    /// person picks is written to ([`mime::set_default_application`]).
+    pub home: PathBuf,
+    /// Applications directories ([`default_dirs`]).
+    pub dirs: Vec<PathBuf>,
+    /// Icon directories ([`default_icon_dirs`]).
+    pub icon_dirs: Vec<PathBuf>,
+    /// The program the Seat starts as its browser.
+    pub browser: OsString,
+    /// `mimeapps.list` files ([`mime::mimeapps_paths`]).
+    pub mimeapps: Vec<PathBuf>,
+    /// `mime.types` tables ([`mime::default_mime_types_paths`]).
+    pub mime_types: Vec<PathBuf>,
+}
+
+/// When everything [`AppSources`] reads from last changed, to tell that it
+/// did without reading it all again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcesStamp(Vec<Option<(i128, i128, u64, i128)>>);
+
+impl AppSources {
+    /// What the guest trusts of them: neither the apps' user's home nor
+    /// the writable layers the app container's root fills.
+    #[must_use]
+    pub fn trust(&self) -> Trust {
+        Trust::new(vec![layers_root(), self.home.clone()])
+    }
+
+    /// The apps ([`discover_apps`]) and their associations
+    /// ([`MimeApps::load`]).
+    #[must_use]
+    pub fn load(&self) -> (Vec<AppEntry>, MimeApps) {
+        let trust = self.trust();
+        (
+            discover_apps(&self.dirs, &self.icon_dirs, &self.browser, &trust),
+            MimeApps::load(&self.mimeapps, &trust).with_mime_types(&self.mime_types, &trust),
+        )
+    }
+
+    /// Each place's modification time, inode and size, or that it is
+    /// missing: a few `stat` calls, so it is cheap to ask often. Installing
+    /// or removing an app changes its directories' times. Nothing
+    /// untrusted is reached through a link ([`Trust`]).
+    #[must_use]
+    pub fn stamp(&self) -> SourcesStamp {
+        let trust = self.trust();
+        let places = self
+            .dirs
+            .iter()
+            .chain(&self.icon_dirs)
+            .chain(&self.mimeapps)
+            .chain(&self.mime_types);
+        SourcesStamp(
+            places
+                .map(|place| {
+                    trust.stat(place).map(|stat| {
+                        (
+                            i128::from(stat.st_mtime),
+                            i128::from(stat.st_mtime_nsec),
+                            stat.st_ino,
+                            i128::from(stat.st_size),
+                        )
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
 /// The apps in `dirs`, most important first: an entry in an earlier
-/// directory hides one by the same name in a later one. The browser comes
-/// first, the rest by name. Their icons are looked up in `icon_dirs`
+/// directory hides one by the same name in a later one, as does a
+/// whiteout. The browser comes first, the rest by name; `NoDisplay` ones
+/// are among them, marked. Their icons are looked up in `icon_dirs`
 /// ([`default_icon_dirs`]). `browser` is the program the Seat starts as
 /// its browser; when no entry names it, it gets one of its own.
+///
+/// What `trust` doesn't trust is read as it says: an entry there, whose
+/// programs and icon files may be the app container's or written by the
+/// apps' user, never has its `TryExec` probed and its `Icon` is looked up
+/// by name alone.
 #[must_use]
-pub fn discover_apps(dirs: &[PathBuf], icon_dirs: &[PathBuf], browser: &OsStr) -> Vec<AppEntry> {
+pub fn discover_apps(
+    dirs: &[PathBuf],
+    icon_dirs: &[PathBuf],
+    browser: &OsStr,
+    trust: &Trust,
+) -> Vec<AppEntry> {
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
     let mut scanned = 0;
     for dir in dirs {
+        let Some(dir_fd) = trust.open_dir(dir) else {
+            continue;
+        };
+        let trusted = trust.trusts(dir);
         let mut found = Vec::new();
-        collect_entries(dir, dir, 0, &mut scanned, &mut found);
+        collect_entries(&dir_fd, Path::new(""), trusted, 0, &mut scanned, &mut found);
         found.sort();
         for (id, path) in found {
             if apps.len() == MAX_APPS {
                 break;
             }
-            // Hidden or not, the first entry by a desktop file id decides it.
+            // Hidden, deleted or not, the first entry by a desktop file id
+            // decides it.
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let Some(text) = read_entry(&path) else {
+            let Some(text) = path
+                .and_then(|path| trust.read_at(&dir_fd, &path, trusted, MAX_ENTRY_LEN))
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            else {
                 continue;
             };
-            if let Some(app) = parse_entry(&id, &text, icon_dirs, browser) {
+            if let Some(app) = parse_entry_inner(&id, &text, icon_dirs, browser, trusted, trust) {
                 apps.push(app);
             }
         }
@@ -158,62 +519,82 @@ pub fn discover_apps(dirs: &[PathBuf], icon_dirs: &[PathBuf], browser: &OsStr) -
         }
     }
     if !apps.iter().any(|app| app.is_browser) && !browser.is_empty() {
-        apps.push(browser_entry(browser, icon_dirs));
+        apps.push(browser_entry(browser, icon_dirs, trust));
     }
     apps.sort_by_cached_key(|app| (!app.is_browser, app.name.to_lowercase()));
     apps
 }
 
-/// Walks `dir` under `root` up to [`MAX_DEPTH`] and [`MAX_SCANNED`],
-/// collecting `(desktop_id, path)` pairs. Directory symlinks are never
-/// traversed so cycles cannot loop.
+/// Walks the directory open as `dir`, at `rel` in the applications
+/// directory, up to [`MAX_DEPTH`] and [`MAX_SCANNED`], collecting
+/// `(desktop_id, rel_path)` pairs of regular files, and `(desktop_id,
+/// None)` for an overlay whiteout, which hides the entry it deleted. A
+/// link to a directory is never walked, so cycles cannot loop and no link
+/// leads elsewhere; a link to an entry is kept only in a `trusted`
+/// directory, the image's own.
 fn collect_entries(
-    root: &Path,
-    dir: &Path,
+    dir: &OwnedFd,
+    rel: &Path,
+    trusted: bool,
     depth: usize,
     scanned: &mut usize,
-    found: &mut Vec<(String, PathBuf)>,
+    found: &mut Vec<(String, Option<PathBuf>)>,
 ) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = Dir::read_from(dir) else {
         return;
     };
     let mut subdirs = Vec::new();
     for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let raw = entry.file_name();
+        if matches!(raw.to_bytes(), b"." | b"..") {
+            continue;
+        }
         if *scanned >= MAX_SCANNED {
             return;
         }
         *scanned += 1;
-        let Ok(entry) = entry else {
+        let Ok(name) = raw.to_str() else {
             continue;
         };
-        let path = entry.path();
-        // `file_type()` uses `lstat`, so directory symlinks are not entered.
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let Ok(stat) = statat(dir, raw, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        let path = rel.join(name);
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind == FileType::Directory {
             if depth < MAX_DEPTH {
-                subdirs.push(path);
+                subdirs.push(name.to_owned());
             }
             continue;
         }
-        if path.extension() == Some(OsStr::new("desktop"))
-            && let Some(id) = desktop_id(root, &path)
-        {
-            found.push((id, path));
+        let Some(id) = desktop_id(&path) else {
+            continue;
+        };
+        match kind {
+            FileType::RegularFile => found.push((id, Some(path))),
+            FileType::Symlink if trusted => found.push((id, Some(path))),
+            FileType::CharacterDevice if stat.st_rdev == 0 => found.push((id, None)),
+            _ => {}
         }
     }
     subdirs.sort();
-    for subdir in subdirs {
+    for name in subdirs {
         if *scanned >= MAX_SCANNED {
             return;
         }
-        collect_entries(root, &subdir, depth + 1, scanned, found);
+        if let Ok(subdir) = openat(dir, name.as_str(), DIR_FLAGS, Mode::empty()) {
+            collect_entries(&subdir, &rel.join(name), trusted, depth + 1, scanned, found);
+        }
     }
 }
 
-/// The `FreeDesktop` file id for `path` under `root`: the relative path with
-/// `.desktop` stripped and `/` replaced by `-` (e.g., `vendor/editor.desktop`
-/// becomes `vendor-editor`).
-fn desktop_id(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?;
+/// The `FreeDesktop` file id of the entry at `rel` in its applications
+/// directory: the path with `.desktop` stripped and `/` replaced by `-`
+/// (e.g., `vendor/editor.desktop` becomes `vendor-editor`).
+fn desktop_id(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
         let Component::Normal(part) = component else {
@@ -229,33 +610,14 @@ fn desktop_id(root: &Path, path: &Path) -> Option<String> {
     Some(parts.join("-"))
 }
 
-/// The text of the desktop entry at `path`, when it is a small UTF-8
-/// regular file.
-fn read_entry(path: &Path) -> Option<String> {
-    String::from_utf8(read_small(path, MAX_ENTRY_LEN)?).ok()
-}
-
 /// The text of the desktop entry open as `file`, when it is a small UTF-8
 /// regular file.
 pub(crate) fn read_entry_file(file: File) -> Option<String> {
     String::from_utf8(read_limited(file, MAX_ENTRY_LEN)?).ok()
 }
 
-/// The bytes of the regular file at `path`, when it holds at most `max`.
-/// It is opened without blocking and checked before it is read, so a FIFO
-/// or device in its place never holds up the Seat's boot.
-fn read_small(path: &Path, max: u64) -> Option<Vec<u8>> {
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
-    read_limited(File::from(fd), max)
-}
-
 /// The bytes of `file`, when it is a regular file holding at most `max`.
-fn read_limited(file: File, max: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_limited(file: File, max: u64) -> Option<Vec<u8>> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -266,17 +628,23 @@ fn read_limited(file: File, max: u64) -> Option<Vec<u8>> {
         .then_some(bytes)
 }
 
-/// The icon an entry's `Icon` value names: an absolute path to a PNG file,
-/// or an icon's name, with or without `.png`, looked up in `icon_dirs`. A
-/// name with a `/` in it is no name.
-fn find_icon(icon: &str, icon_dirs: &[PathBuf]) -> Option<Arc<Pixmap>> {
+/// The icon an entry's `Icon` value names: an icon's name, with or without
+/// `.png`, looked up in `icon_dirs`, or, for a `trusted` entry, an absolute
+/// path to a PNG file; each read as `trust` says. A name with a `/` in it
+/// is no name.
+fn find_icon(
+    icon: &str,
+    icon_dirs: &[PathBuf],
+    trusted: bool,
+    trust: &Trust,
+) -> Option<Arc<Pixmap>> {
     let path = Path::new(icon);
     if path.is_absolute() {
         let plain = path
             .components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-        return (plain && path.extension() == Some(OsStr::new("png")))
-            .then(|| load_icon(path))
+        return (trusted && plain && path.extension() == Some(OsStr::new("png")))
+            .then(|| load_icon(path, trust))
             .flatten();
     }
     let name = icon.strip_suffix(".png").unwrap_or(icon);
@@ -284,14 +652,17 @@ fn find_icon(icon: &str, icon_dirs: &[PathBuf]) -> Option<Arc<Pixmap>> {
         return None;
     }
     let file = format!("{name}.png");
-    icon_dirs.iter().find_map(|dir| load_icon(&dir.join(&file)))
+    icon_dirs
+        .iter()
+        .find_map(|dir| load_icon(&dir.join(&file), trust))
 }
 
 /// The PNG icon at `path`, made small: a small regular file whose header
-/// names an image at most [`MAX_ICON_SIDE`] on a side, decoded.
-fn load_icon(path: &Path) -> Option<Arc<Pixmap>> {
-    let bytes = read_small(path, MAX_ICON_BYTES)?;
-    decode_icon(&bytes)
+/// names an image at most [`MAX_ICON_SIDE`] on a side, decoded. The
+/// image's icon themes link icons to where their packages keep them, so a
+/// link is followed there, and nowhere `trust` doesn't trust.
+fn load_icon(path: &Path, trust: &Trust) -> Option<Arc<Pixmap>> {
+    decode_icon(&trust.read(path, MAX_ICON_BYTES)?)
 }
 
 /// Decodes a small PNG icon and shrinks it to [`crate::ui::icons::STORED_ICON`].
@@ -302,84 +673,6 @@ fn decode_icon(bytes: &[u8]) -> Option<Arc<Pixmap>> {
     }
     let image = Pixmap::decode_png(bytes).ok()?;
     crate::ui::icons::shrink(image).map(Arc::new)
-}
-
-/// Looks up a plain icon name (never an absolute path) for an untrusted
-/// user-owned desktop entry without following symlinks on the icon file or
-/// bypassing `owner_uid`'s read/traverse permissions when running as root.
-fn find_untrusted_icon(
-    icon: &str,
-    icon_dirs: &[PathBuf],
-    owner_uid: Option<u32>,
-) -> Option<Arc<Pixmap>> {
-    let path = Path::new(icon);
-    if path.is_absolute() {
-        return None;
-    }
-    let name = icon.strip_suffix(".png").unwrap_or(icon);
-    if name.is_empty() || name.starts_with('.') || name.contains('/') {
-        return None;
-    }
-    let file = format!("{name}.png");
-    icon_dirs
-        .iter()
-        .find_map(|dir| load_untrusted_icon(dir, &file, owner_uid))
-}
-
-/// Opens `file` inside `dir` with `O_NOFOLLOW`, rejecting symlinked
-/// directories/files and any path `owner_uid` cannot traverse and read.
-fn load_untrusted_icon(dir: &Path, file: &str, owner_uid: Option<u32>) -> Option<Arc<Pixmap>> {
-    let dir_fd = match owner_uid {
-        Some(uid) => open_untrusted_dir(dir, uid)?,
-        None => rustix::fs::open(
-            dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()?,
-    };
-    let fd = openat(
-        &dir_fd,
-        file,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
-    if let Some(uid) = owner_uid {
-        let stat = fstat(&fd).ok()?;
-        let readable = stat.st_uid == uid || (stat.st_mode & 0o004 != 0);
-        if !readable {
-            return None;
-        }
-    }
-    let bytes = read_limited(File::from(fd), MAX_ICON_BYTES)?;
-    decode_icon(&bytes)
-}
-
-/// Opens `dir` step by step from `/` with `O_NOFOLLOW` on every component,
-/// verifying `uid` can traverse each ancestor and read/traverse `dir`.
-fn open_untrusted_dir(dir: &Path, uid: u32) -> Option<OwnedFd> {
-    let mut components = dir.components();
-    if !matches!(components.next(), Some(Component::RootDir)) {
-        return None;
-    }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut current = rustix::fs::open("/", flags, Mode::empty()).ok()?;
-    for component in components {
-        let Component::Normal(segment) = component else {
-            return None;
-        };
-        let stat = fstat(&current).ok()?;
-        if stat.st_uid != uid && (stat.st_mode & 0o001 == 0) {
-            return None;
-        }
-        current = openat(&current, segment, flags, Mode::empty()).ok()?;
-    }
-    let stat = fstat(&current).ok()?;
-    if stat.st_uid != uid && (stat.st_mode & 0o005 != 0o005) {
-        return None;
-    }
-    Some(current)
 }
 
 /// A PNG's width and height, from its `IHDR` chunk, which comes first,
@@ -396,7 +689,7 @@ pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// The entry made up for `browser` when no desktop entry names it.
 /// Its icon is the one named after the program.
-fn browser_entry(browser: &OsStr, icon_dirs: &[PathBuf]) -> AppEntry {
+fn browser_entry(browser: &OsStr, icon_dirs: &[PathBuf], trust: &Trust) -> AppEntry {
     let name = file_name(browser);
     let chromium = name.is_some_and(|name| CHROMIUM_NAMES.contains(&name));
     AppEntry {
@@ -406,8 +699,9 @@ fn browser_entry(browser: &OsStr, icon_dirs: &[PathBuf]) -> AppEntry {
         program: browser.to_owned(),
         args: Vec::new(),
         is_browser: true,
-        icon: name.and_then(|name| find_icon(name, icon_dirs)),
+        icon: name.and_then(|name| find_icon(name, icon_dirs, false, trust)),
         icon_name: name.map(str::to_owned),
+        ..AppEntry::default()
     }
 }
 
@@ -426,21 +720,12 @@ pub(crate) fn is_browser(program: &OsStr, browser: &OsStr) -> bool {
     program == browser || (chromium(browser) && chromium(program))
 }
 
-/// The app the desktop entry `text`, named `id`, describes, if the menu
-/// shows it.
-pub(crate) fn parse_entry(
-    id: &str,
-    text: &str,
-    icon_dirs: &[PathBuf],
-    browser: &OsStr,
-) -> Option<AppEntry> {
-    parse_entry_inner(id, text, icon_dirs, browser, true, None)
-}
-
-/// Like [`parse_entry`], for an untrusted user-owned desktop shortcut read
-/// by the root compositor: ignores `TryExec` (avoiding root-privileged path
-/// probes) and refuses absolute or symlinked `Icon` files outside
-/// `owner_uid`'s permissions.
+/// The app the desktop entry `text`, named `id`, describes, for an
+/// untrusted user-owned desktop shortcut read by the root compositor:
+/// ignores `TryExec` (avoiding root-privileged path probes) and looks its
+/// `Icon` up by name alone, never through a link and only where
+/// `owner_uid` may read it ([`Trust`]). A `NoDisplay` entry is no
+/// shortcut.
 pub(crate) fn parse_untrusted_entry(
     id: &str,
     text: &str,
@@ -448,16 +733,21 @@ pub(crate) fn parse_untrusted_entry(
     browser: &OsStr,
     owner_uid: Option<u32>,
 ) -> Option<AppEntry> {
-    parse_entry_inner(id, text, icon_dirs, browser, false, owner_uid)
+    let trust = Trust::nothing(owner_uid);
+    parse_entry_inner(id, text, icon_dirs, browser, false, &trust).filter(|app| !app.no_display)
 }
 
+/// The app the desktop entry `text`, named `id`, describes. A `trusted`
+/// entry's `TryExec` is probed and its `Icon` may be an absolute path; an
+/// untrusted one's icon is looked up by name. Icons are read as `trust`
+/// says.
 fn parse_entry_inner(
     id: &str,
     text: &str,
     icon_dirs: &[PathBuf],
     browser: &OsStr,
     trusted: bool,
-    owner_uid: Option<u32>,
+    trust: &Trust,
 ) -> Option<AppEntry> {
     let mut in_entry = false;
     let mut keys: Vec<(&str, &str)> = Vec::new();
@@ -484,7 +774,7 @@ fn parse_entry_inner(
             .map(|&(_, value)| value)
     };
     let flag = |name: &str| get(name) == Some("true");
-    if get("Type") != Some("Application") || flag("NoDisplay") || flag("Hidden") {
+    if get("Type") != Some("Application") || flag("Hidden") {
         return None;
     }
     // No terminal to run it in.
@@ -501,17 +791,14 @@ fn parse_entry_inner(
     if name.is_empty() {
         return None;
     }
-    let mut command = split_exec(&unescape(get("Exec")?), &name)?.into_iter();
+    let exec = unescape(get("Exec")?);
+    let mut command = split_exec(&exec, &name)?.into_iter();
     let program = OsString::from(command.next()?);
     let comment = get("Comment").map(unescape).filter(|text| !text.is_empty());
     let icon_name = get("Icon").map(unescape).filter(|icon| !icon.is_empty());
-    let icon = icon_name.as_deref().and_then(|icon| {
-        if trusted {
-            find_icon(icon, icon_dirs)
-        } else {
-            find_untrusted_icon(icon, icon_dirs, owner_uid)
-        }
-    });
+    let icon = icon_name
+        .as_deref()
+        .and_then(|icon| find_icon(icon, icon_dirs, trusted, trust));
     Some(AppEntry {
         id: id.to_owned(),
         is_browser: is_browser(&program, browser),
@@ -521,6 +808,11 @@ fn parse_entry_inner(
         args: command.map(OsString::from).collect(),
         icon,
         icon_name,
+        mime_types: get("MimeType")
+            .map(|types| mime::parse_mime_types(&unescape(types)))
+            .unwrap_or_default(),
+        exec_template: Some(exec),
+        no_display: flag("NoDisplay"),
     })
 }
 
@@ -576,12 +868,27 @@ fn unescape(value: &str) -> String {
 /// with them, and `%%` is a `%`. `None` for an unterminated quote or no
 /// program.
 fn split_exec(exec: &str, name: &str) -> Option<Vec<String>> {
+    let (args, _) = expand_exec(exec, name, None)?;
+    args.into_iter()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+}
+
+/// An unescaped `Exec` value as [`split_exec`] splits it, with `%f` and
+/// `%F` as `file` and `%u` and `%U` as its `file:` URI, the first of them
+/// only, and whether it had any of them. Nothing is ever interpreted as
+/// a shell would: `$HOME` and spaces in the path stay as they are.
+fn expand_exec(exec: &str, name: &str, file: Option<&Path>) -> Option<(Vec<OsString>, bool)> {
     let mut args = Vec::new();
-    let mut arg = String::new();
+    let mut arg = OsString::new();
+    let push = |arg: &mut OsString, c: char| arg.push(c.encode_utf8(&mut [0; 4]));
     // Whether `arg` started, even if empty, as `""` does.
     let mut started = false;
     // Whether a field code was dropped from `arg`.
     let mut dropped = false;
+    // Whether a file's field code came, and whether the file was put in.
+    let (mut takes_file, mut put) = (false, false);
     let mut chars = exec.chars();
     while let Some(c) = chars.next() {
         match c {
@@ -599,35 +906,49 @@ fn split_exec(exec: &str, name: &str) -> Option<Vec<String>> {
                     match chars.next()? {
                         '"' => break,
                         '\\' => match chars.next()? {
-                            escaped @ ('"' | '`' | '$' | '\\') => arg.push(escaped),
+                            escaped @ ('"' | '`' | '$' | '\\') => push(&mut arg, escaped),
                             other => {
-                                arg.push('\\');
-                                arg.push(other);
+                                push(&mut arg, '\\');
+                                push(&mut arg, other);
                             }
                         },
-                        other => arg.push(other),
+                        other => push(&mut arg, other),
                     }
                 }
             }
             '%' => {
                 started = true;
                 match chars.next() {
-                    Some('%') => arg.push('%'),
-                    Some('c') => arg.push_str(name),
-                    // A field code, or a lone `%` at the end: dropped.
+                    Some('%') => push(&mut arg, '%'),
+                    Some('c') => arg.push(name),
+                    Some(code @ ('f' | 'F' | 'u' | 'U')) => {
+                        takes_file = true;
+                        match file {
+                            Some(file) if !put => {
+                                put = true;
+                                if matches!(code, 'f' | 'F') {
+                                    arg.push(file.as_os_str());
+                                } else {
+                                    arg.push(crate::file_uri::encode(file));
+                                }
+                            }
+                            _ => dropped = true,
+                        }
+                    }
+                    // Another field code, or a lone `%` at the end: dropped.
                     _ => dropped = true,
                 }
             }
             other => {
                 started = true;
-                arg.push(other);
+                push(&mut arg, other);
             }
         }
     }
     if started && !(dropped && arg.is_empty()) {
         args.push(arg);
     }
-    (!args.first()?.is_empty()).then_some(args)
+    (!args.first()?.is_empty()).then_some((args, takes_file))
 }
 
 #[cfg(test)]
@@ -690,7 +1011,12 @@ mod tests {
         .entry("notes", "not a desktop entry at all");
         fs::write(dir.0.join("readme.txt"), app("Readme", "cat")).expect("writes");
 
-        let apps = discover_apps(std::slice::from_ref(&dir.0), &[], OsStr::new(CHROMIUM));
+        let apps = discover_apps(
+            std::slice::from_ref(&dir.0),
+            &[],
+            OsStr::new(CHROMIUM),
+            &Trust::default(),
+        );
         let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
         assert_eq!(names, ["Chromium", "calculator", "Text Editor"]);
         let browser = &apps[0];
@@ -709,6 +1035,8 @@ mod tests {
                 is_browser: false,
                 icon: None,
                 icon_name: None,
+                exec_template: Some("gnome-text-editor %U".to_owned()),
+                ..AppEntry::default()
             }
         );
     }
@@ -810,9 +1138,18 @@ mod tests {
         )
         .expect("writes");
 
-        let apps = discover_apps(std::slice::from_ref(&dir.0), &[], OsStr::new(""));
-        let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
-        assert_eq!(names, ["Visible"]);
+        let apps = discover_apps(
+            std::slice::from_ref(&dir.0),
+            &[],
+            OsStr::new(""),
+            &Trust::default(),
+        );
+        let names: Vec<(&str, bool)> = apps
+            .iter()
+            .map(|app| (app.name.as_str(), app.no_display))
+            .collect();
+        // A `NoDisplay` app is kept, out of the Start menu, to open files.
+        assert_eq!(names, [("NoDisplay", true), ("Visible", false)]);
     }
 
     #[test]
@@ -830,6 +1167,7 @@ mod tests {
             &[user.0.clone(), system.0.clone()],
             &[],
             OsStr::new(CHROMIUM),
+            &Trust::default(),
         );
         let found: Vec<(&str, Vec<&str>)> = apps
             .iter()
@@ -849,7 +1187,12 @@ mod tests {
     fn the_browser_is_always_offered() {
         let missing = PathBuf::from("/no/such/applications");
         for dirs in [&[][..], &[missing][..]] {
-            let apps = discover_apps(dirs, &[], OsStr::new("/usr/bin/chromium"));
+            let apps = discover_apps(
+                dirs,
+                &[],
+                OsStr::new("/usr/bin/chromium"),
+                &Trust::default(),
+            );
             assert_eq!(
                 apps,
                 [AppEntry {
@@ -861,14 +1204,18 @@ mod tests {
                     is_browser: true,
                     icon: None,
                     icon_name: Some("chromium".to_owned()),
+                    ..AppEntry::default()
                 }]
             );
         }
         assert_eq!(
-            discover_apps(&[], &[], OsStr::new("firefox"))[0].name,
+            discover_apps(&[], &[], OsStr::new("firefox"), &Trust::default())[0].name,
             "Web Browser"
         );
-        assert_eq!(discover_apps(&[], &[], OsStr::new("")), []);
+        assert_eq!(
+            discover_apps(&[], &[], OsStr::new(""), &Trust::default()),
+            []
+        );
     }
 
     #[test]
@@ -912,7 +1259,7 @@ mod tests {
         let dirs = vec![dir.0.clone()];
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(discover_apps(&dirs, &[], OsStr::new("")));
+            let _ = sender.send(discover_apps(&dirs, &[], OsStr::new(""), &Trust::default()));
         });
         let apps = receiver
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -947,7 +1294,12 @@ mod tests {
                 &app(&format!("App {index:04}"), "a"),
             );
         }
-        let apps = discover_apps(std::slice::from_ref(&dir.0), &[], OsStr::new(""));
+        let apps = discover_apps(
+            std::slice::from_ref(&dir.0),
+            &[],
+            OsStr::new(""),
+            &Trust::default(),
+        );
         assert_eq!(apps.len(), MAX_APPS);
     }
 
@@ -987,7 +1339,12 @@ mod tests {
         // A directory symlink cycle is ignored safely.
         std::os::unix::fs::symlink(&system.0, system.0.join("vendor/loop")).expect("symlink");
 
-        let apps = discover_apps(&[user.0.clone(), system.0.clone()], &[], OsStr::new(""));
+        let apps = discover_apps(
+            &[user.0.clone(), system.0.clone()],
+            &[],
+            OsStr::new(""),
+            &Trust::default(),
+        );
         let found: Vec<(&str, &str)> = apps
             .iter()
             .map(|entry| (entry.id.as_str(), entry.name.as_str()))
@@ -1040,7 +1397,7 @@ mod tests {
         }
 
         let icon_dirs = [big, small, pixmaps];
-        let apps = discover_apps(&[apps_dir], &icon_dirs, OsStr::new(""));
+        let apps = discover_apps(&[apps_dir], &icon_dirs, OsStr::new(""), &Trust::default());
         let sizes: Vec<(&str, Option<(u32, u32)>)> = apps
             .iter()
             .map(|app| {
@@ -1061,7 +1418,12 @@ mod tests {
             ]
         );
         // The browser's made-up entry takes the icon named after it.
-        let browser = discover_apps(&[], &icon_dirs, OsStr::new("/usr/bin/chromium"));
+        let browser = discover_apps(
+            &[],
+            &icon_dirs,
+            OsStr::new("/usr/bin/chromium"),
+            &Trust::default(),
+        );
         assert!(browser[0].icon.is_some());
     }
 
@@ -1086,9 +1448,20 @@ mod tests {
             // An absolute path names a PNG file, by its extension.
             secret.with_extension("").display().to_string().as_str(),
         ] {
-            assert!(find_icon(icon, &icon_dirs).is_none(), "{icon}");
+            assert!(
+                find_icon(icon, &icon_dirs, true, &Trust::default()).is_none(),
+                "{icon}"
+            );
         }
-        assert!(find_icon(&secret.display().to_string(), &icon_dirs).is_some());
+        assert!(
+            find_icon(
+                &secret.display().to_string(),
+                &icon_dirs,
+                true,
+                &Trust::default()
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -1129,7 +1502,12 @@ mod tests {
                 "fine",
             ]
             .into_iter()
-            .map(|name| (name, find_icon(name, &icon_dirs).is_some()))
+            .map(|name| {
+                (
+                    name,
+                    find_icon(name, &icon_dirs, true, &Trust::default()).is_some(),
+                )
+            })
             .collect();
             let _ = sender.send(found);
         });
@@ -1220,14 +1598,16 @@ mod tests {
         assert!(parsed.icon.is_none(), "absolute Icon= is never loaded");
 
         // Symlinked icon file, symlinked ancestor dir, and symlinked leaf dir
-        // are all refused with owner_uid = Some(..).
-        for (id, icon) in [("sym-file", "link"), ("sym-ancestor", "smuggled")] {
-            let text = format!(
-                "[Desktop Entry]\nType=Application\nName={id}\nExec=/usr/bin/true\nIcon={icon}\n"
-            );
-            let parsed = parse_untrusted_entry(id, &text, &icon_dirs, browser, Some(my_uid))
-                .expect("parses");
-            assert!(parsed.icon.is_none(), "{id} must be refused");
+        // are all refused, with an owner to read as or without.
+        for owner in [Some(my_uid), None] {
+            for (id, icon) in [("sym-file", "link"), ("sym-ancestor", "smuggled")] {
+                let text = format!(
+                    "[Desktop Entry]\nType=Application\nName={id}\nExec=/usr/bin/true\nIcon={icon}\n"
+                );
+                let parsed =
+                    parse_untrusted_entry(id, &text, &icon_dirs, browser, owner).expect("parses");
+                assert!(parsed.icon.is_none(), "{id} must be refused for {owner:?}");
+            }
         }
 
         // Non-world-readable icon file and 0700 ancestor directory are refused
@@ -1254,5 +1634,396 @@ mod tests {
             parsed.icon.is_some(),
             "world-readable icon loads for other uid"
         );
+        let parsed = parse_untrusted_entry("ok", ok, &icon_dirs, browser, None).expect("parses");
+        assert!(
+            parsed.icon.is_some(),
+            "a regular icon loads without an owner"
+        );
+    }
+
+    #[test]
+    fn an_entrys_mime_types_exec_and_no_display_are_kept() {
+        let dir = Dir::new("mime");
+        dir.entry(
+            "viewer",
+            &format!(
+                "{}MimeType=Application/PDF; image/png;;bogus;image/png\nNoDisplay=true\n",
+                app("Viewer", "viewer --open %U")
+            ),
+        )
+        .entry(
+            "gone",
+            &format!("{}MimeType=text/plain;\nHidden=true\n", app("Gone", "gone")),
+        );
+        let apps = discover_apps(
+            std::slice::from_ref(&dir.0),
+            &[],
+            OsStr::new(""),
+            &Trust::default(),
+        );
+        assert_eq!(apps.len(), 1, "a Hidden entry is as if deleted");
+        let viewer = &apps[0];
+        assert_eq!(viewer.mime_types, ["application/pdf", "image/png"]);
+        assert_eq!(viewer.exec_template.as_deref(), Some("viewer --open %U"));
+        assert_eq!(args(viewer), ["--open"]);
+        assert!(viewer.no_display);
+        // A `NoDisplay` desktop shortcut is still no shortcut.
+        let text = format!("{}NoDisplay=true\n", app("Viewer", "viewer"));
+        assert_eq!(
+            parse_untrusted_entry("viewer", &text, &[], OsStr::new(""), None),
+            None
+        );
+    }
+
+    /// The command that opens `path` in an app whose `Exec` is `exec`.
+    fn opening(exec: &str, path: &str) -> Option<Vec<String>> {
+        let text = app("My App", exec);
+        let entry = parse_entry_inner("app", &text, &[], OsStr::new(""), true, &Trust::default())?;
+        let (program, args) = entry.command_for_file(Path::new(path))?;
+        Some(
+            std::iter::once(program)
+                .chain(args)
+                .map(|arg| arg.into_string().expect("utf-8"))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_file_is_one_argument_of_exec_and_never_meets_a_shell() {
+        let spaced = "/home/seat/My Files/$HOME `x` 100%.md";
+        let uri = "file:///home/seat/My%20Files/%24HOME%20%60x%60%20100%25.md";
+        let open = |exec: &str| opening(exec, spaced).expect("opens");
+        assert_eq!(open("edit %f"), ["edit", spaced]);
+        assert_eq!(open("edit --new %F"), ["edit", "--new", spaced]);
+        assert_eq!(open("view %u"), ["view", uri]);
+        assert_eq!(open("view %U --x"), ["view", uri, "--x"]);
+        assert_eq!(
+            open("edit --file=%f"),
+            ["edit", &format!("--file={spaced}")]
+        );
+        // Only the first file field code takes it; the rest go.
+        assert_eq!(open("edit %f %u %F"), ["edit", spaced]);
+        // Without one, the file comes last.
+        assert_eq!(
+            open("edit --title %c"),
+            ["edit", "--title", "My App", spaced]
+        );
+        assert_eq!(open("edit 100%% %i %k"), ["edit", "100%", spaced]);
+        assert_eq!(
+            open(r#""/opt/My Editor/run" "\\$HOME" %f"#),
+            ["/opt/My Editor/run", "$HOME", spaced]
+        );
+        assert_eq!(
+            open("sh -c 'cat %f'"),
+            ["sh", "-c", "'cat", &format!("{spaced}'")]
+        );
+        // The file never takes the program's place.
+        assert_eq!(opening("%f --edit", spaced), None);
+        assert_eq!(opening("edit%f", spaced), None);
+        // The browser's made-up entry, with no `Exec`, takes it last.
+        let browser = browser_entry(OsStr::new("/usr/bin/chromium"), &[], &Trust::default());
+        let (program, args) = browser
+            .command_for_file(Path::new("/a b.pdf"))
+            .expect("opens");
+        assert_eq!(
+            (program, args),
+            ("/usr/bin/chromium".into(), vec!["/a b.pdf".into()])
+        );
+    }
+
+    #[test]
+    fn the_app_containers_layers_come_before_the_images_own_directories() {
+        let home = Path::new("/home/seat");
+        let layers = Path::new("/run/hotseat-data/overlay");
+        let shares = data_dirs_under(Some(layers));
+        assert_eq!(
+            applications_dirs(home, shares.clone()),
+            [
+                PathBuf::from("/home/seat/.local/share/applications"),
+                layers.join("usr/upper/local/share/applications"),
+                PathBuf::from("/usr/local/share/applications"),
+                layers.join("usr/upper/share/applications"),
+                PathBuf::from("/usr/share/applications"),
+            ]
+        );
+        let icons = icon_dirs(home, shares);
+        let position = |dir: PathBuf| icons.iter().position(|known| *known == dir);
+        assert!(
+            position(layers.join("usr/upper/share/icons/hicolor/64x64/apps"))
+                < position(PathBuf::from("/usr/share/icons/hicolor/64x64/apps"))
+        );
+        assert!(position(layers.join("usr/upper/share/pixmaps")).is_some());
+        assert_eq!(position(layers.join("usr/upper/local/share/pixmaps")), None);
+        assert_eq!(
+            applications_dirs(home, data_dirs_under(None)),
+            [
+                PathBuf::from("/home/seat/.local/share/applications"),
+                PathBuf::from("/usr/local/share/applications"),
+                PathBuf::from("/usr/share/applications"),
+            ]
+        );
+        // Without a data disk there are no layers to read.
+        if layers_root().symlink_metadata().is_err() {
+            assert_eq!(
+                default_dirs(home),
+                applications_dirs(home, data_dirs_under(None))
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_in_the_home_or_the_layers_is_reached_through_a_link() {
+        use std::os::unix::fs::symlink;
+
+        let home = Dir::new("trust-home");
+        let layers = Dir::new("trust-layers");
+        let outside = Dir::new("trust-outside");
+        let trust = Trust::new(vec![layers.0.clone(), home.0.clone()]);
+        let mkdir = |path: &Path| fs::create_dir_all(path).expect("mkdir");
+        let write = |path: &Path, bytes: &[u8]| fs::write(path, bytes).expect("writes");
+        let link = |target: &Path, at: &Path| symlink(target, at).expect("symlink");
+
+        // What a link may lead to: entries, icons and lists of its own.
+        mkdir(&outside.0.join("applications"));
+        mkdir(&outside.0.join("icons"));
+        outside.entry("secret", &app("Secret", "secret"));
+        write(
+            &outside.0.join("applications/smuggled.desktop"),
+            app("Smuggled", "smuggled").as_bytes(),
+        );
+        write(&outside.0.join("secret.png"), &png(16, 16));
+        write(&outside.0.join("icons/smuggled.png"), &png(16, 16));
+        write(
+            &outside.0.join("mimeapps.list"),
+            b"[Default Applications]\ntext/plain=secret.desktop\n",
+        );
+        write(
+            &outside.0.join("mime.types"),
+            b"application/x-secret secret\n",
+        );
+
+        // The user's applications: a real entry beside a linked one, a linked
+        // folder, and an entry asking for a probe and an absolute icon.
+        let apps_dir = home.0.join(".local/share/applications");
+        mkdir(&apps_dir);
+        let icons = home.0.join(".local/share/icons/hicolor/64x64/apps");
+        mkdir(&icons);
+        write(&icons.join("own.png"), &png(16, 16));
+        link(&outside.0.join("secret.png"), &icons.join("linked.png"));
+        let linked_icons = home.0.join(".local/share/linked-icons");
+        link(&outside.0.join("icons"), &linked_icons);
+        write(
+            &apps_dir.join("calc.desktop"),
+            with_icon("Calculator", "own").as_bytes(),
+        );
+        write(
+            &apps_dir.join("linked-icon.desktop"),
+            with_icon("Linked Icon", "linked").as_bytes(),
+        );
+        write(
+            &apps_dir.join("smuggled-icon.desktop"),
+            with_icon("Smuggled Icon", "smuggled").as_bytes(),
+        );
+        let probe = format!(
+            "{}TryExec=/no/such/program\n",
+            with_icon("Probe", &outside.0.join("secret.png").display().to_string())
+        );
+        write(&apps_dir.join("probe.desktop"), probe.as_bytes());
+        link(
+            &outside.0.join("secret.desktop"),
+            &apps_dir.join("secret.desktop"),
+        );
+        link(&outside.0.join("applications"), &apps_dir.join("vendor"));
+        // A linked folder on the way to an applications directory, in the
+        // home and in the layers.
+        link(&outside.0, &home.0.join(".local/linked"));
+        mkdir(&layers.0.join("usr/upper"));
+        link(&outside.0, &layers.0.join("usr/upper/local"));
+        let dirs = [
+            apps_dir.clone(),
+            home.0.join(".local/linked/applications"),
+            layers.0.join("usr/upper/local/applications"),
+        ];
+        let icon_dirs = [icons, linked_icons];
+
+        let apps = discover_apps(&dirs, &icon_dirs, OsStr::new(""), &trust);
+        let found: Vec<(&str, bool)> = apps
+            .iter()
+            .map(|app| (app.id.as_str(), app.icon.is_some()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("calc", true),
+                ("linked-icon", false),
+                // `TryExec` isn't probed, nor an absolute icon read.
+                ("probe", false),
+                ("smuggled-icon", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_list_or_stamp_in_the_home_or_the_layers_follows_a_link() {
+        use std::os::unix::fs::symlink;
+
+        let home = Dir::new("trust-lists-home");
+        let layers = Dir::new("trust-lists-layers");
+        let outside = Dir::new("trust-lists-outside");
+        let trust = Trust::new(vec![layers.0.clone(), home.0.clone()]);
+        let link = |target: &Path, at: &Path| symlink(target, at).expect("symlink");
+        fs::create_dir_all(outside.0.join("applications")).expect("mkdir");
+        fs::write(
+            outside.0.join("mimeapps.list"),
+            "[Default Applications]\ntext/plain=secret.desktop\n",
+        )
+        .expect("writes");
+        fs::write(
+            outside.0.join("mime.types"),
+            "application/x-secret secret\n",
+        )
+        .expect("writes");
+        let apps_dir = home.0.join(".local/share/applications");
+        fs::create_dir_all(&apps_dir).expect("mkdir");
+        link(&outside.0, &home.0.join(".local/linked"));
+        fs::create_dir_all(layers.0.join("usr/upper")).expect("mkdir");
+        link(&outside.0, &layers.0.join("usr/upper/local"));
+        let dirs = [
+            apps_dir,
+            home.0.join(".local/linked/applications"),
+            layers.0.join("usr/upper/local/applications"),
+        ];
+
+        // Lists: a linked `mimeapps.list` in `.config`, and lists and tables
+        // below a linked folder in the layers.
+        fs::create_dir_all(home.0.join(".config")).expect("mkdir");
+        link(
+            &outside.0.join("mimeapps.list"),
+            &home.0.join(".config/mimeapps.list"),
+        );
+        link(&outside.0, &layers.0.join("etc"));
+        let lists = [
+            home.0.join(".config/mimeapps.list"),
+            layers.0.join("etc/mimeapps.list"),
+        ];
+        assert_eq!(MimeApps::load(&lists, &trust), MimeApps::default());
+        let types = MimeApps::default().with_mime_types(&[layers.0.join("etc/mime.types")], &trust);
+        assert_eq!(types.mime_type(Path::new("a.secret")), None);
+        // The same files, trusted, are read.
+        let trusted = Trust::default();
+        assert_ne!(MimeApps::load(&lists, &trusted), MimeApps::default());
+        assert!(
+            trust
+                .read_text(&outside.0.join("mime.types"), 1024)
+                .is_some()
+        );
+
+        // The stamp tells of a link, never of what it names.
+        let sources = AppSources {
+            home: home.0.clone(),
+            dirs: dirs.to_vec(),
+            ..AppSources::default()
+        };
+        let stamp = sources.stamp().0;
+        assert!(stamp[0].is_some());
+        assert_eq!(stamp[1], None, "a linked folder in the home");
+        let sources = AppSources {
+            home: layers.0.clone(),
+            dirs: vec![layers.0.join("usr/upper/local/applications")],
+            ..AppSources::default()
+        };
+        assert_eq!(sources.stamp().0, [None], "a linked folder in the layers");
+    }
+
+    #[test]
+    fn the_images_own_entries_may_be_links_probe_and_name_absolute_icons() {
+        use std::os::unix::fs::symlink;
+
+        let image = Dir::new("trust-image");
+        let packages = Dir::new("trust-packages");
+        packages.entry("office", &app("Office", "soffice"));
+        fs::write(packages.0.join("office.png"), png(16, 16)).expect("writes");
+        symlink(
+            packages.0.join("office.desktop"),
+            image.0.join("office.desktop"),
+        )
+        .expect("symlink");
+        let icon = packages.0.join("office.png").display().to_string();
+        image
+            .entry("absolute", &with_icon("Absolute", &icon))
+            .entry(
+                "probe",
+                &format!("{}TryExec=/no/such/program\n", app("Probe", "probe")),
+            );
+        let apps = discover_apps(
+            std::slice::from_ref(&image.0),
+            &[],
+            OsStr::new(""),
+            &Trust::default(),
+        );
+        let found: Vec<(&str, bool)> = apps
+            .iter()
+            .map(|app| (app.id.as_str(), app.icon.is_some()))
+            .collect();
+        assert_eq!(found, [("absolute", true), ("office", false)]);
+        // Below an untrusted root, neither the link nor the icon is taken.
+        let untrusted = Trust::new(vec![image.0.clone()]);
+        let apps = discover_apps(
+            std::slice::from_ref(&image.0),
+            &[],
+            OsStr::new(""),
+            &untrusted,
+        );
+        let found: Vec<(&str, bool)> = apps
+            .iter()
+            .map(|app| (app.id.as_str(), app.icon.is_some()))
+            .collect();
+        assert_eq!(found, [("absolute", false), ("probe", false)]);
+    }
+    #[test]
+    fn a_whiteout_hides_the_entry_its_layer_deleted() {
+        let upper = Dir::new("whiteout-upper");
+        let lower = Dir::new("whiteout-lower");
+        lower
+            .entry("removed", &app("Removed", "removed"))
+            .entry("kept", &app("Kept", "kept"));
+        // Only root may make the `0,0` character device overlayfs leaves.
+        let made = std::process::Command::new("mknod")
+            .arg(upper.0.join("removed.desktop"))
+            .args(["c", "0", "0"])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        let apps = discover_apps(
+            &[upper.0.clone(), lower.0.clone()],
+            &[],
+            OsStr::new(""),
+            &Trust::default(),
+        );
+        let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
+        if made {
+            assert_eq!(names, ["Kept"]);
+        } else {
+            assert_eq!(names, ["Kept", "Removed"]);
+        }
+    }
+
+    #[test]
+    fn the_sources_stamp_changes_when_an_app_is_installed() {
+        let dir = Dir::new("stamp");
+        let sources = AppSources {
+            dirs: vec![dir.0.clone(), dir.0.join("missing")],
+            mimeapps: vec![dir.0.join("mimeapps.list")],
+            ..AppSources::default()
+        };
+        let before = sources.stamp();
+        assert_eq!(sources.stamp(), before, "nothing changed");
+        dir.entry("calc", &app("Calculator", "galculator"));
+        let after = sources.stamp();
+        assert_ne!(after, before);
+        fs::write(dir.0.join("mimeapps.list"), "[Default Applications]\n").expect("writes");
+        assert_ne!(sources.stamp(), after);
+        let (apps, _) = sources.load();
+        assert_eq!(apps.len(), 1);
     }
 }

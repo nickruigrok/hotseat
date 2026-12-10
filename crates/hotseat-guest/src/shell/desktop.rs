@@ -734,6 +734,7 @@ mod tests {
             is_browser: false,
             icon: None,
             icon_name: Some("accessories-text-editor".to_owned()),
+            ..AppEntry::default()
         }
     }
 
@@ -995,7 +996,16 @@ mod tests {
             .iter()
             .find(|item| item.name == "org.gnome.TextEditor.desktop")
             .expect("listed");
-        assert_eq!(first.kind, DesktopKind::Shortcut(Box::new(editor)));
+        // Its command reads back as it was, written as its own `Exec`.
+        let DesktopKind::Shortcut(read) = &first.kind else {
+            panic!("{first:?} is a shortcut");
+        };
+        assert!(read.exec_template.is_some());
+        let read = AppEntry {
+            exec_template: None,
+            ..(**read).clone()
+        };
+        assert_eq!(read, editor);
         // A link in the way is never written through.
         symlink(
             home.outside().join("target"),
@@ -1024,12 +1034,16 @@ mod tests {
             is_browser: true,
             icon: None,
             icon_name: Some("chromium".to_owned()),
+            ..AppEntry::default()
         };
         desktop.add_app_shortcut(&browser).expect("written");
         let items = desktop.scan();
         assert_eq!(
             items[0].kind,
-            DesktopKind::Shortcut(Box::new(browser)),
+            DesktopKind::Shortcut(Box::new(AppEntry {
+                exec_template: Some("chromium".to_owned()),
+                ..browser
+            })),
             "{items:?}"
         );
     }
@@ -1135,6 +1149,7 @@ mod tests {
             is_browser: false,
             icon: None,
             icon_name: None,
+            ..AppEntry::default()
         };
         let created = desktop
             .add_app_shortcut(&long_app)

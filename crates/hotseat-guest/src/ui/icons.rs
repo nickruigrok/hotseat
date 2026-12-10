@@ -76,6 +76,10 @@ const PAGE_RADIUS: f32 = 5.0;
 const PAGE_FOLD: f32 = 9.0;
 /// How far below the page's middle its kind's glyph sits, in grid units.
 const PAGE_GLYPH_DROP: f32 = 3.0;
+/// A document's app icon: its square's side and center on the grid, in
+/// the page's body under the folded corner, clear of the page's edges.
+const DOCUMENT_APP_SIDE: f32 = 16.0;
+const DOCUMENT_APP_CENTER: (f32, f32) = (20.0, 23.0);
 /// The page from top to bottom, its hairline, its folded corner and the
 /// glyph of a kind without its own color, light and dark: crisp white
 /// paper on light, and an elevated slate page on dark.
@@ -108,6 +112,8 @@ pub enum AppIcon {
     Terminal,
     /// A file: a page with its corner folded and its kind's glyph on it.
     File(Glyph),
+    /// A file its default app opens: the same page, that app's icon on it.
+    Document(Box<AppIcon>),
     /// `initial` on a tile in [`HUES`]`[hue]`.
     Other {
         /// The name's first letter, in capitals.
@@ -254,7 +260,14 @@ impl AppIcon {
                 let cursor = round_rect(21.0, 24.5, 9.0, 3.0, 1.5);
                 icon.fill(cursor, TERMINAL_CURSOR);
             }
-            Self::File(kind) => icon.page(*kind, scheme),
+            Self::File(kind) => {
+                icon.page(scheme);
+                icon.kind(*kind, scheme);
+            }
+            Self::Document(app) => {
+                icon.page(scheme);
+                icon.app(app, labels, dark);
+            }
             Self::Other { initial, hue } => {
                 let hue = HUES.get(usize::from(*hue)).copied().unwrap_or(HUES[0]);
                 icon.tile((mix(hue, WHITE, SHEEN.0), mix(hue, BLACK, SHEEN.1)));
@@ -402,8 +415,8 @@ impl Icon<'_> {
 
     /// A file's page, lifted off what is under it by a soft shadow, lit
     /// along its top and edged with a hairline, its top-right corner
-    /// folded, and `kind`'s glyph in its color in the `scheme`.
-    fn page(&mut self, kind: Glyph, scheme: usize) {
+    /// folded, in the `scheme`.
+    fn page(&mut self, scheme: usize) {
         let (left, top) = PAGE_INSET;
         let (right, bottom) = (GRID - PAGE_INSET.0, GRID - PAGE_INSET.1);
         let page = |inset: f32, drop: f32| {
@@ -434,6 +447,11 @@ impl Icon<'_> {
         corner.line_to(right, top + PAGE_FOLD);
         corner.close();
         self.fill(corner.finish(), PAGE_FOLD_FILL[scheme]);
+    }
+
+    /// `kind`'s glyph on the page, in its color in the `scheme`, a little
+    /// below the page's middle.
+    fn kind(&mut self, kind: Glyph, scheme: usize) {
         let tint = match kind {
             Glyph::Image => IMAGE_TINT[scheme],
             Glyph::Pdf => PDF_TINT[scheme],
@@ -443,9 +461,26 @@ impl Icon<'_> {
             _ => PAGE_MUTED[scheme],
         };
         let side = pixmap_width(self.pixmap);
-        let center_y = f32::midpoint(top, bottom) + PAGE_GLYPH_DROP;
-        let center = (side / 2, to_i32((center_y / pixel).round()));
+        let center_y = f32::midpoint(PAGE_INSET.1, GRID - PAGE_INSET.1) + PAGE_GLYPH_DROP;
+        let center = (side / 2, to_i32((center_y / self.pixel).round()));
         glyph(self.pixmap, kind, center, tint);
+    }
+
+    /// `app`'s icon alone in the page's body, under its folded corner, on
+    /// whole pixels so it stays crisp.
+    fn app(&mut self, app: &AppIcon, labels: &mut LabelCache, dark: bool) {
+        let pixels = |units: f32| to_i32((units / self.pixel).round());
+        let side = pixels(DOCUMENT_APP_SIDE).max(1);
+        let Some(mut layer) = u32::try_from(side)
+            .ok()
+            .and_then(|side| Pixmap::new(side, side))
+        else {
+            return;
+        };
+        app.paint(&mut layer, labels, dark);
+        let (x, y) = DOCUMENT_APP_CENTER;
+        let half = DOCUMENT_APP_SIDE / 2.0;
+        draw::blit(self.pixmap, &layer, pixels(x - half), pixels(y - half));
     }
 
     /// Strokes `path` `width` grid units wide, with round caps and joins.
@@ -1035,6 +1070,7 @@ mod tests {
             is_browser,
             icon: None,
             icon_name: None,
+            ..AppEntry::default()
         }
     }
 
@@ -1226,6 +1262,64 @@ mod tests {
                     left.abs_diff(right) <= 32,
                     "mirrored at {x},{y}: {left} {right}"
                 );
+            }
+        }
+    }
+
+    /// A document shows its app's icon alone in its page's body, in light
+    /// and dark, at the desktop's size and larger: the app is drawn there
+    /// on whole pixels, the page and its folded corner are as a plain
+    /// file's around it, no kind's glyph competes with it, and nothing
+    /// reaches the square's edges to be cut off.
+    #[test]
+    fn a_documents_app_icon_sits_alone_in_its_pages_body_unclipped() {
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        let red = rgb(0xE0, 0x30, 0x30);
+        for dark in [false, true] {
+            for side in [40, 44, 64] {
+                let draw = |icon: &AppIcon, labels: &mut LabelCache| {
+                    let mut pixmap = Pixmap::new(72, 72).expect("pixmap");
+                    let rect = Rect::new_clamped(0, 0, side, side);
+                    icon.draw(&mut pixmap, labels, rect, dark, Transform::identity());
+                    pixmap
+                };
+                let at = |pixmap: &Pixmap, x: f32, y: f32| {
+                    let scale = to_f32(side) / GRID;
+                    let (x, y) = (to_i32(x * scale), to_i32(y * scale));
+                    let (x, y) = (u32::try_from(x).expect("x"), u32::try_from(y).expect("y"));
+                    pixmap.pixel(x, y).expect("pixel")
+                };
+                let plain = draw(&AppIcon::File(Glyph::Text), &mut labels);
+                let blank = draw(&AppIcon::File(Glyph::File), &mut labels);
+                for app in [AppIcon::Image(image(48)), AppIcon::for_window("", "Notes")] {
+                    let document = draw(&AppIcon::Document(Box::new(app.clone())), &mut labels);
+                    let (x, y) = DOCUMENT_APP_CENTER;
+                    assert_eq!(at(&document, x, y).alpha(), 255, "{app:?} {dark} {side}");
+                    assert_ne!(at(&document, x, y), at(&plain, x, y), "the app shows");
+                    if matches!(app, AppIcon::Image(_)) {
+                        // The image's red quarter, in the app's top left.
+                        let quarter = DOCUMENT_APP_SIDE / 4.0;
+                        let pixel = at(&document, x - quarter, y - quarter).demultiply();
+                        assert_eq!(pixel, red, "{dark} {side}");
+                    }
+                    // The page, its fold and its foot are a plain page's.
+                    for (x, y) in [(20.0, 6.0), (30.0, 6.0), (20.0, 35.0), (8.0, 23.0)] {
+                        assert_eq!(at(&document, x, y), at(&blank, x, y), "{x},{y} {side}");
+                    }
+                    let edge = side.unsigned_abs() - 1;
+                    for along in 0..side.unsigned_abs() {
+                        for (x, y) in [(edge, along), (along, edge)] {
+                            let alpha = document.pixel(x, y).expect("pixel").alpha();
+                            assert!(alpha < 64, "clipped at {x},{y} ({alpha}) {dark} {side}");
+                        }
+                    }
+                    let past = document.pixel(side.unsigned_abs(), side.unsigned_abs() / 2);
+                    assert_eq!(
+                        past.map(tiny_skia::PremultipliedColorU8::alpha),
+                        Some(0),
+                        "nothing past it"
+                    );
+                }
             }
         }
     }

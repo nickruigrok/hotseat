@@ -1293,7 +1293,11 @@ mod tests {
                 let info = match request {
                     ShellRequest::GetInfo
                     | ShellRequest::Download { .. }
-                    | ShellRequest::Open { .. } => server_state.lock().expect("lock").clone(),
+                    | ShellRequest::Open { .. }
+                    | ShellRequest::Handlers { .. }
+                    | ShellRequest::SetDefaultHandler { .. } => {
+                        server_state.lock().expect("lock").clone()
+                    }
                     ShellRequest::SetTheme { theme } => {
                         server_received.lock().expect("lock").push(theme.clone());
                         let mut guard = server_state.lock().expect("lock");

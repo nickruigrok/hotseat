@@ -2221,6 +2221,7 @@ mod tests {
             is_browser: false,
             icon: None,
             icon_name: None,
+            ..crate::apps::AppEntry::default()
         }
     }
 

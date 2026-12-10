@@ -222,8 +222,24 @@ pub enum ShellAction {
     LaunchApp(AppEntry),
     /// Open this folder, on the desktop or the desktop's own, in Files.
     OpenDesktopFolder(PathBuf),
-    /// Open this file on the desktop as the Files app opens one.
+    /// Open this file on the desktop with its default app.
     OpenDesktopFile(PathBuf),
+    /// Open this file on the desktop with the app it names, chosen from
+    /// the apps that open it.
+    OpenDesktopFileWith {
+        /// The file.
+        path: PathBuf,
+        /// The app's desktop file id.
+        app_id: String,
+    },
+    /// Make the app it names, one of those that open this file on the
+    /// desktop, the default for files of its type.
+    SetDesktopFileDefault {
+        /// The file.
+        path: PathBuf,
+        /// The app's desktop file id.
+        app_id: String,
+    },
     /// Make a new folder on the desktop.
     DesktopNewFolder,
     /// Rename this desktop icon's file.
@@ -1949,17 +1965,20 @@ impl WindowManager {
         self.window(id).filter(|window| !window.minimized)
     }
 
-    /// Sets what the Start menu offers, in its order.
+    /// Sets what the Start menu offers, in its order: the apps but those
+    /// whose entries say `NoDisplay`, which still open files.
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.damage_menu_card();
-        self.app_keys = apps.iter().map(AppKey::new).collect();
-        self.apps = apps;
+        let shown: Vec<AppEntry> = apps.iter().filter(|app| !app.no_display).cloned().collect();
+        self.app_keys = shown.iter().map(AppKey::new).collect();
+        self.apps = shown;
         self.find_matches();
         if let Some(menu) = &mut self.launcher_menu {
             menu.hovered = None;
         }
         self.keep_selection_listed();
         self.damage_menu_card();
+        self.set_file_handlers(apps);
     }
 
     /// Forgets held buttons, keys, drags, the switcher and the Start menu,
@@ -2391,10 +2410,7 @@ impl WindowManager {
     // ---- Behaviors ---------------------------------------------------------
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
-        if self
-            .context_menu()
-            .is_some_and(|menu| menu.rect.contains(x, y))
-        {
+        if self.context_menu().is_some_and(|menu| menu.contains(x, y)) {
             return Hit::ContextMenu;
         }
         if self
@@ -3838,6 +3854,7 @@ mod tests {
             is_browser,
             icon: None,
             icon_name: None,
+            ..AppEntry::default()
         }
     }
 
@@ -5112,6 +5129,7 @@ mod tests {
             is_browser: false,
             icon: None,
             icon_name: None,
+            ..AppEntry::default()
         }]);
         let launcher = desk.wm.taskbar_layout().expect("taskbar").launcher;
         desk.down(launcher.x() + 2, launcher.y() + 2);
