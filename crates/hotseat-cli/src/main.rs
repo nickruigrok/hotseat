@@ -23,7 +23,7 @@ use hotseat_host::{
     DriverConfig, DriverKind, EgressGuard, EgressRules, HostError, SeatManager, TokenSigner,
     ViewerScope,
 };
-use hotseat_proto::{SeatId, SeatInfo, SeatSpec};
+use hotseat_proto::{EgressPolicy, SeatId, SeatInfo, SeatSpec};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::http::uri::Authority;
 use hyper::{Method, Request, StatusCode, header};
@@ -168,6 +168,12 @@ enum Command {
         /// Print the viewer's address instead of opening the browser.
         #[arg(long)]
         no_open: bool,
+        /// The Seat's outbound network access: `deny`, `allow` (any public
+        /// host), or a comma-separated list of hosts, wildcards and CIDRs
+        /// (`github.com,*.openai.com`). Private networks, loopback and
+        /// cloud metadata stay blocked whatever it says.
+        #[arg(long, value_name = "POLICY", default_value = "deny", value_parser = parse_egress)]
+        egress: EgressPolicy,
     },
     /// List Seats.
     Ls {
@@ -236,6 +242,8 @@ enum Command {
         root: PathBuf,
         #[arg(long)]
         socket: PathBuf,
+        #[arg(long)]
+        egress_socket: PathBuf,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
         vcpus: u8,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
@@ -323,11 +331,13 @@ fn main() -> ExitCode {
         Command::KrunVm {
             root,
             socket,
+            egress_socket,
             vcpus,
             memory_mb,
         } => libkrun::enter_vm(&KrunVm {
             root,
             socket,
+            egress_socket,
             vcpus,
             memory_mb,
         })
@@ -364,6 +374,7 @@ async fn run(command: Command, overrides: &[&str]) -> Result<(), CliError> {
             listen,
             api_key,
             no_open,
+            egress,
         } => {
             up(
                 UpArgs {
@@ -371,6 +382,10 @@ async fn run(command: Command, overrides: &[&str]) -> Result<(), CliError> {
                     driver,
                     api_key,
                     overrides,
+                    spec: SeatSpec {
+                        egress,
+                        ..SeatSpec::default()
+                    },
                 },
                 &sandbox,
                 no_open,
@@ -608,6 +623,33 @@ struct UpArgs<'a> {
     /// The sandbox flags given on the command line, which a running host
     /// can't take.
     overrides: &'a [&'a str],
+    /// The Seat to start.
+    spec: SeatSpec,
+}
+
+/// `--egress`: `deny` or `allow`, in any case, or a comma-separated
+/// allowlist, each entry trimmed and checked as the host checks it.
+fn parse_egress(value: &str) -> Result<EgressPolicy, String> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("deny") {
+        return Ok(EgressPolicy::Deny);
+    }
+    if value.eq_ignore_ascii_case("allow") {
+        return Ok(EgressPolicy::Allow);
+    }
+    let policy = EgressPolicy::Allowlist {
+        hosts: value
+            .split(',')
+            .map(|host| host.trim().to_owned())
+            .collect(),
+    };
+    match EgressRules::compile(&policy) {
+        Ok(_) => Ok(policy),
+        Err(HostError::InvalidSpec(why)) => Err(format!(
+            "{why}; give deny, allow, or comma-separated hosts, wildcards or CIDRs"
+        )),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Where `up` starts its Seat: on a host of its own on `listen` when one
@@ -675,7 +717,7 @@ async fn up(args: UpArgs<'_>, sandbox: &SandboxArgs, no_open: bool) -> Result<()
     let api_key = checked_api_key(args.api_key.clone())?;
     let listen = match plan_up(&args, DEFAULT_LISTEN, api_key.as_deref()).await? {
         UpPlan::Attach(client) => {
-            let (id, url) = client.start_seat().await?;
+            let (id, url) = client.start_seat(&args.spec).await?;
             println!(
                 "Seat {id} is up on the host at {}. `hotseat rm {id}` stops it.",
                 client.base
@@ -691,7 +733,7 @@ async fn up(args: UpArgs<'_>, sandbox: &SandboxArgs, no_open: bool) -> Result<()
     // Ctrl+C while the Seat boots stops it too: the boot is dropped, which
     // kills its VM. However `up` ends, every Seat goes with it.
     let up = tokio::select! {
-        opened = open_seat(&host, no_open) => opened.map(Some),
+        opened = open_seat(&host, args.spec, no_open) => opened.map(Some),
         signal = shutdown_signal() => signal.map(|()| None).map_err(CliError::from),
     };
     match up {
@@ -718,8 +760,8 @@ async fn up(args: UpArgs<'_>, sandbox: &SandboxArgs, no_open: bool) -> Result<()
 /// Starts a Seat on `host` and shows its viewer; the Seat's id. The
 /// viewer's token lasts as long as a token may: the host disconnects an
 /// idle viewer itself.
-async fn open_seat(host: &LocalHost, no_open: bool) -> Result<SeatId, CliError> {
-    let seat = host.manager.create_seat(SeatSpec::default()).await?;
+async fn open_seat(host: &LocalHost, spec: SeatSpec, no_open: bool) -> Result<SeatId, CliError> {
+    let seat = host.manager.create_seat(spec).await?;
     let token = host
         .manager
         .create_viewer_token(&seat.id, ViewerScope::Human, MAX_TTL_SECONDS)?;
@@ -907,15 +949,14 @@ impl Client {
         Ok(format!("{}/viewer/{id}#token={token}", self.base))
     }
 
-    /// Starts a Seat on the host: its id and its viewer's address.
-    async fn start_seat(&self) -> Result<(SeatId, String), CliError> {
+    /// Starts a Seat as `spec` says on the host: its id and its viewer's
+    /// address.
+    async fn start_seat(&self, spec: &SeatSpec) -> Result<(SeatId, String), CliError> {
+        let spec = serde_json::to_value(spec).map_err(|error| {
+            CliError::Usage(format!("the Seat's settings don't serialize: {error}"))
+        })?;
         let body = self
-            .call_within(
-                CREATE_SEAT_TIMEOUT,
-                Method::POST,
-                "/v1/seats",
-                Some(json!({})),
-            )
+            .call_within(CREATE_SEAT_TIMEOUT, Method::POST, "/v1/seats", Some(spec))
             .await?;
         let seat: SeatInfo = serde_json::from_slice(&body).map_err(|error| {
             CliError::Usage(format!("the host answered with a bad seat: {error}"))
@@ -1294,6 +1335,8 @@ mod tests {
                 "/r",
                 "--socket",
                 "/s",
+                "--egress-socket",
+                "/e",
                 "--vcpus",
                 "2",
                 "--memory-mb",
@@ -1427,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vm_needs_a_vcpu_and_memory() {
+    fn a_vm_needs_a_vcpu_memory_and_its_egress_socket() {
         let vm = |vcpus: &str, memory: &str| {
             Cli::try_parse_from([
                 "hotseat",
@@ -1436,15 +1479,77 @@ mod tests {
                 "/r",
                 "--socket",
                 "/s",
+                "--egress-socket",
+                "/e",
                 "--vcpus",
                 vcpus,
                 "--memory-mb",
                 memory,
             ])
         };
-        assert!(vm("1", "256").is_ok());
+        let parsed = vm("1", "256").expect("parses");
+        assert!(matches!(
+            parsed.command,
+            Command::KrunVm { ref socket, ref egress_socket, vcpus: 1, memory_mb: 256, .. }
+                if socket == Path::new("/s") && egress_socket == Path::new("/e")
+        ));
         assert!(vm("0", "256").is_err());
         assert!(vm("1", "0").is_err());
+        assert!(
+            Cli::try_parse_from([
+                "hotseat",
+                "_krun-vm",
+                "--root",
+                "/r",
+                "--socket",
+                "/s",
+                "--vcpus",
+                "1",
+                "--memory-mb",
+                "256",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn up_takes_an_egress_policy() {
+        let up = |args: &[&str]| {
+            Cli::try_parse_from([&["hotseat", "up"], args].concat()).map(|cli| match cli.command {
+                Command::Up { egress, .. } => egress,
+                _ => panic!("up"),
+            })
+        };
+        let allowlist = |hosts: &[&str]| EgressPolicy::Allowlist {
+            hosts: hosts.iter().map(|&host| host.to_owned()).collect(),
+        };
+        assert_eq!(up(&[]).expect("parses"), EgressPolicy::Deny);
+        for (value, policy) in [
+            ("deny", EgressPolicy::Deny),
+            ("DENY", EgressPolicy::Deny),
+            ("allow", EgressPolicy::Allow),
+            ("Allow", EgressPolicy::Allow),
+            ("github.com", allowlist(&["github.com"])),
+            (
+                "github.com, *.openai.com ,203.0.113.0/24",
+                allowlist(&["github.com", "*.openai.com", "203.0.113.0/24"]),
+            ),
+        ] {
+            assert_eq!(up(&["--egress", value]).expect(value), policy, "{value}");
+        }
+        for value in [
+            "",
+            " ",
+            "*",
+            "github.com,",
+            ",github.com",
+            "a,,b",
+            "*.com",
+            "0.0.0.0/0",
+        ] {
+            let error = up(&["--egress", value]).expect_err(value).to_string();
+            assert!(error.contains("give deny, allow"), "{value:?}: {error}");
+        }
     }
 
     #[test]
@@ -1507,6 +1612,7 @@ mod tests {
         seats_created: usize,
         authorization: Vec<String>,
         token_ttls: Vec<Value>,
+        seat_specs: Vec<Value>,
     }
 
     /// A stand-in Hotseat host running Seats with `driver`, on a free port.
@@ -1532,9 +1638,14 @@ mod tests {
             .route(
                 "/v1/seats",
                 post(
-                    move |State(asked): State<Shared>, headers: axum::http::HeaderMap| async move {
+                    move |State(asked): State<Shared>,
+                          headers: axum::http::HeaderMap,
+                          axum::Json(spec): axum::Json<Value>| async move {
                         record(&asked, &headers);
-                        asked.lock().expect("lock").seats_created += 1;
+                        let mut asked = asked.lock().expect("lock");
+                        asked.seats_created += 1;
+                        asked.seat_specs.push(spec);
+                        drop(asked);
                         let seat = SeatInfo {
                             id: "seat_42".parse().expect("id"),
                             status: SeatStatus::Running,
@@ -1589,6 +1700,7 @@ mod tests {
             driver,
             api_key: None,
             overrides,
+            spec: SeatSpec::default(),
         }
     }
 
@@ -1624,15 +1736,45 @@ mod tests {
         let UpPlan::Attach(client) = plan else {
             panic!("attaches, got {plan:?}");
         };
-        let (id, url) = client.start_seat().await.expect("starts");
+        let egress = EgressPolicy::Allowlist {
+            hosts: vec!["github.com".to_owned(), "*.openai.com".to_owned()],
+        };
+        let spec = SeatSpec {
+            egress,
+            ..SeatSpec::default()
+        };
+        let (id, url) = client.start_seat(&spec).await.expect("starts");
         assert_eq!(id.to_string(), "seat_42");
         assert_eq!(url, format!("http://{addr}/viewer/seat_42#token=tok.sig"));
+        client
+            .start_seat(&SeatSpec {
+                egress: EgressPolicy::Allow,
+                ..SeatSpec::default()
+            })
+            .await
+            .expect("starts");
         let asked = asked.lock().expect("lock");
-        assert_eq!(asked.seats_created, 1);
-        assert_eq!(asked.authorization, ["Bearer k", "Bearer k"]);
+        assert_eq!(asked.seats_created, 2);
+        let egress: Vec<&Value> = asked
+            .seat_specs
+            .iter()
+            .map(|spec| &spec["egress"])
+            .collect();
+        assert_eq!(
+            egress,
+            [
+                &json!({ "policy": "allowlist", "hosts": ["github.com", "*.openai.com"] }),
+                &json!({ "policy": "allow" }),
+            ]
+        );
+        assert_eq!(
+            serde_json::from_value::<SeatSpec>(asked.seat_specs[0].clone()).expect("a spec"),
+            spec
+        );
+        assert_eq!(asked.authorization, ["Bearer k"; 4]);
         // A person's viewer lasts as long as a token may; the host
         // disconnects it when idle.
-        assert_eq!(asked.token_ttls, [json!(MAX_TTL_SECONDS)]);
+        assert_eq!(asked.token_ttls, vec![json!(MAX_TTL_SECONDS); 2]);
     }
 
     /// Runs each Seat as a guest that says `Ready` and then nothing, until
@@ -2092,7 +2234,10 @@ mod tests {
                 api_key: None,
             })
             .expect("valid");
-            let error = client.start_seat().await.expect_err("token fails");
+            let error = client
+                .start_seat(&SeatSpec::default())
+                .await
+                .expect_err("token fails");
             server.abort();
             let removed = deleted.lock().expect("lock").clone();
             (error, removed)

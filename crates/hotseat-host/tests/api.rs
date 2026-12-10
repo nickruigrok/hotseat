@@ -1410,37 +1410,37 @@ async fn watching_an_agent_at_work_is_not_idling() {
 #[tokio::test(flavor = "multi_thread")]
 async fn egress_a_driver_cant_enforce_is_refused() {
     let host = Host::start(None).await;
-    let allowlist = json!({ "policy": "allowlist", "hosts": ["example.com"] });
-    let created = host
-        .call(
-            Method::POST,
-            "/v1/seats",
-            Some(json!({ "egress": allowlist })),
-        )
-        .await;
-    assert_eq!(
-        created.status,
-        StatusCode::BAD_REQUEST,
-        "{}",
-        created.text()
-    );
-    assert_eq!(created.error_code(), "invalid_request");
-    assert_eq!(host.manager.seat_count(), 0);
-
     let id = host.create_seat(json!({})).await;
-    let updated = host
-        .call(
-            Method::PATCH,
-            &format!("/v1/seats/{id}"),
-            Some(json!({ "egress": allowlist })),
-        )
-        .await;
-    assert_eq!(
-        updated.status,
-        StatusCode::BAD_REQUEST,
-        "{}",
-        updated.text()
-    );
+    for egress in [
+        json!({ "policy": "allowlist", "hosts": ["example.com"] }),
+        json!({ "policy": "allow" }),
+    ] {
+        let created = host
+            .call(Method::POST, "/v1/seats", Some(json!({ "egress": egress })))
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::BAD_REQUEST,
+            "{egress}: {}",
+            created.text()
+        );
+        assert_eq!(created.error_code(), "invalid_request");
+        assert_eq!(host.manager.seat_count(), 1);
+
+        let updated = host
+            .call(
+                Method::PATCH,
+                &format!("/v1/seats/{id}"),
+                Some(json!({ "egress": egress })),
+            )
+            .await;
+        assert_eq!(
+            updated.status,
+            StatusCode::BAD_REQUEST,
+            "{egress}: {}",
+            updated.text()
+        );
+    }
     let seat = host
         .call(Method::GET, &format!("/v1/seats/{id}"), None)
         .await;

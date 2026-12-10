@@ -54,6 +54,42 @@ describe(HotseatClient, () => {
     ]);
   });
 
+  it("creates a Seat with open egress and narrows it live", async () => {
+    const { client, sent } = host(({ method }) =>
+      json(seat, method === "POST" ? 201 : 200)
+    );
+    const created = await client.seats.create({ egress: { policy: "allow" } });
+    await created.update({
+      egress: { hosts: ["github.com", "*.openai.com"], policy: "allowlist" },
+    });
+    await created.update({ egress: { policy: "allow" } });
+
+    expect(
+      sent.map(({ method, url, body }) => [method, url, body])
+    ).toStrictEqual([
+      [
+        "POST",
+        "http://127.0.0.1:7420/v1/seats",
+        { egress: { policy: "allow" } },
+      ],
+      [
+        "PATCH",
+        "http://127.0.0.1:7420/v1/seats/seat_1",
+        {
+          egress: {
+            hosts: ["github.com", "*.openai.com"],
+            policy: "allowlist",
+          },
+        },
+      ],
+      [
+        "PATCH",
+        "http://127.0.0.1:7420/v1/seats/seat_1",
+        { egress: { policy: "allow" } },
+      ],
+    ]);
+  });
+
   it("lists and gets Seats", async () => {
     const { client, sent } = host(() => json([seat]));
     await expect(client.seats.list()).resolves.toStrictEqual([seat]);
