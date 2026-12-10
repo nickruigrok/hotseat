@@ -30,8 +30,14 @@ export const TOKEN_PROTOCOL_PREFIX = "hotseat.token.";
 /** The MIME type of text a viewer copies to the Seat. */
 const TEXT_MIME = "text/plain;charset=utf-8";
 
-/** The largest screen side and pixel ratio the Seat's compositor accepts. */
-const MAX_SCREEN_SIDE = 4096;
+/**
+ * The largest screen dimensions the Seat's H.264 encoder handles (long × short
+ * side, in either orientation), and the highest pixel ratio the compositor
+ * accepts. Larger stages scale down proportionally so video encoding and
+ * recordings stay active while keeping the stage's aspect ratio.
+ */
+const MAX_VIDEO_LONG_SIDE = 3840;
+const MAX_VIDEO_SHORT_SIDE = 2160;
 const MAX_DPR = 4;
 
 /**
@@ -81,6 +87,12 @@ export interface ConnectOptions {
    * canvas's, such as a stage the page fits the canvas into.
    */
   resizeTarget?: Element;
+  /**
+   * Keeps this viewer read-only even while another human drives the Seat:
+   * blocks input, clipboard writes, automatic downloads, and screen resizes.
+   * Defaults to `true` when the viewer token's payload has `mode: "observe"`.
+   */
+  readOnly?: boolean;
 }
 
 /** Everything one connection holds, released together on close. */
@@ -97,6 +109,8 @@ interface Connection {
   readonly listeners: AbortController;
   /** Forgets the keys and buttons a person holds, once they stop driving. */
   readonly forgetInput: () => void;
+  /** Whether this viewer token/connection is allowed to drive the Seat. */
+  readonly canDrive: boolean;
   /** Whether the Seat's screen follows the canvas's own CSS size. */
   readonly sizedByCanvas: boolean;
   /** The settled CSS size the Seat's screen follows. */
@@ -107,6 +121,25 @@ interface Connection {
    */
   asked: Viewport | null;
 }
+
+/**
+ * The mode a viewer token's payload names, if it is a standard base64url
+ * payload. The host enforces the token; this only keeps read-only viewers
+ * from performing driver-only browser actions.
+ */
+export const tokenMode = (token: string): unknown => {
+  try {
+    const [payload = ""] = token.split(".");
+    const json: unknown = JSON.parse(
+      atob(payload.replaceAll("-", "+").replaceAll("_", "/"))
+    );
+    return typeof json === "object" && json !== null && "mode" in json
+      ? json.mode
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 const validDpr = (dpr: number): number =>
   Number.isFinite(dpr) && dpr > 0 ? Math.min(dpr, MAX_DPR) : 1;
@@ -180,8 +213,15 @@ export class HotseatViewer extends EventTarget {
   }
 
   /** Connects to a Seat's stream, closing any earlier connection. */
-  connect({ url, token, canvas, resizeTarget = canvas }: ConnectOptions): void {
+  connect({
+    url,
+    token,
+    canvas,
+    readOnly,
+    resizeTarget = canvas,
+  }: ConnectOptions): void {
     this.close();
+    const canDrive = !(readOnly ?? tokenMode(token) === "observe");
     const socket = new WebSocket(url, [
       STREAM_PROTOCOL,
       `${TOKEN_PROTOCOL_PREFIX}${token}`,
@@ -221,6 +261,7 @@ export class HotseatViewer extends EventTarget {
     const connection: Connection = {
       asked: null,
       audio: new AudioPlayer(),
+      canDrive,
       canvas,
       files,
       forgetInput: input.forget,
@@ -357,7 +398,11 @@ export class HotseatViewer extends EventTarget {
   }
 
   #driving(): boolean {
-    return this.#state.connected && this.#state.mode === "human";
+    return (
+      this.#state.connected &&
+      this.#state.mode === "human" &&
+      (this.#connection?.canDrive ?? false)
+    );
   }
 
   #send(frame: StreamFrame): void {
@@ -479,9 +524,9 @@ export class HotseatViewer extends EventTarget {
 
   /** Resizes the Seat to the canvas's CSS size, if it differs. */
   #fitSeat(connection: Connection): void {
-    const { canvas, size } = connection;
+    const { canDrive, canvas, size } = connection;
     const seat = this.#state.viewport;
-    if (!seat || !size) {
+    if (!canDrive || !seat || !size) {
       return;
     }
     const dpr = validDpr(globalThis.devicePixelRatio);
@@ -496,16 +541,24 @@ export class HotseatViewer extends EventTarget {
     if (followsPixels && !sharper) {
       return;
     }
-    // Whole pixels within the size, so the Seat's screen shows at one of
-    // its pixels to a CSS pixel, never scaled down a fraction to fit.
-    const width = Math.min(Math.floor(size.width), MAX_SCREEN_SIDE);
-    const height = Math.min(Math.floor(size.height), MAX_SCREEN_SIDE);
+    // Whole pixels within the stage, scaled down proportionally only when
+    // larger than H.264's 3840x2160 envelope so video and recordings stay on.
+    const rawW = Math.floor(size.width);
+    const rawH = Math.floor(size.height);
+    if (rawW <= 0 || rawH <= 0) {
+      return;
+    }
+    const maxW = rawW >= rawH ? MAX_VIDEO_LONG_SIDE : MAX_VIDEO_SHORT_SIDE;
+    const maxH = rawW >= rawH ? MAX_VIDEO_SHORT_SIDE : MAX_VIDEO_LONG_SIDE;
+    const shrink = Math.min(1, maxW / rawW, maxH / rawH);
+    const width = Math.max(1, Math.floor(rawW * shrink));
+    const height = Math.max(1, Math.floor(rawH * shrink));
     // The wire carries dpr as an f32, so the Seat's dpr is rounded to one.
     const same = (viewport: Viewport | null): boolean =>
       width === viewport?.width &&
       height === viewport.height &&
       Math.fround(dpr) === Math.fround(viewport.dpr);
-    if (width > 0 && height > 0 && !same(seat) && !same(connection.asked)) {
+    if (!same(seat) && !same(connection.asked)) {
       connection.asked = { dpr, height, width };
       this.resize(connection.asked);
     }

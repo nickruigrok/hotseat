@@ -606,15 +606,45 @@ describe("the Seat's screen size", () => {
     expect(resizes(socket)).toStrictEqual([]);
   });
 
-  it("clamps oversized stages and pixel ratios to the compositor's limits", () => {
+  it("scales oversized stages proportionally to fit the video encoder limits", () => {
     vi.stubGlobal("devicePixelRatio", 5);
     const { socket } = connectedSeat("agent");
     layout(5120, 2880);
     vi.advanceTimersByTime(150);
+    layout(5120, 1440);
+    vi.advanceTimersByTime(150);
 
     expect(resizes(socket)).toStrictEqual([
-      { dpr: 4, height: 2880, width: 4096 },
+      { dpr: 4, height: 2160, width: 3840 },
+      { dpr: 4, height: 1080, width: 3840 },
     ]);
+  });
+
+  it("keeps read-only viewers from resizing or overwriting the browser clipboard", () => {
+    const writeText = vi
+      .fn<(text: string) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const viewer = new HotseatViewer();
+    const canvas = document.createElement("canvas");
+    const observeToken = `${btoa(JSON.stringify({ mode: "observe" })).replaceAll("=", "")}.sig`;
+    viewer.connect({ canvas, token: observeToken, url: URL });
+    const socket = lastSocket();
+    socket.open();
+    socket.receive(encodeFrame(config("human")));
+    layout(1000, 700);
+    vi.advanceTimersByTime(150);
+    socket.receive(
+      encodeFrame({
+        data: new TextEncoder().encode("secret"),
+        mime: "text/plain;charset=utf-8",
+        type: "clipboard",
+      })
+    );
+
+    expect(resizes(socket)).toStrictEqual([]);
+    expect(writeText).not.toHaveBeenCalled();
   });
 
   it("follows the size of the element the page names, whatever the canvas's", () => {

@@ -6,7 +6,7 @@
  * reconnecting once the host closes the stream.
  */
 import type { SeatMode } from "./types.ts";
-import { HotseatViewer } from "./viewer.ts";
+import { HotseatViewer, tokenMode } from "./viewer.ts";
 
 /** What the page says of each mode while connected. */
 const MODE_WORDS: Record<SeatMode, string> = {
@@ -50,24 +50,6 @@ const byId = <T extends HTMLElement>(
     throw new TypeError(`the page has no #${id}`);
   }
   return found;
-};
-
-/**
- * The mode a token's payload names: the host checks the token, this only
- * decides whether to offer the seat.
- */
-const tokenMode = (token: string): unknown => {
-  try {
-    const [payload = ""] = token.split(".");
-    const json: unknown = JSON.parse(
-      atob(payload.replaceAll("-", "+").replaceAll("_", "/"))
-    );
-    return typeof json === "object" && json !== null && "mode" in json
-      ? json.mode
-      : undefined;
-  } catch {
-    return undefined;
-  }
 };
 
 /** The Seat id, the page path's last segment. */
@@ -176,7 +158,13 @@ const start = (): void => {
   viewer.addEventListener("change", show);
 
   const connect = (): void => {
-    viewer.connect({ canvas, resizeTarget: stage, token, url });
+    viewer.connect({
+      canvas,
+      readOnly: !canDrive,
+      resizeTarget: stage,
+      token,
+      url,
+    });
     show();
   };
   reconnect.addEventListener("click", () => {
