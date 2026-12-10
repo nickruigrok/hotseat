@@ -298,9 +298,9 @@ pub fn empty_trash(home: &Path) -> io::Result<()> {
     else {
         return Ok(());
     };
-    let mut to_remove = claim_abandoned(&trash)?;
+    let mut tried = std::collections::HashSet::new();
     let has_items = !children(&files)?.is_empty() || !children(&info)?.is_empty();
-    if has_items {
+    let staged = if has_items {
         let (staging_name, staging) = make_staging(&trash, owner)?;
         drop((files, info));
         renameat_with(&trash, FILES, &staging, FILES, RenameFlags::NOREPLACE)?;
@@ -312,18 +312,23 @@ pub fn empty_trash(home: &Path) -> io::Result<()> {
         }
         let _ = walk(&trash, &[OsStr::new(FILES)], true, owner)?;
         let _ = walk(&trash, &[OsStr::new(INFO)], true, owner)?;
-        to_remove.push((staging_name, staging));
+        tried.insert(staging_name.clone());
+        Some((staging_name, staging))
     } else {
         drop((files, info));
-    }
+        None
+    };
     let _ = flock(&trash, FlockOperation::Unlock);
     let mut first_error = None;
-    for (staging_name, _staging_lock) in to_remove {
-        if let Err(error) = remove_at(&trash, &staging_name, 0)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-        }
+    if let Some((staging_name, _staging_lock)) = staged
+        && let Err(error) = remove_at(&trash, &staging_name, 0)
+    {
+        first_error = Some(error);
+    }
+    if let Err(error) = sweep_abandoned(&trash, &mut tried)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
     }
     first_error.map_or(Ok(()), Err)
 }
@@ -421,10 +426,11 @@ struct TrashDirs {
 }
 
 const STAGING_PREFIX: &[u8] = b".emptying-";
+const ABANDONED_BATCH: usize = 32;
 
 /// Creates a fresh private staging directory inside `trash` held under an
 /// exclusive `flock` until the returned descriptor is dropped, so active
-/// empties are never touched by [`claim_abandoned`]. Must be called while
+/// empties are never touched by [`sweep_abandoned`]. Must be called while
 /// holding the main exclusive `flock` on `trash`.
 fn make_staging(trash: &OwnedFd, owner: Owner) -> io::Result<(CString, OwnedFd)> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -447,17 +453,22 @@ fn make_staging(trash: &OwnedFd, owner: Owner) -> io::Result<(CString, OwnedFd)>
     Err(io::ErrorKind::AlreadyExists.into())
 }
 
-/// Claims any `.emptying-*` staging directories left behind by an earlier
-/// failed or interrupted delete by acquiring an exclusive `flock` on each.
-///
-/// Must be called while holding the main exclusive `flock` on `trash` so it
-/// can never race with [`make_staging`] creating and locking a fresh directory.
-fn claim_abandoned(trash: &OwnedFd) -> io::Result<Vec<(CString, OwnedFd)>> {
+/// Claims up to [`ABANDONED_BATCH`] abandoned `.emptying-*` directories under
+/// the main exclusive `flock` on `trash` so cleanup can never race with
+/// [`make_staging`] or exhaust open file descriptors on large backlogs.
+fn claim_abandoned(
+    trash: &OwnedFd,
+    tried: &mut std::collections::HashSet<CString>,
+) -> io::Result<Vec<(CString, OwnedFd)>> {
     let mut claimed = Vec::new();
     for child in children(trash)? {
-        if !child.as_bytes().starts_with(STAGING_PREFIX) {
+        if claimed.len() >= ABANDONED_BATCH {
+            break;
+        }
+        if !child.as_bytes().starts_with(STAGING_PREFIX) || tried.contains(&child) {
             continue;
         }
+        tried.insert(child.clone());
         let Ok(fd) = open_dir(trash, child.as_c_str()) else {
             continue;
         };
@@ -467,6 +478,33 @@ fn claim_abandoned(trash: &OwnedFd) -> io::Result<Vec<(CString, OwnedFd)>> {
         claimed.push((child, fd));
     }
     Ok(claimed)
+}
+
+/// Retries deletion of abandoned `.emptying-*` staging directories in bounded
+/// batches, acquiring each batch under the main Trash lock and deleting its
+/// contents unlocked.
+fn sweep_abandoned(
+    trash: &OwnedFd,
+    tried: &mut std::collections::HashSet<CString>,
+) -> io::Result<()> {
+    let mut first_error = None;
+    loop {
+        lock_trash(trash, FlockOperation::LockExclusive)?;
+        let claimed = claim_abandoned(trash, tried);
+        let _ = flock(trash, FlockOperation::Unlock);
+        let batch = claimed?;
+        if batch.is_empty() {
+            break;
+        }
+        for (staging_name, _staging_lock) in batch {
+            if let Err(error) = remove_at(trash, &staging_name, 0)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn lock_trash(trash: &OwnedFd, op: FlockOperation) -> io::Result<()> {
@@ -998,19 +1036,28 @@ mod tests {
         empty_trash(&root).expect("initial empty");
 
         let trash_root = root.join(".local/share/Trash");
-        let stale = trash_root.join(".emptying-stale-1");
-        fs::create_dir_all(stale.join("files")).expect("mkdir");
-        fs::write(stale.join("files/leftover.txt"), "old").expect("write");
+        // Create more than ABANDONED_BATCH stale dirs to exercise multi-batch sweeping.
+        let stale: Vec<PathBuf> = (0..ABANDONED_BATCH + 8)
+            .map(|i| {
+                let dir = trash_root.join(format!(".emptying-stale-{i}"));
+                fs::create_dir_all(dir.join("files")).expect("mkdir");
+                fs::write(dir.join("files/leftover.txt"), "old").expect("write");
+                dir
+            })
+            .collect();
 
-        let active = trash_root.join(".emptying-active-2");
+        let active = trash_root.join(".emptying-active");
         fs::create_dir_all(&active).expect("mkdir");
         let active_fd = open_dir(CWD, &active).expect("open");
         lock_trash(&active_fd, FlockOperation::LockExclusive).expect("lock");
 
         // Even with fresh files/info empty, empty_trash sweeps abandoned
-        // staging dirs while leaving actively locked ones untouched.
+        // staging dirs in bounded batches while leaving actively locked ones untouched.
         empty_trash(&root).expect("sweep");
-        assert!(!stale.exists(), "abandoned staging dir must be removed");
+        assert!(
+            stale.iter().all(|dir| !dir.exists()),
+            "all abandoned staging dirs must be removed across batches"
+        );
         assert!(active.exists(), "actively locked staging dir must remain");
         drop(active_fd);
 
