@@ -62,6 +62,7 @@ use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::file_uri;
 use crate::files::FilesRoot;
 use crate::init::{self, AppLauncher, SeatUser, seat_home};
+use crate::shell::DesktopDir;
 use crate::shell_ipc::{self, ShellInfo, ShellRequest, ShellResponse};
 use crate::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
 use crate::xwayland::{X11Socket, XWayland, XWaylandConfig};
@@ -1351,13 +1352,16 @@ impl Session {
                 if !self.arbiter.accepts_viewer_input() {
                     return;
                 }
-                // Paths that leave the files directory are dropped here.
+                // Paths that leave the files directory are dropped here. On
+                // no app, the files land on the desktop, or in its folder
+                // under the point.
                 let dropped = self
                     .files
                     .uri_list(&paths)
-                    .is_some_and(|uris| compositor.drop_files(x, y, &uris));
+                    .is_some_and(|uris| compositor.drop_files(x, y, &uris))
+                    || compositor.drop_on_desktop(x, y, &self.files, &paths);
                 if !dropped {
-                    tracing::debug!(x, y, "a viewer's drop landed on no app that takes it");
+                    tracing::debug!(x, y, "a viewer's drop landed on nothing that takes it");
                 }
             }
             StreamFrame::Resize(viewport) => {
@@ -1897,7 +1901,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         }),
         Box::new(move |request| start_app(&launcher, request)),
     )?;
-    compositor.set_apps(config.apps());
+    show_apps(&mut compositor, config);
     if let Some(user) = config.user {
         std::os::unix::fs::chown(&socket, Some(user.uid), Some(user.gid))?;
     }
@@ -1932,6 +1936,18 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         Ok(Ok(())) => {}
     }
     result.map_err(GuestError::from)
+}
+
+/// Fills the Start menu with the apps, and the desktop with the icons of
+/// `Desktop` in the apps' home.
+fn show_apps(compositor: &mut Compositor, config: &GuestConfig) {
+    compositor.set_apps(config.apps());
+    compositor.set_desktop(DesktopDir::new(
+        &config.home,
+        config.user,
+        config.icon_dirs.clone(),
+        config.browser.clone(),
+    ));
 }
 
 /// Makes the runtime directory, the apps' user's alone.

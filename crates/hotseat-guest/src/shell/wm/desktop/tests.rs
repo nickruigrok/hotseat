@@ -1,0 +1,594 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use hotseat_proto::{InputEvent, MouseButton, SeatMode, TaskbarPosition, Theme, ThemeConfig};
+
+use super::super::{BAR, ShellAction, WindowManager};
+use super::{
+    CONTEXT_PADDING, DESKTOP_GAP, DESKTOP_MARGIN, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH,
+    DesktopDrop, MenuCommand,
+};
+use crate::apps::AppEntry;
+use crate::damage::Rect;
+use crate::shell::desktop::{DesktopItem, DesktopKind};
+use crate::ui::icons::Glyph;
+
+const DIR: &str = "/home/seat/Desktop";
+
+fn app(id: &str, name: &str) -> AppEntry {
+    AppEntry {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        comment: None,
+        program: id.into(),
+        args: Vec::new(),
+        is_browser: false,
+        icon: None,
+        icon_name: None,
+    }
+}
+
+fn item(name: &str, kind: DesktopKind) -> DesktopItem {
+    DesktopItem {
+        name: name.to_owned(),
+        kind,
+    }
+}
+
+/// A folder, a shortcut and two files, in the grid's order.
+fn items() -> Vec<DesktopItem> {
+    vec![
+        item("Projects", DesktopKind::Folder),
+        item(
+            "editor.desktop",
+            DesktopKind::Shortcut(Box::new(app("editor", "Text Editor"))),
+        ),
+        item("notes.md", DesktopKind::File(Glyph::Text)),
+        item("photo.png", DesktopKind::File(Glyph::Image)),
+    ]
+}
+
+/// A 1280 by 800 desktop showing `items`, with the time as a clock that
+/// moves on with each event.
+struct Desk {
+    wm: WindowManager,
+    now: Instant,
+}
+
+impl Desk {
+    fn new(theme: Theme, items: Vec<DesktopItem>) -> Self {
+        let mut wm = WindowManager::new(1280, 800, theme, SeatMode::Human);
+        wm.set_desktop(PathBuf::from(DIR), items);
+        wm.take_damage();
+        Self {
+            wm,
+            now: Instant::now(),
+        }
+    }
+
+    fn input(&mut self, event: &InputEvent) -> Option<ShellAction> {
+        // Far enough apart that two presses are a double click only when
+        // a test says so.
+        self.now += Duration::from_millis(600);
+        self.wm.handle_input(event, self.now)
+    }
+
+    fn press(&mut self, (x, y): (i32, i32), button: MouseButton) -> Option<ShellAction> {
+        let (x, y) = (u16::try_from(x).expect("x"), u16::try_from(y).expect("y"));
+        let pressed = self.input(&InputEvent::PointerDown { x, y, button });
+        let released = self.input(&InputEvent::PointerUp { x, y, button });
+        pressed.or(released)
+    }
+
+    fn click(&mut self, at: (i32, i32)) -> Option<ShellAction> {
+        self.press(at, MouseButton::Left)
+    }
+
+    fn right_click(&mut self, at: (i32, i32)) -> Option<ShellAction> {
+        self.press(at, MouseButton::Right)
+    }
+
+    /// Two clicks 100 milliseconds apart; what the second did.
+    fn double_click(&mut self, at: (i32, i32)) -> Option<ShellAction> {
+        let (x, y) = (
+            u16::try_from(at.0).expect("x"),
+            u16::try_from(at.1).expect("y"),
+        );
+        let button = MouseButton::Left;
+        let mut action = None;
+        for _ in 0..2 {
+            self.now += Duration::from_millis(50);
+            action = self
+                .wm
+                .handle_input(&InputEvent::PointerDown { x, y, button }, self.now);
+            self.now += Duration::from_millis(50);
+            self.wm
+                .handle_input(&InputEvent::PointerUp { x, y, button }, self.now);
+        }
+        action
+    }
+
+    fn key(&mut self, code: &str) -> Option<ShellAction> {
+        self.key_typing(code, 0)
+    }
+
+    /// Opens a window snapped to the right half of the screen, clear of
+    /// the icons.
+    fn window_on_the_right(&mut self) -> crate::shell::WindowId {
+        let window = self.wm.add_window("App");
+        let code = |code: &str| code.to_owned();
+        self.input(&InputEvent::KeyDown {
+            keysym: 0,
+            code: code("MetaLeft"),
+        });
+        self.key("ArrowRight");
+        self.input(&InputEvent::KeyUp {
+            keysym: 0,
+            code: code("MetaLeft"),
+        });
+        assert_eq!(self.wm.window(window).expect("open").rect().x(), 640);
+        window
+    }
+
+    fn key_typing(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
+        let code = code.to_owned();
+        let action = self.input(&InputEvent::KeyDown {
+            keysym,
+            code: code.clone(),
+        });
+        self.input(&InputEvent::KeyUp { keysym, code });
+        action
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for typed in text.chars() {
+            assert_eq!(self.key_typing("KeyQ", u32::from(typed)), None);
+        }
+    }
+
+    /// The middle of the `index`th icon.
+    fn icon(&self, index: usize) -> (i32, i32) {
+        let tile = self.wm.desktop_tile(index).expect("a tile");
+        (tile.x() + tile.width() / 2, tile.y() + 20)
+    }
+
+    fn selected(&self) -> Option<&str> {
+        let index = self.wm.desktop_selected()?;
+        Some(self.wm.desktop_items()[index].name.as_str())
+    }
+
+    fn menu(&self) -> Vec<MenuCommand> {
+        self.wm
+            .context_menu()
+            .map(|menu| menu.commands.clone())
+            .unwrap_or_default()
+    }
+
+    /// Picks the context menu's item `command`.
+    fn pick(&mut self, command: MenuCommand) -> Option<ShellAction> {
+        let menu = self.wm.context_menu().expect("a menu").clone();
+        let index = menu
+            .commands
+            .iter()
+            .position(|&listed| listed == command)
+            .expect("listed");
+        let row = menu.item(index).expect("a row");
+        self.click((row.x() + 10, row.y() + row.height() / 2))
+    }
+}
+
+/// An empty spot on the desktop, right of the icons and left of a window
+/// on the right half.
+const EMPTY: (i32, i32) = (400, 300);
+/// A spot in that window.
+const IN_WINDOW: (i32, i32) = (900, 300);
+
+fn path(name: &str) -> PathBuf {
+    Path::new(DIR).join(name)
+}
+
+fn taskbar(position: TaskbarPosition) -> Theme {
+    Theme::Config(Box::new(ThemeConfig {
+        taskbar: Some(position),
+        ..ThemeConfig::default()
+    }))
+}
+
+#[test]
+fn icons_fill_columns_down_from_the_work_areas_corner_wherever_the_taskbar_is() {
+    let many: Vec<DesktopItem> = (0..20)
+        .map(|index| {
+            item(
+                &format!("file {index:02}.txt"),
+                DesktopKind::File(Glyph::Text),
+            )
+        })
+        .collect();
+    for position in [
+        TaskbarPosition::Bottom,
+        TaskbarPosition::Top,
+        TaskbarPosition::Hidden,
+    ] {
+        let desk = Desk::new(taskbar(position), many.clone());
+        let work = desk.wm.work_area();
+        let first = desk.wm.desktop_tile(0).expect("a tile");
+        assert_eq!(
+            first,
+            Rect::new_clamped(
+                work.x() + DESKTOP_MARGIN,
+                work.y() + DESKTOP_MARGIN,
+                DESKTOP_TILE_WIDTH,
+                DESKTOP_TILE_HEIGHT
+            ),
+            "{position:?}"
+        );
+        let rows = (0..many.len())
+            .take_while(|&index| desk.wm.desktop_tile(index).expect("a tile").x() == first.x())
+            .count();
+        let second_column = desk.wm.desktop_tile(rows).expect("a tile");
+        assert_eq!(
+            (second_column.x(), second_column.y()),
+            (first.right() + DESKTOP_GAP, first.y()),
+            "{position:?}"
+        );
+        // A column fills the work area's height, clear of the taskbar.
+        let last = desk.wm.desktop_tile(rows - 1).expect("a tile");
+        assert!(
+            last.bottom() <= work.bottom() - DESKTOP_MARGIN,
+            "{position:?}"
+        );
+        let below = last.bottom() + DESKTOP_GAP + DESKTOP_TILE_HEIGHT;
+        assert!(below > work.bottom() - DESKTOP_MARGIN, "{position:?}");
+        assert_eq!(desk.wm.desktop_tile(many.len()), None);
+    }
+    let top = Desk::new(taskbar(TaskbarPosition::Top), many);
+    assert_eq!(
+        top.wm.desktop_tile(0).expect("a tile").y(),
+        BAR.height + BAR.margin + DESKTOP_MARGIN
+    );
+}
+
+#[test]
+fn a_click_selects_an_icon_and_takes_the_keyboard_from_the_window() {
+    let mut desk = Desk::new(Theme::default(), items());
+    let window = desk.window_on_the_right();
+    assert_eq!(desk.wm.focused(), Some(window));
+
+    assert_eq!(desk.click(desk.icon(2)), None);
+    assert_eq!(desk.selected(), Some("notes.md"));
+    assert_eq!(desk.wm.focused(), None, "the desktop has the keyboard");
+    assert_eq!(desk.key("KeyA"), None, "no key reaches the window");
+
+    desk.click(EMPTY);
+    assert_eq!(desk.selected(), None);
+    // A click on the window gives it the keyboard back.
+    desk.click(IN_WINDOW);
+    assert_eq!(desk.wm.focused(), Some(window));
+    assert!(matches!(desk.key("KeyA"), Some(ShellAction::Key { .. })));
+}
+
+#[test]
+fn a_double_click_or_enter_opens_an_icon_as_what_it_is() {
+    let mut desk = Desk::new(Theme::default(), items());
+    assert_eq!(
+        desk.double_click(desk.icon(0)),
+        Some(ShellAction::OpenDesktopFolder(path("Projects")))
+    );
+    assert_eq!(
+        desk.double_click(desk.icon(1)),
+        Some(ShellAction::LaunchApp(app("editor", "Text Editor")))
+    );
+    assert_eq!(
+        desk.double_click(desk.icon(3)),
+        Some(ShellAction::OpenDesktopFile(path("photo.png")))
+    );
+    // Two clicks far apart in time open nothing.
+    assert_eq!(desk.click(desk.icon(2)), None);
+    assert_eq!(desk.click(desk.icon(2)), None);
+
+    desk.click(desk.icon(2));
+    assert_eq!(
+        desk.key("Enter"),
+        Some(ShellAction::OpenDesktopFile(path("notes.md")))
+    );
+}
+
+#[test]
+fn arrows_move_the_selection_through_the_grid_and_stop_at_its_edges() {
+    let many: Vec<DesktopItem> = (0..12)
+        .map(|index| {
+            item(
+                &format!("file {index:02}.txt"),
+                DesktopKind::File(Glyph::Text),
+            )
+        })
+        .collect();
+    let mut desk = Desk::new(Theme::default(), many);
+    let rows = (0..12)
+        .take_while(|&index| desk.wm.desktop_tile(index).expect("a tile").x() == DESKTOP_MARGIN)
+        .count();
+    assert!(rows < 12, "two columns");
+    desk.click(EMPTY);
+    desk.key("ArrowDown");
+    assert_eq!(desk.wm.desktop_selected(), Some(0), "the first icon first");
+    desk.key("ArrowUp");
+    assert_eq!(desk.wm.desktop_selected(), Some(0), "stops at the top");
+    desk.key("ArrowDown");
+    assert_eq!(desk.wm.desktop_selected(), Some(1));
+    desk.key("ArrowRight");
+    assert_eq!(desk.wm.desktop_selected(), Some(1 + rows));
+    desk.key("ArrowRight");
+    assert_eq!(
+        desk.wm.desktop_selected(),
+        Some(1 + rows),
+        "no third column"
+    );
+    desk.key("ArrowLeft");
+    desk.key("ArrowLeft");
+    assert_eq!(desk.wm.desktop_selected(), Some(1), "stops at the left");
+    for _ in 0..rows {
+        desk.key("ArrowDown");
+    }
+    assert_eq!(
+        desk.wm.desktop_selected(),
+        Some(rows - 1),
+        "stops at the bottom"
+    );
+    desk.key("Escape");
+    assert_eq!(desk.wm.desktop_selected(), None);
+}
+
+#[test]
+fn delete_and_f2_act_on_the_selected_icon_and_a_rename_commits_with_enter() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(2));
+    assert_eq!(
+        desk.key("Delete"),
+        Some(ShellAction::DesktopDelete("notes.md".to_owned()))
+    );
+
+    assert_eq!(desk.key("F2"), None);
+    let (index, _, field) = desk.wm.desktop_rename().expect("renaming");
+    assert_eq!(index, 2);
+    assert_eq!(field.selection(), 0..5, "the name before its extension");
+    desk.type_text("todo");
+    desk.key("End");
+    for _ in 0..3 {
+        assert_eq!(desk.key("Backspace"), None, "keys edit the name");
+    }
+    assert_eq!(
+        desk.key("Enter"),
+        Some(ShellAction::DesktopRename {
+            from: "notes.md".to_owned(),
+            to: "todo".to_owned(),
+        })
+    );
+    assert!(desk.wm.desktop_rename().is_none());
+
+    // Escape gives up, and an unchanged or blank name renames nothing.
+    desk.key("F2");
+    desk.type_text("x");
+    assert_eq!(desk.key("Escape"), None);
+    assert!(desk.wm.desktop_rename().is_none());
+    desk.key("F2");
+    assert_eq!(desk.key("Enter"), None, "unchanged");
+    desk.key("F2");
+    desk.key("End");
+    for _ in "notes.md".chars() {
+        desk.key("Backspace");
+    }
+    desk.type_text("   ");
+    assert_eq!(desk.key("Enter"), None, "blank");
+
+    // A shortcut keeps its name.
+    desk.click(desk.icon(1));
+    desk.key("F2");
+    assert!(desk.wm.desktop_rename().is_none());
+}
+
+#[test]
+fn a_click_elsewhere_commits_a_rename_and_still_does_what_it_does() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(0));
+    desk.key("F2");
+    let (_, field, _) = desk.wm.desktop_rename().expect("renaming");
+    // A click in the box keeps editing.
+    desk.click((field.x() + 4, field.y() + 4));
+    assert!(desk.wm.desktop_rename().is_some());
+    desk.type_text("Work");
+    assert_eq!(desk.click(desk.icon(3)), None);
+    assert!(desk.wm.desktop_rename().is_none());
+    assert_eq!(
+        desk.wm.take_deferred_action(),
+        Some(ShellAction::DesktopRename {
+            from: "Projects".to_owned(),
+            to: "Work".to_owned(),
+        })
+    );
+    assert_eq!(desk.selected(), Some("photo.png"));
+    assert_eq!(desk.wm.take_deferred_action(), None);
+}
+
+#[test]
+fn the_desktops_context_menu_makes_folders_opens_files_and_refreshes() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(2));
+    assert_eq!(desk.right_click(EMPTY), None);
+    assert_eq!(desk.selected(), None, "a click on the desktop clears it");
+    assert_eq!(
+        desk.menu(),
+        [
+            MenuCommand::NewFolder,
+            MenuCommand::OpenInFiles,
+            MenuCommand::Refresh
+        ]
+    );
+    let menu = desk.wm.context_menu().expect("open").rect;
+    assert_eq!((menu.x(), menu.y()), EMPTY, "at the pointer");
+    assert_eq!(
+        desk.pick(MenuCommand::NewFolder),
+        Some(ShellAction::DesktopNewFolder)
+    );
+    assert!(desk.wm.context_menu().is_none());
+    desk.right_click(EMPTY);
+    assert_eq!(
+        desk.pick(MenuCommand::OpenInFiles),
+        Some(ShellAction::OpenDesktopFolder(PathBuf::from(DIR)))
+    );
+    desk.right_click(EMPTY);
+    assert_eq!(
+        desk.pick(MenuCommand::Refresh),
+        Some(ShellAction::DesktopRefresh)
+    );
+
+    // A click on its padding does nothing; one outside closes it, and
+    // Escape does too.
+    desk.right_click(EMPTY);
+    let menu = desk.wm.context_menu().expect("open").rect;
+    assert_eq!(
+        desk.click((menu.x() + 10, menu.y() + CONTEXT_PADDING / 2)),
+        None
+    );
+    assert!(desk.wm.context_menu().is_some());
+    desk.click((300, 600));
+    assert!(desk.wm.context_menu().is_none());
+    desk.right_click(EMPTY);
+    desk.key("Escape");
+    assert!(desk.wm.context_menu().is_none());
+    // The keyboard picks an item too.
+    desk.right_click(EMPTY);
+    desk.key("ArrowDown");
+    desk.key("ArrowDown");
+    assert_eq!(
+        desk.key("Enter"),
+        Some(ShellAction::OpenDesktopFolder(PathBuf::from(DIR)))
+    );
+}
+
+#[test]
+fn an_icons_context_menu_opens_renames_and_deletes_it() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.right_click(desk.icon(3));
+    assert_eq!(desk.selected(), Some("photo.png"), "and selects it");
+    assert_eq!(
+        desk.menu(),
+        [MenuCommand::Open, MenuCommand::Rename, MenuCommand::Delete]
+    );
+    assert_eq!(
+        desk.pick(MenuCommand::Open),
+        Some(ShellAction::OpenDesktopFile(path("photo.png")))
+    );
+    desk.right_click(desk.icon(3));
+    assert_eq!(
+        desk.pick(MenuCommand::Delete),
+        Some(ShellAction::DesktopDelete("photo.png".to_owned()))
+    );
+    desk.right_click(desk.icon(3));
+    assert_eq!(desk.pick(MenuCommand::Rename), None);
+    assert_eq!(desk.wm.desktop_rename().map(|(index, ..)| index), Some(3));
+    desk.key("Escape");
+
+    desk.right_click(desk.icon(1));
+    assert_eq!(desk.menu(), [MenuCommand::Open, MenuCommand::Delete]);
+    assert_eq!(
+        desk.pick(MenuCommand::Open),
+        Some(ShellAction::LaunchApp(app("editor", "Text Editor")))
+    );
+}
+
+#[test]
+fn a_context_menu_stays_inside_the_work_area() {
+    let mut desk = Desk::new(Theme::default(), items());
+    let work = desk.wm.work_area();
+    desk.right_click((work.right() - 2, work.bottom() - 2));
+    let menu = desk.wm.context_menu().expect("open").rect;
+    assert_eq!(menu.right(), work.right());
+    assert_eq!(menu.bottom(), work.bottom());
+}
+
+#[test]
+fn a_start_menu_apps_context_menu_adds_it_to_the_desktop() {
+    let mut desk = Desk::new(Theme::default(), items());
+    let calculator = app("calc", "Calculator");
+    desk.wm
+        .set_apps(vec![calculator.clone(), app("files", "Files")]);
+    let launcher = desk.wm.taskbar_layout().expect("taskbar").launcher;
+    desk.click((launcher.x() + 4, launcher.y() + 4));
+    let tile = desk
+        .wm
+        .launcher_menu_layout()
+        .expect("open")
+        .item(0)
+        .expect("a tile");
+    let at = (tile.x() + 10, tile.y() + 10);
+    assert_eq!(desk.right_click(at), None, "nothing starts");
+    assert_eq!(desk.menu(), [MenuCommand::AddToDesktop]);
+    assert!(desk.wm.launcher_menu().is_some(), "over the Start menu");
+    assert_eq!(
+        desk.pick(MenuCommand::AddToDesktop),
+        Some(ShellAction::AddToDesktop(calculator))
+    );
+    assert!(desk.wm.context_menu().is_none());
+    assert!(desk.wm.launcher_menu().is_some());
+}
+
+#[test]
+fn drops_land_on_the_desktop_or_in_a_folder_but_not_on_windows_or_the_taskbar() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.window_on_the_right();
+    let at = |desk: &Desk, (x, y): (i32, i32)| desk.wm.desktop_drop_target(x, y);
+    assert_eq!(at(&desk, EMPTY), Some(DesktopDrop::Desktop));
+    assert_eq!(
+        at(&desk, desk.icon(0)),
+        Some(DesktopDrop::Folder("Projects".to_owned()))
+    );
+    assert_eq!(
+        at(&desk, desk.icon(2)),
+        Some(DesktopDrop::Desktop),
+        "a file's icon"
+    );
+    assert_eq!(at(&desk, IN_WINDOW), None, "a window");
+    let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
+    assert_eq!(at(&desk, (bar.x() + bar.width() / 2, bar.y() + 4)), None);
+    // A desktop with no folder takes nothing.
+    let bare = WindowManager::new(1280, 800, Theme::default(), SeatMode::Human);
+    assert_eq!(bare.desktop_drop_target(10, 10), None);
+}
+
+#[test]
+fn listing_again_keeps_the_selection_while_its_icon_is_there() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(3));
+    let mut changed = items();
+    changed.insert(0, item("Archive", DesktopKind::Folder));
+    desk.wm.set_desktop(PathBuf::from(DIR), changed.clone());
+    assert_eq!(desk.selected(), Some("photo.png"));
+    changed.retain(|item| item.name != "photo.png");
+    desk.wm.set_desktop(PathBuf::from(DIR), changed.clone());
+    assert_eq!(desk.selected(), None);
+    // The same icons again redraw nothing.
+    desk.wm.take_damage();
+    desk.wm.set_desktop(PathBuf::from(DIR), changed);
+    assert_eq!(desk.wm.take_damage(), []);
+}
+
+#[test]
+fn selecting_redraws_only_the_two_icons() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(0));
+    desk.wm.take_damage();
+    desk.key("ArrowDown");
+    let tiles = desk
+        .wm
+        .desktop_tile(0)
+        .expect("a tile")
+        .union(desk.wm.desktop_tile(1).expect("a tile"));
+    let damage = desk.wm.take_damage();
+    assert_ne!(damage, [], "the selection moved");
+    assert!(
+        damage
+            .iter()
+            .all(|rect| rect.intersect(tiles) == Some(*rect)),
+        "{damage:?}"
+    );
+}

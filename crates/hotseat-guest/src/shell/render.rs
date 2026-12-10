@@ -10,6 +10,8 @@
 //! switcher blur what is drawn behind them, windows and all, as they are
 //! drawn: they are small, so it is cheap. Window and popup shadows are
 //! blurred once per corner radius and scheme, and drawn as nine slices.
+//! The desktop's icons, on the wallpaper under the windows, and its
+//! context menus are drawn in [`desktop`].
 //!
 //! A new wallpaper or scheme crossfades over the old one, and a new accent
 //! eases in, while the compositor ticks the renderer; drawn without a
@@ -18,6 +20,8 @@
 //! The frame is shared with the encoder without copying it: while the
 //! encoder still reads one frame, the next is drawn into a second, which
 //! only needs what was drawn since it was last current copied over.
+
+mod desktop;
 
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -569,7 +573,9 @@ fn popup_areas(wm: &WindowManager) -> impl Iterator<Item = Rect> {
     let switcher = wm
         .switcher_layout()
         .map(|(card, _)| card.outset(SHADOW_EXTENT));
-    menu.into_iter().chain(switcher)
+    menu.into_iter()
+        .chain(switcher)
+        .chain(desktop::context_menu_area(wm))
 }
 
 /// `image` halved three times: smoothly stretched back to its size, it is
@@ -1139,6 +1145,7 @@ fn draw_scene(
         return;
     }
 
+    desktop::draw_desktop(canvas, wm, labels);
     let focused = wm.focused();
     for window in wm.drawn_windows() {
         let focused = Some(window.id()) == focused;
@@ -1179,6 +1186,7 @@ fn draw_scene(
     if wm.switcher().is_some() {
         draw_switcher(canvas, wm, shadows.popup(), labels);
     }
+    desktop::draw_context_menu(canvas, wm, shadows.popup(), labels);
 }
 
 /// A window on its way in or out: drawn on a layer of what of it lands on
@@ -2212,6 +2220,7 @@ mod tests {
             args: Vec::new(),
             is_browser: false,
             icon: None,
+            icon_name: None,
         }
     }
 
@@ -2806,5 +2815,96 @@ mod tests {
             assert_eq!(pixel(incremental.frame(), x, y), pixel(&closed, x, y));
         }
         assert_matches_full_redraw(&wm, &incremental);
+    }
+
+    /// Desktop icons draw over the wallpaper in both schemes, and
+    /// selecting, hovering, renaming and their menu redraw only what they
+    /// damage.
+    #[test]
+    fn desktop_icons_draw_and_redraw_by_their_damage() {
+        use crate::shell::{DesktopItem, DesktopKind};
+        let pointer = |x: i32, y: i32| (u16::try_from(x).expect("x"), u16::try_from(y).expect("y"));
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let mut wm = WindowManager::new(800, 600, Theme::Mode(scheme), SeatMode::Human);
+            let mut incremental = renderer(&wm);
+            let damage = wm.take_damage();
+            incremental.render(&wm, &damage);
+            let bare = incremental.frame().clone();
+            let items = vec![
+                DesktopItem {
+                    name: "Projects".to_owned(),
+                    kind: DesktopKind::Folder,
+                },
+                DesktopItem {
+                    name: "files.desktop".to_owned(),
+                    kind: DesktopKind::Shortcut(Box::new(app("Files", None))),
+                },
+                DesktopItem {
+                    name: "notes.md".to_owned(),
+                    kind: DesktopKind::File(Glyph::Text),
+                },
+            ];
+            wm.set_desktop("/home/seat/Desktop".into(), items);
+            let damage = wm.take_damage();
+            incremental.render(&wm, &damage);
+            let tile = wm.desktop_tile(0).expect("an icon");
+            let (cx, cy) = (tile.x() + tile.width() / 2, tile.y() + 28);
+            assert_ne!(
+                pixel(incremental.frame(), cx, cy),
+                pixel(&bare, cx, cy),
+                "{scheme:?}"
+            );
+
+            let second = wm.desktop_tile(2).expect("an icon");
+            let (x, y) = pointer(cx, cy);
+            let (sx, sy) = pointer(second.x() + 20, second.y() + 20);
+            let left = MouseButton::Left;
+            let right = MouseButton::Right;
+            let steps = [
+                InputEvent::PointerDown { x, y, button: left },
+                InputEvent::PointerUp { x, y, button: left },
+                InputEvent::PointerMove { x: sx, y: sy },
+                InputEvent::PointerDown {
+                    x: 500,
+                    y: 300,
+                    button: right,
+                },
+                InputEvent::PointerUp {
+                    x: 500,
+                    y: 300,
+                    button: right,
+                },
+                InputEvent::PointerMove { x: 520, y: 320 },
+                InputEvent::KeyDown {
+                    keysym: 0,
+                    code: "Escape".to_owned(),
+                },
+                InputEvent::PointerDown {
+                    x: sx,
+                    y: sy,
+                    button: left,
+                },
+                InputEvent::PointerUp {
+                    x: sx,
+                    y: sy,
+                    button: left,
+                },
+                InputEvent::KeyDown {
+                    keysym: 0,
+                    code: "F2".to_owned(),
+                },
+                InputEvent::KeyDown {
+                    keysym: u32::from('x'),
+                    code: "KeyX".to_owned(),
+                },
+            ];
+            for event in &steps {
+                press(&mut wm, event);
+                let damage = wm.take_damage();
+                incremental.render(&wm, &damage);
+            }
+            assert!(wm.desktop_rename().is_some(), "renaming");
+            assert_matches_full_redraw(&wm, &incremental);
+        }
     }
 }

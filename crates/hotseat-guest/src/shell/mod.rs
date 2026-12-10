@@ -1,16 +1,19 @@
 //! The desktop shell: a classic window manager and the software
 //! compositor that draws it.
 //!
+//! - [`desktop`]: the desktop's icons, from `Desktop` in the apps' home.
 //! - [`theme`]: resolves a Seat's theme into colors and layout choices.
 //! - [`text`]: single-line labels.
 //! - [`wm`]: windows, taskbar, snapping, `Alt+Tab` and shortcuts.
 //! - [`render`]: draws it all, redrawing only damage.
 
+pub mod desktop;
 pub mod render;
 pub mod text;
 pub mod theme;
 pub mod wm;
 
+pub use desktop::{DesktopDir, DesktopItem, DesktopKind};
 pub use render::ShellRenderer;
 pub use text::{TextRenderer, TextStyle};
 pub use theme::{Palette, ShellStyle};

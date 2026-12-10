@@ -4,8 +4,13 @@
 //! finds their way at once.
 //!
 //! It owns layout and interaction only. It records exactly which screen
-//! rectangles changed; [`super::ShellRenderer`] redraws just those.
+//! rectangles changed; [`super::ShellRenderer`] redraws just those. The
+//! desktop's icons and context menus are in [`desktop`].
 
+mod desktop;
+
+use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hotseat_proto::{
@@ -13,6 +18,11 @@ use hotseat_proto::{
 };
 use tiny_skia::Pixmap;
 
+pub use self::desktop::{
+    CONTEXT_ITEM_HEIGHT, CONTEXT_PADDING, ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP,
+    DESKTOP_LABEL_TOP, DESKTOP_LINE, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, DesktopDrop,
+    MenuCommand,
+};
 use super::text::clip_label;
 use super::theme::ShellStyle;
 use super::{to_f32, to_i32};
@@ -183,6 +193,8 @@ pub enum Hover {
     Mode,
     /// The taskbar's clock.
     Clock,
+    /// A desktop icon, by its place in the grid.
+    DesktopIcon(usize),
 }
 
 /// What the shell asks of the compositor after an input event. Events the
@@ -206,8 +218,28 @@ pub enum ShellAction {
     },
     /// Ask this window's app to close.
     Close(WindowId),
-    /// Start this app, chosen in the Start menu.
+    /// Start this app, chosen in the Start menu or by its shortcut on the
+    /// desktop.
     LaunchApp(AppEntry),
+    /// Open this folder, on the desktop or the desktop's own, in Files.
+    OpenDesktopFolder(PathBuf),
+    /// Open this file on the desktop as the Files app opens one.
+    OpenDesktopFile(PathBuf),
+    /// Make a new folder on the desktop.
+    DesktopNewFolder,
+    /// Rename this desktop icon's file.
+    DesktopRename {
+        /// Its file name.
+        from: String,
+        /// The name it gets.
+        to: String,
+    },
+    /// Delete this desktop icon's file or folder.
+    DesktopDelete(String),
+    /// List the desktop's folder again.
+    DesktopRefresh,
+    /// Put a shortcut to this app on the desktop.
+    AddToDesktop(AppEntry),
 }
 
 /// One window.
@@ -600,6 +632,7 @@ enum Part {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    ContextMenu,
     Menu,
     Overlay(WindowId),
     Launcher,
@@ -608,6 +641,7 @@ enum Hit {
     Clock,
     Taskbar,
     Window(WindowId, Part),
+    DesktopIcon(usize),
     Desktop,
 }
 
@@ -770,6 +804,8 @@ pub struct WindowManager {
     mark_windows: (Option<WindowId>, Option<WindowId>),
     /// Whether the last tick drew a frame of an animation.
     animating: bool,
+    /// The icons under the windows, and their menus.
+    desktop: desktop::Desktop,
 }
 
 impl WindowManager {
@@ -811,6 +847,7 @@ impl WindowManager {
             mark: Tween::settled(1.0),
             mark_windows: (None, None),
             animating: false,
+            desktop: desktop::Desktop::default(),
         }
     }
 
@@ -910,9 +947,13 @@ impl WindowManager {
         }
     }
 
-    /// The window with keyboard focus: the topmost one not minimized.
+    /// The window with keyboard focus: the topmost one not minimized,
+    /// unless the desktop took the keyboard.
     #[must_use]
     pub fn focused(&self) -> Option<WindowId> {
+        if self.desktop.focused && !self.is_borderless() {
+            return None;
+        }
         self.windows
             .iter()
             .rev()
@@ -1494,6 +1535,7 @@ impl WindowManager {
 
     /// Opens a window, cascaded from the last, focused and on top.
     pub fn add_window(&mut self, title: impl Into<String>) -> WindowId {
+        self.leave_desktop();
         let id = self.next_id();
         let work = self.work_area();
         let slot = i32::try_from(self.windows.len()).unwrap_or(0) % CASCADE_SLOTS;
@@ -1928,6 +1970,7 @@ impl WindowManager {
             self.damage.add_all();
         }
         self.close_launcher_menu();
+        self.reset_desktop_input();
         match self.drag {
             Some(Drag::Button(id, button)) => self.damage_button(id, button),
             Some(Drag::Pill { dragging: true, .. }) => self.damage_taskbar(),
@@ -1968,6 +2011,7 @@ impl WindowManager {
         self.switcher = None;
         self.launcher_menu = None;
         self.closing_menu = None;
+        self.desktop.menu_closed();
         self.menu_rise = Tween::settled(0.0);
         self.snap_preview = None;
         self.hover = None;
@@ -2025,7 +2069,10 @@ impl WindowManager {
             None => {
                 let hit = self.hit_test(x, y);
                 self.update_hover(hit);
-                self.hover_menu_row(x, y);
+                if hit != Hit::ContextMenu {
+                    self.hover_menu_row(x, y);
+                }
+                self.hover_context_menu(x, y);
                 match hit {
                     Hit::Window(id, Part::Client) | Hit::Overlay(id) => {
                         self.pointer_action(id, x, y)
@@ -2054,6 +2101,9 @@ impl WindowManager {
             None => {}
         }
         let hit = self.hit_test(x, y);
+        if let ControlFlow::Break(action) = self.press_desktop_popups(hit, (x, y), button) {
+            return action;
+        }
         if self.launcher_menu.is_some() {
             match hit {
                 Hit::Menu => return self.press_menu(x, y, button),
@@ -2076,6 +2126,9 @@ impl WindowManager {
             });
             return self.pointer_action(id, x, y);
         }
+        if let Hit::Desktop | Hit::DesktopIcon(_) = hit {
+            return self.press_desktop(hit, (x, y), button, now);
+        }
         if button != MouseButton::Left {
             return None;
         }
@@ -2095,11 +2148,13 @@ impl WindowManager {
                 });
                 None
             }
-            Hit::Menu
+            Hit::ContextMenu
+            | Hit::Menu
             | Hit::Mode
             | Hit::Clock
             | Hit::Taskbar
             | Hit::Desktop
+            | Hit::DesktopIcon(_)
             | Hit::Window(_, Part::Client)
             | Hit::Overlay(_) => None,
             Hit::Window(id, Part::Button(button)) => {
@@ -2248,7 +2303,11 @@ impl WindowManager {
 
     fn key_down(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
         self.modifiers.update(code, true);
-        // The open Start menu takes every key; none reaches a window.
+        // An open context menu takes every key, then the open Start menu;
+        // none reaches a window.
+        if self.context_menu().is_some() {
+            return self.context_menu_key(code);
+        }
         if self.launcher_menu.is_some() {
             return self.menu_key(code, keysym);
         }
@@ -2274,6 +2333,7 @@ impl WindowManager {
                 }
                 None
             }
+            _ if focused.is_none() && self.desktop_active() => self.desktop_key(code, keysym),
             _ => self.forward_key_down(code),
         }
     }
@@ -2317,6 +2377,12 @@ impl WindowManager {
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
         if self
+            .context_menu()
+            .is_some_and(|menu| menu.rect.contains(x, y))
+        {
+            return Hit::ContextMenu;
+        }
+        if self
             .launcher_menu_layout()
             .is_some_and(|layout| layout.card.contains(x, y))
         {
@@ -2354,7 +2420,8 @@ impl WindowManager {
                 return Hit::Window(window.id, part);
             }
         }
-        Hit::Desktop
+        self.desktop_item_at(x, y)
+            .map_or(Hit::Desktop, Hit::DesktopIcon)
     }
 
     fn window_part(&self, window: &Window, x: i32, y: i32) -> Option<Part> {
@@ -2389,6 +2456,7 @@ impl WindowManager {
             Hit::Mode => Some(Hover::Mode),
             Hit::Clock => Some(Hover::Clock),
             Hit::Window(id, Part::Button(button)) => Some(Hover::Button(id, button)),
+            Hit::DesktopIcon(index) => Some(Hover::DesktopIcon(index)),
             _ => None,
         };
         self.cursor = match hit {
@@ -2417,6 +2485,7 @@ impl WindowManager {
                 .find(|&(pill, _)| pill == id)
                 .map(|(_, rect)| rect),
             Hover::Button(id, button) => self.button_rect(id, button),
+            Hover::DesktopIcon(index) => self.desktop_tile(index),
         }
     }
 
@@ -2579,14 +2648,19 @@ impl WindowManager {
     }
 
     /// A press on the open Start menu: an app starts with the primary
-    /// button; anywhere else on it, nothing happens, and nothing behind it
-    /// gets the press.
+    /// button, and the secondary opens its context menu; anywhere else on
+    /// it, nothing happens, and nothing behind it gets the press.
     fn press_menu(&mut self, x: i32, y: i32, button: MouseButton) -> Option<ShellAction> {
-        if button != MouseButton::Left {
-            return None;
-        }
         let index = self.launcher_menu_layout()?.item_at(x, y)?;
-        self.launch_match(index)
+        match button {
+            MouseButton::Left => self.launch_match(index),
+            MouseButton::Right => {
+                let app = self.launcher_match(index)?.clone();
+                self.open_app_menu((x, y), app);
+                None
+            }
+            MouseButton::Middle => None,
+        }
     }
 
     /// Closes the Start menu and starts its `index`th match.
@@ -3073,6 +3147,7 @@ impl WindowManager {
             return;
         };
         let was_focused = self.focused();
+        self.leave_desktop();
         if was_focused == Some(id) && index + 1 == self.windows.len() {
             return;
         }
@@ -3743,6 +3818,7 @@ mod tests {
             args: vec!["--from-menu".into()],
             is_browser,
             icon: None,
+            icon_name: None,
         }
     }
 
@@ -3752,6 +3828,7 @@ mod tests {
         desk.wm.set_apps(vec![
             AppEntry {
                 icon: Pixmap::new(4, 4).map(std::sync::Arc::new),
+                icon_name: None,
                 ..entry("chromium", "Chromium", Some("Browse the web"), true)
             },
             entry("calc", "Calculator", Some("Do sums"), false),
@@ -5015,6 +5092,7 @@ mod tests {
             args: Vec::new(),
             is_browser: false,
             icon: None,
+            icon_name: None,
         }]);
         let launcher = desk.wm.taskbar_layout().expect("taskbar").launcher;
         desk.down(launcher.x() + 2, launcher.y() + 2);

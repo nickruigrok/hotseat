@@ -14,9 +14,12 @@ use hotseat_guest::apps::AppEntry;
 use hotseat_guest::damage::Rect;
 use hotseat_guest::files_app::{self, FilesView};
 use hotseat_guest::settings::{Section, SettingsView, WINDOW_SIZE};
-use hotseat_guest::shell::{ShellRenderer, ShellStyle, TextRenderer, WindowManager};
+use hotseat_guest::shell::{
+    DesktopItem, DesktopKind, ShellRenderer, ShellStyle, TextRenderer, WindowManager,
+};
 use hotseat_guest::shell_ipc::ShellInfo;
 use hotseat_guest::ui::draw::LabelCache;
+use hotseat_guest::ui::icons::Glyph;
 use hotseat_guest::ui::window::{AppView, PointerEvent};
 use hotseat_proto::{ColorScheme, InputEvent, MouseButton, SeatMode, Theme, Viewport};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
@@ -94,6 +97,7 @@ fn app(id: &str, name: &str, comment: &str) -> AppEntry {
         args: Vec::new(),
         is_browser: id == "chromium",
         icon: (id == "chromium").then(browser_icon),
+        icon_name: None,
     }
 }
 
@@ -387,6 +391,66 @@ fn desktop_files(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
     renderer.frame().clone()
 }
 
+/// The desktop, 1280 by 800, with folders, app shortcuts and files of
+/// each kind on it, one icon right-clicked for its menu, and a browser
+/// open on the right half.
+fn desktop_icons(scheme: ColorScheme) -> Pixmap {
+    let (width, height) = (1280, 800);
+    let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
+    wm.set_clock("09:41");
+    let item = |name: &str, kind: DesktopKind| DesktopItem {
+        name: name.to_owned(),
+        kind,
+    };
+    let shortcut = |id: &str, name: &str, comment: &str| {
+        DesktopKind::Shortcut(Box::new(app(id, name, comment)))
+    };
+    wm.set_desktop(
+        PathBuf::from("/home/seat/Desktop"),
+        vec![
+            item("Projects", DesktopKind::Folder),
+            item("Screenshots", DesktopKind::Folder),
+            item(
+                "chromium.desktop",
+                shortcut("chromium", "Chromium", "Browse the web"),
+            ),
+            item(
+                "foot.desktop",
+                shortcut("foot", "Terminal", "A command line"),
+            ),
+            item("backup.zip", DesktopKind::File(Glyph::Archive)),
+            item("dashboard.png", DesktopKind::File(Glyph::Image)),
+            item("deploy.rs", DesktopKind::File(Glyph::Code)),
+            item("notes.md", DesktopKind::File(Glyph::Text)),
+            item(
+                "Q4 Summary for the board meeting.pdf",
+                DesktopKind::File(Glyph::Pdf),
+            ),
+        ],
+    );
+    let id = wm.add_window("New Tab - Chromium");
+    wm.set_app_id(id, "chromium");
+    // Meta and the right arrow snap it to the right half.
+    for code in ["MetaLeft", "ArrowRight"] {
+        let (code, keysym) = (code.to_owned(), 0);
+        wm.handle_input(&InputEvent::KeyDown { keysym, code }, Instant::now());
+    }
+    for code in ["ArrowRight", "MetaLeft"] {
+        let (code, keysym) = (code.to_owned(), 0);
+        wm.handle_input(&InputEvent::KeyUp { keysym, code }, Instant::now());
+    }
+    let tile = wm.desktop_tile(5).expect("dashboard.png");
+    let x = u16::try_from(tile.x() + tile.width() / 2).expect("x");
+    let y = u16::try_from(tile.y() + tile.height() / 2).expect("y");
+    let button = MouseButton::Right;
+    wm.handle_input(&InputEvent::PointerDown { x, y, button }, Instant::now());
+    wm.handle_input(&InputEvent::PointerUp { x, y, button }, Instant::now());
+    assert!(wm.context_menu().is_some(), "the icon's menu is open");
+    let mut renderer = ShellRenderer::with_text(&wm, text()).expect("renderer");
+    renderer.render(&wm, &[Rect::new_clamped(0, 0, width.into(), height.into())]);
+    renderer.frame().clone()
+}
+
 #[test]
 fn render_ui_previews() {
     let out = std::env::var_os("HOTSEAT_RENDER_PREVIEWS_DIR").map(PathBuf::from);
@@ -436,6 +500,7 @@ fn render_ui_previews() {
             format!("desktop-files-{name}.png"),
             desktop_files(&home, scheme),
         ));
+        previews.push((format!("desktop-icons-{name}.png"), desktop_icons(scheme)));
         for (file, pixmap) in previews {
             let first = pixmap.pixels().first().copied();
             assert!(

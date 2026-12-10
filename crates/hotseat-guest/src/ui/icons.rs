@@ -958,6 +958,7 @@ mod tests {
             args: Vec::new(),
             is_browser,
             icon: None,
+            icon_name: None,
         }
     }
 

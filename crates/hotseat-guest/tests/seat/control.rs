@@ -1504,6 +1504,65 @@ fn a_persons_dropped_files_reach_the_app_under_them() {
     );
 }
 
+/// Files a person drops on the empty desktop are copied onto it and show
+/// as icons; a drop on a window stays the window's, even one that takes no
+/// drops.
+#[test]
+fn a_persons_files_dropped_on_the_desktop_land_on_it() {
+    let dir = test_dir();
+    let mut guest = Guest::start_in(dir.clone(), Viewport::default(), |_| {});
+    std::fs::create_dir_all(dir.join("files/drops")).expect("files");
+    std::fs::create_dir_all(dir.join("home")).expect("home");
+    std::fs::write(dir.join("files/q1 report.pdf"), b"%PDF").expect("a file");
+    std::fs::write(dir.join("files/drops/notes.md"), b"# notes").expect("a file");
+    guest.set_mode(SeatMode::Human, "person-1");
+    let first_icon = |guest: &mut Guest| {
+        let ActionData::Screenshot { data, .. } = guest.ok(ControlAction::Screenshot) else {
+            panic!("not a screenshot");
+        };
+        let (width, _, rgba) = decode_webp(&data);
+        (12..100)
+            .step_by(4)
+            .flat_map(|y| (12..100).step_by(4).map(move |x| (x, y)))
+            .map(|(x, y)| pixel(&rgba, width, x, y))
+            .collect::<Vec<_>>()
+    };
+    let bare = first_icon(&mut guest);
+
+    guest.send(&HostMessage::Stream(StreamFrame::FileDrop {
+        x: 600,
+        y: 300,
+        paths: vec!["q1 report.pdf".to_owned(), "drops/notes.md".to_owned()],
+    }));
+    guest.windows();
+    let desktop = dir.join("home/Desktop");
+    assert_eq!(
+        std::fs::read(desktop.join("q1 report.pdf")).expect("copied"),
+        b"%PDF"
+    );
+    assert_eq!(
+        std::fs::read(desktop.join("notes.md")).expect("copied"),
+        b"# notes"
+    );
+    assert_ne!(first_icon(&mut guest), bare, "the icons show");
+
+    let mut app = Client::connect(&guest.wayland);
+    open_red_window(&mut app);
+    let at = point(&guest.windows().remove(0), 5, 5);
+    guest.send(&HostMessage::Stream(StreamFrame::FileDrop {
+        x: at.x,
+        y: at.y,
+        paths: vec!["q1 report.pdf".to_owned()],
+    }));
+    guest.windows();
+    let mut names: Vec<_> = std::fs::read_dir(&desktop)
+        .expect("the desktop")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["notes.md", "q1 report.pdf"]);
+}
+
 /// A built-in app hands a file to the viewer of the person driving, only
 /// from the files directory, and one the host could get.
 #[test]

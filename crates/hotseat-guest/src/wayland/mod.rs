@@ -13,7 +13,8 @@
 //! [`Compositor`] runs on one thread around a synchronous `poll` loop over
 //! the Wayland socket, its clients and a wake-up socket for host commands.
 //! An idle desktop sleeps in `poll`: no damage, no frame callbacks, no
-//! frames, and one wake-up a minute for the taskbar clock.
+//! frames, one wake-up a minute for the taskbar clock and, with desktop
+//! icons, one a second to look whether their folder changed.
 
 mod data;
 pub(crate) mod keys;
@@ -69,11 +70,18 @@ use crate::a11y::A11yWindow;
 use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
-use crate::shell::{ShellAction, ShellRenderer, WindowId, WindowManager};
+use crate::file_uri;
+use crate::files::FilesRoot;
+use crate::shell::desktop::Stamp;
+use crate::shell::wm::DesktopDrop;
+use crate::shell::{DesktopDir, ShellAction, ShellRenderer, WindowId, WindowManager};
 use crate::xwayland::{Server, XWayland};
 
 /// Frames and frame callbacks run at most this often: 60 a second.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// How often the desktop's folder is looked at for changes made elsewhere:
+/// in a terminal, in Files or by an agent.
+const DESKTOP_POLL: Duration = Duration::from_secs(1);
 /// How deep popups and subsurfaces may nest before the rest are ignored.
 const MAX_TREE_DEPTH: usize = 16;
 /// The largest client cursor image sent to viewers.
@@ -201,6 +209,11 @@ pub struct Compositor {
     x11_server: Option<Server>,
     /// When the taskbar clock next turns a minute.
     clock_due: Instant,
+    /// The desktop's icons' folder, when the desktop shows one.
+    desktop: Option<DesktopDir>,
+    /// When it changed as last listed, and when it is next looked at.
+    desktop_stamp: Option<Stamp>,
+    desktop_due: Instant,
 }
 
 impl fmt::Debug for Compositor {
@@ -260,6 +273,9 @@ impl Compositor {
             xwayland: None,
             x11_server: None,
             clock_due: Instant::now(),
+            desktop: None,
+            desktop_stamp: None,
+            desktop_due: Instant::now(),
         };
         compositor.tick_clock();
         Ok(compositor)
@@ -276,6 +292,131 @@ impl Compositor {
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.state.wm.set_apps(apps);
         self.state.wm_has_damage = true;
+    }
+
+    /// Shows the icons of `desktop` under the windows, kept up to date with
+    /// its folder.
+    pub fn set_desktop(&mut self, desktop: DesktopDir) {
+        self.desktop = Some(desktop);
+        self.refresh_desktop();
+    }
+
+    /// Lists the desktop's folder again and shows what is in it.
+    fn refresh_desktop(&mut self) {
+        let Some(desktop) = &self.desktop else {
+            return;
+        };
+        self.desktop_stamp = desktop.stamp();
+        self.desktop_due = Instant::now() + DESKTOP_POLL;
+        let items = desktop.scan();
+        self.state
+            .wm
+            .set_desktop(desktop.path().to_path_buf(), items);
+        self.state.wm_has_damage = true;
+    }
+
+    /// Lists the desktop's folder again if it changed since it was last
+    /// listed, once [`DESKTOP_POLL`] has passed.
+    fn watch_desktop(&mut self, now: Instant) {
+        if now < self.desktop_due {
+            return;
+        }
+        self.desktop_due = now + DESKTOP_POLL;
+        let stamp = self.desktop.as_ref().and_then(DesktopDir::stamp);
+        if stamp != self.desktop_stamp {
+            self.refresh_desktop();
+        }
+    }
+
+    /// Makes a change to the desktop's folder, logging why it failed,
+    /// then shows the folder as it is now.
+    fn change_desktop<T>(
+        &mut self,
+        change: impl FnOnce(&DesktopDir) -> io::Result<T>,
+    ) -> Option<T> {
+        let changed = change(self.desktop.as_ref()?)
+            .inspect_err(|error| tracing::warn!(%error, "couldn't change the desktop"))
+            .ok();
+        self.refresh_desktop();
+        changed
+    }
+
+    /// Does what the desktop asked: opens one of its icons or changes its
+    /// folder.
+    fn desktop_action(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::OpenDesktopFolder(path) => {
+                if let Some(desktop) = &self.desktop
+                    && path == desktop.path()
+                    && let Err(error) = desktop.ensure_dir()
+                {
+                    tracing::warn!(%error, "couldn't create the Desktop folder");
+                }
+                // The guest is the Files app too, run as the apps' user.
+                let started = std::env::current_exe().and_then(|program| {
+                    let args = [OsString::from("files"), "--dir".into(), path.into()];
+                    (self.launcher)(LaunchRequest::Program {
+                        program: program.as_os_str(),
+                        args: &args,
+                    })
+                });
+                if let Err(error) = started {
+                    tracing::warn!(%error, "couldn't open a desktop folder in Files");
+                }
+            }
+            ShellAction::OpenDesktopFile(path) => {
+                // As the Files app opens a file: in the browser.
+                let url = file_uri::encode(&path);
+                if let Err(error) = (self.launcher)(LaunchRequest::Browser(Some(&url))) {
+                    tracing::warn!(%error, "couldn't open a desktop file");
+                }
+            }
+            ShellAction::DesktopNewFolder => {
+                if let Some(name) = self.change_desktop(DesktopDir::create_folder) {
+                    self.state.wm.begin_desktop_rename(&name);
+                }
+            }
+            ShellAction::DesktopRename { from, to } => {
+                let keep_selected = self.state.wm.desktop_selected_name() == Some(from.as_str());
+                if self
+                    .change_desktop(|desktop| desktop.rename(&from, &to))
+                    .is_some()
+                    && keep_selected
+                {
+                    self.state.wm.select_desktop_item(&to);
+                }
+            }
+            ShellAction::DesktopDelete(name) => {
+                self.change_desktop(|desktop| desktop.delete(&name));
+            }
+            ShellAction::DesktopRefresh => self.refresh_desktop(),
+            ShellAction::AddToDesktop(app) => {
+                self.change_desktop(|desktop| desktop.add_app_shortcut(&app));
+            }
+            ShellAction::Pointer { .. }
+            | ShellAction::Key { .. }
+            | ShellAction::Close(_)
+            | ShellAction::LaunchApp(_) => {}
+        }
+    }
+
+    /// Copies the files at `paths` in `files` onto the desktop under screen
+    /// point `x`, `y`, or into the desktop folder whose icon is there, and
+    /// shows them. `false` when no desktop is there or nothing was copied.
+    pub fn drop_on_desktop(&mut self, x: u16, y: u16, files: &FilesRoot, paths: &[String]) -> bool {
+        let Some(target) = self
+            .state
+            .wm
+            .desktop_drop_target(i32::from(x), i32::from(y))
+        else {
+            return false;
+        };
+        let folder = match &target {
+            DesktopDrop::Desktop => None,
+            DesktopDrop::Folder(name) => Some(name.as_str()),
+        };
+        self.change_desktop(|desktop| desktop.receive_dropped_files(files, paths, folder))
+            .is_some_and(|copied| copied > 0)
     }
 
     /// Serves X11 apps on `xwayland`'s display: Xwayland starts when the
@@ -359,6 +500,7 @@ impl Compositor {
             .chain(self.state.clipboard_deadline())
             .chain(self.state.drop_deadline())
             .chain(self.x11_server.as_ref().and_then(Server::deadline))
+            .chain(self.desktop.as_ref().map(|_| self.desktop_due))
             .chain([self.clock_due])
             .min()
             .map(|at| at.saturating_duration_since(now));
@@ -504,6 +646,13 @@ impl Compositor {
         }
         if Instant::now() >= self.clock_due {
             self.tick_clock();
+        }
+        if self.desktop.is_some() {
+            self.watch_desktop(Instant::now());
+        }
+        // A rename a press elsewhere committed, as the press settles.
+        while let Some(action) = self.state.wm.take_deferred_action() {
+            self.desktop_action(action);
         }
         self.damage.extend(self.state.wm.take_damage());
         self.update_cursor();
@@ -696,6 +845,11 @@ impl Compositor {
                 self.state.pointer_leave();
                 self.state.launches.push(app);
             }
+            Some(action) => {
+                self.state.dismiss_popups_outside(None);
+                self.state.pointer_leave();
+                self.desktop_action(action);
+            }
             None => {
                 if let InputEvent::PointerDown { .. } = event {
                     self.state.dismiss_popups_outside(None);
@@ -704,6 +858,9 @@ impl Compositor {
                     self.state.pointer_leave();
                 }
             }
+        }
+        while let Some(action) = self.state.wm.take_deferred_action() {
+            self.desktop_action(action);
         }
         self.state.sync_windows();
     }
