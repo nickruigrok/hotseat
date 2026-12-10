@@ -1880,6 +1880,10 @@ pub struct GuestConfig {
     pub user: Option<SeatUser>,
     /// Reap exited children on `SIGCHLD`, as PID 1 must.
     pub reap_children: bool,
+    /// Start apps in the app container ([`crate::contain`]), as a
+    /// microVM's root may; without it, or when it can't start, apps start
+    /// beside the guest, unable to gain privileges.
+    pub contain_apps: bool,
     /// Run X11 apps through Xwayland, started when the first connects.
     pub xwayland: Option<XWaylandConfig>,
     /// Where files go to and come from: by default `files` in the apps'
@@ -2171,10 +2175,29 @@ fn app_launcher(
         Some(bus) => launcher.with_session_bus(bus.address()),
         None => launcher,
     };
+    #[cfg(target_os = "linux")]
+    let launcher = match app_container(config) {
+        Some(container) => launcher.with_container(container),
+        None => launcher,
+    };
     match display {
         Some(display) => launcher.with_x11_display(&display),
         None => launcher,
     }
+}
+
+/// The app container, when the guest contains apps and it starts.
+#[cfg(target_os = "linux")]
+fn app_container(config: &GuestConfig) -> Option<Arc<crate::contain::AppContainer>> {
+    if !config.contain_apps {
+        return None;
+    }
+    crate::contain::AppContainer::start()
+        .inspect_err(|error| {
+            tracing::error!(%error, "the app container didn't start; apps run without it and can't use sudo");
+        })
+        .ok()
+        .map(Arc::new)
 }
 
 /// Starts what `request` asks for with `launcher`.
@@ -2418,6 +2441,7 @@ mod tests {
             egress: None,
             user: None,
             reap_children: false,
+            contain_apps: false,
             xwayland: None,
             files_dir: None,
             home: PathBuf::from("/nonexistent"),

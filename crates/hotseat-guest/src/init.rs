@@ -1,6 +1,8 @@
 //! What `hotseat-guest` does as PID 1 inside a Seat's VM: mounts the
-//! pseudo-filesystems, reaps orphaned processes, powers the VM off on
-//! shutdown, and starts apps as the unprivileged `seat` user.
+//! pseudo-filesystems and the system directories' writable layers, reaps
+//! orphaned processes, powers the VM off on shutdown, and starts apps as
+//! the unprivileged `seat` user, in the app container when there is one
+//! ([`crate::contain`]).
 //!
 //! The PID 1 duties are Linux-only. [`SeatUser`], [`AppLauncher`],
 //! [`OwnedChild`] and [`reap_zombies`] work on any Unix, so a guest run by
@@ -21,6 +23,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rustix::fs::{CWD, FileType, Mode, OFlags, RawMode, fchmod, fstat, mkdirat, openat};
 use rustix::io::Errno;
 use rustix::process::{Pid, WaitOptions, wait};
+
+use crate::contain::SpawnRequest;
 
 /// The unprivileged account apps run as.
 pub const SEAT_USER: &str = "seat";
@@ -77,9 +81,14 @@ impl SeatUser {
         user
     }
 
-    /// Makes `command` run as this user, with no supplementary groups.
+    /// Makes `command` run as this user, with no supplementary groups,
+    /// unable ever to gain privileges and under the same seccomp filter as
+    /// the app container: it starts outside the container, where neither
+    /// setuid `sudo` nor an uncontained helper may raise it or reach vsock.
     pub fn apply(self, command: &mut Command) {
         command.uid(self.uid).gid(self.gid);
+        #[cfg(target_os = "linux")]
+        crate::contain::confine_unprivileged(command);
     }
 }
 
@@ -113,7 +122,7 @@ pub fn ensure_seat_home(user: Option<SeatUser>) {
         return;
     }
     #[cfg(target_os = "linux")]
-    let mounted = pid1::is_mounted(SEAT_HOME);
+    let mounted = is_mounted(SEAT_HOME);
     #[cfg(not(target_os = "linux"))]
     let mounted = false;
     match prepare_home(Path::new(SEAT_HOME), user, !mounted, mount_memory_home) {
@@ -275,6 +284,9 @@ pub struct AppLauncher {
     user: Option<SeatUser>,
     /// Where apps start, such as a terminal's first directory.
     home: PathBuf,
+    /// Where apps start, if not beside the guest.
+    #[cfg(target_os = "linux")]
+    container: Option<std::sync::Arc<crate::contain::AppContainer>>,
 }
 
 impl AppLauncher {
@@ -321,7 +333,22 @@ impl AppLauncher {
             env,
             user,
             home,
+            #[cfg(target_os = "linux")]
+            container: None,
         }
+    }
+
+    /// Starts apps in `container`, where they may gain privileges through
+    /// `sudo`, which only the container's limits bound. Without one, apps
+    /// start beside the guest and never gain privileges.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_container(
+        mut self,
+        container: std::sync::Arc<crate::contain::AppContainer>,
+    ) -> Self {
+        self.container = Some(container);
+        self
     }
 
     /// Points X11 apps at the Seat's X11 `display`, such as `:0`.
@@ -419,21 +446,28 @@ impl AppLauncher {
     }
 
     /// Spawns `program` on its own, with only the Seat's environment, as
-    /// the apps' user, in its home.
+    /// the apps' user, in its home: in the container if there is one.
     fn spawn<'a>(&self, program: &OsStr, args: impl Iterator<Item = &'a OsStr>) -> io::Result<()> {
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .env_clear()
-            .envs(self.env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .process_group(0);
-        if self.home.is_dir() {
-            command.current_dir(&self.home);
+        let request = SpawnRequest {
+            program: program.to_owned(),
+            args: args.map(OsStr::to_owned).collect(),
+            env: self
+                .env
+                .iter()
+                .map(|(key, value)| (OsString::from(key), value.clone()))
+                .collect(),
+            cwd: self.home.is_dir().then(|| self.home.clone()),
+            uid: self.user.map(|user| user.uid),
+            gid: self.user.map(|user| user.gid),
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(container) = &self.container {
+            return container.spawn(&request);
         }
-        if let Some(user) = self.user {
-            user.apply(&mut command);
+        let mut command = request.command();
+        #[cfg(target_os = "linux")]
+        if self.user.is_some() {
+            crate::contain::confine_unprivileged(&mut command);
         }
         command.spawn().map(drop)
     }
@@ -571,6 +605,19 @@ impl OwnedChild {
         self.child.stdout.take()
     }
 
+    /// Whether the child exited, collecting it if so, without blocking.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_exited(&mut self) -> bool {
+        let mut owned = owned();
+        let Some(entry) = owned.iter_mut().find(|entry| entry.0 == self.token) else {
+            return true;
+        };
+        if !entry.2 && !matches!(self.child.try_wait(), Ok(None)) {
+            entry.2 = true;
+        }
+        entry.2
+    }
+
     /// Kills and collects the child, unless the reaper already collected
     /// it.
     ///
@@ -636,21 +683,42 @@ pub use pid1::{
     bring_up_loopback, is_pid1, mount_home_disk, mount_pseudo_filesystems, power_off,
     stop_all_processes,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use pid1::{is_mounted, mount_system_layers};
+
+/// The options of an `overlay` mount that puts the writable `upper` over
+/// `lower`, with `work` its scratch directory. The index and metadata-only
+/// copies stay off: they need file handles and extended attributes a
+/// shared or squashfs `lower` may lack.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn overlay_options(lower: &Path, upper: &Path, work: &Path) -> String {
+    format!(
+        "lowerdir={},upperdir={},workdir={},index=off,metacopy=off",
+        lower.display(),
+        upper.display(),
+        work.display()
+    )
+}
 
 #[cfg(target_os = "linux")]
 mod pid1 {
-    use std::ffi::CStr;
-    use std::fs;
+    use std::ffi::{CStr, CString};
+    use std::fs::{self, DirBuilder, Permissions};
     use std::io;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, chown, fchown};
     use std::path::Path;
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, RawMode, fchmod, fstat, openat};
+    use rustix::io::Errno;
     use rustix::mount::{MountFlags, mount};
     use rustix::process::{Pid, Signal, kill_process};
     use rustix::system::{RebootCommand, reboot};
 
-    use super::reap_exited;
+    use super::{overlay_options, reap_exited};
+    use crate::contain::PRIVATE_DIR;
 
     /// What PID 1 mounts: target, filesystem, flags and options.
     const MOUNTS: &[(&str, &str, MountFlags, &CStr)] = &[
@@ -745,6 +813,186 @@ mod pid1 {
         }
     }
 
+    /// The system directories installing packages writes to, with their
+    /// mount flags and canonical root-owned modes: `/usr` keeps setuid
+    /// programs, as `sudo`, and explicit `0:0` modes prevent an
+    /// unprivileged host virtiofs share from making `/usr` or `/etc`
+    /// non-root or group-writable (which `sudo` refuses to trust).
+    const SYSTEM_LAYERS: &[(&str, MountFlags, u32)] = &[
+        ("/usr", MountFlags::NODEV, 0o755),
+        ("/etc", MountFlags::NOSUID.union(MountFlags::NODEV), 0o755),
+        ("/var", MountFlags::NOSUID.union(MountFlags::NODEV), 0o755),
+        ("/opt", MountFlags::NOSUID.union(MountFlags::NODEV), 0o755),
+        ("/root", MountFlags::NOSUID.union(MountFlags::NODEV), 0o700),
+    ];
+
+    /// What `sudo` trusts only when root owns it and nobody else may write
+    /// it, with its mode: `sudo` itself setuid root, its policy plugin,
+    /// its parent directories, its configuration and its rules.
+    const SUDO_FILES: &[(&str, RawMode)] = &[
+        ("/usr/bin/sudo", 0o4755),
+        ("/usr/libexec", 0o755),
+        ("/usr/libexec/sudo", 0o755),
+        ("/usr/libexec/sudo/sudoers.so", 0o644),
+        ("/usr/lib", 0o755),
+        ("/usr/lib/sudo", 0o755),
+        ("/usr/lib/sudo/sudoers.so", 0o644),
+        ("/etc/sudo.conf", 0o644),
+        ("/etc/sudoers", 0o440),
+        ("/etc/sudoers.d", 0o755),
+    ];
+    /// The drop-in rules' directory, each file in it mode `0440`.
+    const SUDOERS_DIR: &str = "/etc/sudoers.d";
+
+    /// The directories `apt` downloads into.
+    const APT_PARTIAL_DIRS: &[&str] = &[
+        "/var/lib/apt/lists/partial",
+        "/var/cache/apt/archives/partial",
+    ];
+
+    /// Mounts a fresh container-private `tmpfs` (without `nosuid`, so
+    /// `/usr/bin/sudo` stays setuid) at [`PRIVATE_DIR`] inside the
+    /// container's private mount namespace, puts a writable `overlay` in it
+    /// over each system directory installing packages writes to, restores
+    /// `sudo`'s ownership and modes through file descriptors, and ensures
+    /// `apt`'s `partial` directories exist. Because the `tmpfs` belongs
+    /// solely to this mount namespace, a restarted container always starts
+    /// from clean layers with no `EBUSY` race and no state from an earlier
+    /// instance, and the kernel reclaims its memory when the namespace ends.
+    pub(crate) fn mount_system_layers() {
+        let mounted = fs::create_dir_all(PRIVATE_DIR).and_then(|()| {
+            mount(
+                "tmpfs",
+                PRIVATE_DIR,
+                "tmpfs",
+                MountFlags::NODEV,
+                c"mode=0700",
+            )
+            .map_err(io::Error::from)
+        });
+        if let Err(error) = mounted {
+            tracing::error!(%error, "the app container's private tmpfs couldn't be mounted");
+            return;
+        }
+        for &(dir, flags, mode) in SYSTEM_LAYERS {
+            if let Err(error) = mount_layer(Path::new(PRIVATE_DIR), dir, flags, mode) {
+                tracing::warn!(%error, dir, "a system directory stays read-only");
+            }
+        }
+        for &(path, mode) in SUDO_FILES {
+            if let Err(error) = own_by_root(CWD, path, mode, false) {
+                tracing::warn!(%error, path, "sudo may not trust a file it needs");
+            }
+        }
+        if let Err(error) = own_sudoers_rules() {
+            tracing::warn!(%error, "sudo may not trust its rules");
+        }
+        for dir in APT_PARTIAL_DIRS {
+            let made = Path::new(dir)
+                .parent()
+                .map_or(Ok(()), |parent| {
+                    DirBuilder::new().recursive(true).mode(0o755).create(parent)
+                })
+                .and_then(|()| DirBuilder::new().recursive(true).mode(0o700).create(dir));
+            if let Err(error) = made {
+                tracing::debug!(%error, dir, "apt's download directory couldn't be made");
+            }
+        }
+    }
+
+    /// Mounts an `overlay` over `dir` whose writable layer is in `private`,
+    /// owned by `0:0` with `mode`. A missing `dir` is made, unless the
+    /// root file system is read-only, when it is skipped.
+    fn mount_layer(private: &Path, dir: &str, flags: MountFlags, mode: u32) -> io::Result<()> {
+        if is_mounted(dir) {
+            return Ok(());
+        }
+        let target = Path::new(dir);
+        if !target.is_dir() {
+            match fs::create_dir(target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::ReadOnlyFilesystem => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        let layer = private.join("overlay").join(dir.trim_start_matches('/'));
+        let (upper, work) = (layer.join("upper"), layer.join("work"));
+        fs::create_dir_all(&upper)?;
+        fs::create_dir_all(&work)?;
+        // The merged directory shows the upper one's owner and mode.
+        chown(&upper, Some(0), Some(0))?;
+        fs::set_permissions(&upper, Permissions::from_mode(mode))?;
+        let options = CString::new(overlay_options(target, &upper, &work))?;
+        mount("overlay", target, "overlay", flags, options.as_c_str()).map_err(io::Error::from)
+    }
+
+    /// Makes `path` in `dir` root's, with `mode`, if it exists as a regular
+    /// file (or directory, unless `regular_only`) and isn't so already,
+    /// through its descriptor and never through a symbolic link. The owner
+    /// changes first, which clears a setuid bit, then the mode.
+    fn own_by_root(
+        dir: impl AsFd,
+        path: impl rustix::path::Arg,
+        mode: RawMode,
+        regular_only: bool,
+    ) -> io::Result<()> {
+        let fd = match openat(
+            dir,
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::LOOP) => return Ok(()),
+            Err(errno) => return Err(errno.into()),
+        };
+        let stat = fstat(&fd)?;
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        let allowed = match kind {
+            FileType::RegularFile => true,
+            FileType::Directory => !regular_only,
+            _ => false,
+        };
+        if !allowed {
+            return Ok(());
+        }
+        let owned = stat.st_uid == 0 && stat.st_gid == 0;
+        if !owned {
+            fchown(&fd, Some(0), Some(0))?;
+        }
+        if !owned || stat.st_mode & 0o7777 != mode {
+            fchmod(&fd, Mode::from_raw_mode(mode))?;
+        }
+        Ok(())
+    }
+
+    /// Makes every regular file in [`SUDOERS_DIR`] root's, mode `0440`,
+    /// iterating directly through the opened directory descriptor so a
+    /// symlink planted in place of the directory can never be followed.
+    fn own_sudoers_rules() -> io::Result<()> {
+        let fd = match openat(
+            CWD,
+            SUDOERS_DIR,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(()),
+            Err(errno) => return Err(errno.into()),
+        };
+        for entry in Dir::read_from(&fd)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                continue;
+            }
+            if matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown) {
+                own_by_root(&fd, name, 0o440, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Brings up the loopback interface, which a microVM's kernel leaves
     /// down: the apps' proxy listens on it. A failure is logged; the Seat
     /// still draws, without a way out.
@@ -756,7 +1004,7 @@ mod pid1 {
 
     /// Whether `target` is a mount point, by the kernel's mount table; a
     /// mounted `/proc` is known by its own entries.
-    pub(super) fn is_mounted(target: &str) -> bool {
+    pub(crate) fn is_mounted(target: &str) -> bool {
         if target == "/proc" {
             return Path::new("/proc/self/mounts").exists();
         }
@@ -904,6 +1152,19 @@ mod tests {
             env.contains(&format!("CWD={}\n", home.display())),
             "starts in {}: {env}",
             home.display()
+        );
+    }
+
+    #[test]
+    fn a_system_layer_overlays_its_directory_without_index_or_metadata_copies() {
+        assert_eq!(
+            overlay_options(
+                Path::new("/usr"),
+                Path::new("/run/hotseat-private/overlay/usr/upper"),
+                Path::new("/run/hotseat-private/overlay/usr/work"),
+            ),
+            "lowerdir=/usr,upperdir=/run/hotseat-private/overlay/usr/upper,\
+             workdir=/run/hotseat-private/overlay/usr/work,index=off,metacopy=off"
         );
     }
 

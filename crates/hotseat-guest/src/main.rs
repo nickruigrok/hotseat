@@ -52,6 +52,8 @@ mod guest {
     /// Names the sandbox the host runs the Seat in, when it isn't
     /// Firecracker: `gvisor` or `libkrun`.
     const SANDBOX_ENV: &str = "HOTSEAT_SANDBOX";
+    /// The sandbox that runs the guest in gVisor without nested namespaces.
+    const GVISOR: &str = "gvisor";
     /// The sandbox that boots the guest under its own init.
     const LIBKRUN: &str = "libkrun";
     /// The sandboxes where the browser's own sandbox can't start: gVisor,
@@ -59,7 +61,7 @@ mod guest {
     /// libkrun, whose kernel ships with libkrun and whose root file system,
     /// shared by an unprivileged user on the host, keeps no setuid helper.
     /// Both have a small `/dev/shm`.
-    const UNSANDBOXED_BROWSER: &[&str] = &["gvisor", LIBKRUN];
+    const UNSANDBOXED_BROWSER: &[&str] = &[GVISOR, LIBKRUN];
     /// The browser's arguments in those: `--test-type` keeps it from
     /// warning on every page that it runs without its sandbox, which the
     /// Seat's own isolation stands in for.
@@ -85,6 +87,13 @@ mod guest {
     /// of libkrun's.
     fn sets_up_vm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
         pid1 || sandbox == Some(OsStr::new(LIBKRUN))
+    }
+
+    /// Whether the guest runs in a microVM (Firecracker or libkrun), where
+    /// it owns a Linux kernel and runs desktop apps in the app container
+    /// rather than under gVisor's fixed `noNewPrivileges` sandbox.
+    fn is_microvm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
+        sets_up_vm(pid1, sandbox) && sandbox != Some(OsStr::new(GVISOR))
     }
 
     /// PID 1 inside a Seat: the desktop, its stream and the link to the
@@ -152,7 +161,8 @@ mod guest {
         cdp_port: u16,
     }
 
-    /// The built-in apps, each run as the apps' user on the desktop.
+    /// The built-in apps, each run as the apps' user on the desktop, and
+    /// the app container's init, which the guest starts itself.
     #[derive(Debug, Subcommand)]
     enum App {
         /// Appearance, desktop and system settings.
@@ -163,6 +173,9 @@ mod guest {
             #[arg(long)]
             dir: Option<PathBuf>,
         },
+        /// The app container's init (`hotseat_guest::contain`).
+        #[command(name = hotseat_guest::contain::APP_HOST, hide = true)]
+        Container,
     }
 
     /// How a built-in app's run ends the process.
@@ -187,6 +200,7 @@ mod guest {
             Some(App::Files { dir }) => {
                 return app_exit("Files", hotseat_guest::files_app::run(dir));
             }
+            Some(App::Container) => return app_host(),
             None => {}
         }
         let pid1 = is_pid1();
@@ -229,6 +243,9 @@ mod guest {
             user,
             // Under libkrun's init the guest still reaps its own apps.
             reap_children: sets_up_vm(pid1, sandbox),
+            // Only a microVM's root can contain apps; elsewhere, as under
+            // gVisor, they start unable to gain privileges.
+            contain_apps: is_microvm(pid1, sandbox) && rustix::process::getuid().is_root(),
             xwayland: Some(XWaylandConfig {
                 binary: args.xwayland,
                 socket_dir: args.x11_dir,
@@ -295,6 +312,17 @@ mod guest {
     fn boot() {}
 
     #[cfg(target_os = "linux")]
+    fn app_host() -> ExitCode {
+        hotseat_guest::contain::run_app_host()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn app_host() -> ExitCode {
+        tracing::error!("the app container needs Linux");
+        ExitCode::FAILURE
+    }
+
+    #[cfg(target_os = "linux")]
     fn prepare_home(user: Option<SeatUser>) {
         hotseat_guest::init::ensure_seat_home(user);
     }
@@ -345,6 +373,8 @@ mod guest {
             let args = Args::try_parse_from(["hotseat-guest", "--socket", "/s"]).expect("parses");
             assert!(args.app.is_none());
             assert!(Args::try_parse_from(["hotseat-guest", "--socket", "/s", "settings"]).is_err());
+            let args = Args::try_parse_from(["hotseat-guest", "_app-host"]).expect("parses");
+            assert!(matches!(args.app, Some(App::Container)));
         }
 
         #[test]
@@ -381,6 +411,11 @@ mod guest {
             assert!(sets_up_vm(false, Some(OsStr::new("libkrun"))));
             assert!(!sets_up_vm(false, None));
             assert!(!sets_up_vm(false, Some(OsStr::new("gvisor"))));
+            assert!(is_microvm(true, None));
+            assert!(is_microvm(false, Some(OsStr::new("libkrun"))));
+            assert!(!is_microvm(true, Some(OsStr::new("gvisor"))));
+            assert!(!is_microvm(false, Some(OsStr::new("gvisor"))));
+            assert!(!is_microvm(false, None));
         }
 
         #[test]
