@@ -15,9 +15,11 @@ use tiny_skia::{ColorU8, Pixmap};
 
 use super::{to_f32, to_i32, to_u8};
 
-/// Fonts tried in order when the theme names none: variable Inter (the
-/// Seat image ships it), whose weight axis sets every label's weight, then
-/// static Inter and common sans fonts of Linux and macOS.
+/// Fonts tried in order when the theme names none: variable Inter, whose
+/// weight axis sets every label's weight, then static Inter (Debian's
+/// `fonts-inter`, which the Seat image ships) with its other weights
+/// beside it ([`STATIC_WEIGHTS`]), then common sans fonts of Linux and
+/// macOS.
 const SYSTEM_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/inter/InterVariable.ttf",
     "/usr/share/fonts/opentype/inter/InterVariable.ttf",
@@ -28,6 +30,19 @@ const SYSTEM_FONTS: &[&str] = &[
     "/System/Library/Fonts/SFNS.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
 ];
+
+/// The faces of a static family looked for beside its `-Regular` file, by
+/// the suffix that replaces `Regular` in its name, with their weights.
+const STATIC_WEIGHTS: &[(&str, u16)] = &[
+    ("Regular", 400),
+    ("Medium", 500),
+    ("SemiBold", 600),
+    ("Bold", 700),
+];
+
+/// Labels this size or smaller have their outlines hinted to the pixel
+/// grid, which keeps their horizontal strokes crisp at 1x.
+const HINTED_MAX_SIZE: f32 = 16.0;
 
 /// The only folders a theme's font is read from, by path or by name.
 const FONT_DIRS: &[&str] = &["/usr/share/fonts", "/usr/local/share/fonts"];
@@ -55,11 +70,11 @@ const ELLIPSIS: &str = "\u{2026}";
 /// Coverage blended in sRGB thins strokes: light text on dark the most,
 /// so it is lifted more, and dark text on light only slightly, as font
 /// smoothing does, never so much that it smears.
-const LIGHT_TEXT_GAMMA: f32 = 0.80;
+const LIGHT_TEXT_GAMMA: f32 = 0.90;
 const DARK_TEXT_GAMMA: f32 = 0.92;
 
 /// How a label is set: its size in pixels, its weight (400 regular, 500
-/// medium, 600 semibold) and whether its figures are all one width, so a
+/// medium, 600 semibold, 700 bold) and whether its figures are all one width, so a
 /// clock or a column of numbers doesn't jitter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStyle {
@@ -110,7 +125,9 @@ impl TextStyle {
 
 /// Rasterizes single-line labels into premultiplied RGBA pixmaps.
 pub struct TextRenderer {
-    font: Option<LoadedFont>,
+    /// One variable face, or a family's static faces from light to heavy;
+    /// none for the bitmap font.
+    faces: Vec<LoadedFont>,
     shape: ShapeContext,
     scale: ScaleContext,
 }
@@ -118,7 +135,7 @@ pub struct TextRenderer {
 impl fmt::Debug for TextRenderer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TextRenderer")
-            .field("outline_font", &self.font.is_some())
+            .field("outline_faces", &self.faces.len())
             .finish_non_exhaustive()
     }
 }
@@ -127,13 +144,14 @@ struct LoadedFont {
     data: Vec<u8>,
     offset: u32,
     key: CacheKey,
-    /// Whether the font has a weight axis; a static font is emboldened
-    /// instead.
+    /// Whether the font has a weight axis, which sets every weight.
     variable: bool,
+    /// A static face's weight; a heavier label is emboldened from it.
+    weight: u16,
 }
 
 impl LoadedFont {
-    fn parse(data: Vec<u8>) -> Option<Self> {
+    fn parse(data: Vec<u8>, weight: u16) -> Option<Self> {
         let font = FontRef::from_index(&data, 0)?;
         let variable = font
             .variations()
@@ -144,6 +162,7 @@ impl LoadedFont {
             offset,
             key,
             variable,
+            weight,
         })
     }
 
@@ -162,30 +181,31 @@ impl TextRenderer {
     /// the bitmap font.
     #[must_use]
     pub fn new(font: Option<&str>) -> Self {
-        let loaded = font
+        let faces = font
             .and_then(resolve_font)
             .into_iter()
             .chain(SYSTEM_FONTS.iter().map(PathBuf::from))
-            .find_map(|path| read_font(&path).and_then(LoadedFont::parse));
-        Self::with_font(loaded)
+            .find_map(|path| load_family(&path))
+            .unwrap_or_default();
+        Self::with_faces(faces)
     }
 
     /// A renderer using only the built-in bitmap font.
     #[must_use]
     pub fn bitmap() -> Self {
-        Self::with_font(None)
+        Self::with_faces(Vec::new())
     }
 
     /// A renderer using the OpenType or TrueType font in `data`, or `None`
     /// when it isn't one.
     #[must_use]
     pub fn from_font_bytes(data: Vec<u8>) -> Option<Self> {
-        LoadedFont::parse(data).map(|font| Self::with_font(Some(font)))
+        LoadedFont::parse(data, 400).map(|font| Self::with_faces(vec![font]))
     }
 
-    fn with_font(font: Option<LoadedFont>) -> Self {
+    fn with_faces(faces: Vec<LoadedFont>) -> Self {
         Self {
-            font,
+            faces,
             shape: ShapeContext::new(),
             scale: ScaleContext::new(),
         }
@@ -201,7 +221,7 @@ impl TextRenderer {
         if bytes == 0 || !(style.size > 0.0 && style.size <= MAX_FONT_SIZE) {
             return 0;
         }
-        if let Some(loaded) = &self.font {
+        if let Some(loaded) = face(&self.faces, style.weight) {
             let mut pen = 0.0;
             for (start, _, advance) in clusters_of(&mut self.shape, loaded.as_ref(), text, style) {
                 if usize::try_from(start).unwrap_or(usize::MAX) >= bytes {
@@ -238,7 +258,7 @@ impl TextRenderer {
         if text.is_empty() || max_width <= 0 || !(size > 0.0 && size <= MAX_FONT_SIZE) {
             return None;
         }
-        let line = match &self.font {
+        let line = match face(&self.faces, style.weight) {
             Some(font) => outline_line(
                 font,
                 &mut self.shape,
@@ -251,6 +271,14 @@ impl TextRenderer {
         }?;
         line.into_pixmap(color)
     }
+}
+
+/// The face of `faces` that sets `weight`: the nearest, a heavier one on
+/// a tie, so it is emboldened only past the heaviest.
+fn face(faces: &[LoadedFont], weight: u16) -> Option<&LoadedFont> {
+    faces
+        .iter()
+        .min_by_key(|face| (face.weight.abs_diff(weight), face.weight < weight))
 }
 
 /// `text` cut to at most [`MAX_LABEL_BYTES`], on a character boundary.
@@ -376,13 +404,13 @@ fn outline_line(
     // Capital letters sit centered in the line: the baseline is as far
     // below the cap height's middle as the line's top is above it, so a
     // label centered in a row is optically centered. Descenders and
-    // ascenders keep their room. Outlines are drawn as designed, never
-    // hinted or stretched to the pixel grid, with the baseline on a whole
-    // pixel: even, smooth strokes at every size.
+    // ascenders keep their room. Small sizes are hinted, so horizontal
+    // strokes land on whole pixels and stay crisp; larger ones are drawn
+    // as designed. The baseline is always on a whole pixel.
     let mut scaler = scale
         .builder(font)
         .size(size)
-        .hint(false)
+        .hint(size <= HINTED_MAX_SIZE)
         .variations(style.variations())
         .build();
     let metrics = font.metrics(&[]).scale(size);
@@ -408,8 +436,10 @@ fn outline_line(
     let mut line = Coverage::new(to_i32(pen.ceil()).saturating_add(1), height)?;
     let mut render = Render::new(&[Source::Outline]);
     render.format(Format::Alpha);
-    if !loaded.variable {
-        render.embolden(f32::from(style.weight.saturating_sub(400)) / 400.0);
+    // A static face is emboldened only for a weight heavier than any face
+    // loaded.
+    if !loaded.variable && style.weight > loaded.weight {
+        render.embolden(f32::from(style.weight - loaded.weight) / 400.0);
     }
     for glyph in glyphs {
         let origin = glyph.x.floor();
@@ -569,6 +599,37 @@ const FONT_5X7: [[u8; 5]; 95] = [
     [0x00, 0x41, 0x36, 0x08, 0x00], [0x08, 0x04, 0x08, 0x10, 0x08],
 ];
 
+/// The font at `path` and, when it is a static `-Regular` face, the other
+/// weights of [`STATIC_WEIGHTS`] found beside it, from light to heavy.
+/// A sibling must be a file in the same folder, through every link.
+fn load_family(path: &Path) -> Option<Vec<LoadedFont>> {
+    let primary = LoadedFont::parse(read_font(path)?, 400)?;
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    let base = stem.and_then(|stem| stem.strip_suffix("-Regular"));
+    let (Some(base), false) = (base, primary.variable) else {
+        return Some(vec![primary]);
+    };
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let folder = fs::canonicalize(path).ok()?.parent()?.to_path_buf();
+    let mut faces = vec![primary];
+    for &(suffix, weight) in STATIC_WEIGHTS.iter().filter(|(_, weight)| *weight != 400) {
+        let sibling = path.with_file_name(format!("{base}-{suffix}.{extension}"));
+        let beside =
+            fs::canonicalize(&sibling).is_ok_and(|real| real.parent() == Some(folder.as_path()));
+        if let Some(face) = beside
+            .then(|| read_font(&sibling))
+            .flatten()
+            .and_then(|data| LoadedFont::parse(data, weight))
+        {
+            faces.push(face);
+        }
+    }
+    Some(faces)
+}
+
 /// A theme's `font`: a path, or a file name (without extension) looked up
 /// in the system font folders. Either way it must resolve, through every
 /// link and `..`, to a font file inside [`FONT_DIRS`]: the theme comes
@@ -713,6 +774,34 @@ mod tests {
         // Refused, the theme falls back to a system font.
         let mut text = TextRenderer::new(Some("/dev/zero"));
         assert!(text.rasterize("Inbox", BODY, INK, 400).is_some());
+    }
+
+    #[test]
+    fn a_static_family_loads_its_real_weights_and_picks_the_nearest() {
+        // Any static system font stands in for a family's faces.
+        let Some(data) = SYSTEM_FONTS
+            .iter()
+            .filter_map(|path| read_font(Path::new(path)))
+            .find(|data| LoadedFont::parse(data.clone(), 400).is_some_and(|font| !font.variable))
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("hotseat-text-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        for name in ["Face-Regular.ttf", "Face-SemiBold.ttf", "Face-Bold.ttf"] {
+            fs::write(dir.join(name), &data).expect("write");
+        }
+        let faces = load_family(&dir.join("Face-Regular.ttf")).expect("family");
+        fs::remove_dir_all(&dir).expect("clean up");
+        let weights: Vec<u16> = faces.iter().map(|face| face.weight).collect();
+        assert_eq!(weights, [400, 600, 700], "Medium is missing, the rest load");
+        let picked = |weight| face(&faces, weight).map(|face| face.weight);
+        assert_eq!(picked(400), Some(400));
+        // Medium falls to the nearer SemiBold, never emboldened Regular.
+        assert_eq!(picked(500), Some(600));
+        assert_eq!(picked(650), Some(700));
+        assert_eq!(picked(900), Some(700));
+        assert_eq!(picked(300), Some(400));
     }
 
     #[test]

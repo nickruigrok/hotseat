@@ -1,3 +1,5 @@
+import { setTimeout } from "node:timers/promises";
+
 import {
   afterEach,
   beforeEach,
@@ -19,7 +21,7 @@ import {
   stubMedia,
 } from "./fake-media.ts";
 import { FakeSocket } from "./fake-socket.ts";
-import { config, connectedSeat } from "./seat.ts";
+import { config, connectedSeat, sentFrames } from "./seat.ts";
 
 const video = (keyframe: boolean, tsUs: bigint): Uint8Array =>
   encodeFrame({
@@ -35,6 +37,20 @@ const audio = (tsUs: bigint): Uint8Array =>
     tsUs,
     type: "audio",
   });
+
+const tile = (x: number, y: number): Uint8Array =>
+  encodeFrame({
+    height: 1,
+    type: "tile",
+    webp: new Uint8Array([1]),
+    width: 2,
+    x,
+    y,
+  });
+
+/** How many keyframes the viewer asked the Seat for. */
+const keyframeRequests = (socket: FakeSocket): number =>
+  sentFrames(socket).filter(({ type }) => type === "request_keyframe").length;
 
 const chunkTypes = (decoder: FakeDecoder): string[] =>
   decoder.chunks.map(({ type }) => type);
@@ -120,7 +136,7 @@ describe("a Seat's media", () => {
       const decoder = lastDecoder();
       expect(decoder.config).toStrictEqual({
         codec: "avc1.42E01F",
-        hardwareAcceleration: "prefer-hardware",
+        hardwareAcceleration: "no-preference",
         optimizeForLatency: true,
       });
       expect(
@@ -129,6 +145,26 @@ describe("a Seat's media", () => {
         ["key", 2],
         ["delta", 3],
       ]);
+    });
+
+    it("asks the Seat for a keyframe at most once a second while it has none", () => {
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        const { socket } = connectedSeat("agent");
+        socket.receive(video(false, 1n));
+        socket.receive(video(false, 2n));
+        expect(keyframeRequests(socket)).toBe(1);
+        vi.advanceTimersByTime(1000);
+        socket.receive(video(false, 3n));
+        expect(keyframeRequests(socket)).toBe(2);
+
+        socket.receive(video(true, 4n));
+        vi.advanceTimersByTime(1000);
+        socket.receive(video(false, 5n));
+        expect(keyframeRequests(socket)).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it.each([
@@ -157,7 +193,7 @@ describe("a Seat's media", () => {
     it("draws each picture over the canvas and closes it", () => {
       const { canvas, socket } = connectedSeat("agent");
       socket.receive(video(true, 1n));
-      const picture = decodedFrame();
+      const picture = decodedFrame(1);
       lastDecoder().output(picture);
 
       expect(canvas2d.drawImage).toHaveBeenCalledExactlyOnceWith(
@@ -171,11 +207,12 @@ describe("a Seat's media", () => {
       expect(picture.closed).toBeTruthy();
     });
 
-    it("starts over at the next keyframe after a decoder error", () => {
+    it("asks for a keyframe after a decoder error and decodes it in software", () => {
       const { socket } = connectedSeat("agent");
       socket.receive(video(true, 1n));
       const broken = lastDecoder();
       broken.fail();
+      expect(keyframeRequests(socket)).toBe(1);
       socket.receive(video(false, 2n));
       socket.receive(video(true, 3n));
 
@@ -183,27 +220,40 @@ describe("a Seat's media", () => {
       expect(next).not.toBe(broken);
       expect(chunkTypes(broken)).toStrictEqual(["key"]);
       expect(chunkTypes(next)).toStrictEqual(["key"]);
+      expect(next.config).toMatchObject({
+        hardwareAcceleration: "prefer-software",
+      });
     });
 
-    it("drops a backed-up queue and starts over at the next keyframe", () => {
+    it("keeps every frame while a decoder stays under its backlog cap", () => {
       const { socket } = connectedSeat("agent");
       socket.receive(video(true, 1n));
-      lastDecoder().decodeQueueSize = 4;
+      lastDecoder().decodeQueueSize = 11;
       socket.receive(video(false, 2n));
       socket.receive(video(false, 3n));
-      expect(decodersMade()).toStrictEqual([["closed", ["key"]]]);
-
-      // A keyframe arriving behind starts a fresh decoder with it at once.
-      socket.receive(video(true, 4n));
-      lastDecoder().decodeQueueSize = 4;
-      socket.receive(video(true, 5n));
-      socket.receive(video(false, 6n));
 
       expect(decodersMade()).toStrictEqual([
-        ["closed", ["key"]],
-        ["closed", ["key"]],
-        ["configured", ["key", "delta"]],
+        ["configured", ["key", "delta", "delta"]],
       ]);
+      expect(keyframeRequests(socket)).toBe(0);
+    });
+
+    it("paints a picture at once, past the frames the decoder gave nothing for", () => {
+      const { socket } = connectedSeat("agent");
+      for (const tsUs of [1n, 2n, 3n]) {
+        socket.receive(video(tsUs === 1n, tsUs));
+      }
+      const skipped = decodedFrame(2);
+      const newest = decodedFrame(3);
+      // A picture for a frame it isn't waiting on is closed unpainted.
+      lastDecoder().output(decodedFrame(9));
+      lastDecoder().output(newest);
+      lastDecoder().output(skipped);
+
+      expect(canvas2d.drawImage.mock.calls).toStrictEqual([
+        [newest, 0, 0, 2560, 1600],
+      ]);
+      expect([skipped.closed, newest.closed]).toStrictEqual([true, true]);
     });
 
     it("starts over at the next keyframe on a new config", () => {
@@ -217,6 +267,135 @@ describe("a Seat's media", () => {
 
       expect(first.state).toBe("closed");
       expect(FakeDecoder.made).toStrictEqual([first]);
+    });
+
+    it("paints a tile after the picture of the video frame before it", async () => {
+      const bitmap = { close: vi.fn<() => void>(), height: 1, width: 2 };
+      vi.stubGlobal(
+        "createImageBitmap",
+        async () => await Promise.resolve(bitmap)
+      );
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      socket.receive(tile(3, 4));
+      // The tile decodes first, and waits for the picture under it.
+      await setTimeout(0);
+      expect(canvas2d.drawImage).not.toHaveBeenCalled();
+      const picture = decodedFrame(1);
+      lastDecoder().output(picture);
+
+      expect(canvas2d.drawImage.mock.calls).toStrictEqual([
+        [picture, 0, 0, 2560, 1600],
+        [bitmap, 6, 8, 4, 2],
+      ]);
+      expect(bitmap.close).toHaveBeenCalledOnce();
+    });
+
+    it("paints a newer picture of the whole screen at once, and no tile still decoding under it", async () => {
+      const decoding = Promise.withResolvers<{ close: () => void }>();
+      vi.stubGlobal("createImageBitmap", async () => await decoding.promise);
+      const { socket } = connectedSeat("agent");
+      socket.receive(tile(0, 0));
+      socket.receive(video(true, 1n));
+      const picture = decodedFrame(1);
+      lastDecoder().output(picture);
+      expect(canvas2d.drawImage.mock.calls).toStrictEqual([
+        [picture, 0, 0, 2560, 1600],
+      ]);
+      const bitmap = { close: vi.fn<() => void>() };
+      decoding.resolve(bitmap);
+      await vi.waitFor(() => {
+        expect(bitmap.close).toHaveBeenCalledOnce();
+      });
+
+      expect(canvas2d.drawImage.mock.calls).toStrictEqual([
+        [picture, 0, 0, 2560, 1600],
+      ]);
+    });
+
+    it("paints the tiles after a video frame the decoder gave nothing for", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      try {
+        const bitmap = { close: vi.fn<() => void>(), height: 1, width: 2 };
+        vi.stubGlobal(
+          "createImageBitmap",
+          async () => await Promise.resolve(bitmap)
+        );
+        const { socket } = connectedSeat("agent");
+        socket.receive(video(true, 1n));
+        socket.receive(video(false, 2n));
+        const picture = decodedFrame(1);
+        lastDecoder().output(picture);
+        // The decoder drops frame 2 without a word; a tile follows.
+        socket.receive(tile(3, 4));
+        await vi.advanceTimersByTimeAsync(199);
+        expect(canvas2d.drawImage).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(canvas2d.drawImage.mock.calls).toStrictEqual([
+          [picture, 0, 0, 2560, 1600],
+          [bitmap, 6, 8, 4, 2],
+        ]);
+        expect(bitmap.close).toHaveBeenCalledOnce();
+        // Its picture, late after all, is closed unpainted.
+        const late = decodedFrame(2);
+        lastDecoder().output(late);
+        expect(late.closed).toBeTruthy();
+        expect(canvas2d.drawImage).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cancels pending settle timers on normal decode and viewer close", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const bitmap = { close: vi.fn<() => void>(), height: 1, width: 2 };
+        vi.stubGlobal(
+          "createImageBitmap",
+          async () => await Promise.resolve(bitmap)
+        );
+        const { socket, viewer } = connectedSeat("agent");
+        socket.receive(video(true, 1n));
+        socket.receive(tile(0, 0));
+        expect(vi.getTimerCount()).toBe(1);
+        // Normal decode cancels its settle timer immediately.
+        lastDecoder().output(decodedFrame(1));
+        expect(vi.getTimerCount()).toBe(0);
+        // Closing the viewer cancels any pending settle timer too.
+        socket.receive(video(false, 2n));
+        socket.receive(tile(1, 1));
+        expect(vi.getTimerCount()).toBe(1);
+        viewer.close();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("resets a decoder whose queue falls behind and resumes at a keyframe", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const slow = lastDecoder();
+      slow.decodeQueueSize = 12;
+      socket.receive(video(false, 2n));
+      expect(slow.state).toBe("closed");
+      expect(keyframeRequests(socket)).toBe(1);
+      socket.receive(video(false, 3n));
+      socket.receive(video(true, 4n));
+      expect(FakeDecoder.made).toHaveLength(2);
+      expect(chunkTypes(lastDecoder())).toStrictEqual(["key"]);
+    });
+
+    it("resets and decodes immediately when a keyframe arrives on a backed-up decoder", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const slow = lastDecoder();
+      slow.decodeQueueSize = 12;
+      socket.receive(video(true, 2n));
+      expect(slow.state).toBe("closed");
+      expect(FakeDecoder.made).toHaveLength(2);
+      expect(chunkTypes(lastDecoder())).toStrictEqual(["key"]);
     });
 
     it("draws nothing once the viewer closes, and still closes the picture", () => {

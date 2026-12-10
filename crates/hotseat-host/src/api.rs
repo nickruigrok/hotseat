@@ -51,6 +51,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, options, post};
+use axum::serve::ListenerExt;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -67,6 +68,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::WebSocketStream;
@@ -96,6 +98,10 @@ const MAX_LISTENER_MESSAGE_LEN: usize = 4 * 1024;
 const VIEWER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a viewer has to take the closing handshake.
 const VIEWER_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often a viewer may ask for the whole screen again, so one whose
+/// decoder keeps failing, or that asks on purpose, can't keep the guest
+/// encoding keyframes.
+const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a viewer stays with nobody at it: no frame from the viewer, and
 /// no agent at work on the screen.
 pub const VIEWER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -203,7 +209,9 @@ pub fn router(manager: Arc<SeatManager>, config: ApiConfig) -> Router {
         .with_state(state)
 }
 
-/// Serves `router` on `listener` until `shutdown` completes.
+/// Serves `router` on `listener` until `shutdown` completes, with Nagle's
+/// algorithm off on every connection, so a stream's frames and a viewer's
+/// clicks go out as soon as they are written.
 ///
 /// # Errors
 ///
@@ -213,6 +221,11 @@ pub async fn serve(
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let listener = listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "couldn't turn Nagle's algorithm off");
+        }
+    });
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
@@ -1171,11 +1184,24 @@ async fn to_guest(viewer: &mut Viewer, conn: &GuestConn, message: &HostMessage) 
     }
 }
 
+/// Whether a viewer may have the whole screen again, last had at `last`,
+/// at most once a [`KEYFRAME_REQUEST_INTERVAL`]; notes now when it may.
+fn may_refresh(last: &mut Option<Instant>) -> bool {
+    let now = Instant::now();
+    let may = last.is_none_or(|at| now >= at + KEYFRAME_REQUEST_INTERVAL);
+    if may {
+        *last = Some(now);
+    }
+    may
+}
+
 /// Streams the Seat to `viewer` until either side goes, its token expires,
 /// or it is idle for `idle_timeout`; true when it was idle. A frame from a
 /// driving viewer is activity, and so is agent activity while the agent
 /// drives: watching an agent at work is not idling, while a still desktop
-/// (even a recorded Seat ticking its taskbar clock) is.
+/// (even a recorded Seat ticking its taskbar clock) is. Frames go out and
+/// the viewer's come in at the same time: a frame slow to send never holds
+/// up the person's input.
 async fn stream_session(
     viewer: &mut Viewer,
     conn: &GuestConn,
@@ -1194,49 +1220,93 @@ async fn stream_session(
         return false;
     }
     let actor = format!("viewer_{}", claims.jti);
-    let idle = tokio::time::sleep(idle_timeout);
-    tokio::pin!(idle);
-    loop {
-        tokio::select! {
-            frame = frames.recv() => match frame {
+    // Activity restarts the idle clock.
+    let active = Notify::new();
+    let Viewer { socket, expiry } = viewer;
+    let (mut outgoing, mut incoming) = socket.split();
+    let send = async {
+        // When it last got the whole screen again for falling behind, and
+        // whether it is owed it once more: at most once a
+        // KEYFRAME_REQUEST_INTERVAL, so a viewer too slow for the stream
+        // can't keep the guest encoding keyframes.
+        let mut refreshed: Option<Instant> = None;
+        let mut owed = false;
+        loop {
+            let due = refreshed.map_or_else(Instant::now, |at| at + KEYFRAME_REQUEST_INTERVAL);
+            let received = tokio::select! {
+                received = frames.recv() => received,
+                () = tokio::time::sleep_until(due), if owed => Err(RecvError::Lagged(0)),
+            };
+            match received {
                 Ok(frame) if !reaches_viewer(&frame, claims.mode) => {}
                 Ok(frame) => {
-                    if !viewer.send(Message::Binary(frame), conn.closed()).await {
-                        return false;
+                    let sent = tokio::time::timeout(
+                        VIEWER_SEND_TIMEOUT,
+                        outgoing.send(Message::Binary(frame)),
+                    )
+                    .await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        return;
                     }
                 }
                 // Behind: the frames it missed are gone, so it gets the
                 // whole screen again.
                 Err(RecvError::Lagged(_)) => {
-                    if !to_guest(viewer, conn, &HostMessage::Refresh).await {
-                        return false;
+                    owed = !may_refresh(&mut refreshed);
+                    if !owed && conn.send(&HostMessage::Refresh).await.is_err() {
+                        return;
                     }
                 }
-                Err(RecvError::Closed) => return false,
-            },
-            changed = agent_activity.changed() => match changed {
-                Ok(()) if conn.mode() == SeatMode::Agent => {
-                    idle.as_mut().reset(Instant::now() + idle_timeout);
-                }
-                Ok(()) => {}
-                Err(_) => return false,
-            },
-            message = viewer.socket.next() => match message {
-                Some(Ok(Message::Binary(data))) => {
-                    if let Some(frame) = viewer_frame(&data, claims.mode, &actor) {
-                        idle.as_mut().reset(Instant::now() + idle_timeout);
-                        if !to_guest(viewer, conn, &HostMessage::Stream(frame)).await {
-                            return false;
-                        }
-                    }
-                }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return false,
-                Some(Ok(_)) => {}
-            },
-            () = &mut idle => return true,
-            () = conn.closed() => return false,
-            () = expired(&mut viewer.expiry) => return false,
+                Err(RecvError::Closed) => return,
+            }
         }
+    };
+    let receive = async {
+        let mut refreshed: Option<Instant> = None;
+        while let Some(Ok(message)) = incoming.next().await {
+            let data = match message {
+                Message::Binary(data) => data,
+                Message::Close(_) => return,
+                _ => continue,
+            };
+            let message = match viewer_frame(&data, claims.mode, &actor) {
+                Some(StreamFrame::RequestKeyframe) => {
+                    if !may_refresh(&mut refreshed) {
+                        continue;
+                    }
+                    HostMessage::Refresh
+                }
+                Some(frame) => {
+                    active.notify_one();
+                    HostMessage::Stream(frame)
+                }
+                None => continue,
+            };
+            if conn.send(&message).await.is_err() {
+                return;
+            }
+        }
+    };
+    let agent = async {
+        while agent_activity.changed().await.is_ok() {
+            if conn.mode() == SeatMode::Agent {
+                active.notify_one();
+            }
+        }
+    };
+    let idle = async {
+        while tokio::time::timeout(idle_timeout, active.notified())
+            .await
+            .is_ok()
+        {}
+    };
+    tokio::select! {
+        () = send => false,
+        () = receive => false,
+        () = agent => false,
+        () = idle => true,
+        () = conn.closed() => false,
+        () = expired(expiry) => false,
     }
 }
 
@@ -1257,16 +1327,20 @@ fn reaches_viewer(frame: &[u8], scope: ViewerScope) -> bool {
     )
 }
 
-/// The frame a viewer sent, if its token lets it reach the guest. An
+/// The frame a viewer sent, if its token lets it reach the guest. Any
+/// viewer may ask for a keyframe, as any viewer's decoder can fail. An
 /// `observe` viewer only watches: its input, resizes, clipboard, drops and
 /// mode requests are dropped, so it can never take over. A `human`
 /// viewer's mode requests carry its token's actor, not one it names.
 fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamFrame> {
-    if scope != ViewerScope::Human {
-        return None;
-    }
     let (frame, used) = StreamFrame::decode(data).ok()?;
     if used != data.len() {
+        return None;
+    }
+    if frame == StreamFrame::RequestKeyframe {
+        return Some(frame);
+    }
+    if scope != ViewerScope::Human {
         return None;
     }
     match frame {
@@ -1284,7 +1358,8 @@ fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamF
         | StreamFrame::Video { .. }
         | StreamFrame::Cursor { .. }
         | StreamFrame::Audio { .. }
-        | StreamFrame::FileDownload { .. } => None,
+        | StreamFrame::FileDownload { .. }
+        | StreamFrame::RequestKeyframe => None,
     }
 }
 
@@ -1623,6 +1698,14 @@ mod tests {
             let data = Bytes::from(frame.encode().expect("encodes"));
             assert_eq!(viewer_frame(&data, ViewerScope::Observe, "viewer_x"), None);
             assert!(viewer_frame(&data, ViewerScope::Human, "viewer_x").is_some());
+        }
+        // But any viewer may ask for the whole screen again.
+        let request = Bytes::from(StreamFrame::RequestKeyframe.encode().expect("encodes"));
+        for scope in [ViewerScope::Observe, ViewerScope::Human] {
+            assert_eq!(
+                viewer_frame(&request, scope, "viewer_x"),
+                Some(StreamFrame::RequestKeyframe)
+            );
         }
     }
 

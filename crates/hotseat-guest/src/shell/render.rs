@@ -18,8 +18,12 @@
 //! tick, as previews and tests are, everything shows settled.
 //!
 //! The frame is shared with the encoder without copying it: while the
-//! encoder still reads one frame, the next is drawn into a second, which
+//! encoder still reads one frame, or two (the one it encodes and the one
+//! it keeps), the next is drawn into a spare of a ring of three, which
 //! only needs what was drawn since it was last current copied over.
+//!
+//! A damaged rectangle wholly inside an opaque window's app draws neither
+//! the wallpaper nor anything under that window.
 
 mod desktop;
 
@@ -48,7 +52,7 @@ use crate::ui::draw::{
     with_alpha,
 };
 use crate::ui::icons::{self, AppIcon, Glyph};
-use crate::ui::motion::{ColorFade, Tween};
+use crate::ui::motion::{ColorFade, Tween, ease_in_out_quad};
 use crate::ui::tokens::{
     CARD_RADIUS, CONTROL_RADIUS, PILL_RADIUS, POPUP_RADIUS, TITLEBAR_HEIGHT, TITLEBAR_ICON,
     TITLEBAR_ICON_GAP, WINDOW_RADIUS,
@@ -96,23 +100,29 @@ const MODE_DOT_RADIUS: f32 = 3.25;
 const MODE_LABEL: TextStyle = TextStyle::new(11.0, 500);
 const MODE_TINT: (u8, u8) = (26, 36);
 const MODE_EDGE: u8 = 44;
-/// The most rectangles the spare frame is kept behind by; past this, they
+/// How many earlier frames are kept to draw into while the encoder holds
+/// the current one and the one before.
+const SPARE_FRAMES: usize = 2;
+/// The most rectangles a spare frame is kept behind by; past this, they
 /// merge into one.
 const MAX_BEHIND: usize = 32;
 /// How long a new wallpaper or scheme crossfades, and a new accent eases.
-const WALLPAPER_FADE: Duration = Duration::from_millis(240);
+const WALLPAPER_FADE: Duration = Duration::from_millis(300);
 const ACCENT_FADE: Duration = Duration::from_millis(180);
 
 /// Draws the shell into a persistent premultiplied RGBA frame.
 #[derive(Debug)]
 pub struct ShellRenderer {
     frame: Arc<Pixmap>,
-    /// The frame before, drawn into next while the encoder still holds
-    /// `frame`.
-    spare: Option<Arc<Pixmap>>,
-    /// What `spare` lacks of `frame`: what was drawn since they matched.
-    behind: Vec<Rect>,
+    /// Earlier frames, oldest first, drawn into next while the encoder
+    /// still holds `frame`; each with what it lacks of `frame`, what was
+    /// drawn since it was current.
+    spares: Vec<(Arc<Pixmap>, Vec<Rect>)>,
+    /// The pixels of the last damaged rectangle drawn, reused for the next.
+    scratch: Vec<u8>,
     labels: LabelCache,
+    /// The desktop's labels, wrapped and shadowed once.
+    desktop_labels: desktop::DesktopLabels,
     /// The theme font `labels` was loaded for.
     font: Option<String>,
     /// Whether `labels` follows the theme's font; not when the caller chose
@@ -152,9 +162,9 @@ struct CachedWallpaper {
     /// The wallpaper blurred and tinted, which the taskbar shows.
     frosted: Option<Pixmap>,
     /// The wallpaper blurred and tinted for the focused window, under its
-    /// titlebar and whatever of its app is transparent: made the first
-    /// time a window shows it, so a desktop without one never pays for it.
-    mica: OnceCell<Option<Pixmap>>,
+    /// titlebar and whatever of its app is transparent. Made with the
+    /// rest, so a crossfade's frames do no blurring.
+    mica: Option<Pixmap>,
 }
 
 impl CachedWallpaper {
@@ -177,7 +187,7 @@ impl CachedWallpaper {
             pixmap: mix(self.pixmap, over.pixmap.as_ref()),
             small: mix(self.small, over.small.as_ref()),
             frosted: mix(self.frosted, over.frosted.as_ref()),
-            mica: OnceCell::new(),
+            mica: mix(self.mica, over.mica.as_ref()),
         }
     }
 
@@ -186,12 +196,7 @@ impl CachedWallpaper {
     }
 
     fn mica(&self) -> Option<&Pixmap> {
-        self.mica
-            .get_or_init(|| {
-                let size = (self.key.0, self.key.1);
-                frost(self.small.as_ref()?, size, MICA_SATURATION, self.key.5)
-            })
-            .as_ref()
+        self.mica.as_ref()
     }
 }
 
@@ -287,9 +292,10 @@ impl ShellRenderer {
                 u32::try_from(width).ok()?,
                 u32::try_from(height).ok()?,
             )?),
-            spare: None,
-            behind: Vec::new(),
+            spares: Vec::new(),
+            scratch: Vec::new(),
             labels: LabelCache::new(text),
+            desktop_labels: desktop::DesktopLabels::default(),
             font: wm.style().font.clone(),
             themed,
             wallpaper: None,
@@ -302,9 +308,10 @@ impl ShellRenderer {
         })
     }
 
-    /// Draws a wallpaper `wm`'s theme or screen changed to, ahead of the
-    /// tick that fades it in: drawing and blurring it takes longer than its
-    /// fade, which would otherwise end before its first frame shows.
+    /// Draws a wallpaper `wm`'s theme or screen changed to, and all its
+    /// glass, ahead of the tick that fades it in: drawing and blurring it
+    /// takes longer than its fade, which would otherwise end before its
+    /// first frame shows.
     pub fn prepare(&mut self, wm: &WindowManager) {
         let (width, height) = wm.size();
         let side = |value: i32| u32::try_from(value).unwrap_or(0);
@@ -346,7 +353,7 @@ impl ShellRenderer {
                 .map(|cached| match self.prev_wallpaper.take() {
                     // Changed again mid-fade: the new one fades in over what
                     // shows now, not over the one that was fading in.
-                    Some((prev, prev_fade)) => prev.blend(&cached, prev_fade.value(now)),
+                    Some((prev, prev_fade)) => prev.blend(&cached, fade_opacity(&prev_fade, now)),
                     None => cached,
                 });
             self.prev_wallpaper = shown.map(|cached| (cached, fade));
@@ -402,13 +409,13 @@ impl ShellRenderer {
                 return Vec::new();
             };
             self.frame = Arc::new(frame);
-            self.spare = None;
-            self.behind.clear();
+            self.spares.clear();
         }
         if self.themed && self.font != wm.style().font {
             self.font.clone_from(&wm.style().font);
             self.labels
                 .set_renderer(TextRenderer::new(self.font.as_deref()));
+            self.desktop_labels.clear();
         }
         self.own_frame();
         let wallpaper = self.wallpaper(wm.style());
@@ -417,7 +424,9 @@ impl ShellRenderer {
         let palette = palette.with_accent(self.accent.toward(palette.accent, self.now));
         // The new wallpaper over the old one while it fades in.
         let backdrop: Vec<(&CachedWallpaper, f32)> = match &self.prev_wallpaper {
-            Some((prev, fade)) if !resized => vec![(prev, 1.0), (&wallpaper, fade.value(self.now))],
+            Some((prev, fade)) if !resized => {
+                vec![(prev, 1.0), (&wallpaper, fade_opacity(fade, self.now))]
+            }
             _ => vec![(&wallpaper, 1.0)],
         };
         let full = [screen];
@@ -448,16 +457,26 @@ impl ShellRenderer {
             .collect();
         rects.extend(popups);
         for &rect in &rects {
-            let Some(mut canvas) = Canvas::new(rect, &backdrop, palette) else {
+            let pixels = std::mem::take(&mut self.scratch);
+            let Some(mut canvas) = Canvas::reusing(pixels, rect, &backdrop, palette) else {
                 continue;
             };
-            draw_scene(&mut canvas, wm, &shadows, &mut self.labels);
+            draw_scene(
+                &mut canvas,
+                wm,
+                &shadows,
+                &mut self.labels,
+                &mut self.desktop_labels,
+            );
             canvas.copy_into(Arc::make_mut(&mut self.frame));
+            self.scratch = canvas.pixmap.take();
         }
-        self.behind.extend_from_slice(&rects);
-        if self.behind.len() > MAX_BEHIND {
-            let merged = self.behind.iter().copied().reduce(Rect::union);
-            self.behind = merged.into_iter().collect();
+        for (_, behind) in &mut self.spares {
+            behind.extend_from_slice(&rects);
+            if behind.len() > MAX_BEHIND {
+                let merged = behind.iter().copied().reduce(Rect::union);
+                *behind = merged.into_iter().collect();
+            }
         }
         self.wallpaper = Some(wallpaper);
         self.shadows = Some(shadows);
@@ -465,29 +484,34 @@ impl ShellRenderer {
     }
 
     /// Makes the frame writable without copying all of it. While the
-    /// encoder still holds it, drawing moves to the spare frame, brought up
-    /// to date by copying what was drawn since it was current; only when
-    /// the encoder holds that too is the whole frame copied.
+    /// encoder still holds it, drawing moves to a spare frame the encoder
+    /// let go, brought up to date by copying what was drawn since it was
+    /// current; only when it holds every spare too is the whole frame
+    /// copied, and the oldest spare left to it.
     fn own_frame(&mut self) {
         if Arc::get_mut(&mut self.frame).is_some() {
             return;
         }
-        let mut spare = self.spare.take();
-        let next = match spare.as_mut().and_then(Arc::get_mut) {
-            Some(pixels)
-                if pixels.width() == self.frame.width()
-                    && pixels.height() == self.frame.height() =>
-            {
-                for &rect in &self.behind {
-                    copy_rect(&self.frame, pixels, rect);
+        let size = (self.frame.width(), self.frame.height());
+        let free = self.spares.iter_mut().position(|(spare, _)| {
+            Arc::get_mut(spare).is_some_and(|pixels| (pixels.width(), pixels.height()) == size)
+        });
+        let next = if let Some(index) = free {
+            let (mut spare, behind) = self.spares.remove(index);
+            if let Some(pixels) = Arc::get_mut(&mut spare) {
+                for &rect in &behind {
+                    draw::copy_rect(&self.frame, pixels, rect);
                 }
-                spare
             }
-            _ => None,
-        }
-        .unwrap_or_else(|| Arc::new(Pixmap::clone(&self.frame)));
-        self.spare = Some(std::mem::replace(&mut self.frame, next));
-        self.behind.clear();
+            spare
+        } else {
+            if self.spares.len() >= SPARE_FRAMES {
+                self.spares.remove(0);
+            }
+            Arc::new(Pixmap::clone(&self.frame))
+        };
+        let current = std::mem::replace(&mut self.frame, next);
+        self.spares.push((current, Vec::new()));
     }
 
     /// The wallpaper for the frame's size and `style`, drawn and frosted
@@ -513,44 +537,31 @@ impl ShellRenderer {
 }
 
 /// The wallpaper drawn for `key`, blurred once and frosted for the
-/// taskbar.
+/// taskbar and the focused window.
 fn bake_wallpaper(key: WallpaperKey) -> CachedWallpaper {
     let pixmap = wallpaper::render(&key.3, key.0, key.1, key.2);
     // One blur, tinted for each glass.
     let small = pixmap.as_ref().and_then(blur);
-    let frosted = small
-        .as_ref()
-        .and_then(|small| frost(small, (key.0, key.1), FROST_SATURATION, key.4));
+    let glass = |saturation, tint| {
+        small
+            .as_ref()
+            .and_then(|small| frost(small, (key.0, key.1), saturation, tint))
+    };
+    let frosted = glass(FROST_SATURATION, key.4);
+    let mica = glass(MICA_SATURATION, key.5);
     CachedWallpaper {
         key,
         pixmap,
         small,
         frosted,
-        mica: OnceCell::new(),
+        mica,
     }
 }
 
-/// Copies `rect` of `from` into the same place in `to`, a frame of the
-/// same size.
-fn copy_rect(from: &Pixmap, to: &mut Pixmap, rect: Rect) {
-    let (Ok(stride), Ok(x), Ok(y), Ok(width)) = (
-        usize::try_from(from.width()),
-        usize::try_from(rect.x()),
-        usize::try_from(rect.y()),
-        usize::try_from(rect.width()),
-    ) else {
-        return;
-    };
-    let rows = usize::try_from(rect.height()).unwrap_or(0);
-    for row in y..y + rows {
-        let start = (row * stride + x) * 4;
-        let range = start..start + width * 4;
-        if let (Some(source), Some(target)) =
-            (from.data().get(range.clone()), to.data_mut().get_mut(range))
-        {
-            target.copy_from_slice(source);
-        }
-    }
+/// How far a crossfade has come at `now`: eased in and out, so its first
+/// frames show as much of it as its last.
+fn fade_opacity(fade: &Tween, now: Instant) -> f32 {
+    fade.value_eased(now, ease_in_out_quad)
 }
 
 fn wallpaper_key(width: u32, height: u32, style: &ShellStyle) -> WallpaperKey {
@@ -594,8 +605,9 @@ fn blur(image: &Pixmap) -> Option<Pixmap> {
 
 /// Frosted glass `size` big from `small`, an image [`blur`]red: its colors
 /// lifted by `saturation` so the hues behind bloom through, smoothly
-/// stretched to `size`, tinted with `tint`, and dithered by one level so
-/// the stretched gradients never band.
+/// stretched to `size` and tinted with `tint`. Not dithered: noise would
+/// cost every frame and every lossless tile of it far more than the faint
+/// banding it hides.
 fn frost(small: &Pixmap, size: (u32, u32), saturation: f32, tint: ColorU8) -> Option<Pixmap> {
     // Saturating is linear, as stretching is: done on the small image, it
     // costs a 64th as much.
@@ -606,27 +618,6 @@ fn frost(small: &Pixmap, size: (u32, u32), saturation: f32, tint: ColorU8) -> Op
     let mut frosted = draw::resample(&small, size.0, size.1, FilterQuality::Bicubic)?;
     let screen = Rect::new_clamped(0, 0, pixmap_width(&frosted), pixmap_height(&frosted));
     draw::fill_rect(&mut frosted, screen, tint, Transform::identity());
-    let width = usize::try_from(frosted.width()).ok()?;
-    for (index, pixel) in frosted.pixels_mut().iter_mut().enumerate() {
-        let (x, y) = (index % width, index / width);
-        let hash = (u32::try_from(x).unwrap_or(0).wrapping_mul(0x9E37_79B9)
-            ^ u32::try_from(y).unwrap_or(0).wrapping_mul(0x85EB_CA6B))
-        .wrapping_mul(0xC2B2_AE35);
-        let alpha = pixel.alpha();
-        let nudge = |channel: u8| match hash >> 30 {
-            0 => channel.saturating_sub(1),
-            1 => channel.saturating_add(1).min(alpha),
-            _ => channel,
-        };
-        if let Some(dithered) = PremultipliedColorU8::from_rgba(
-            nudge(pixel.red()),
-            nudge(pixel.green()),
-            nudge(pixel.blue()),
-            alpha,
-        ) {
-            *pixel = dithered;
-        }
-    }
     Some(frosted)
 }
 
@@ -745,8 +736,36 @@ impl<'a> Canvas<'a> {
         })
     }
 
+    /// [`Self::new`], drawing into `pixels`, cleared, in place of new ones.
+    fn reusing(
+        mut pixels: Vec<u8>,
+        area: Rect,
+        backdrop: &'a [(&'a CachedWallpaper, f32)],
+        palette: Palette,
+    ) -> Option<Self> {
+        let size = tiny_skia::IntSize::from_wh(
+            u32::try_from(area.width()).ok()?,
+            u32::try_from(area.height()).ok()?,
+        )?;
+        let bytes = usize::try_from(size.width()).ok()? * usize::try_from(size.height()).ok()? * 4;
+        pixels.clear();
+        pixels.resize(bytes, 0);
+        Some(Self {
+            pixmap: Pixmap::from_vec(pixels, size)?,
+            area,
+            transform: Transform::from_translate(-to_f32(area.x()), -to_f32(area.y())),
+            backdrop,
+            palette,
+        })
+    }
+
     fn visible(&self, rect: Rect) -> bool {
         rect.intersect(self.area).is_some()
+    }
+
+    /// Whether this canvas lies wholly inside `rect`.
+    fn within(&self, rect: Rect) -> bool {
+        self.area.intersect(rect) == Some(self.area)
     }
 
     fn fill_rect(&mut self, rect: Rect, color: ColorU8) {
@@ -1018,6 +1037,10 @@ impl<'a> Canvas<'a> {
             keep(right && bottom, radii[2]),
             keep(left && bottom, radii[3]),
         ];
+        let square = radii.iter().all(|&radius| radius <= 0.0);
+        if square && (scale - 1.0).abs() < f32::EPSILON && self.copy_opaque(image, origin, drawn) {
+            return;
+        }
         let quality = if (scale - 1.0).abs() < f32::EPSILON {
             FilterQuality::Nearest
         } else {
@@ -1043,6 +1066,57 @@ impl<'a> Canvas<'a> {
                 None,
             );
         }
+    }
+
+    /// Copies `drawn` of `image`, whose top-left corner is at `origin` on
+    /// the screen, row by row: what drawing it over does when all of it is
+    /// opaque. `false`, copying nothing, when some of it isn't.
+    fn copy_opaque(&mut self, image: &Pixmap, origin: (i32, i32), drawn: Rect) -> bool {
+        let Some(target) = drawn.intersect(self.area) else {
+            return true;
+        };
+        let index = |value: i32| usize::try_from(value).ok();
+        let (Some(x), Some(y), Some(width), Some(height), Some(stride), Some(canvas_width)) = (
+            index(target.x() - origin.0),
+            index(target.y() - origin.1),
+            index(target.width()),
+            index(target.height()),
+            usize::try_from(image.width()).ok(),
+            usize::try_from(self.pixmap.width()).ok(),
+        ) else {
+            return false;
+        };
+        let rows = || {
+            (y..y + height).map(move |row| {
+                let start = (row * stride + x) * 4;
+                image.data().get(start..start + width * 4)
+            })
+        };
+        let opaque = rows().all(|row| {
+            row.is_some_and(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == u8::MAX)
+            })
+        });
+        if !opaque {
+            return false;
+        }
+        let (Some(left), Some(top)) = (
+            index(target.x() - self.area.x()),
+            index(target.y() - self.area.y()),
+        ) else {
+            return false;
+        };
+        let data = self.pixmap.data_mut();
+        for (offset, row) in rows().enumerate() {
+            let start = ((top + offset) * canvas_width + left) * 4;
+            if let (Some(row), Some(into)) = (row, data.get_mut(start..start + width * 4)) {
+                into.copy_from_slice(row);
+            }
+        }
+        true
     }
 
     /// Draws `image` with its top-left corner at `origin` on the screen at
@@ -1133,21 +1207,33 @@ fn draw_scene(
     wm: &WindowManager,
     shadows: &Shadows,
     labels: &mut LabelCache,
+    desktop_labels: &mut desktop::DesktopLabels,
 ) {
     let palette = canvas.palette;
-    canvas.wallpaper();
-
     if wm.is_borderless() {
-        if let Some(window) = wm.visible_windows().last() {
+        let window = wm.visible_windows().last();
+        if !window.is_some_and(|window| covers(canvas, wm, window)) {
+            canvas.wallpaper();
+        }
+        if let Some(window) = window {
             draw_client(canvas, wm, window, 0.0, 0.0);
         }
         draw_overlays(canvas, wm);
         return;
     }
 
-    desktop::draw_desktop(canvas, wm, labels);
+    // The topmost window at rest whose opaque app covers all of the canvas
+    // hides everything under it.
+    let windows: Vec<&Window> = wm.drawn_windows().collect();
+    let hidden = windows
+        .iter()
+        .rposition(|window| wm.window_motion(window).is_rest() && covers(canvas, wm, window));
+    if hidden.is_none() {
+        canvas.wallpaper();
+        desktop::draw_desktop(canvas, wm, labels, desktop_labels);
+    }
     let focused = wm.focused();
-    for window in wm.drawn_windows() {
+    for &window in windows.iter().skip(hidden.unwrap_or(0)) {
         let focused = Some(window.id()) == focused;
         // The snap preview sits under the window being dragged, which is
         // always the focused one.
@@ -1187,6 +1273,57 @@ fn draw_scene(
         draw_switcher(canvas, wm, shadows.popup(), labels);
     }
     desktop::draw_context_menu(canvas, wm, labels);
+}
+
+/// Whether `window`'s app is drawn over all of `canvas`, opaque: its
+/// buffer reaches across the canvas inside its client area, square of the
+/// frame's rounded corners, and every pixel of it there is opaque.
+fn covers(canvas: &Canvas<'_>, wm: &WindowManager, window: &Window) -> bool {
+    let client = wm.client_rect(window);
+    let Some(buffer) = window.buffer() else {
+        return false;
+    };
+    let corner = if wm.is_borderless() || window.placement() != Placement::Normal {
+        0
+    } else {
+        i32::from(wm.style().radius)
+    };
+    let shown = Rect::new(
+        client.x(),
+        client.y(),
+        pixmap_width(buffer),
+        pixmap_height(buffer),
+    )
+    .and_then(|shown| shown.intersect(client))
+    .and_then(|shown| {
+        let inner = shown.height() - 2 * corner;
+        Rect::new(shown.x(), shown.y() + corner, shown.width(), inner)
+    });
+    if !shown.is_some_and(|shown| canvas.within(shown)) {
+        return false;
+    }
+    let area = canvas.area;
+    let (Ok(x), Ok(y), Ok(width), Ok(stride)) = (
+        usize::try_from(area.x() - client.x()),
+        usize::try_from(area.y() - client.y()),
+        usize::try_from(area.width()),
+        usize::try_from(buffer.width()),
+    ) else {
+        return false;
+    };
+    let rows = usize::try_from(area.height()).unwrap_or(0);
+    (y..y + rows).all(|row| {
+        let start = (row * stride + x) * 4;
+        buffer
+            .data()
+            .get(start..start + width * 4)
+            .is_some_and(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == u8::MAX)
+            })
+    })
 }
 
 /// A window on its way in or out: drawn on a layer of what of it lands on
@@ -1277,7 +1414,9 @@ fn draw_window(
     // no line between them. Opaque apps draw over it. Unfocused windows
     // lose the glass for the flat surface, as they lose their vibrancy, so
     // windows stacked over each other stand apart.
-    if focused {
+    if covers(canvas, wm, window) {
+        // All the canvas shows of it is its opaque app.
+    } else if focused {
         canvas.glass(rect, [radius; 4], palette.surface, CachedWallpaper::mica);
     } else {
         canvas.fill_round(rect, [radius; 4], palette.surface);
@@ -2525,6 +2664,76 @@ mod tests {
         );
         frame_at(&mut renderer, &mut wm, fade_start + WALLPAPER_FADE);
         assert_eq!(renderer.frame().data(), settled.frame().data());
+    }
+
+    /// While the encoder holds the frame it encodes and the one before,
+    /// drawing goes round three frames, and allocates no more.
+    #[test]
+    fn drawing_goes_round_three_frames_while_the_encoder_holds_two() {
+        let mut wm = WindowManager::new(400, 300, Theme::default(), SeatMode::Agent);
+        let mut renderer = renderer(&wm);
+        let (width, height) = wm.size();
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, width, height)]);
+        let mut held = std::collections::VecDeque::new();
+        let mut frames: Vec<*const Pixmap> = Vec::new();
+        for title in ["One", "Two", "Three", "Four", "Five", "Six", "Seven"] {
+            held.push_back(renderer.shared_frame());
+            if held.len() > 2 {
+                held.pop_front();
+            }
+            let drawn: Vec<Vec<u8>> = held.iter().map(|frame| frame.data().to_vec()).collect();
+            wm.add_window(title);
+            let damage = wm.take_damage();
+            renderer.render(&wm, &damage);
+            for (frame, drawn) in held.iter().zip(&drawn) {
+                assert_eq!(frame.data(), &drawn[..], "a held frame changed");
+            }
+            let frame = Arc::as_ptr(&renderer.shared_frame());
+            if !frames.contains(&frame) {
+                frames.push(frame);
+            }
+            assert_matches_full_redraw(&wm, &renderer);
+        }
+        assert_eq!(frames.len(), 3, "three frames, reused");
+    }
+
+    /// Damage inside an opaque app shows only the app, and damage where
+    /// it is translucent or at its rounded corners shows what is under it,
+    /// as a full redraw does.
+    #[test]
+    fn damage_inside_an_opaque_app_shows_the_app_alone() {
+        let mut wm = WindowManager::new(800, 600, Theme::default(), SeatMode::Agent);
+        let under = wm.add_window("Under");
+        let over = wm.add_window("Over");
+        let mut incremental = renderer(&wm);
+        let blue = ColorU8::from_rgba(30, 60, 200, 255);
+        let translucent = ColorU8::from_rgba(0, 128, 0, 128);
+        wm.commit_client_buffer(under, solid_buffer(500, 400, translucent), &[]);
+        wm.commit_client_buffer(over, solid_buffer(2000, 2000, blue), &[]);
+        let damage = wm.take_damage();
+        incremental.render(&wm, &damage);
+        let client = wm.client_rect(wm.window(over).expect("window"));
+        let inside = Rect::new_clamped(client.x() + 20, client.y() + 20, 40, 30);
+        incremental.render(&wm, &[inside]);
+        assert_eq!(
+            pixel(incremental.frame(), inside.x() + 5, inside.y() + 5).demultiply(),
+            blue
+        );
+        let corner = Rect::new_clamped(client.x(), client.bottom() - 12, 16, 12);
+        let edge = Rect::new_clamped(client.x() - 4, client.y() + 30, 30, 10);
+        incremental.render(&wm, &[corner, edge]);
+        assert_matches_full_redraw(&wm, &incremental);
+
+        // Raised over it, the translucent app lets what is under it show.
+        wm.focus_window(under);
+        let damage = wm.take_damage();
+        incremental.render(&wm, &damage);
+        let client = wm.client_rect(wm.window(under).expect("window"));
+        incremental.render(
+            &wm,
+            &[Rect::new_clamped(client.x() + 10, client.y() + 10, 30, 30)],
+        );
+        assert_matches_full_redraw(&wm, &incremental);
     }
 
     /// A frame the encoder still holds is never drawn over: the next one

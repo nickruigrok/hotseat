@@ -79,7 +79,14 @@ const frames: Record<string, StreamFrame> = {
     type: "input",
   },
   input_wheel: {
-    event: { dx: -120, dy: 2_147_483_647, kind: "wheel", x: 1, y: 1 },
+    event: {
+      continuous: true,
+      dx: -120,
+      dy: 2_147_483_647,
+      kind: "wheel",
+      x: 1,
+      y: 1,
+    },
     type: "input",
   },
   mode_with_reason: {
@@ -89,6 +96,7 @@ const frames: Record<string, StreamFrame> = {
     type: "mode",
   },
   mode_without_reason: { actorId: "", mode: "human", type: "mode" },
+  request_keyframe: { type: "request_keyframe" },
   resize: { type: "resize", viewport: { dpr: 2, height: 600, width: 800 } },
   tile: {
     height: 32,
@@ -270,7 +278,14 @@ describe(encodeFrame, () => {
     expect(
       codeOf(() =>
         encodeFrame({
-          event: { dx: 0.5, dy: 0, kind: "wheel", x: 0, y: 0 },
+          event: {
+            continuous: false,
+            dx: 0.5,
+            dy: 0,
+            kind: "wheel",
+            x: 0,
+            y: 0,
+          },
           type: "input",
         })
       )

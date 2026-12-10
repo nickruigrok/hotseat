@@ -1,6 +1,9 @@
 //! The desktop's icons, drawn on the wallpaper under the windows, and the
 //! context menus, drawn over everything by the same widget as Files'.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
 use super::{CachedWallpaper, Canvas};
@@ -36,11 +39,64 @@ const SHADOW_TIGHT_RADIUS: usize = 1;
 const SHADOW_OFFSET_Y: i32 = 1;
 /// The name box's text inset from its sides, as Files' rename box.
 const RENAME_PADDING: i32 = 6;
+/// The most labels [`DesktopLabels`] keeps; past this it starts over.
+const MAX_DESKTOP_LABELS: usize = 256;
+
+/// The desktop's labels, wrapped into lines, rasterized and their drop
+/// shadows blurred once, so a redraw only copies pixels.
+#[derive(Debug, Default)]
+pub(super) struct DesktopLabels {
+    labels: HashMap<String, Arc<WrappedLabel>>,
+}
+
+/// A label as drawn under its icon.
+#[derive(Debug)]
+struct WrappedLabel {
+    /// The room it was wrapped to.
+    room: i32,
+    /// Its lines, with the drop shadow each casts at rest.
+    lines: Vec<(Arc<Pixmap>, Option<Pixmap>)>,
+}
+
+impl DesktopLabels {
+    /// `text` wrapped to `room`, from the cache or made now.
+    fn get(&mut self, labels: &mut LabelCache, text: &str, room: i32) -> Arc<WrappedLabel> {
+        if let Some(label) = self.labels.get(text).filter(|label| label.room == room) {
+            return Arc::clone(label);
+        }
+        let (first, second) = wrap(labels, text, room);
+        let lines = [Some(first), second]
+            .into_iter()
+            .flatten()
+            .filter_map(|line| labels.get(line, LABEL, WHITE, room).cloned())
+            .map(|line| {
+                let shadow = soft_label_shadow(&line);
+                (line, shadow)
+            })
+            .collect();
+        let label = Arc::new(WrappedLabel { room, lines });
+        if self.labels.len() >= MAX_DESKTOP_LABELS {
+            self.labels.clear();
+        }
+        self.labels.insert(text.to_owned(), Arc::clone(&label));
+        label
+    }
+
+    /// Forgets every label, as when the font changes.
+    pub(super) fn clear(&mut self) {
+        self.labels.clear();
+    }
+}
 
 /// The icons on the canvas: a snug plate behind the hovered or selected
 /// icon, the icon itself, and a crisp white label with a soft drop shadow
 /// (or a tight accent pill when selected, or the rename field).
-pub(super) fn draw_desktop(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
+pub(super) fn draw_desktop(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    labels: &mut LabelCache,
+    wrapped: &mut DesktopLabels,
+) {
     let palette = canvas.palette;
     let focused = wm.desktop_focused();
     let selected = wm.desktop_selected();
@@ -98,7 +154,11 @@ pub(super) fn draw_desktop(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: 
             Some((renamed, field, text)) if renamed == index => {
                 draw_rename(canvas, field, text, labels);
             }
-            _ => draw_label(canvas, tile, item.label(), is_selected, focused, labels),
+            _ => {
+                let room = tile.width() - 2 * LABEL_INSET;
+                let label = wrapped.get(labels, item.label(), room);
+                draw_label(canvas, tile, &label, is_selected, focused);
+            }
         }
     }
 }
@@ -109,31 +169,24 @@ pub(super) fn draw_desktop(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: 
 fn draw_label(
     canvas: &mut Canvas<'_>,
     tile: Rect,
-    text: &str,
+    label: &WrappedLabel,
     selected: bool,
     focused: bool,
-    labels: &mut LabelCache,
 ) {
     let palette = canvas.palette;
-    let room = tile.width() - 2 * LABEL_INSET;
-    let (first, second) = wrap(labels, text, room);
-    let rendered: Vec<std::sync::Arc<Pixmap>> = [Some(first), second]
-        .into_iter()
-        .flatten()
-        .filter_map(|line| labels.get(line, LABEL, WHITE, room).cloned())
-        .collect();
-    if rendered.is_empty() {
+    if label.lines.is_empty() {
         return;
     }
     let center_x = tile.x() + tile.width() / 2;
     if selected {
-        let widest = rendered
+        let widest = label
+            .lines
             .iter()
-            .map(|label| pixmap_width(label))
+            .map(|(line, _)| pixmap_width(line))
             .max()
             .unwrap_or(0);
         let pill_w = (widest + 2 * LABEL_PILL_PAD_X).min(tile.width() - 2);
-        let count = i32::try_from(rendered.len()).unwrap_or(1);
+        let count = i32::try_from(label.lines.len()).unwrap_or(1);
         let pill = Rect::new_clamped(
             center_x - pill_w / 2,
             tile.y() + DESKTOP_LABEL_TOP - 1,
@@ -149,15 +202,15 @@ fn draw_label(
         };
         canvas.fill_round(pill, [LABEL_PILL_RADIUS; 4], fill);
     }
-    for (line, label) in rendered.iter().enumerate() {
+    for (index, (line, shadow)) in label.lines.iter().enumerate() {
         let center_y =
-            tile.y() + DESKTOP_LABEL_TOP + 8 + i32::try_from(line).unwrap_or(0) * DESKTOP_LINE;
-        let x = center_x - pixmap_width(label) / 2;
-        if !selected && let Some(shadow) = soft_label_shadow(label) {
-            let y = center_y - pixmap_height(label) / 2;
-            canvas.image(&shadow, x - SHADOW_PAD, y - SHADOW_PAD + SHADOW_OFFSET_Y);
+            tile.y() + DESKTOP_LABEL_TOP + 8 + i32::try_from(index).unwrap_or(0) * DESKTOP_LINE;
+        let x = center_x - pixmap_width(line) / 2;
+        if !selected && let Some(shadow) = shadow {
+            let y = center_y - pixmap_height(line) / 2;
+            canvas.image(shadow, x - SHADOW_PAD, y - SHADOW_PAD + SHADOW_OFFSET_Y);
         }
-        canvas.label_centered(label, x, center_y);
+        canvas.label_centered(line, x, center_y);
     }
 }
 

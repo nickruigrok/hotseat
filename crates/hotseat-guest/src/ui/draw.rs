@@ -342,6 +342,32 @@ pub fn copy(pixmap: &mut Pixmap, image: &Pixmap, x: i32, y: i32) {
     pixmap.draw_pixmap(x, y, image.as_ref(), &paint, Transform::identity(), None);
 }
 
+/// Copies `rect` of `from` into the same place in `to`, an image of the
+/// same width, row by row; what of it either lacks is left out.
+pub fn copy_rect(from: &Pixmap, to: &mut Pixmap, rect: Rect) {
+    let (Ok(stride), Ok(x), Ok(y), Ok(width), Ok(rows)) = (
+        usize::try_from(from.width()),
+        usize::try_from(rect.x()),
+        usize::try_from(rect.y()),
+        usize::try_from(rect.width()),
+        usize::try_from(rect.height()),
+    ) else {
+        return;
+    };
+    if from.width() != to.width() || x.checked_add(width).is_none_or(|end| end > stride) {
+        return;
+    }
+    for row in y..y + rows {
+        let start = (row * stride + x) * 4;
+        let range = start..start + width * 4;
+        if let (Some(source), Some(target)) =
+            (from.data().get(range.clone()), to.data_mut().get_mut(range))
+        {
+            target.copy_from_slice(source);
+        }
+    }
+}
+
 /// `image` stretched or squeezed to `width` by `height`, filtered with
 /// `quality`; at least one pixel each way.
 #[must_use]

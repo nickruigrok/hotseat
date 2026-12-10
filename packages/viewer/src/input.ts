@@ -19,8 +19,13 @@ const buttonsOf = (buttons: number): ReadonlySet<MouseButton> =>
     )
   );
 
-/** Pixels per wheel line, for browsers that scroll by lines. */
-const LINE_HEIGHT = 16;
+/**
+ * A wheel's turn in 120ths of a notch, by DOM `WheelEvent.deltaMode`, for
+ * wheels that scroll by lines (three a notch) or by pages (one a notch).
+ */
+const NOTCH_PARTS: Readonly<Record<number, number>> = { 1: 40, 2: 120 };
+/** `WheelEvent.deltaMode` for a scroll in pixels, as a touchpad's is. */
+const PIXEL_MODE = 0;
 const I32_MAX = 0x7f_ff_ff_ff;
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -67,12 +72,12 @@ export interface ForwardedInput {
   forget: () => void;
   /** Whether the person holds Control down on the Seat. */
   controlHeld: () => boolean;
-  /** Sends the movement queued for the next frame now, before other input. */
+  /** Sends the move queued for the next frame now, before other input. */
   flush: () => void;
 }
 
-/** Movement waiting for the next frame: the latest move, or the wheel's sum. */
-type Queued = Extract<InputEvent, { kind: "pointer_move" | "wheel" }>;
+/** A pointer move waiting for the next frame. */
+type Queued = Extract<InputEvent, { kind: "pointer_move" }>;
 
 /** The buttons the Seat holds down for a pointer, and where it last was. */
 interface Press {
@@ -84,9 +89,10 @@ interface Press {
 /**
  * Forwards the canvas's pointer, wheel and keyboard events to the Seat while
  * a person drives it, and leaves them to the page otherwise. Pointer moves
- * and wheel turns go at most once an animation frame, the latest move or
- * the wheel's sum, so a fast pointer can't flood the Seat; any other event
- * sends them first, keeping the order. Forgetting the keys and buttons held
+ * go at most once an animation frame, the latest one, so a fast pointer
+ * can't flood the Seat; any other event sends it first, keeping the order.
+ * A scroll goes at once, so the Seat's page follows the fingers or wheel
+ * without a frame's lag. Forgetting the keys and buttons held
  * is for when the person stops driving: the Seat releases them itself then.
  */
 export const forwardInput = (
@@ -112,41 +118,22 @@ export const forwardInput = (
     }
     queued = null;
   };
-  /** Sends the queued movement now. */
+  /** Sends the queued move now. */
   const flush = (): void => {
     const event = queued;
     drop();
-    if (
-      !event ||
-      (event.kind === "wheel" && event.dx === 0 && event.dy === 0)
-    ) {
-      return;
+    if (event) {
+      send(event);
     }
-    send(event);
   };
-  /** Sends `event` after the movement before it. */
+  /** Sends `event` after the move before it. */
   const sendNext = (event: InputEvent): void => {
     flush();
     send(event);
   };
-  /**
-   * Queues a move or a wheel turn for the next frame: a move replaces the
-   * one before it, a turn adds to the one before it, and either sends the
-   * other kind first.
-   */
+  /** Queues a move for the next frame, in place of the one before it. */
   const enqueue = (event: Queued): void => {
-    if (queued?.kind === "wheel" && event.kind === "wheel") {
-      queued = {
-        ...event,
-        dx: clamp(queued.dx + event.dx, -I32_MAX, I32_MAX),
-        dy: clamp(queued.dy + event.dy, -I32_MAX, I32_MAX),
-      };
-    } else {
-      if (queued?.kind !== event.kind) {
-        flush();
-      }
-      queued = event;
-    }
+    queued = event;
     if (view) {
       frame ??= view.requestAnimationFrame(flush);
     } else {
@@ -155,11 +142,38 @@ export const forwardInput = (
   };
   signal.addEventListener("abort", drop, { once: true });
 
-  const wheelPixels = (delta: number, mode: number): number => {
-    const page = viewport()?.height ?? 0;
-    const scale = [1, LINE_HEIGHT, page][mode] ?? 1;
-    const pixels = Math.round(delta * scale);
-    return Number.isFinite(pixels) ? clamp(pixels, -I32_MAX, I32_MAX) : 0;
+  /**
+   * What a scroll has moved and not yet sent, in its own units: a touchpad
+   * gives fractions of a pixel, which add up to whole ones. A scroll of the
+   * other kind starts afresh.
+   */
+  const rest = { continuous: false, x: 0, y: 0 };
+  /** The whole units of `delta` and what was left over, to send now. */
+  const whole = (axis: "x" | "y", delta: number): number => {
+    const total = rest[axis] + (Number.isFinite(delta) ? delta : 0);
+    const units = clamp(Math.trunc(total), -I32_MAX, I32_MAX);
+    rest[axis] = total - units;
+    return units;
+  };
+  /**
+   * A touchpad scrolls in pixels, scaled to the Seat's screen so its page
+   * moves with the fingers; a wheel in 120ths of a notch.
+   */
+  const scroll = (event: WheelEvent, point: SeatPoint): void => {
+    const continuous = event.deltaMode === PIXEL_MODE;
+    if (continuous !== rest.continuous) {
+      Object.assign(rest, { continuous, x: 0, y: 0 });
+    }
+    const seat = viewport();
+    const { width } = canvas.getBoundingClientRect();
+    const scale = continuous
+      ? (seat?.width ?? width) / width
+      : (NOTCH_PARTS[event.deltaMode] ?? 0);
+    const dx = whole("x", event.deltaX * scale);
+    const dy = whole("y", event.deltaY * scale);
+    if (dx !== 0 || dy !== 0) {
+      sendNext({ continuous, dx, dy, kind: "wheel", ...point });
+    }
   };
 
   /** Buttons the Seat holds down, by pointer. */
@@ -278,11 +292,7 @@ export const forwardInput = (
         return;
       }
       event.preventDefault();
-      const dx = wheelPixels(event.deltaX, event.deltaMode);
-      const dy = wheelPixels(event.deltaY, event.deltaMode);
-      if (dx !== 0 || dy !== 0) {
-        enqueue({ dx, dy, kind: "wheel", ...point });
-      }
+      scroll(event, point);
     },
     { passive: false, signal }
   );
@@ -341,6 +351,7 @@ export const forwardInput = (
     forget: () => {
       held.clear();
       pressed.clear();
+      Object.assign(rest, { x: 0, y: 0 });
       drop();
     },
   };

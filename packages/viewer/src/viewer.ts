@@ -4,6 +4,8 @@ import { cursorStyle } from "./cursor.ts";
 import { SeatFileDownloadEvent } from "./file-download-event.ts";
 import { decodeFrame, encodeFrame } from "./frames.ts";
 import { forwardInput, seatPoint } from "./input.ts";
+import { Painter } from "./painter.ts";
+import type { Fill } from "./painter.ts";
 import { watchSize } from "./resize.ts";
 import type { Size } from "./resize.ts";
 import {
@@ -74,6 +76,7 @@ export interface ConnectOptions {
 interface Connection {
   readonly socket: WebSocket;
   readonly canvas: HTMLCanvasElement;
+  readonly painter: Painter;
   readonly video: VideoPlayer;
   readonly audio: AudioPlayer;
   /** The Seat's files URL, and the token that moves files. */
@@ -90,8 +93,6 @@ interface Connection {
    * clamps it, or another viewer's size, doesn't make this one ask again.
    */
   asked: Viewport | null;
-  /** Counts `config` frames, so a tile decoded for an earlier one is dropped. */
-  generation: number;
 }
 
 const validDpr = (dpr: number): number =>
@@ -110,6 +111,7 @@ const release = (connection: Connection): void => {
   connection.listeners.abort();
   connection.socket.close();
   connection.video.close();
+  connection.painter.clear();
   connection.audio.close();
   connection.canvas.style.cursor = "";
 };
@@ -170,18 +172,27 @@ export class HotseatViewer extends EventTarget {
       signal,
       token,
     });
+    const painter = new Painter(canvas);
     const connection: Connection = {
       asked: null,
       audio: new AudioPlayer(),
       canvas,
       files,
       forgetInput: input.forget,
-      generation: 0,
       listeners,
+      painter,
       size: null,
       socket,
       token,
-      video: new VideoPlayer(canvas),
+      video: new VideoPlayer({
+        canvas,
+        painter,
+        requestKeyframe: () => {
+          if (current()) {
+            this.#send({ type: "request_keyframe" });
+          }
+        },
+      }),
     };
     this.#connection = connection;
 
@@ -327,23 +338,7 @@ export class HotseatViewer extends EventTarget {
     const { canvas } = connection;
     switch (frame.type) {
       case "config": {
-        const { viewport } = frame;
-        const width = canvasPixels(viewport.width, viewport.dpr);
-        const height = canvasPixels(viewport.height, viewport.dpr);
-        const { size } = connection;
-        const unstyled =
-          size?.width === canvas.width && size.height === canvas.height;
-        if (unstyled && (width !== canvas.width || height !== canvas.height)) {
-          // An unstyled canvas's CSS size follows its pixels: wait for the
-          // size it lays out at next, rather than fit the Seat to the old one.
-          connection.size = null;
-        }
-        canvas.width = width;
-        canvas.height = height;
-        connection.generation += 1;
-        connection.video.configure(frame.videoCodec);
-        this.#update({ mode: frame.mode, viewport });
-        this.#fitSeat(connection);
+        this.#configure(connection, frame);
         break;
       }
       case "mode": {
@@ -351,7 +346,8 @@ export class HotseatViewer extends EventTarget {
         break;
       }
       case "tile": {
-        void this.#drawTile(connection, frame);
+        void this.#decodeTile(connection, frame, connection.painter.hold());
+        connection.video.settle();
         break;
       }
       case "video": {
@@ -379,7 +375,8 @@ export class HotseatViewer extends EventTarget {
       }
       case "input":
       case "resize":
-      case "file_drop": {
+      case "file_drop":
+      case "request_keyframe": {
         // Only viewers send these.
         break;
       }
@@ -387,6 +384,36 @@ export class HotseatViewer extends EventTarget {
         unreachable(frame);
       }
     }
+  }
+
+  /** Takes the Seat's screen, codecs and mode from a `config` frame. */
+  #configure(
+    connection: Connection,
+    frame: Extract<StreamFrame, { type: "config" }>
+  ): void {
+    const { canvas, size } = connection;
+    const { viewport } = frame;
+    const width = canvasPixels(viewport.width, viewport.dpr);
+    const height = canvasPixels(viewport.height, viewport.dpr);
+    const resized = width !== canvas.width || height !== canvas.height;
+    const unstyled =
+      size?.width === canvas.width && size.height === canvas.height;
+    if (unstyled && resized) {
+      // An unstyled canvas's CSS size follows its pixels: wait for the
+      // size it lays out at next, rather than fit the Seat to the old one.
+      connection.size = null;
+    }
+    // Sizing a canvas blanks it, even to the size it has: a reconnect to the
+    // same screen keeps showing it meanwhile.
+    if (resized) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    // What was decoded for the screen before is for another size.
+    connection.painter.clear();
+    connection.video.configure(frame.videoCodec);
+    this.#update({ mode: frame.mode, viewport });
+    this.#fitSeat(connection);
   }
 
   #onFileDownload(path: string): void {
@@ -431,49 +458,53 @@ export class HotseatViewer extends EventTarget {
     }
   }
 
-  async #drawTile(
-    connection: Connection,
-    frame: Extract<StreamFrame, { type: "tile" }>
+  /**
+   * Decodes a tile beside the others and fills its place in line, for the
+   * painter to paint after the frames before it.
+   */
+  async #decodeTile(
+    { canvas }: Connection,
+    frame: Extract<StreamFrame, { type: "tile" }>,
+    fill: Fill
   ): Promise<void> {
-    const context = connection.canvas.getContext("2d");
-    if (!context) {
-      return;
-    }
-    const { generation } = connection;
     const image = new Blob([new Uint8Array(frame.webp)], {
       type: "image/webp",
     });
+    let bitmap: ImageBitmap;
     try {
-      const bitmap = await createImageBitmap(image);
-      try {
-        const current =
-          this.#connection === connection &&
-          connection.generation === generation;
-        const seat = this.#state.viewport;
-        if (current && seat) {
-          // Tiles are in the Seat's screen pixels, as the video's pictures
-          // are, which cover the whole canvas at any density.
-          const { canvas } = connection;
-          const scaleX = canvas.width / seat.width;
-          const scaleY = canvas.height / seat.height;
-          if (scaleX === 1 && scaleY === 1) {
-            context.drawImage(bitmap, frame.x, frame.y);
-          } else {
-            context.drawImage(
-              bitmap,
-              frame.x * scaleX,
-              frame.y * scaleY,
-              bitmap.width * scaleX,
-              bitmap.height * scaleY
-            );
-          }
-        }
-      } finally {
-        bitmap.close();
-      }
+      bitmap = await createImageBitmap(image);
     } catch {
       // An undecodable tile is skipped; the next tile repaints its area.
+      fill(null);
+      return;
     }
+    const seat = this.#state.viewport;
+    fill({
+      close: () => {
+        bitmap.close();
+      },
+      draw: (context) => {
+        if (!seat) {
+          return;
+        }
+        // Tiles are in the Seat's screen pixels, as the video's pictures
+        // are, which cover the whole canvas at any density.
+        const scaleX = canvas.width / seat.width;
+        const scaleY = canvas.height / seat.height;
+        if (scaleX === 1 && scaleY === 1) {
+          context.drawImage(bitmap, frame.x, frame.y);
+        } else {
+          context.drawImage(
+            bitmap,
+            frame.x * scaleX,
+            frame.y * scaleY,
+            bitmap.width * scaleX,
+            bitmap.height * scaleY
+          );
+        }
+      },
+      whole: false,
+    });
   }
 
   #update(change: Partial<ViewerState>): void {

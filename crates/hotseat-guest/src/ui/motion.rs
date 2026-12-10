@@ -12,6 +12,18 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// Eases `t` in `0..=1` in and out: gently at both ends, so a crossfade's
+/// first frames show as much of it as its last.
+#[must_use]
+pub fn ease_in_out_quad(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        2.0 * t * t
+    } else {
+        1.0 - (2.0 - 2.0 * t).powi(2) / 2.0
+    }
+}
+
 /// A value easing from `from` to `to` over `duration` from `start`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tween {
@@ -68,14 +80,20 @@ impl Tween {
         *self = Self::settled(self.to);
     }
 
-    /// Its value at `now`.
+    /// Its value at `now`, eased out.
     #[must_use]
     pub fn value(&self, now: Instant) -> f32 {
+        self.value_eased(now, ease_out_cubic)
+    }
+
+    /// Its value at `now`, eased by `ease`.
+    #[must_use]
+    pub fn value_eased(&self, now: Instant, ease: fn(f32) -> f32) -> f32 {
         if !self.is_active(now) {
             return self.to;
         }
         let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
-        let t = ease_out_cubic(elapsed / self.duration.as_secs_f32());
+        let t = ease(elapsed / self.duration.as_secs_f32());
         self.from + (self.to - self.from) * t
     }
 

@@ -24,7 +24,18 @@ export type InputEvent =
   | { kind: "pointer_move"; x: number; y: number }
   | { kind: "pointer_down"; x: number; y: number; button: MouseButton }
   | { kind: "pointer_up"; x: number; y: number; button: MouseButton }
-  | { kind: "wheel"; x: number; y: number; dx: number; dy: number }
+  /**
+   * A scroll: in pixels when `continuous` (a touchpad), otherwise in
+   * 120ths of a wheel notch.
+   */
+  | {
+      kind: "wheel";
+      x: number;
+      y: number;
+      dx: number;
+      dy: number;
+      continuous: boolean;
+    }
   | { kind: "key_down"; keysym: number; code: string }
   | { kind: "key_up"; keysym: number; code: string };
 
@@ -55,4 +66,6 @@ export type StreamFrame =
   | { type: "resize"; viewport: Viewport }
   /** Files uploaded to the Seat's files directory, dropped at `x`, `y`. */
   | { type: "file_drop"; x: number; y: number; paths: string[] }
+  /** The viewer lost its picture and needs the whole screen, from a keyframe. */
+  | { type: "request_keyframe" }
   | { type: "mode"; mode: SeatMode; actorId: string; reason?: string };

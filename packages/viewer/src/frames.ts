@@ -40,6 +40,7 @@ export const FRAME_TAGS = {
   file_drop: 0x12,
   input: 0x10,
   mode: 0x20,
+  request_keyframe: 0x13,
   resize: 0x11,
   tile: 0x02,
   video: 0x03,
@@ -56,6 +57,7 @@ const FRAME_TYPES: readonly StreamFrame["type"][] = [
   "input",
   "resize",
   "file_drop",
+  "request_keyframe",
   "mode",
 ];
 const TYPES_BY_TAG = new Map<number, StreamFrame["type"]>(
@@ -141,6 +143,7 @@ const encodeInput = (event: InputEvent, w: Writer): void => {
       w.u16(event.y, "y");
       w.i32(event.dx, "dx");
       w.i32(event.dy, "dy");
+      w.u8(event.continuous ? 1 : 0, "continuous");
       break;
     }
     case "key_down":
@@ -212,6 +215,9 @@ const encodePayload = (frame: StreamFrame, w: Writer): void => {
       for (const path of frame.paths) {
         w.str(path, "path");
       }
+      break;
+    }
+    case "request_keyframe": {
       break;
     }
     case "mode": {
@@ -288,7 +294,8 @@ const decodeInput = (r: Reader): InputEvent => {
       const y = r.u16();
       const dx = r.i32();
       const dy = r.i32();
-      return { dx, dy, kind, x, y };
+      const continuous = r.bool("wheel continuous");
+      return { continuous, dx, dy, kind, x, y };
     }
     case "key_down":
     case "key_up": {
@@ -363,6 +370,9 @@ const decodePayload = (type: StreamFrame["type"], r: Reader): StreamFrame => {
         paths.push(r.str("path"));
       }
       return { paths, type, x, y };
+    }
+    case "request_keyframe": {
+      return { type };
     }
     case "mode": {
       const mode = r.oneOf(MODES, "mode");

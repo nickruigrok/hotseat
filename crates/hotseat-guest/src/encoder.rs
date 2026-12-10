@@ -3,10 +3,12 @@
 //! - An idle screen sends nothing.
 //! - Small or infrequent changes (typing, clicks, menus) send lossless
 //!   WebP tiles of just the damage, so text stays sharp.
-//! - Motion (a tenth of the screen or more, or 3 updates within 250 ms)
-//!   sends whole H.264 frames; 150 ms after it stops, lossless tiles of
-//!   the whole screen make text crisp again. A frame that arrives while
-//!   they encode cuts them short.
+//! - Motion (a quarter of the screen or more, or 8 sizeable updates
+//!   within a second) sends whole H.264 frames; 150 ms after it stops,
+//!   lossless tiles of the whole screen make text crisp again, one band of
+//!   rows at a time. A frame that arrives between bands goes first, and
+//!   the refresh resumes where it stopped unless that frame was motion.
+//!   A blinking caret or a spinner never counts as motion.
 //! - A recorded Seat sends every change as H.264, small ones too, since its
 //!   replay keeps the video alone; the crisp tile still follows for
 //!   viewers.
@@ -18,7 +20,6 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::num::NonZero;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -29,8 +30,8 @@ use hotseat_proto::{MAX_PAYLOAD_LEN, StreamFrame};
 use image_webp::{ColorType, WebPEncoder};
 use openh264::Timestamp;
 use openh264::encoder::{
-    BitRate, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode,
-    UsageType,
+    BitRate, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
+    Profile, QpRange, RateControlMode, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSource;
 use thiserror::Error;
@@ -41,12 +42,18 @@ use crate::damage::{DamageTracker, Rect, area_ratio};
 /// How long after motion stops the crisp refresh follows.
 pub const IDLE_REFRESH: Duration = Duration::from_millis(150);
 /// Damage covering this share of the screen or more is motion.
-pub const MOTION_AREA: f64 = 0.10;
-/// This many updates within [`MOTION_WINDOW`] is motion: scrolling and
-/// dragging, but not typing.
-pub const MOTION_RATE: usize = 3;
+pub const MOTION_AREA: f64 = 0.25;
+/// This many sizeable updates within [`MOTION_WINDOW`] is motion:
+/// scrolling and dragging, but not typing.
+pub const MOTION_RATE: usize = 8;
 /// How recent the updates [`MOTION_RATE`] counts are.
-pub const MOTION_WINDOW: Duration = Duration::from_millis(250);
+pub const MOTION_WINDOW: Duration = Duration::from_millis(1000);
+/// An update counts toward [`MOTION_RATE`] only when it damages this many
+/// pixels or [`SIZEABLE_SHARE`] of the screen, whichever is fewer: a
+/// caret or a spinner never turns the screen into 4:2:0 video.
+pub const SIZEABLE_PIXELS: f64 = 10_000.0;
+/// See [`SIZEABLE_PIXELS`].
+pub const SIZEABLE_SHARE: f64 = 0.01;
 /// Interleaved stereo samples in one 20 ms chunk at 48 kHz.
 pub const AUDIO_FRAME_SAMPLES: usize = 2 * 960;
 
@@ -61,9 +68,13 @@ const AUDIO_HANGOVER: u8 = 5;
 const MAX_OPUS_PACKET: usize = 4000;
 /// High enough that text stays legible while it scrolls.
 const VIDEO_BITRATE: u32 = 14_000_000;
-/// The most threads `OpenH264` encodes with.
-const VIDEO_MAX_THREADS: usize = 4;
 const VIDEO_MAX_FPS: f32 = 60.0;
+/// A minimum above 0 keeps `OpenH264`'s screen-content mode from raising
+/// it to 26 or more, which blurs text while it moves.
+const VIDEO_QP: QpRange = QpRange::new(18, 32);
+/// A keyframe every 2 s at 60 fps, so a viewer that lost one recovers
+/// without asking.
+const VIDEO_INTRA_PERIOD: u32 = 120;
 /// The largest frame `OpenH264` encodes, either way round.
 const H264_MAX_LONG_SIDE: usize = 3840;
 const H264_MAX_SHORT_SIDE: usize = 2160;
@@ -81,8 +92,8 @@ const REFRESH_BAND: i32 = 256;
 const FRAME_QUEUE: usize = 2;
 /// Audio chunks waiting, 80 ms.
 const AUDIO_QUEUE: usize = 4;
-/// Encoded frames waiting for the I/O thread.
-const OUTPUT_QUEUE: usize = 32;
+/// Encoded frames waiting for the I/O thread: few, so none go stale.
+const OUTPUT_QUEUE: usize = 4;
 
 /// Why encoding failed.
 #[derive(Debug, Error)]
@@ -132,6 +143,8 @@ pub struct VideoEncoder {
     /// When the last [`MOTION_RATE`] updates happened, for the update rate.
     recent: VecDeque<Instant>,
     last_motion: Option<Instant>,
+    /// The first row the pending crisp refresh has yet to send.
+    refresh_row: i32,
     last_frame: Option<Arc<Pixmap>>,
     last_ts: Option<u64>,
     /// Every change goes out as H.264, for the Seat's replay.
@@ -150,6 +163,7 @@ impl VideoEncoder {
             epoch,
             recent: VecDeque::new(),
             last_motion: None,
+            refresh_row: 0,
             last_frame: None,
             last_ts: None,
             recording: false,
@@ -190,17 +204,20 @@ impl VideoEncoder {
         {
             self.recent.pop_front();
         }
-        // Updates at the same instant would otherwise pile up unbounded.
-        if self.recent.len() >= MOTION_RATE {
-            self.recent.pop_front();
+        let share = area_ratio(&damage, frame.pixmap.width(), frame.pixmap.height());
+        let pixels = f64::from(frame.pixmap.width()) * f64::from(frame.pixmap.height());
+        if share >= SIZEABLE_SHARE || share * pixels >= SIZEABLE_PIXELS {
+            // Updates at the same instant would otherwise pile up unbounded.
+            if self.recent.len() >= MOTION_RATE {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(at);
         }
-        self.recent.push_back(at);
 
-        let motion = area_ratio(&damage, frame.pixmap.width(), frame.pixmap.height())
-            >= MOTION_AREA
-            || self.recent.len() >= MOTION_RATE;
+        let motion = share >= MOTION_AREA || self.recent.len() >= MOTION_RATE;
         let result = if (motion || self.recording) && fits_h264(&frame.pixmap) {
             self.last_motion = Some(at);
+            self.refresh_row = 0;
             let ts_us = self.timestamp(at);
             self.h264.encode(&frame.pixmap, ts_us).map(Vec::from_iter)
         } else {
@@ -221,20 +238,17 @@ impl VideoEncoder {
     }
 
     /// Once motion has stopped for [`IDLE_REFRESH`], returns lossless
-    /// tiles of the whole screen, so text snaps sharp; nothing otherwise.
-    /// Every H.264 frame repaints the whole screen, so the refresh covers
-    /// all of it. Between its bands of [`REFRESH_BAND`] rows, `preempt`
-    /// says a newer frame waits: the bands so far are returned, and the
-    /// refresh stays due, after that frame.
+    /// tiles of the next band of [`REFRESH_BAND`] rows of the screen, so
+    /// text snaps sharp; nothing otherwise. Every H.264 frame repaints the
+    /// whole screen, so the refresh covers all of it, a band per call,
+    /// and stays due until the last band is out. Frames encoded between
+    /// calls go first: tiles leave the refresh to resume where it stopped,
+    /// and motion starts it over.
     ///
     /// # Errors
     ///
     /// When the WebP encoder fails.
-    pub fn poll_idle_refresh(
-        &mut self,
-        now: Instant,
-        preempt: impl Fn() -> bool,
-    ) -> Result<Vec<StreamFrame>, EncodeError> {
+    pub fn poll_idle_refresh(&mut self, now: Instant) -> Result<Vec<StreamFrame>, EncodeError> {
         if self.idle_deadline().is_none_or(|deadline| now < deadline) {
             return Ok(Vec::new());
         }
@@ -243,17 +257,17 @@ impl VideoEncoder {
             return Ok(Vec::new());
         };
         let (width, height) = (side(frame.width())?, side(frame.height())?);
-        let mut refreshed = Vec::new();
-        for top in (0..height).step_by(usize::try_from(REFRESH_BAND).unwrap_or(1)) {
-            if top > 0 && preempt() {
-                return Ok(refreshed);
-            }
-            let band = Rect::new(0, top, width, REFRESH_BAND.min(height - top))
-                .ok_or(EncodeError::ScreenTooLarge)?;
-            refreshed.extend(tiles(&frame, &[band])?);
+        let top = self.refresh_row.min(height);
+        let rows = REFRESH_BAND.min(height - top);
+        self.refresh_row = top + rows;
+        if self.refresh_row >= height {
+            self.last_motion = None;
+            self.refresh_row = 0;
         }
-        self.last_motion = None;
-        Ok(refreshed)
+        match Rect::new(0, top, width, rows) {
+            Some(band) => tiles(&frame, &[band]),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Makes the next H.264 frame a keyframe and schedules a crisp full
@@ -261,6 +275,7 @@ impl VideoEncoder {
     pub fn resync(&mut self, now: Instant) {
         self.h264.encoder.force_intra_frame();
         self.last_motion = Some(now.checked_sub(IDLE_REFRESH).unwrap_or(now));
+        self.refresh_row = 0;
     }
 
     /// Microseconds since the epoch, strictly increasing.
@@ -291,21 +306,22 @@ impl fmt::Debug for H264 {
 impl H264 {
     fn new() -> Result<Self, EncodeError> {
         // Screen content tuning and Baseline (no B-frames), so each frame
-        // goes out as soon as it is encoded. No frame is ever skipped to
-        // hold the bitrate, so scrolling never stutters; a burst goes over
-        // it instead. A thread per core, up to four, each encoding its own
-        // slice of the frame.
-        let threads = thread::available_parallelism()
-            .map_or(1, NonZero::get)
-            .clamp(1, VIDEO_MAX_THREADS);
+        // goes out as soon as it is encoded. The bitrate holds by skipping
+        // a frame rather than by blurring them all; the next one carries
+        // the change. One slice, so one thread: more only contend for the
+        // Seat's few cores. BT.709 limited range, signalled, so video and
+        // tiles show the same colours.
         let config = EncoderConfig::new()
-            .num_threads(u16::try_from(threads).unwrap_or(1))
+            .num_threads(1)
             .usage_type(UsageType::ScreenContentRealTime)
             .profile(Profile::Baseline)
-            .rate_control_mode(RateControlMode::Bufferbased)
+            .rate_control_mode(RateControlMode::Bitrate)
             .bitrate(BitRate::from_bps(VIDEO_BITRATE))
             .max_frame_rate(FrameRate::from_hz(VIDEO_MAX_FPS))
-            .skip_frames(false)
+            .skip_frames(true)
+            .qp(VIDEO_QP)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(VIDEO_INTRA_PERIOD))
+            .vui(VuiConfig::bt709())
             .adaptive_quantization(false)
             .background_detection(false);
         Ok(Self {
@@ -338,9 +354,9 @@ impl H264 {
     }
 }
 
-/// A picture in I420, the 4:2:0 YUV `OpenH264` takes, in BT.601 limited
-/// range, as decoders assume without other colour information. Its planes
-/// are reused from frame to frame.
+/// A picture in I420, the 4:2:0 YUV `OpenH264` takes, in BT.709 limited
+/// range, as browsers decode HD video and as the encoder signals. Its
+/// planes are reused from frame to frame.
 #[derive(Debug, Default)]
 struct I420 {
     width: usize,
@@ -353,7 +369,8 @@ struct I420 {
 impl I420 {
     /// Converts `width` by `height` opaque RGBA, padding an odd side to an
     /// even one by repeating its last column or row, as 4:2:0 chroma needs.
-    /// Each chroma sample is the mean of its 2 by 2 pixels.
+    /// Each chroma sample is the mean of its 2 by 2 pixels. The loops run
+    /// over fixed-size blocks so they compile without bounds checks.
     fn read_rgba(&mut self, rgba: &[u8], width: usize, height: usize) {
         let (even_width, even_height) = (width + width % 2, height + height % 2);
         let half = even_width / 2;
@@ -362,41 +379,58 @@ impl I420 {
         self.y.resize(even_width * even_height, 0);
         self.u.resize(half * (even_height / 2), 0);
         self.v.resize(half * (even_height / 2), 0);
-        if width == 0 || height == 0 {
+        let stride = width * 4;
+        if width == 0 || height == 0 || rgba.len() < stride * height {
             return;
         }
-        let stride = width * 4;
-        let row = |index: usize| {
-            let start = index.min(height - 1) * stride;
-            rgba.get(start..start + stride).unwrap_or_default()
-        };
-        let pixel = |line: &[u8], column: usize| -> [u8; 3] {
-            let start = column.min(width - 1) * 4;
-            match line.get(start..start + 3) {
-                Some(&[red, green, blue]) => [red, green, blue],
-                _ => [0; 3],
+        let rows = self.y.chunks_exact_mut(2 * even_width);
+        let chroma = self
+            .u
+            .chunks_exact_mut(half)
+            .zip(self.v.chunks_exact_mut(half));
+        for (pair, (luma, (u_row, v_row))) in rows.zip(chroma).enumerate() {
+            let line = |index: usize| {
+                let start = index.min(height - 1) * stride;
+                rgba.get(start..start + stride).unwrap_or_default()
+            };
+            let (top, bottom) = (line(2 * pair), line(2 * pair + 1));
+            let (y_top, y_bottom) = luma.split_at_mut(even_width);
+            let blocks = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
+            let lumas = y_top
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(y_bottom.as_chunks_mut::<2>().0.iter_mut());
+            for (((above, below), (y_above, y_below)), (cb, cr)) in blocks
+                .zip(lumas)
+                .zip(u_row.iter_mut().zip(v_row.iter_mut()))
+            {
+                let pixels = [
+                    [above[0], above[1], above[2]],
+                    [above[4], above[5], above[6]],
+                    [below[0], below[1], below[2]],
+                    [below[4], below[5], below[6]],
+                ];
+                *y_above = [bt709_luma(pixels[0]), bt709_luma(pixels[1])];
+                *y_below = [bt709_luma(pixels[2]), bt709_luma(pixels[3])];
+                (*cb, *cr) = bt709_chroma(pixels);
             }
-        };
-        for pair in 0..even_height / 2 {
-            let lines = [row(2 * pair), row(2 * pair + 1)];
-            for column in 0..half {
-                let mut sum = [0_i32; 3];
-                for (dy, line) in lines.iter().enumerate() {
-                    for dx in 0..2 {
-                        let rgb = pixel(line, 2 * column + dx);
-                        let at = (2 * pair + dy) * even_width + 2 * column + dx;
-                        if let Some(luma) = self.y.get_mut(at) {
-                            *luma = bt601_luma(rgb);
-                        }
-                        for (total, channel) in sum.iter_mut().zip(rgb) {
-                            *total += i32::from(channel);
-                        }
+            if width % 2 == 1 {
+                // The last column, repeated once.
+                let last = |line: &[u8]| match line.get(stride - 4..stride - 1) {
+                    Some(&[red, green, blue]) => [red, green, blue],
+                    _ => [0; 3],
+                };
+                let (above, below) = (last(top), last(bottom));
+                let fill = |row: &mut [u8], rgb| {
+                    if let Some(tail) = row.get_mut(even_width - 2..) {
+                        tail.fill(bt709_luma(rgb));
                     }
-                }
-                let (u, v) = bt601_chroma(sum);
-                let at = pair * half + column;
-                if let (Some(cb), Some(cr)) = (self.u.get_mut(at), self.v.get_mut(at)) {
-                    (*cb, *cr) = (u, v);
+                };
+                fill(y_top, above);
+                fill(y_bottom, below);
+                if let (Some(cb), Some(cr)) = (u_row.last_mut(), v_row.last_mut()) {
+                    (*cb, *cr) = bt709_chroma([above, above, below, below]);
                 }
             }
         }
@@ -425,20 +459,25 @@ impl YUVSource for I420 {
     }
 }
 
-/// BT.601 limited-range luma, 16 to 235, in 8-bit fixed point.
-fn bt601_luma([red, green, blue]: [u8; 3]) -> u8 {
-    let luma = (66 * u32::from(red) + 129 * u32::from(green) + 25 * u32::from(blue) + 128) >> 8;
+/// BT.709 limited-range luma, 16 to 235, in 8-bit fixed point.
+fn bt709_luma([red, green, blue]: [u8; 3]) -> u8 {
+    let luma = (47 * u32::from(red) + 157 * u32::from(green) + 16 * u32::from(blue) + 128) >> 8;
     u8::try_from(luma + 16).unwrap_or(u8::MAX)
 }
 
-/// BT.601 limited-range chroma, 16 to 240, of the sums of four pixels'
-/// red, green and blue.
-fn bt601_chroma([red, green, blue]: [i32; 3]) -> (u8, u8) {
+/// BT.709 limited-range chroma, 16 to 240, of a 2 by 2 block's mean.
+fn bt709_chroma(pixels: [[u8; 3]; 4]) -> (u8, u8) {
+    let [mut red, mut green, mut blue] = [0_i32; 3];
+    for [r, g, b] in pixels {
+        red += i32::from(r);
+        green += i32::from(g);
+        blue += i32::from(b);
+    }
     // Four pixels' sums, so 10 bits of fixed point in place of 8.
     let scale = |value: i32| u8::try_from((((value + 512) >> 10) + 128).clamp(0, 255)).unwrap_or(0);
     (
-        scale(-38 * red - 74 * green + 112 * blue),
-        scale(112 * red - 94 * green - 18 * blue),
+        scale(-26 * red - 86 * green + 112 * blue),
+        scale(112 * red - 102 * green - 10 * blue),
     )
 }
 
@@ -897,8 +936,10 @@ fn run(
             // `select!` picks among ready arms at random: a frame waiting
             // goes first, as a refresh of the one before it would be
             // stale, and followed by another once that frame is encoded.
+            // One band at a time, sent at once, so a frame that arrives
+            // meanwhile waits for one band at most.
             recv(idle) -> _ => if frames.is_empty() {
-                video.poll_idle_refresh(Instant::now(), || !frames.is_empty())
+                video.poll_idle_refresh(Instant::now())
             } else {
                 continue;
             },
@@ -1018,7 +1059,7 @@ mod tests {
         assert_eq!(video.idle_deadline(), None);
         assert_eq!(
             video
-                .poll_idle_refresh(start + Duration::from_secs(5), || false)
+                .poll_idle_refresh(start + Duration::from_secs(5))
                 .expect("polls"),
             []
         );
@@ -1083,37 +1124,41 @@ mod tests {
     }
 
     #[test]
-    fn three_quick_updates_are_motion_but_typing_paced_ones_stay_tiles() {
+    fn sizeable_quick_updates_are_motion_but_typing_paced_ones_stay_tiles() {
         let start = Instant::now();
-        let screen = pixmap(200, 200, ColorU8::from_rgba(0, 0, 0, 255));
-        let kinds = |gap: Duration| {
+        let screen = pixmap(400, 400, ColorU8::from_rgba(0, 0, 0, 255));
+        let kinds = |gap: Duration, damage: Rect| {
             let mut video = VideoEncoder::new(start).expect("encoder");
-            (0..5_u32)
+            (0..10_u32)
                 .map(|i| {
                     let frames = video
-                        .encode(frame(&screen, vec![rect(0, 0, 4, 4)], start + gap * i))
+                        .encode(frame(&screen, vec![damage], start + gap * i))
                         .expect("encodes");
                     matches!(frames.as_slice(), [StreamFrame::Video { .. }])
                 })
                 .collect::<Vec<_>>()
         };
-        // A key every 150 ms: never three within the window.
-        assert_eq!(kinds(Duration::from_millis(150)), [false; 5]);
-        // A scroll at 60 frames a second: H.264 from the third frame on.
+        let sizeable = rect(0, 0, 200, 100);
+        // An update every 150 ms: never eight within a second.
+        assert_eq!(kinds(Duration::from_millis(150), sizeable), [false; 10]);
+        // A scroll at 60 frames a second: H.264 from the eighth frame on.
+        let mut expected = vec![false; MOTION_RATE - 1];
+        expected.resize(10, true);
+        assert_eq!(kinds(Duration::from_millis(16), sizeable), expected);
+        // A caret or spinner at 60 frames a second never is.
         assert_eq!(
-            kinds(Duration::from_millis(16)),
-            [false, false, true, true, true]
+            kinds(Duration::from_millis(16), rect(10, 10, 4, 16)),
+            [false; 10]
         );
-        // A tenth of the screen at once is motion straight away.
-        let mut video = VideoEncoder::new(start).expect("encoder");
-        let frames = video
-            .encode(frame(&screen, vec![rect(0, 0, 200, 20)], start))
-            .expect("encodes");
-        assert!(matches!(frames.as_slice(), [StreamFrame::Video { .. }]));
+        // A quarter of the screen at once is motion straight away.
+        assert_eq!(
+            kinds(Duration::from_secs(2), rect(0, 0, 400, 100)),
+            [true; 10]
+        );
     }
 
     #[test]
-    fn a_frame_waiting_cuts_the_crisp_refresh_short_until_it_runs_whole() {
+    fn the_crisp_refresh_goes_out_a_band_at_a_time_and_resumes() {
         let start = Instant::now();
         let mut video = VideoEncoder::new(start).expect("encoder");
         let (width, height) = (64, 600);
@@ -1140,11 +1185,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let cut = video.poll_idle_refresh(due, || true).expect("polls");
-        assert_eq!(bands(&cut), [(0, 256)], "only the first band");
+        let first = video.poll_idle_refresh(due).expect("polls");
+        assert_eq!(bands(&first), [(0, 256)], "one band at a time");
         assert_eq!(video.idle_deadline(), Some(due), "the refresh stays due");
 
-        let whole = video.poll_idle_refresh(due, || false).expect("polls");
+        // A small change between bands goes out, and the refresh resumes.
+        let tile = video
+            .encode(frame(&screen, vec![rect(0, 0, 4, 4)], due))
+            .expect("encodes");
+        assert!(matches!(tile.as_slice(), [StreamFrame::Tile { .. }]));
+        let mut whole = first;
+        for _ in 0..2 {
+            whole.extend(video.poll_idle_refresh(due).expect("polls"));
+        }
         assert_eq!(bands(&whole), [(0, 256), (256, 256), (512, 88)]);
         let painted: Vec<u8> = whole
             .iter()
@@ -1155,10 +1208,28 @@ mod tests {
             .collect();
         assert_eq!(painted, straight(&screen, full));
         assert_eq!(video.idle_deadline(), None);
+
+        // Motion between bands starts the next refresh over from the top.
+        video
+            .encode(frame(&screen, vec![full], due))
+            .expect("encodes");
+        let later = due + IDLE_REFRESH;
+        assert_eq!(
+            bands(&video.poll_idle_refresh(later).expect("polls")),
+            [(0, 256)]
+        );
+        video
+            .encode(frame(&screen, vec![full], later))
+            .expect("encodes");
+        let again = later + IDLE_REFRESH;
+        assert_eq!(
+            bands(&video.poll_idle_refresh(again).expect("polls")),
+            [(0, 256)]
+        );
     }
 
     #[test]
-    fn rgba_converts_to_bt601_i420_with_odd_sides_padded() {
+    fn rgba_converts_to_bt709_i420_with_odd_sides_padded() {
         // White, black and red in a row, three pixels wide and one tall.
         let rgba = [255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255];
         let mut yuv = I420::default();
@@ -1166,10 +1237,40 @@ mod tests {
         assert_eq!(yuv.dimensions(), (4, 2));
         assert_eq!(yuv.strides(), (4, 2, 2));
         // The last column and row repeat.
-        assert_eq!(yuv.y(), [235, 16, 82, 82, 235, 16, 82, 82]);
+        assert_eq!(yuv.y(), [235, 16, 63, 63, 235, 16, 63, 63]);
         // Chroma of white and black averaged is neutral; red's is not.
         assert_eq!((yuv.u()[0], yuv.v()[0]), (128, 128));
-        assert_eq!((yuv.u()[1], yuv.v()[1]), (90, 240));
+        assert_eq!((yuv.u()[1], yuv.v()[1]), (102, 240));
+    }
+
+    #[test]
+    fn i420_round_trips_through_a_bt709_decoder() {
+        // Pairs of rows of flat colour, 6 wide, so chroma averaging
+        // changes nothing.
+        let colors = [[200, 30, 60], [20, 180, 90], [40, 70, 220], [128, 128, 128]];
+        let rgba: Vec<u8> = colors
+            .iter()
+            .flat_map(|&[r, g, b]| [[r, g, b, 255]; 12].concat())
+            .collect();
+        let mut yuv = I420::default();
+        yuv.read_rgba(&rgba, 6, 8);
+        for (pair, [red, green, blue]) in colors.iter().enumerate() {
+            let luma = f64::from(yuv.y()[pair * 12]) - 16.0;
+            let cb = f64::from(yuv.u()[pair * 3]) - 128.0;
+            let cr = f64::from(yuv.v()[pair * 3]) - 128.0;
+            // BT.709 limited range, as a browser decodes it.
+            let decoded = [
+                1.164 * luma + 1.793 * cr,
+                1.164 * luma - 0.213 * cb - 0.533 * cr,
+                1.164 * luma + 2.112 * cb,
+            ];
+            for (got, want) in decoded.into_iter().zip([red, green, blue]) {
+                assert!(
+                    (got - f64::from(*want)).abs() <= 3.0,
+                    "{decoded:?} vs {red} {green} {blue}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1222,12 +1323,12 @@ mod tests {
 
         assert_eq!(
             video
-                .poll_idle_refresh(moved + Duration::from_millis(100), || false)
+                .poll_idle_refresh(moved + Duration::from_millis(100))
                 .expect("polls"),
             []
         );
         let refresh = video
-            .poll_idle_refresh(moved + IDLE_REFRESH, || false)
+            .poll_idle_refresh(moved + IDLE_REFRESH)
             .expect("polls");
         let [
             StreamFrame::Tile {
@@ -1244,7 +1345,7 @@ mod tests {
         assert_eq!(decode_webp(webp), straight(&screen, full));
         assert_eq!(
             video
-                .poll_idle_refresh(moved + Duration::from_secs(1), || false)
+                .poll_idle_refresh(moved + Duration::from_secs(1))
                 .expect("polls"),
             []
         );
@@ -1287,25 +1388,6 @@ mod tests {
         assert!(decoder.decode(&h264).expect("decodes").is_some());
         let (key, _) = keyframe(video.encode(step(&mut screen, false)).expect("encodes"));
         assert!(!key, "deltas follow from there");
-    }
-
-    #[test]
-    fn frequent_small_updates_count_as_motion() {
-        let start = Instant::now();
-        let mut video = VideoEncoder::new(start).expect("encoder");
-        let screen = pixmap(64, 64, ColorU8::from_rgba(0, 0, 0, 255));
-        let kinds: Vec<bool> = (0..10u64)
-            .map(|i| {
-                let at = start + Duration::from_millis(50 * i);
-                let frames = video
-                    .encode(frame(&screen, vec![rect(0, 0, 4, 4)], at))
-                    .expect("encodes");
-                matches!(frames.as_slice(), [StreamFrame::Video { .. }])
-            })
-            .collect();
-        let mut expected = vec![false; MOTION_RATE - 1];
-        expected.resize(10, true);
-        assert_eq!(kinds, expected);
     }
 
     #[test]
@@ -1370,12 +1452,12 @@ mod tests {
             // Viewers get the screen crisp again once it settles.
             assert_eq!(
                 recorded
-                    .poll_idle_refresh(at + IDLE_REFRESH / 2, || false)
+                    .poll_idle_refresh(at + IDLE_REFRESH / 2)
                     .expect("polls"),
                 []
             );
             let refresh = recorded
-                .poll_idle_refresh(at + IDLE_REFRESH, || false)
+                .poll_idle_refresh(at + IDLE_REFRESH)
                 .expect("polls");
             let [StreamFrame::Tile { webp, .. }] = refresh.as_slice() else {
                 panic!("expected one full tile, got {refresh:?}");

@@ -77,6 +77,9 @@ pub enum FrameTag {
     Resize = 0x11,
     /// Client to server: uploaded files dropped onto the screen.
     FileDrop = 0x12,
+    /// Client to server: the viewer lost its picture and needs the whole
+    /// screen again, from a keyframe.
+    RequestKeyframe = 0x13,
     /// Both ways: a mode request or confirmation.
     Mode = 0x20,
 }
@@ -96,6 +99,7 @@ impl TryFrom<u8> for FrameTag {
             0x10 => Self::Input,
             0x11 => Self::Resize,
             0x12 => Self::FileDrop,
+            0x13 => Self::RequestKeyframe,
             0x20 => Self::Mode,
             other => return Err(ProtocolError::UnknownTag(other)),
         })
@@ -152,16 +156,19 @@ pub enum InputEvent {
         /// Which button.
         button: MouseButton,
     },
-    /// The wheel turned.
+    /// The wheel turned, or fingers scrolled on a touchpad.
     Wheel {
         /// From the left edge.
         x: u16,
         /// From the top edge.
         y: u16,
-        /// Horizontal distance in pixels.
+        /// Horizontal distance: pixels when `continuous`, else 120 a notch.
         dx: i32,
-        /// Vertical distance in pixels.
+        /// Vertical distance: pixels when `continuous`, else 120 a notch.
         dy: i32,
+        /// Whether it scrolls continuously, pixel by pixel, as a touchpad
+        /// does, rather than in a wheel's notches.
+        continuous: bool,
     },
     /// A key was pressed.
     KeyDown {
@@ -268,6 +275,9 @@ pub enum StreamFrame {
         /// Why, or the person's note on hand back.
         reason: Option<String>,
     },
+    /// The viewer lost its picture, its decoder having failed: the guest
+    /// sends the whole screen again, from a keyframe. No payload.
+    RequestKeyframe,
 }
 
 impl StreamFrame {
@@ -286,6 +296,7 @@ impl StreamFrame {
             Self::Resize(_) => FrameTag::Resize,
             Self::FileDrop { .. } => FrameTag::FileDrop,
             Self::Mode { .. } => FrameTag::Mode,
+            Self::RequestKeyframe => FrameTag::RequestKeyframe,
         }
     }
 
@@ -439,6 +450,7 @@ impl StreamFrame {
                     None => w.u8(0),
                 }
             }
+            Self::RequestKeyframe => {}
         }
         Ok(())
     }
@@ -521,6 +533,7 @@ impl StreamFrame {
                     _ => return Err(ProtocolError::InvalidValue("reason presence")),
                 },
             },
+            FrameTag::RequestKeyframe => Self::RequestKeyframe,
         };
         r.finish()?;
         Ok(frame)
@@ -551,12 +564,19 @@ fn encode_input(event: &InputEvent, w: &mut Writer) -> Result<(), ProtocolError>
             w.u16(*y);
             w.u8(button_to_byte(*button));
         }
-        InputEvent::Wheel { x, y, dx, dy } => {
+        InputEvent::Wheel {
+            x,
+            y,
+            dx,
+            dy,
+            continuous,
+        } => {
             w.u8(INPUT_WHEEL);
             w.u16(*x);
             w.u16(*y);
             w.i32(*dx);
             w.i32(*dy);
+            w.u8(u8::from(*continuous));
         }
         InputEvent::KeyDown { keysym, code } | InputEvent::KeyUp { keysym, code } => {
             w.u8(if matches!(event, InputEvent::KeyDown { .. }) {
@@ -590,6 +610,7 @@ fn decode_input(r: &mut Reader<'_>) -> Result<InputEvent, ProtocolError> {
             y: r.u16()?,
             dx: r.i32()?,
             dy: r.i32()?,
+            continuous: r.bool("wheel continuous")?,
         },
         kind @ (INPUT_KEY_DOWN | INPUT_KEY_UP) => {
             let (keysym, code) = (r.u32()?, r.str("key code")?);
@@ -830,7 +851,7 @@ mod tests {
 
     #[test]
     fn decode_refuses_unknown_tags() {
-        for tag in [0x00, 0x08, 0x13, 0x21, 0xff] {
+        for tag in [0x00, 0x08, 0x14, 0x21, 0xff] {
             assert_eq!(
                 StreamFrame::decode(&header(tag, 0)),
                 Err(ProtocolError::UnknownTag(tag))
