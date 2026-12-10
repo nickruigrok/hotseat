@@ -97,6 +97,11 @@ const USER_DATA_DIR: &str = "--user-data-dir";
 /// The browser's profile, in the Seat's home.
 const BROWSER_PROFILE: &str = ".config/hotseat-chromium";
 
+/// The most desktop file drops waiting to be copied onto the desktop; past
+/// this the copy worker is saturated and newer drops are refused rather than
+/// growing memory without bound.
+const MAX_QUEUED_DROPS: usize = 16;
+
 /// What the I/O thread hands the compositor's thread.
 #[derive(Debug)]
 pub enum Command {
@@ -106,6 +111,8 @@ pub enum Command {
     Host(HostMessage),
     /// A built-in app's request on the shell socket, answered on `1`.
     Shell(ShellRequest, oneshot::Sender<ShellResponse>),
+    /// Re-scan the desktop folder after off-thread file copies finish.
+    DesktopRefresh,
 }
 
 /// An action the [`Session`] admitted, for the I/O thread to run.
@@ -119,6 +126,16 @@ pub struct IoJob {
     action: ControlAction,
     /// What running it takes.
     work: Work,
+}
+
+/// A desktop file drop handed off to the serialized copy worker on the I/O
+/// thread so slow copies never stall the compositor or race on file names.
+#[derive(Debug, Clone)]
+pub struct DesktopDropJob {
+    desktop: DesktopDir,
+    files: FilesRoot,
+    paths: Vec<String>,
+    folder: Option<String>,
 }
 
 /// What an [`IoJob`] runs against.
@@ -211,6 +228,9 @@ pub struct Link {
     pub browser: Browser,
     /// The `cdp` and `a11y_tree` actions the session admitted.
     pub jobs: UnboundedReceiver<IoJob>,
+    /// Bounded queue of desktop file drops copied sequentially off the
+    /// compositor thread, if the guest serves a desktop.
+    pub desktop_drops: Option<MessageReceiver<DesktopDropJob>>,
     /// The built-in apps' shell socket, if the guest serves one.
     pub shell: Option<ShellSocket>,
 }
@@ -348,17 +368,12 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         files,
         browser,
         mut jobs,
+        desktop_drops,
         shell,
     } = link;
     serve_shell(shell, &commands, &wake)?;
-    if let Some(bridge) = egress {
-        let shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            if let Err(error) = bridge.serve(shutdown).await {
-                tracing::error!(%error, "the apps' egress bridge stopped");
-            }
-        });
-    }
+    serve_desktop_drops(desktop_drops, &commands, &wake)?;
+    spawn_egress(egress, &shutdown);
     #[cfg(target_os = "linux")]
     tokio::spawn(signals(commands.clone(), wake.try_clone()?, reap_children));
     #[cfg(not(target_os = "linux"))]
@@ -438,6 +453,19 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
     }
 }
 
+/// Serves the apps' loopback egress bridge until `shutdown`, if configured.
+fn spawn_egress(egress: Option<Bridge>, shutdown: &watch::Receiver<()>) {
+    let Some(bridge) = egress else {
+        return;
+    };
+    let shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        if let Err(error) = bridge.serve(shutdown).await {
+            tracing::error!(%error, "the apps' egress bridge stopped");
+        }
+    });
+}
+
 /// Serves the built-in apps on `shell`, if the guest has one, each request
 /// handed to the compositor's thread like the host's messages.
 fn serve_shell(
@@ -455,6 +483,47 @@ fn serve_shell(
         send(&commands, &wake, Command::Shell(request, reply)).then_some(answer)
     });
     tokio::spawn(shell_ipc::serve(listener, ask));
+    Ok(())
+}
+
+/// Copies dropped files onto the desktop one drop at a time on the
+/// blocking pool, surviving transient host reconnects and notifying the
+/// compositor when at least one file landed.
+fn serve_desktop_drops(
+    drops: Option<MessageReceiver<DesktopDropJob>>,
+    commands: &Sender<Command>,
+    wake: &UnixStream,
+) -> io::Result<()> {
+    let Some(mut drops) = drops else {
+        return Ok(());
+    };
+    let (commands, wake) = (commands.clone(), wake.try_clone()?);
+    tokio::spawn(async move {
+        while let Some(DesktopDropJob {
+            desktop,
+            files,
+            paths,
+            folder,
+        }) = drops.recv().await
+        {
+            let copied = tokio::task::spawn_blocking(move || {
+                desktop.receive_dropped_files(&files, &paths, folder.as_deref())
+            })
+            .await;
+            match copied {
+                Ok(Ok(count)) if count > 0 => {
+                    let _ = send(&commands, &wake, Command::DesktopRefresh);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "couldn't copy dropped files onto the desktop");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "desktop drop copy task failed");
+                }
+            }
+        }
+    });
     Ok(())
 }
 
@@ -1090,6 +1159,8 @@ pub struct Session {
     arbiter: Arc<Arbiter>,
     audio: Box<dyn FnMut(bool)>,
     jobs: Option<UnboundedSender<IoJob>>,
+    /// Bounded queue for serialized off-thread desktop file drops.
+    desktop_drops: Option<MessageSender<DesktopDropJob>>,
     /// What apps expose of their windows.
     a11y: Arc<dyn A11yBackend>,
     /// Where the last accessibility tree's refs land.
@@ -1124,6 +1195,7 @@ impl Session {
             arbiter,
             audio,
             jobs: None,
+            desktop_drops: None,
             a11y: Arc::new(WindowsOnly),
             refs: Arc::default(),
             epoch: 0,
@@ -1189,6 +1261,14 @@ impl Session {
         self
     }
 
+    /// Hands desktop file drops to `drops`, whose serialized worker copies
+    /// them off the compositor thread.
+    #[must_use]
+    pub fn with_desktop_drops(mut self, drops: MessageSender<DesktopDropJob>) -> Self {
+        self.desktop_drops = Some(drops);
+        self
+    }
+
     /// Reads accessibility trees through `backend`, rather than only the
     /// windows themselves.
     #[must_use]
@@ -1215,6 +1295,10 @@ impl Session {
                 let response = self.shell_request(compositor, request);
                 // The app may have gone; then nobody waits.
                 let _ = reply.send(response);
+                return ControlFlow::Continue(());
+            }
+            Command::DesktopRefresh => {
+                compositor.refresh_desktop();
                 return ControlFlow::Continue(());
             }
         };
@@ -1355,14 +1439,36 @@ impl Session {
                 // Paths that leave the files directory are dropped here. On
                 // no app, the files land on the desktop, or in its folder
                 // under the point.
-                let dropped = self
+                let dropped_on_app = self
                     .files
                     .uri_list(&paths)
-                    .is_some_and(|uris| compositor.drop_files(x, y, &uris))
-                    || compositor.drop_on_desktop(x, y, &self.files, &paths);
-                if !dropped {
-                    tracing::debug!(x, y, "a viewer's drop landed on nothing that takes it");
+                    .is_some_and(|uris| compositor.drop_files(x, y, &uris));
+                if dropped_on_app {
+                    return;
                 }
+                if let Some((desktop, folder)) = compositor.desktop_drop(x, y) {
+                    if let Some(drops) = &self.desktop_drops {
+                        if let Err(error) = drops.try_send(DesktopDropJob {
+                            desktop,
+                            files: self.files.clone(),
+                            paths,
+                            folder,
+                        }) {
+                            tracing::warn!(%error, "dropping desktop file copy: drop queue full");
+                        }
+                    } else {
+                        match desktop.receive_dropped_files(&self.files, &paths, folder.as_deref())
+                        {
+                            Ok(count) if count > 0 => compositor.refresh_desktop(),
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "couldn't copy dropped files onto the desktop");
+                            }
+                        }
+                    }
+                    return;
+                }
+                tracing::debug!(x, y, "a viewer's drop landed on nothing that takes it");
             }
             StreamFrame::Resize(viewport) => {
                 // A screen the Seat can't show keeps the current one, which
@@ -1831,6 +1937,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let egress = config.egress.clone().map(Bridge::bind).transpose()?;
     let proxy = egress.as_ref().map(|bridge| bridge.url().to_owned());
     let (jobs_out, jobs) = tokio::sync::mpsc::unbounded_channel();
+    let (drops_out, desktop_drops) = channel(MAX_QUEUED_DROPS);
     // Bound before the bus, the first of the apps' user's processes, so
     // nothing of theirs runs while root hands the socket over.
     let (saves, shell) = bind_shell(config)?;
@@ -1861,6 +1968,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         files: config.files(),
         browser: Browser::new(config.cdp_port),
         jobs,
+        desktop_drops: Some(desktop_drops),
         shell: Some(shell),
     };
     let io = thread::Builder::new()
@@ -1917,6 +2025,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let a11y = Arc::new(AtSpi::new(config.runtime_dir.join(init::SESSION_BUS)));
     let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config))
         .with_jobs(jobs_out)
+        .with_desktop_drops(drops_out)
         .with_a11y(a11y)
         .with_shell(config.files(), chosen_theme, saves);
     drop(encoder);
@@ -1930,12 +2039,16 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     drop(session);
     drop(compositor);
     drop(stop_io);
+    finish_io(io);
+    result.map_err(GuestError::from)
+}
+
+fn finish_io(io: thread::JoinHandle<io::Result<()>>) {
     match io.join() {
         Ok(Err(error)) => tracing::warn!(%error, "the I/O thread failed"),
         Err(_) => tracing::warn!("the I/O thread panicked"),
         Ok(Ok(())) => {}
     }
-    result.map_err(GuestError::from)
 }
 
 /// Fills the Start menu with the apps, and the desktop with the icons of
@@ -2360,6 +2473,7 @@ mod tests {
             files: FilesRoot::new(std::env::temp_dir().join("hotseat-io-files"), None),
             browser: Browser::new(cdp::DEFAULT_CDP_PORT),
             jobs: tokio::sync::mpsc::unbounded_channel().1,
+            desktop_drops: None,
             shell: None,
         };
         let io = thread::spawn(move || serve(endpoint, link));

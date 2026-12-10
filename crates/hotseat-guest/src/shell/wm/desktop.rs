@@ -51,6 +51,8 @@ pub(super) struct Desktop {
     selected: Option<String>,
     rename: Option<Rename>,
     menu: Option<ContextMenu>,
+    /// The first column of icons currently shown on screen.
+    scroll_column: usize,
     /// The last press on an icon, for a double click.
     last_click: Option<(Instant, usize)>,
     /// Whether the desktop has the keyboard rather than a window.
@@ -197,6 +199,7 @@ impl WindowManager {
             self.close_context_menu();
         }
         self.desktop.last_click = None;
+        self.clamp_desktop_scroll();
         if matches!(self.hover, Some(Hover::DesktopIcon(_))) {
             self.hover = None;
         }
@@ -218,23 +221,127 @@ impl WindowManager {
         }
     }
 
+    /// All scanned desktop items, even when hidden in borderless mode, so
+    /// desktop change detection compares against the exact last scan.
+    #[must_use]
+    pub fn stored_desktop_items(&self) -> &[DesktopItem] {
+        &self.desktop.items
+    }
+
     /// The `index`th icon's tile: down the work area's left column first,
-    /// then the next column.
+    /// then across, shifted by the current scroll column; `None` when the
+    /// icon sits in a column off screen.
     #[must_use]
     pub fn desktop_tile(&self, index: usize) -> Option<Rect> {
         if index >= self.desktop_items().len() {
             return None;
         }
-        let rows = self.desktop_rows();
-        let index = i32::try_from(index).ok()?;
+        let rows = usize::try_from(self.desktop_rows()).ok()?;
         let (column, row) = (index / rows, index % rows);
+        let visible = self.desktop_columns();
+        if column < self.desktop.scroll_column || column >= self.desktop.scroll_column + visible {
+            return None;
+        }
+        let shown = i32::try_from(column - self.desktop.scroll_column).ok()?;
+        let row = i32::try_from(row).ok()?;
         let work = self.work_area();
         Some(Rect::new_clamped(
-            work.x() + DESKTOP_MARGIN + column * (DESKTOP_TILE_WIDTH + DESKTOP_GAP),
+            work.x() + DESKTOP_MARGIN + shown * (DESKTOP_TILE_WIDTH + DESKTOP_GAP),
             work.y() + DESKTOP_MARGIN + row * (DESKTOP_TILE_HEIGHT + DESKTOP_GAP),
             DESKTOP_TILE_WIDTH,
             DESKTOP_TILE_HEIGHT,
         ))
+    }
+
+    /// How many icon columns fit inside the work area at once.
+    fn desktop_columns(&self) -> usize {
+        let work = self.work_area();
+        let room = work.width() - 2 * DESKTOP_MARGIN + DESKTOP_GAP;
+        let step = DESKTOP_TILE_WIDTH + DESKTOP_GAP;
+        usize::try_from((room / step).max(1)).unwrap_or(1)
+    }
+
+    fn max_desktop_scroll(&self) -> usize {
+        let count = self.desktop_items().len();
+        let rows = usize::try_from(self.desktop_rows()).unwrap_or(1);
+        let total_columns = count.div_ceil(rows);
+        total_columns.saturating_sub(self.desktop_columns())
+    }
+
+    pub(super) fn clamp_desktop_scroll(&mut self) {
+        let clamped = self.desktop.scroll_column.min(self.max_desktop_scroll());
+        if clamped != self.desktop.scroll_column {
+            self.damage_desktop();
+            self.desktop.scroll_column = clamped;
+            self.damage_desktop();
+        }
+        if let Some(name) = self
+            .desktop
+            .rename
+            .as_ref()
+            .map(|rename| rename.name.clone())
+        {
+            let index = self
+                .desktop_items()
+                .iter()
+                .position(|item| item.name == name);
+            if let Some(index) = index {
+                self.reveal_desktop_item(index);
+            }
+            if self.desktop_rename().is_none() {
+                let action = self.commit_rename();
+                self.defer_action(action);
+            }
+        }
+    }
+
+    fn reveal_desktop_item(&mut self, index: usize) {
+        let rows = usize::try_from(self.desktop_rows()).unwrap_or(1);
+        let column = index / rows;
+        let visible = self.desktop_columns();
+        let next = if column < self.desktop.scroll_column {
+            column
+        } else if column >= self.desktop.scroll_column + visible {
+            column + 1 - visible
+        } else {
+            return;
+        };
+        let next = next.min(self.max_desktop_scroll());
+        if next != self.desktop.scroll_column {
+            self.damage_desktop();
+            self.desktop.scroll_column = next;
+            self.damage_desktop();
+            let (x, y) = self.pointer;
+            if self.drag.is_none() {
+                let hit = self.hit_test(x, y);
+                self.update_hover(hit);
+            }
+        }
+    }
+
+    /// Scrolls the desktop grid one column forward or backward when there
+    /// are more columns than fit on screen.
+    pub(super) fn scroll_desktop(&mut self, forward: bool) {
+        self.close_context_menu();
+        if self.desktop.rename.is_some() {
+            let action = self.commit_rename();
+            self.defer_action(action);
+        }
+        let next = if forward {
+            (self.desktop.scroll_column + 1).min(self.max_desktop_scroll())
+        } else {
+            self.desktop.scroll_column.saturating_sub(1)
+        };
+        if next != self.desktop.scroll_column {
+            self.damage_desktop();
+            self.desktop.scroll_column = next;
+            self.damage_desktop();
+            let (x, y) = self.pointer;
+            if self.drag.is_none() {
+                let hit = self.hit_test(x, y);
+                self.update_hover(hit);
+            }
+        }
     }
 
     /// The selected icon.
@@ -453,8 +560,11 @@ impl WindowManager {
         (x, y): (i32, i32),
         button: MouseButton,
     ) -> ControlFlow<Option<ShellAction>> {
-        if let Some((_, field, _)) = self.desktop_rename() {
-            if field.contains(x, y) {
+        if self.desktop.rename.is_some() {
+            if self
+                .desktop_rename()
+                .is_some_and(|(_, field, _)| field.contains(x, y))
+            {
                 return ControlFlow::Break(None);
             }
             let action = self.commit_rename();
@@ -607,6 +717,9 @@ impl WindowManager {
 
     fn select_desktop(&mut self, name: Option<String>) {
         if self.desktop.selected == name {
+            if let Some(index) = self.desktop_selected() {
+                self.reveal_desktop_item(index);
+            }
             return;
         }
         if let Some(index) = self.desktop_selected() {
@@ -614,6 +727,7 @@ impl WindowManager {
         }
         self.desktop.selected = name;
         if let Some(index) = self.desktop_selected() {
+            self.reveal_desktop_item(index);
             self.damage_desktop_item(index);
         }
     }
@@ -803,15 +917,24 @@ impl WindowManager {
         }
     }
 
-    /// Redraws every icon: the grid's bounds.
+    /// Redraws every visible icon: the visible grid's bounds.
     fn damage_desktop(&mut self) {
         let count = self.desktop_items().len();
         let rows = usize::try_from(self.desktop_rows()).unwrap_or(1);
-        let corners = [
-            0,
-            count.min(rows).saturating_sub(1),
-            count.saturating_sub(1),
-        ];
+        let first = self.desktop.scroll_column.saturating_mul(rows);
+        if first >= count {
+            return;
+        }
+        let visible = self.desktop_columns();
+        let bottom = first.saturating_add(rows).min(count).saturating_sub(1);
+        let last = self
+            .desktop
+            .scroll_column
+            .saturating_add(visible)
+            .saturating_mul(rows)
+            .min(count)
+            .saturating_sub(1);
+        let corners = [first, bottom, last];
         let bounds = corners
             .into_iter()
             .filter_map(|index| self.desktop_tile(index))

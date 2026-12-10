@@ -71,7 +71,6 @@ use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
 use crate::file_uri;
-use crate::files::FilesRoot;
 use crate::shell::desktop::Stamp;
 use crate::shell::wm::DesktopDrop;
 use crate::shell::{DesktopDir, ShellAction, ShellRenderer, WindowId, WindowManager};
@@ -302,27 +301,28 @@ impl Compositor {
     }
 
     /// Lists the desktop's folder again and shows what is in it.
-    fn refresh_desktop(&mut self) {
+    pub fn refresh_desktop(&mut self) {
         let Some(desktop) = &self.desktop else {
             return;
         };
-        self.desktop_stamp = desktop.stamp();
+        let (items, stamp) = desktop.scan_with_stamp();
+        self.desktop_stamp = stamp;
         self.desktop_due = Instant::now() + DESKTOP_POLL;
-        let items = desktop.scan();
         self.state
             .wm
             .set_desktop(desktop.path().to_path_buf(), items);
         self.state.wm_has_damage = true;
     }
 
-    /// Lists the desktop's folder again if it changed since it was last
-    /// listed, once [`DESKTOP_POLL`] has passed.
+    /// Lists the desktop's folder again if it or any `.desktop` file in it
+    /// changed since it was last listed, once [`DESKTOP_POLL`] has passed.
     fn watch_desktop(&mut self, now: Instant) {
         if now < self.desktop_due {
             return;
         }
         self.desktop_due = now + DESKTOP_POLL;
-        let stamp = self.desktop.as_ref().and_then(DesktopDir::stamp);
+        let items = self.state.wm.stored_desktop_items();
+        let stamp = self.desktop.as_ref().and_then(|dir| dir.stamp(items));
         if stamp != self.desktop_stamp {
             self.refresh_desktop();
         }
@@ -400,23 +400,21 @@ impl Compositor {
         }
     }
 
-    /// Copies the files at `paths` in `files` onto the desktop under screen
-    /// point `x`, `y`, or into the desktop folder whose icon is there, and
-    /// shows them. `false` when no desktop is there or nothing was copied.
-    pub fn drop_on_desktop(&mut self, x: u16, y: u16, files: &FilesRoot, paths: &[String]) -> bool {
-        let Some(target) = self
+    /// The desktop folder and optional target subfolder under screen point
+    /// `x`, `y` when a file drop should land on the desktop; `None` when a
+    /// window, taskbar, or popup is there instead.
+    #[must_use]
+    pub fn desktop_drop(&self, x: u16, y: u16) -> Option<(DesktopDir, Option<String>)> {
+        let desktop = self.desktop.as_ref()?;
+        let target = self
             .state
             .wm
-            .desktop_drop_target(i32::from(x), i32::from(y))
-        else {
-            return false;
-        };
-        let folder = match &target {
+            .desktop_drop_target(i32::from(x), i32::from(y))?;
+        let folder = match target {
             DesktopDrop::Desktop => None,
-            DesktopDrop::Folder(name) => Some(name.as_str()),
+            DesktopDrop::Folder(name) => Some(name),
         };
-        self.change_desktop(|desktop| desktop.receive_dropped_files(files, paths, folder))
-            .is_some_and(|copied| copied > 0)
+        Some((desktop.clone(), folder))
     }
 
     /// Serves X11 apps on `xwayland`'s display: Xwayland starts when the

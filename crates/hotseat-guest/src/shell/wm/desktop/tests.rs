@@ -592,3 +592,107 @@ fn selecting_redraws_only_the_two_icons() {
         "{damage:?}"
     );
 }
+
+#[test]
+fn arrow_keys_and_wheel_scroll_offscreen_desktop_columns_into_view() {
+    let many: Vec<DesktopItem> = (0..60)
+        .map(|i| item(&format!("file-{i:02}.txt"), DesktopKind::File(Glyph::Text)))
+        .collect();
+    let mut wm = WindowManager::new(800, 600, Theme::default(), SeatMode::Human);
+    wm.set_desktop(PathBuf::from(DIR), many);
+    let work = wm.work_area();
+
+    // Every visible tile stays inside the work area; item 55 starts off-screen.
+    assert!(wm.desktop_tile(0).is_some());
+    assert!(wm.desktop_tile(55).is_none());
+    for index in 0..60 {
+        if let Some(tile) = wm.desktop_tile(index) {
+            assert!(tile.right() <= work.right(), "tile {index} stays on screen");
+        }
+    }
+
+    // Selecting item 0 and stepping right reveals item 55 within work_area.
+    let mut now = Instant::now();
+    let mut step = || {
+        now += Duration::from_millis(50);
+        now
+    };
+    let wheel = |wm: &mut WindowManager, dy, at| {
+        wm.handle_input(
+            &InputEvent::Wheel {
+                x: 400,
+                y: 300,
+                dx: 0,
+                dy,
+            },
+            at,
+        );
+    };
+    let first = wm.desktop_tile(0).expect("first");
+    let (fx, fy) = (
+        u16::try_from(first.x() + 10).expect("x"),
+        u16::try_from(first.y() + 10).expect("y"),
+    );
+    wm.handle_input(
+        &InputEvent::PointerDown {
+            x: fx,
+            y: fy,
+            button: MouseButton::Left,
+        },
+        step(),
+    );
+    wm.handle_input(
+        &InputEvent::PointerUp {
+            x: fx,
+            y: fy,
+            button: MouseButton::Left,
+        },
+        step(),
+    );
+    for _ in 0..15 {
+        wm.handle_input(
+            &InputEvent::KeyDown {
+                keysym: 0,
+                code: "ArrowRight".to_owned(),
+            },
+            step(),
+        );
+    }
+    let revealed = wm.desktop_tile(55).expect("item 55 scrolled into view");
+    assert!(revealed.x() >= work.x() && revealed.right() <= work.right());
+    assert!(wm.desktop_tile(0).is_none(), "earlier column scrolled off");
+
+    // Scrolling back with the wheel brings column 0 back into view and emits
+    // damage covering the visible grid (never empty).
+    wm.take_damage();
+    wheel(&mut wm, -1, step());
+    assert!(
+        !wm.take_damage().is_empty(),
+        "scrolling emits desktop damage"
+    );
+    for _ in 0..14 {
+        wheel(&mut wm, -1, step());
+    }
+    assert!(wm.desktop_tile(0).is_some());
+    assert!(wm.desktop_tile(55).is_none());
+
+    // Starting an inline rename on icon 0 and scrolling with the wheel commits
+    // the rename instead of leaving a hidden rename active.
+    wm.begin_desktop_rename("file-00.txt");
+    wm.handle_input(
+        &InputEvent::KeyDown {
+            keysym: u32::from('X'),
+            code: "KeyX".to_owned(),
+        },
+        step(),
+    );
+    wheel(&mut wm, 1, step());
+    assert!(wm.desktop_rename().is_none());
+    assert_eq!(
+        wm.take_deferred_action(),
+        Some(ShellAction::DesktopRename {
+            from: "file-00.txt".to_owned(),
+            to: "X.txt".to_owned(),
+        })
+    );
+}

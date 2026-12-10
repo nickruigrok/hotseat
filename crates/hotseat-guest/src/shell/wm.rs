@@ -2012,6 +2012,7 @@ impl WindowManager {
         self.launcher_menu = None;
         self.closing_menu = None;
         self.desktop.menu_closed();
+        self.clamp_desktop_scroll();
         self.menu_rise = Tween::settled(0.0);
         self.snap_preview = None;
         self.hover = None;
@@ -2038,7 +2039,9 @@ impl WindowManager {
             InputEvent::PointerUp { x, y, button } => {
                 self.pointer_up(i32::from(*x), i32::from(*y), *button)
             }
-            InputEvent::Wheel { x, y, dy, .. } => self.wheel(i32::from(*x), i32::from(*y), *dy),
+            InputEvent::Wheel { x, y, dx, dy } => {
+                self.wheel(i32::from(*x), i32::from(*y), *dx, *dy)
+            }
             InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym),
             InputEvent::KeyUp { code, .. } => self.key_up(code),
         }
@@ -2259,13 +2262,26 @@ impl WindowManager {
     }
 
     /// A wheel turned at `x`, `y`: over the open Start menu it scrolls its
-    /// apps by a row; elsewhere it goes to the app under it.
-    fn wheel(&mut self, x: i32, y: i32, dy: i32) -> Option<ShellAction> {
-        if self.drag.is_none() && self.hit_test(x, y) == Hit::Menu {
-            if dy != 0 {
-                self.scroll_menu(dy > 0);
+    /// apps by a row; over the desktop it scrolls off-screen icon columns;
+    /// elsewhere it goes to the app under it.
+    fn wheel(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Option<ShellAction> {
+        if self.drag.is_none() {
+            match self.hit_test(x, y) {
+                Hit::Menu => {
+                    if dy != 0 {
+                        self.scroll_menu(dy > 0);
+                    }
+                    return None;
+                }
+                Hit::Desktop | Hit::DesktopIcon(_) => {
+                    let delta = if dx != 0 { dx } else { dy };
+                    if delta != 0 {
+                        self.scroll_desktop(delta > 0);
+                    }
+                    return None;
+                }
+                _ => {}
             }
-            return None;
         }
         self.forward_pointer(x, y)
     }

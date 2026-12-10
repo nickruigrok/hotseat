@@ -1534,8 +1534,17 @@ fn a_persons_files_dropped_on_the_desktop_land_on_it() {
         y: 300,
         paths: vec!["q1 report.pdf".to_owned(), "drops/notes.md".to_owned()],
     }));
-    guest.windows();
     let desktop = dir.join("home/Desktop");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if desktop.join("q1 report.pdf").is_file()
+            && desktop.join("notes.md").is_file()
+            && first_icon(&mut guest) != bare
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
         std::fs::read(desktop.join("q1 report.pdf")).expect("copied"),
         b"%PDF"
