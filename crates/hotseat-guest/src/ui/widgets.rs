@@ -745,9 +745,8 @@ impl<'a, A: Copy> Ui<'a, A> {
         };
         let x = if text.is_empty() { 0 } else { -offset };
         if let Some(label) = self.labels.get(shown, BODY, color, i32::MAX) {
-            // Optically center mixed-case input text (x-height sits slightly
-            // below cap center inside the label's line box).
-            let y = (inner.height() - pixmap_height(label)) / 2 - 1;
+            // The label already centers its cap height in its line box.
+            let y = (inner.height() - pixmap_height(label)) / 2;
             draw::blit(&mut layer, label, x, y);
         }
         if focused && selection.is_empty() {

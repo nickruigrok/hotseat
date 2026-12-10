@@ -160,6 +160,8 @@ export class HotseatViewer extends EventTarget {
       seatPoint: (event) => seatPoint(canvas, this.#state.viewport, event),
       send: (frame) => {
         if (current()) {
+          // A drop or paste lands where the pointer last moved.
+          input.flush();
           this.#send(frame);
         }
       },
@@ -445,8 +447,24 @@ export class HotseatViewer extends EventTarget {
         const current =
           this.#connection === connection &&
           connection.generation === generation;
-        if (current) {
-          context.drawImage(bitmap, frame.x, frame.y);
+        const seat = this.#state.viewport;
+        if (current && seat) {
+          // Tiles are in the Seat's screen pixels, as the video's pictures
+          // are, which cover the whole canvas at any density.
+          const { canvas } = connection;
+          const scaleX = canvas.width / seat.width;
+          const scaleY = canvas.height / seat.height;
+          if (scaleX === 1 && scaleY === 1) {
+            context.drawImage(bitmap, frame.x, frame.y);
+          } else {
+            context.drawImage(
+              bitmap,
+              frame.x * scaleX,
+              frame.y * scaleY,
+              bitmap.width * scaleX,
+              bitmap.height * scaleY
+            );
+          }
         }
       } finally {
         bitmap.close();

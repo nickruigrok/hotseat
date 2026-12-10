@@ -68,7 +68,7 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -96,6 +96,11 @@ const MAX_LISTENER_MESSAGE_LEN: usize = 4 * 1024;
 const VIEWER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a viewer has to take the closing handshake.
 const VIEWER_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a viewer stays with nobody at it: no frame from the viewer, and
+/// no agent at work on the screen.
+pub const VIEWER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// What an idle viewer is told as it is disconnected.
+const VIEWER_IDLE_REASON: &str = "disconnected after 10 minutes of inactivity";
 /// Bytes in a WebSocket key, once base64-decoded (RFC 6455, 4.1).
 const WEBSOCKET_KEY_LEN: usize = 16;
 /// What a screenshot may be served as; anything else the guest names is
@@ -113,6 +118,9 @@ pub struct ApiConfig {
     /// The address the host listens on, for stream URLs when a request
     /// doesn't name its host.
     pub listen: SocketAddr,
+    /// How long a stream viewer stays idle before it is disconnected:
+    /// [`VIEWER_IDLE_TIMEOUT`], but shorter in tests.
+    pub viewer_idle_timeout: Duration,
 }
 
 impl std::fmt::Debug for ApiConfig {
@@ -120,6 +128,7 @@ impl std::fmt::Debug for ApiConfig {
         f.debug_struct("ApiConfig")
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("listen", &self.listen)
+            .field("viewer_idle_timeout", &self.viewer_idle_timeout)
             .finish()
     }
 }
@@ -129,6 +138,7 @@ struct AppState {
     manager: Arc<SeatManager>,
     api_key: Option<Arc<str>>,
     listen: SocketAddr,
+    viewer_idle_timeout: Duration,
 }
 
 /// The API's routes over `manager`.
@@ -137,6 +147,7 @@ pub fn router(manager: Arc<SeatManager>, config: ApiConfig) -> Router {
         manager,
         api_key: config.api_key.map(Arc::from),
         listen: config.listen,
+        viewer_idle_timeout: config.viewer_idle_timeout,
     };
     let keyed = Router::new()
         .route("/v1/seats", get(list_seats).post(create_seat))
@@ -1073,10 +1084,15 @@ async fn stream(
         ViewerScope::Human => MAX_VIEWER_MESSAGE_LEN,
         ViewerScope::Observe => MAX_LISTENER_MESSAGE_LEN,
     };
+    let idle_timeout = state.viewer_idle_timeout;
     Ok(upgrade(handshake, max_message, move |socket| async move {
         let mut viewer = Viewer::new(socket, Some(claims.exp));
-        stream_session(&mut viewer, &conn, &claims).await;
-        viewer.close().await;
+        let idle = stream_session(&mut viewer, &conn, &claims, idle_timeout).await;
+        let frame = idle.then(|| CloseFrame {
+            code: CloseCode::Normal,
+            reason: VIEWER_IDLE_REASON.into(),
+        });
+        viewer.close(frame).await;
     }))
 }
 
@@ -1115,17 +1131,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Viewer<S> {
         }
     }
 
-    /// Closes the socket, saying so when the token expired, and waits at
-    /// most [`VIEWER_CLOSE_TIMEOUT`] for the viewer to take it.
-    async fn close(mut self) {
-        let frame = self
+    /// Closes the socket with `frame`, or saying so when the token expired,
+    /// and waits at most [`VIEWER_CLOSE_TIMEOUT`] for the viewer to take it.
+    async fn close(mut self, frame: Option<CloseFrame>) {
+        let expired = self
             .expiry
             .as_ref()
-            .is_some_and(|expiry| expiry.is_elapsed())
-            .then(|| CloseFrame {
+            .is_some_and(|expiry| expiry.is_elapsed());
+        let frame = if expired {
+            Some(CloseFrame {
                 code: CloseCode::Policy,
                 reason: "the viewer token expired".into(),
-            });
+            })
+        } else {
+            frame
+        };
         let _ = tokio::time::timeout(VIEWER_CLOSE_TIMEOUT, self.socket.close(frame)).await;
     }
 }
@@ -1151,49 +1171,71 @@ async fn to_guest(viewer: &mut Viewer, conn: &GuestConn, message: &HostMessage) 
     }
 }
 
-async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerClaims) {
+/// Streams the Seat to `viewer` until either side goes, its token expires,
+/// or it is idle for `idle_timeout`; true when it was idle. A frame from a
+/// driving viewer is activity, and so is agent activity while the agent
+/// drives: watching an agent at work is not idling, while a still desktop
+/// (even a recorded Seat ticking its taskbar clock) is.
+async fn stream_session(
+    viewer: &mut Viewer,
+    conn: &GuestConn,
+    claims: &ViewerClaims,
+    idle_timeout: Duration,
+) -> bool {
     let subscription = conn.subscribe_stream();
     let mut frames = subscription.frames;
+    let mut agent_activity = conn.subscribe_agent_activity();
     for frame in subscription.initial {
         if !viewer.send(Message::Binary(frame), conn.closed()).await {
-            return;
+            return false;
         }
     }
     if !to_guest(viewer, conn, &HostMessage::Refresh).await {
-        return;
+        return false;
     }
     let actor = format!("viewer_{}", claims.jti);
+    let idle = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle);
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
                 Ok(frame) if !reaches_viewer(&frame, claims.mode) => {}
                 Ok(frame) => {
                     if !viewer.send(Message::Binary(frame), conn.closed()).await {
-                        return;
+                        return false;
                     }
                 }
                 // Behind: the frames it missed are gone, so it gets the
                 // whole screen again.
                 Err(RecvError::Lagged(_)) => {
                     if !to_guest(viewer, conn, &HostMessage::Refresh).await {
-                        return;
+                        return false;
                     }
                 }
-                Err(RecvError::Closed) => return,
+                Err(RecvError::Closed) => return false,
+            },
+            changed = agent_activity.changed() => match changed {
+                Ok(()) if conn.mode() == SeatMode::Agent => {
+                    idle.as_mut().reset(Instant::now() + idle_timeout);
+                }
+                Ok(()) => {}
+                Err(_) => return false,
             },
             message = viewer.socket.next() => match message {
                 Some(Ok(Message::Binary(data))) => {
-                    if let Some(frame) = viewer_frame(&data, claims.mode, &actor)
-                        && !to_guest(viewer, conn, &HostMessage::Stream(frame)).await
-                    {
-                        return;
+                    if let Some(frame) = viewer_frame(&data, claims.mode, &actor) {
+                        idle.as_mut().reset(Instant::now() + idle_timeout);
+                        if !to_guest(viewer, conn, &HostMessage::Stream(frame)).await {
+                            return false;
+                        }
                     }
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return false,
                 Some(Ok(_)) => {}
             },
-            () = conn.closed() => return,
-            () = expired(&mut viewer.expiry) => return,
+            () = &mut idle => return true,
+            () = conn.closed() => return false,
+            () = expired(&mut viewer.expiry) => return false,
         }
     }
 }
@@ -1277,7 +1319,7 @@ async fn events(
         move |socket| async move {
             let mut viewer = Viewer::new(socket, expires_at);
             events_session(&mut viewer, &conn).await;
-            viewer.close().await;
+            viewer.close(None).await;
         },
     ))
 }
@@ -1464,22 +1506,22 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stalled_viewer_is_dropped_in_bounded_time() {
         let (mut viewer, _peer) = stalled(None).await;
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         assert!(!viewer.send(big(), std::future::pending()).await);
         assert!(started.elapsed() >= VIEWER_SEND_TIMEOUT);
-        viewer.close().await;
+        viewer.close(None).await;
         assert!(started.elapsed() <= VIEWER_SEND_TIMEOUT + VIEWER_CLOSE_TIMEOUT * 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_stalled_send_ends_when_the_token_expires_or_the_guest_goes() {
         let (mut viewer, _peer) = stalled(Some(unix_now() + 1)).await;
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         assert!(!viewer.send(big(), std::future::pending()).await);
         assert!(started.elapsed() < VIEWER_SEND_TIMEOUT);
 
         let (mut viewer, _peer) = stalled(None).await;
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         assert!(!viewer.send(big(), std::future::ready(())).await);
         assert!(started.elapsed() < VIEWER_SEND_TIMEOUT);
     }

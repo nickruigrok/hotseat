@@ -40,6 +40,8 @@ tracing-subscriber = { workspace = true, features = ["fmt"] }
 zstd.workspace = true
 
 [dev-dependencies]
+# A stand-in Seat driver for `up`'s tests.
+async-trait.workspace = true
 # A stand-in host for the client's tests.
 axum.workspace = true
 # Builds the `.tar.gz` a CLI release ships, for the installer's test.

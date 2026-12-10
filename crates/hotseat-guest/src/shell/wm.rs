@@ -37,7 +37,8 @@ const RESIZE_INSIDE: i32 = 4;
 /// Near a corner, this much of each edge resizes both ways.
 const CORNER_GRAB: i32 = 16;
 const MIN_WIDTH: i32 = 200;
-const MIN_HEIGHT: i32 = TITLEBAR_HEIGHT + 64;
+const MIN_CLIENT_HEIGHT: i32 = 64;
+const MIN_HEIGHT: i32 = TITLEBAR_HEIGHT + MIN_CLIENT_HEIGHT;
 /// A window always keeps this much of its titlebar on the screen.
 const KEEP_VISIBLE: i32 = 64;
 /// Dragging the pointer this close to an edge of the work area snaps.
@@ -229,6 +230,9 @@ pub struct Window {
     /// Whether it eases in as a new window does, more subtly than a
     /// restored one; until it is first minimized.
     opening: bool,
+    /// Whether the shell draws its frame: titlebar, buttons and border.
+    /// An app that draws its own frame fills the whole window.
+    decorated: bool,
 }
 
 /// How a window is drawn while it opens, minimizes or is restored: scaled
@@ -286,6 +290,25 @@ impl Window {
     #[must_use]
     pub const fn is_minimized(&self) -> bool {
         self.minimized
+    }
+
+    /// Whether the shell draws its frame; `false` when the app draws its
+    /// own.
+    #[must_use]
+    pub const fn is_decorated(&self) -> bool {
+        self.decorated
+    }
+
+    /// How tall the shell's titlebar on it is: none when the app draws
+    /// its own frame.
+    const fn titlebar_height(&self) -> i32 {
+        if self.decorated { TITLEBAR_HEIGHT } else { 0 }
+    }
+
+    /// The shortest its frame may be: the titlebar and a usable client
+    /// area.
+    const fn min_height(&self) -> i32 {
+        self.titlebar_height() + MIN_CLIENT_HEIGHT
     }
 
     /// The app's last committed pixels, premultiplied RGBA.
@@ -514,26 +537,44 @@ pub struct Switcher {
     pub selected: usize,
 }
 
+/// The side edge a resize moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Horizontal {
+pub enum Horizontal {
+    /// The left edge.
     Left,
+    /// The right edge.
     Right,
 }
 
+/// The top or bottom edge a resize moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Vertical {
+pub enum Vertical {
+    /// The top edge.
     Top,
+    /// The bottom edge.
     Bottom,
 }
 
-/// The edges a resize moves.
+/// The edges a resize moves: a side, the top or bottom, or a corner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Edges {
+pub struct ResizeEdges {
     horizontal: Option<Horizontal>,
     vertical: Option<Vertical>,
 }
 
-impl Edges {
+impl ResizeEdges {
+    /// The edges to move, or `None` when neither is given.
+    #[must_use]
+    pub const fn new(horizontal: Option<Horizontal>, vertical: Option<Vertical>) -> Option<Self> {
+        if horizontal.is_none() && vertical.is_none() {
+            return None;
+        }
+        Some(Self {
+            horizontal,
+            vertical,
+        })
+    }
+
     const fn cursor(self) -> &'static str {
         match (self.horizontal, self.vertical) {
             (Some(Horizontal::Left), Some(Vertical::Top))
@@ -551,7 +592,7 @@ const DEFAULT_CURSOR: &str = "default";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
-    Resize(Edges),
+    Resize(ResizeEdges),
     Button(TitleButton),
     Titlebar,
     Client,
@@ -581,7 +622,7 @@ enum Drag {
     },
     Resize {
         id: WindowId,
-        edges: Edges,
+        edges: ResizeEdges,
         from: Rect,
         start: (i32, i32),
     },
@@ -1109,12 +1150,12 @@ impl WindowManager {
         if self.is_borderless() {
             return window.rect;
         }
-        let rect = window.rect;
+        let (rect, titlebar) = (window.rect, window.titlebar_height());
         Rect::new_clamped(
             rect.x(),
-            rect.y() + TITLEBAR_HEIGHT,
+            rect.y() + titlebar,
             rect.width(),
-            rect.height() - TITLEBAR_HEIGHT,
+            rect.height() - titlebar,
         )
     }
 
@@ -1477,6 +1518,7 @@ impl WindowManager {
             // shown at once.
             shown: Tween::settled(0.0),
             opening: true,
+            decorated: true,
         });
         self.taskbar_order.push(id);
         // A new window's button appears already marked: the mark glides
@@ -1499,17 +1541,15 @@ impl WindowManager {
         let Some(index) = self.index(id) else {
             return;
         };
-        let rect = self.windows[index].rect;
-        if self.windows[index].placement != Placement::Normal {
+        let window = &self.windows[index];
+        if window.placement != Placement::Normal {
             return;
         }
+        let (rect, titlebar, min_height) =
+            (window.rect, window.titlebar_height(), window.min_height());
         let work = self.work_area();
         let width = between(width, MIN_WIDTH, work.width());
-        let height = between(
-            height.saturating_add(TITLEBAR_HEIGHT),
-            MIN_HEIGHT,
-            work.height(),
-        );
+        let height = between(height.saturating_add(titlebar), min_height, work.height());
         let rect = Rect::new_clamped(
             between(
                 rect.x(),
@@ -1786,6 +1826,86 @@ impl WindowManager {
     #[must_use]
     pub fn is_resizing(&self, id: WindowId) -> bool {
         matches!(self.drag, Some(Drag::Resize { id: resized, .. }) if resized == id)
+    }
+
+    /// Sets whether the shell draws a window's frame, as its app chose: an
+    /// app that draws its own fills the whole frame, which keeps its place
+    /// and size.
+    pub fn set_decorated(&mut self, id: WindowId, decorated: bool) {
+        let Some(index) = self.index(id) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        if window.decorated == decorated {
+            return;
+        }
+        window.decorated = decorated;
+        let (rect, minimized) = (window.rect, window.minimized);
+        if matches!(self.hover, Some(Hover::Button(hovered, _)) if hovered == id) {
+            self.clear_hover();
+        }
+        if matches!(self.drag, Some(Drag::Button(pressed, _)) if pressed == id) {
+            self.drag = None;
+        }
+        // The frame keeps its size, but an undecorated one may be shorter.
+        self.relayout();
+        if !minimized {
+            self.damage_frame(rect);
+        }
+    }
+
+    /// Starts moving a window with the pointer, as its app asked when its
+    /// own titlebar was pressed: as dragging the shell's titlebar does,
+    /// tearing it off a maximized or snapped place and snapping it where
+    /// it is released. `false`, changing nothing, in borderless chrome or
+    /// for a window that isn't shown.
+    pub fn begin_move(&mut self, id: WindowId) -> bool {
+        let Some(rect) = self.shown_window(id).map(|window| window.rect) else {
+            return false;
+        };
+        self.raise(id);
+        let (x, y) = self.pointer;
+        self.last_click = None;
+        self.drag = Some(Drag::Move {
+            id,
+            grab: (x - rect.x(), y - rect.y()),
+            start: (x, y),
+            moved: false,
+        });
+        true
+    }
+
+    /// Starts resizing a floating window's `edges` with the pointer, as
+    /// its app asked when its own frame's edge was pressed. `false`,
+    /// changing nothing, in borderless chrome or for a window that isn't
+    /// shown or floating.
+    pub fn begin_resize(&mut self, id: WindowId, edges: ResizeEdges) -> bool {
+        let Some(rect) = self
+            .shown_window(id)
+            .filter(|window| window.placement == Placement::Normal)
+            .map(|window| window.rect)
+        else {
+            return false;
+        };
+        self.raise(id);
+        self.last_click = None;
+        self.cursor = edges.cursor();
+        self.drag = Some(Drag::Resize {
+            id,
+            edges,
+            from: rect,
+            start: self.pointer,
+        });
+        true
+    }
+
+    /// A window not minimized, outside borderless chrome: one the pointer
+    /// can move.
+    fn shown_window(&self, id: WindowId) -> Option<&Window> {
+        if self.is_borderless() {
+            return None;
+        }
+        self.window(id).filter(|window| !window.minimized)
     }
 
     /// Sets what the Start menu offers, in its order.
@@ -2251,7 +2371,7 @@ impl WindowManager {
         if !rect.contains(x, y) {
             return None;
         }
-        if y >= rect.y() + TITLEBAR_HEIGHT {
+        if y >= rect.y() + window.titlebar_height() {
             return Some(Part::Client);
         }
         let button = self
@@ -2793,10 +2913,11 @@ impl WindowManager {
         self.set_snap_preview(preview);
     }
 
-    fn drag_resize(&mut self, id: WindowId, edges: Edges, from: Rect, delta: (i32, i32)) {
+    fn drag_resize(&mut self, id: WindowId, edges: ResizeEdges, from: Rect, delta: (i32, i32)) {
         let Some(index) = self.index(id) else {
             return;
         };
+        let min_height = self.windows[index].min_height();
         let (mut left, mut top, mut right, mut bottom) =
             (from.x(), from.y(), from.right(), from.bottom());
         match edges.horizontal {
@@ -2806,8 +2927,8 @@ impl WindowManager {
         }
         let work = self.work_area();
         match edges.vertical {
-            Some(Vertical::Top) => top = between(top + delta.1, work.y(), bottom - MIN_HEIGHT),
-            Some(Vertical::Bottom) => bottom = (bottom + delta.1).max(top + MIN_HEIGHT),
+            Some(Vertical::Top) => top = between(top + delta.1, work.y(), bottom - min_height),
+            Some(Vertical::Bottom) => bottom = (bottom + delta.1).max(top + min_height),
             None => {}
         }
         let rect = Rect::new_clamped(left, top, right - left, bottom - top);
@@ -3008,7 +3129,7 @@ impl WindowManager {
                     let height = normal
                         .height()
                         .min(work.height())
-                        .max(MIN_HEIGHT.min(work.height()));
+                        .max(window.min_height().min(work.height()));
                     Rect::new_clamped(
                         between(
                             normal.x(),
@@ -3150,7 +3271,7 @@ pub fn pill_label_room(title: &str) -> i32 {
 
 /// Which edges of `rect` the point grabs, if any: the outer few pixels of
 /// each side, and a longer stretch near each corner.
-fn resize_edges(rect: Rect, x: i32, y: i32) -> Option<Edges> {
+fn resize_edges(rect: Rect, x: i32, y: i32) -> Option<ResizeEdges> {
     let near_left = x < rect.x() + RESIZE_INSIDE;
     let near_right = x >= rect.right() - RESIZE_INSIDE;
     let near_top = y < rect.y() + RESIZE_INSIDE;
@@ -3177,7 +3298,7 @@ fn resize_edges(rect: Rect, x: i32, y: i32) -> Option<Edges> {
     } else {
         None
     };
-    Some(Edges {
+    Some(ResizeEdges {
         horizontal,
         vertical,
     })
@@ -3397,6 +3518,131 @@ mod tests {
         let shrunk = desk.rect(id);
         assert_eq!(shrunk.width(), MIN_WIDTH);
         assert_eq!(shrunk.right(), grown.right());
+    }
+
+    #[test]
+    fn a_window_whose_app_draws_its_frame_is_all_app_but_its_resize_edges() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Editor");
+        desk.wm.set_decorated(id, false);
+        let rect = desk.rect(id);
+        let window = desk.wm.window(id).expect("window");
+        assert!(!window.is_decorated());
+        assert_eq!(desk.wm.client_rect(window), rect);
+
+        // Where the shell's titlebar and close button would be, the app
+        // gets the press.
+        let (close, _) = desk
+            .wm
+            .title_buttons(rect)
+            .expect("buttons")
+            .into_iter()
+            .map(|(button, area)| (area, button))
+            .find(|&(_, button)| button == TitleButton::Close)
+            .expect("close");
+        let at = (close.x() + 5, close.y() + 5);
+        assert_eq!(desk.down(at.0, at.1), Some(desk.to_app(id, at.0, at.1)));
+        assert_eq!(desk.up(at.0, at.1), Some(desk.to_app(id, at.0, at.1)));
+        let bar = titlebar(rect);
+        desk.drag(bar, (bar.0 + 100, bar.1 + 50));
+        assert_eq!(desk.rect(id), rect, "a drag in the app is the app's");
+
+        // Its edges still resize it.
+        desk.move_to(rect.right() + 2, rect.y() + 200);
+        assert_eq!(desk.wm.cursor(), "ew-resize");
+
+        // Asking for a client size gets that frame, with no titlebar added.
+        desk.wm.request_client_size(id, 500, 300);
+        assert_eq!((desk.rect(id).width(), desk.rect(id).height()), (500, 300));
+        desk.wm.set_decorated(id, true);
+        let window = desk.wm.window(id).expect("window");
+        assert_eq!(
+            desk.wm.client_rect(window).height(),
+            300 - TITLEBAR_HEIGHT,
+            "the shell's titlebar comes back"
+        );
+    }
+
+    #[test]
+    fn an_app_moves_its_window_with_the_held_pointer_and_it_snaps() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Editor");
+        desk.wm.set_decorated(id, false);
+        let before = desk.rect(id);
+        let grab = (before.x() + 200, before.y() + 10);
+        desk.down(grab.0, grab.1);
+        assert!(desk.wm.begin_move(id));
+        assert_eq!(desk.move_to(grab.0 + 100, grab.1 + 50), None);
+        let moved = desk.rect(id);
+        assert_eq!((moved.x(), moved.y()), (before.x() + 100, before.y() + 50));
+        // Released at the screen's left edge, it snaps to the left half.
+        desk.move_to(0, grab.1 + 50);
+        assert!(desk.wm.snap_preview().is_some());
+        assert_eq!(desk.up(0, grab.1 + 50), None);
+        assert_eq!(desk.placement(id), Placement::SnappedLeft);
+
+        // From a snapped place, it tears off at its floating size.
+        let snapped = desk.rect(id);
+        let grab = (snapped.x() + 40, snapped.y() + 10);
+        desk.down(grab.0, grab.1);
+        assert!(desk.wm.begin_move(id));
+        desk.move_to(grab.0 + 300, grab.1 + 200);
+        assert_eq!(desk.placement(id), Placement::Normal);
+        assert_eq!(desk.rect(id).width(), before.width());
+        desk.up(grab.0 + 300, grab.1 + 200);
+        // The next press goes to the app again.
+        let rect = desk.rect(id);
+        let inside = (rect.x() + 50, rect.y() + 50);
+        assert_eq!(
+            desk.down(inside.0, inside.1),
+            Some(desk.to_app(id, inside.0, inside.1))
+        );
+    }
+
+    #[test]
+    fn an_app_resizes_its_floating_window_by_the_edges_it_names() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Editor");
+        desk.wm.set_decorated(id, false);
+        let before = desk.rect(id);
+        let corner = (before.right() - 10, before.bottom() - 10);
+        desk.down(corner.0, corner.1);
+        let edges =
+            ResizeEdges::new(Some(Horizontal::Right), Some(Vertical::Bottom)).expect("a corner");
+        assert!(desk.wm.begin_resize(id, edges));
+        assert_eq!(desk.wm.cursor(), "nwse-resize");
+        assert!(desk.wm.is_resizing(id));
+        desk.move_to(corner.0 + 60, corner.1 + 40);
+        desk.up(corner.0 + 60, corner.1 + 40);
+        let after = desk.rect(id);
+        assert_eq!((after.x(), after.y()), (before.x(), before.y()));
+        assert_eq!(
+            (after.width(), after.height()),
+            (before.width() + 60, before.height() + 40)
+        );
+        assert!(!desk.wm.is_resizing(id));
+        assert_eq!(ResizeEdges::new(None, None), None);
+    }
+
+    #[test]
+    fn apps_cannot_move_or_resize_windows_the_shell_cannot() {
+        let edges = ResizeEdges::new(Some(Horizontal::Left), None).expect("an edge");
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Editor");
+        desk.wm.set_maximized(id, true);
+        assert!(!desk.wm.begin_resize(id, edges), "a maximized window");
+        desk.wm.minimize_window(id);
+        assert!(!desk.wm.begin_move(id), "a minimized window");
+        assert!(!desk.wm.begin_resize(id, edges));
+
+        let theme = Theme::Config(Box::new(ThemeConfig {
+            chrome: Some(WindowChrome::Borderless),
+            ..ThemeConfig::default()
+        }));
+        let mut desk = Desk::new(theme);
+        let id = desk.wm.add_window("Kiosk");
+        assert!(!desk.wm.begin_move(id), "borderless chrome");
+        assert!(!desk.wm.begin_resize(id, edges));
     }
 
     #[test]

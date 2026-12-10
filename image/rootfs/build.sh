@@ -168,7 +168,7 @@ install -d -m 0755 "$root/etc/xdg/foot"
 cat <<'EOF' >"$root/etc/xdg/foot/foot.ini"
 [main]
 font=Noto Sans Mono:size=11
-pad=10x8
+pad=10x8 center
 EOF
 chmod 0644 "$root/etc/xdg/foot/foot.ini"
 

@@ -13,7 +13,7 @@
 //! [`Compositor`] runs on one thread around a synchronous `poll` loop over
 //! the Wayland socket, its clients and a wake-up socket for host commands.
 //! An idle desktop sleeps in `poll`: no damage, no frame callbacks, no
-//! frames.
+//! frames, and one wake-up a minute for the taskbar clock.
 
 mod data;
 pub(crate) mod keys;
@@ -33,7 +33,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use hotseat_proto::{
@@ -43,7 +43,9 @@ use hotseat_proto::{
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use thiserror::Error;
 use tiny_skia::Pixmap;
-use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
+use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::{
+    self, ZxdgToplevelDecorationV1,
+};
 use wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup;
 use wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
@@ -197,6 +199,8 @@ pub struct Compositor {
     xwayland: Option<XWayland>,
     /// The Xwayland serving it, while X11 apps run.
     x11_server: Option<Server>,
+    /// When the taskbar clock next turns a minute.
+    clock_due: Instant,
 }
 
 impl fmt::Debug for Compositor {
@@ -239,7 +243,7 @@ impl Compositor {
         );
         let renderer = ShellRenderer::new(&wm).ok_or(CompositorError::InvalidScreen)?;
         let state = State::new(dh, wm, desktop.viewport)?;
-        Ok(Self {
+        let mut compositor = Self {
             display,
             socket,
             socket_path: socket_path.to_path_buf(),
@@ -255,7 +259,17 @@ impl Compositor {
             reported_windows: Vec::new(),
             xwayland: None,
             x11_server: None,
-        })
+            clock_due: Instant::now(),
+        };
+        compositor.tick_clock();
+        Ok(compositor)
+    }
+
+    /// Shows the time on the taskbar clock, and when it next turns.
+    fn tick_clock(&mut self) {
+        let (text, next) = wall_clock(SystemTime::now());
+        self.state.wm.set_clock(text);
+        self.clock_due = Instant::now() + next;
     }
 
     /// Sets the apps the Start menu offers, in its order.
@@ -345,6 +359,7 @@ impl Compositor {
             .chain(self.state.clipboard_deadline())
             .chain(self.state.drop_deadline())
             .chain(self.x11_server.as_ref().and_then(Server::deadline))
+            .chain([self.clock_due])
             .min()
             .map(|at| at.saturating_duration_since(now));
         let timeout = match (due, limit) {
@@ -487,6 +502,9 @@ impl Compositor {
                 tracing::warn!(%error, app = app.id, "couldn't start an app from the Start menu");
             }
         }
+        if Instant::now() >= self.clock_due {
+            self.tick_clock();
+        }
         self.damage.extend(self.state.wm.take_damage());
         self.update_cursor();
         self.report_windows();
@@ -547,6 +565,10 @@ impl Compositor {
     /// Draws the damage, hands the frame to the encoder and tells apps
     /// their frame is shown.
     fn draw(&mut self, now: Instant) {
+        // A new wallpaper is drawn before its fade's clock starts, which
+        // it would otherwise outlast.
+        self.renderer.prepare(&self.state.wm);
+        let now = now.max(Instant::now());
         self.last_frame = Some(now);
         self.state.wm_has_damage = false;
         self.state.wm.tick(now);
@@ -562,7 +584,7 @@ impl Compositor {
         };
         if !damage.is_empty() {
             let _ = self.encoder.try_submit(VideoFrame {
-                pixmap: self.renderer.frame().clone(),
+                pixmap: self.renderer.shared_frame(),
                 damage,
                 at: now,
                 restart: std::mem::take(&mut self.restart_stream),
@@ -652,8 +674,8 @@ impl Compositor {
 
     /// Delivers pointer or keyboard input to the shell and the apps.
     pub fn input(&mut self, event: &InputEvent) {
+        // The shell records what the input changed as its own damage.
         let action = self.state.wm.handle_input(event, Instant::now());
-        self.state.wm_has_damage = true;
         if let InputEvent::PointerMove { x, y }
         | InputEvent::PointerDown { x, y, .. }
         | InputEvent::PointerUp { x, y, .. }
@@ -978,6 +1000,9 @@ struct Toplevel {
     /// The size and states last configured.
     configured: Option<(i32, i32, Vec<u8>)>,
     decoration: Option<ZxdgToplevelDecorationV1>,
+    /// Who draws the window's frame: the shell, unless the app asked to
+    /// draw its own.
+    decoration_mode: zxdg_toplevel_decoration_v1::Mode,
 }
 
 #[derive(Debug)]
@@ -1179,12 +1204,41 @@ impl State {
             .as_ref()
             .and_then(Resource::client)
             .is_some_and(|focus| focus == *client);
+        focused && self.is_input_serial(client, serial)
+    }
+
+    /// Whether `serial` is one of the recent input events `client` was
+    /// sent.
+    fn is_input_serial(&self, client: &Client, serial: u32) -> bool {
         let id = client.id();
-        focused
+        self.input_serials
+            .iter()
+            .any(|(owner, sent)| *owner == id && *sent == serial)
+    }
+
+    /// Whether `client` may take the pointer to move or resize `window`, in
+    /// answer to the input event with `serial`: only while the primary button
+    /// pressed in that window is held. So an app in the background can't drag
+    /// the pointer away, and non-primary buttons never strand a shell drag.
+    fn may_grab_pointer(&self, client: &Client, serial: u32, window: WindowId) -> bool {
+        self.pointer
+            .buttons
+            .contains(&evdev_button(MouseButton::Left))
             && self
-                .input_serials
-                .iter()
-                .any(|(owner, sent)| *owner == id && *sent == serial)
+                .pointer
+                .grab
+                .as_ref()
+                .is_some_and(|grab| self.window_of(&grab.id()) == Some(window))
+            && self.is_input_serial(client, serial)
+    }
+
+    /// Takes the held pointer from the app, as the shell moves or resizes
+    /// its window: it hears the pointer leave, so it doesn't wait on a
+    /// release that never comes.
+    fn take_pointer_grab(&mut self) {
+        self.pointer.grab = None;
+        self.pointer.buttons.clear();
+        self.pointer_leave();
     }
 
     /// Milliseconds since the compositor started, as input events carry.
@@ -1864,6 +1918,23 @@ impl State {
     }
 }
 
+/// The taskbar clock's text for `now`, `HH:MM` in UTC, the Seat's time
+/// zone, and how long until it turns.
+fn wall_clock(now: SystemTime) -> (String, Duration) {
+    const MINUTE: u64 = 60;
+    const DAY: u64 = 24 * 60 * MINUTE;
+    let since = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = since.as_secs() % DAY;
+    let text = format!("{:02}:{:02}", seconds / 3600, seconds / MINUTE % 60);
+    let into_minute = Duration::new(seconds % MINUTE, since.subsec_nanos());
+    (
+        text,
+        Duration::from_secs(MINUTE).saturating_sub(into_minute),
+    )
+}
+
 /// A point relative to an origin, without overflowing however far apart
 /// an app put them.
 fn offset(at: i32, origin: i32) -> f64 {
@@ -1892,5 +1963,29 @@ fn write_some(file: &mut File, data: &[u8], written: &mut usize) -> bool {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_shows_utc_hours_and_minutes_until_the_next_minute() {
+        let at = |seconds: u64, nanos: u32| SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos);
+        let afternoon = 20_000 * 86_400 + 14 * 3600 + 5 * 60;
+        assert_eq!(
+            wall_clock(at(afternoon + 30, 250_000_000)),
+            ("14:05".to_owned(), Duration::from_millis(29_750))
+        );
+        assert_eq!(
+            wall_clock(at(afternoon, 0)),
+            ("14:05".to_owned(), Duration::from_secs(60))
+        );
+        assert_eq!(
+            wall_clock(at(afternoon + 9 * 3600 + 54 * 60 + 59, 0)),
+            ("23:59".to_owned(), Duration::from_secs(1))
+        );
+        assert_eq!(wall_clock(at(0, 0)).0, "00:00");
     }
 }

@@ -1,5 +1,7 @@
 //! `xdg_wm_base`: app windows (toplevels), menus and dropdowns (popups),
-//! and server-side decorations, so the shell draws every titlebar.
+//! and decorations: the shell draws each window's titlebar, unless its app
+//! asks to draw its own frame, which the shell then moves and resizes when
+//! the app asks.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -12,7 +14,7 @@ use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1
 use wayland_protocols::xdg::shell::server::xdg_popup::{self, XdgPopup};
 use wayland_protocols::xdg::shell::server::xdg_positioner::{self, Anchor, Gravity, XdgPositioner};
 use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::server::xdg_toplevel::{self, XdgToplevel};
+use wayland_protocols::xdg::shell::server::xdg_toplevel::{self, ResizeEdge, XdgToplevel};
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 use wayland_server::backend::{ClientId, ObjectId};
 use wayland_server::protocol::wl_surface::WlSurface;
@@ -22,7 +24,7 @@ use wayland_server::{
 
 use super::{Popup, Role, State, Surface, Toplevel, Xdg, XdgKind};
 use crate::damage::Rect;
-use crate::shell::Placement;
+use crate::shell::{Horizontal, Placement, ResizeEdges, Vertical};
 
 pub(super) fn create_globals(dh: &DisplayHandle) {
     dh.create_global::<State, XdgWmBase, ()>(3, ());
@@ -100,6 +102,8 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             }
             let title = toplevel.title.clone();
             let app_id = toplevel.app_id.clone();
+            let decorated =
+                toplevel.decoration_mode == zxdg_toplevel_decoration_v1::Mode::ServerSide;
             let surface = surface.clone();
             if state.window_count() >= super::MAX_WINDOWS {
                 super::protocol::post_no_memory(&state.dh, &surface, "too many windows");
@@ -107,6 +111,7 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             }
             let window = state.wm.add_window(title);
             state.wm.set_app_id(window, &app_id);
+            state.wm.set_decorated(window, decorated);
             state.wm_has_damage = true;
             state.windows.insert(window, id.clone());
             if let Some(Surface {
@@ -198,6 +203,22 @@ fn place_popup(state: &State, parent: &ObjectId, positioner: &Positioner) -> Opt
         )
     });
     Rect::new(x, y, width, height)
+}
+
+/// The frame edges an app asks to resize by.
+fn resize_edges(edge: ResizeEdge) -> Option<ResizeEdges> {
+    let (horizontal, vertical) = match edge {
+        ResizeEdge::Top => (None, Some(Vertical::Top)),
+        ResizeEdge::Bottom => (None, Some(Vertical::Bottom)),
+        ResizeEdge::Left => (Some(Horizontal::Left), None),
+        ResizeEdge::Right => (Some(Horizontal::Right), None),
+        ResizeEdge::TopLeft => (Some(Horizontal::Left), Some(Vertical::Top)),
+        ResizeEdge::TopRight => (Some(Horizontal::Right), Some(Vertical::Top)),
+        ResizeEdge::BottomLeft => (Some(Horizontal::Left), Some(Vertical::Bottom)),
+        ResizeEdge::BottomRight => (Some(Horizontal::Right), Some(Vertical::Bottom)),
+        _ => (None, None),
+    };
+    ResizeEdges::new(horizontal, vertical)
 }
 
 /// A popup's placement rules.
@@ -438,6 +459,7 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
                     app_id: String::new(),
                     configured: None,
                     decoration: None,
+                    decoration_mode: zxdg_toplevel_decoration_v1::Mode::ServerSide,
                 }));
             }
             xdg_surface::Request::GetPopup {
@@ -554,7 +576,7 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
 impl Dispatch<XdgToplevel, WlSurface> for State {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         resource: &XdgToplevel,
         request: xdg_toplevel::Request,
         surface: &WlSurface,
@@ -601,8 +623,28 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
                     state.wm_has_damage = true;
                 }
             }
-            // The shell moves and resizes windows by their server-side
-            // frames; size hints and window menus aren't needed for that.
+            xdg_toplevel::Request::Move { serial, .. } => {
+                if let Some(window) = window
+                    && state.may_grab_pointer(client, serial, window)
+                    && state.wm.begin_move(window)
+                {
+                    state.take_pointer_grab();
+                    state.wm_has_damage = true;
+                }
+            }
+            xdg_toplevel::Request::Resize { serial, edges, .. } => {
+                if let Some(window) = window
+                    && let WEnum::Value(edges) = edges
+                    && let Some(edges) = resize_edges(edges)
+                    && state.may_grab_pointer(client, serial, window)
+                    && state.wm.begin_resize(window, edges)
+                {
+                    state.take_pointer_grab();
+                    state.wm_has_damage = true;
+                }
+            }
+            // Size hints and window menus aren't needed: the shell sizes
+            // windows by their frames.
             _ => {}
         }
     }
@@ -757,9 +799,14 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for State {
             }
             decoration.configure(zxdg_toplevel_decoration_v1::Mode::ServerSide);
             entry.decoration = Some(decoration);
+            entry.decoration_mode = zxdg_toplevel_decoration_v1::Mode::ServerSide;
             // The decoration's configure takes effect with the next
             // surface configure.
             entry.configured = None;
+            if let Some(window) = entry.window {
+                state.wm.set_decorated(window, true);
+                state.wm_has_damage = true;
+            }
         }
     }
 }
@@ -774,14 +821,30 @@ impl Dispatch<ZxdgToplevelDecorationV1, WlSurface> for State {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        if let zxdg_toplevel_decoration_v1::Request::SetMode { .. }
-        | zxdg_toplevel_decoration_v1::Request::UnsetMode = request
-        {
-            // The shell draws every window's frame, whatever the app asks.
-            resource.configure(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-            if let Some(toplevel) = state.toplevel_mut(surface) {
-                toplevel.configured = None;
+        let mode = match request {
+            zxdg_toplevel_decoration_v1::Request::SetMode {
+                mode: WEnum::Value(mode),
+            } => mode,
+            // Without a choice, the shell draws the frame.
+            zxdg_toplevel_decoration_v1::Request::UnsetMode => {
+                zxdg_toplevel_decoration_v1::Mode::ServerSide
             }
+            _ => return,
+        };
+        let Some(toplevel) = state.toplevel_mut(surface) else {
+            return;
+        };
+        resource.configure(mode);
+        toplevel.decoration_mode = mode;
+        // The decoration's configure takes effect with the next surface
+        // configure, at the new client size.
+        toplevel.configured = None;
+        if let Some(window) = toplevel.window {
+            state.wm.set_decorated(
+                window,
+                mode == zxdg_toplevel_decoration_v1::Mode::ServerSide,
+            );
+            state.wm_has_damage = true;
         }
     }
 

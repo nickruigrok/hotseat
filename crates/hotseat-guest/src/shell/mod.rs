@@ -15,8 +15,8 @@ pub use render::ShellRenderer;
 pub use text::{TextRenderer, TextStyle};
 pub use theme::{Palette, ShellStyle};
 pub use wm::{
-    Hover, Overlay, Placement, ShellAction, Switcher, TaskbarLayout, TitleButton, Window, WindowId,
-    WindowManager,
+    Horizontal, Hover, Overlay, Placement, ResizeEdges, ShellAction, Switcher, TaskbarLayout,
+    TitleButton, Vertical, Window, WindowId, WindowManager,
 };
 
 /// A screen coordinate as `f32` for drawing.

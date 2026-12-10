@@ -18,12 +18,12 @@ use hotseat_host::api::{self, ApiConfig};
 use hotseat_host::driver::libkrun::{self, KrunVm, LibkrunStatus};
 use hotseat_host::driver::{GUEST_PATH, default_data_dir, firecracker, gvisor, open_driver};
 use hotseat_host::guest_conn::GuestConn;
-use hotseat_host::tokens::DEFAULT_TTL_SECONDS;
+use hotseat_host::tokens::MAX_TTL_SECONDS;
 use hotseat_host::{
     DriverConfig, DriverKind, EgressGuard, EgressRules, HostError, SeatManager, TokenSigner,
     ViewerScope,
 };
-use hotseat_proto::{SeatId, SeatInfo, SeatSpec};
+use hotseat_proto::{SeatId, SeatInfo, SeatSpec, SeatStatus};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::http::uri::Authority;
 use hyper::{Method, Request, StatusCode, header};
@@ -288,6 +288,8 @@ enum CliError {
     NotReady,
     #[error("stopped by a signal")]
     Interrupted,
+    #[error("seat {0} stopped")]
+    SeatStopped(SeatId),
 }
 
 /// The driver to run Seats with: the one asked for, or the host's best.
@@ -477,6 +479,7 @@ async fn start_host(
         ApiConfig {
             api_key,
             listen: addr,
+            viewer_idle_timeout: api::VIEWER_IDLE_TIMEOUT,
         },
     );
     let (stop_server, stopped) = tokio::sync::oneshot::channel();
@@ -495,10 +498,19 @@ async fn start_host(
 impl LocalHost {
     /// Waits for Ctrl+C or `SIGTERM`, then destroys every Seat and stops.
     async fn run_until_signal(self) -> Result<(), CliError> {
-        let signal = shutdown_signal().await;
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Waits for Ctrl+C or `SIGTERM`, or for `failed` to say why the host
+    /// has nothing left to serve, then destroys every Seat and stops.
+    async fn run_until(self, failed: impl Future<Output = CliError>) -> Result<(), CliError> {
+        let ended = tokio::select! {
+            signal = shutdown_signal() => signal.map_err(CliError::from),
+            error = failed => Err(error),
+        };
         // Every Seat goes, even when the signal couldn't be waited for.
         self.stop().await?;
-        Ok(signal?)
+        ended
     }
 
     /// Destroys every Seat and stops serving.
@@ -512,6 +524,22 @@ impl LocalHost {
             .map_err(|error| CliError::Io(std::io::Error::other(error)))??;
         drop(self.release_lease);
         Ok(())
+    }
+}
+
+/// Resolves once `id`'s guest is gone unexpectedly and no other Seat on
+/// `manager` is running or paused: the Seat `up` started stopped, and the
+/// host it started has nothing left to serve.
+async fn seat_stopped(manager: &SeatManager, id: &SeatId) {
+    if let Ok(conn) = manager.guest(id) {
+        conn.closed().await;
+    }
+    let alone = manager
+        .list_seats()
+        .iter()
+        .all(|seat| seat.status == SeatStatus::Stopped);
+    if !alone {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -679,12 +707,20 @@ async fn up(args: UpArgs<'_>, sandbox: &SandboxArgs, no_open: bool) -> Result<()
     // Ctrl+C while the Seat boots stops it too: the boot is dropped, which
     // kills its VM. However `up` ends, every Seat goes with it.
     let up = tokio::select! {
-        opened = open_seat(&host, no_open) => opened.map(|()| true),
-        signal = shutdown_signal() => signal.map(|()| false).map_err(CliError::from),
+        opened = open_seat(&host, no_open) => opened.map(Some),
+        signal = shutdown_signal() => signal.map(|()| None).map_err(CliError::from),
     };
     match up {
-        Ok(true) => host.run_until_signal().await,
-        Ok(false) => host.stop().await,
+        // The Seat stopping on its own, its VM gone, ends `up` too.
+        Ok(Some(id)) => {
+            let manager = Arc::clone(&host.manager);
+            host.run_until(async move {
+                seat_stopped(&manager, &id).await;
+                CliError::SeatStopped(id)
+            })
+            .await
+        }
+        Ok(None) => host.stop().await,
         Err(error) => {
             if let Err(stop) = host.stop().await {
                 eprintln!("hotseat: {stop}");
@@ -694,12 +730,14 @@ async fn up(args: UpArgs<'_>, sandbox: &SandboxArgs, no_open: bool) -> Result<()
     }
 }
 
-/// Starts a Seat on `host` and shows its viewer.
-async fn open_seat(host: &LocalHost, no_open: bool) -> Result<(), CliError> {
+/// Starts a Seat on `host` and shows its viewer; the Seat's id. The
+/// viewer's token lasts as long as a token may: the host disconnects an
+/// idle viewer itself.
+async fn open_seat(host: &LocalHost, no_open: bool) -> Result<SeatId, CliError> {
     let seat = host.manager.create_seat(SeatSpec::default()).await?;
-    let token =
-        host.manager
-            .create_viewer_token(&seat.id, ViewerScope::Human, DEFAULT_TTL_SECONDS)?;
+    let token = host
+        .manager
+        .create_viewer_token(&seat.id, ViewerScope::Human, MAX_TTL_SECONDS)?;
     println!("Seat {} is up. Ctrl+C stops it.", seat.id);
     show_viewer(
         &format!(
@@ -708,7 +746,7 @@ async fn open_seat(host: &LocalHost, no_open: bool) -> Result<(), CliError> {
         ),
         no_open,
     );
-    Ok(())
+    Ok(seat.id)
 }
 
 /// Boots a Seat in Firecracker, waits for its desktop, and pauses it into
@@ -865,13 +903,15 @@ impl Client {
         health["driver"].as_str()?.parse().ok()
     }
 
-    /// The address of `id`'s viewer, with a new token for a person.
+    /// The address of `id`'s viewer, with a new token for a person that
+    /// lasts as long as a token may: the host disconnects an idle viewer
+    /// itself.
     async fn viewer_url(&self, id: &SeatId) -> Result<String, CliError> {
         let token = self
             .json(
                 Method::POST,
                 &format!("/v1/seats/{id}/viewer-tokens"),
-                Some(json!({ "mode": "human" })),
+                Some(json!({ "mode": "human", "ttlSeconds": MAX_TTL_SECONDS })),
             )
             .await?;
         // The token goes into a URL as is, so it must be one.
@@ -1481,6 +1521,7 @@ mod tests {
     struct Asked {
         seats_created: usize,
         authorization: Vec<String>,
+        token_ttls: Vec<Value>,
     }
 
     /// A stand-in Hotseat host running Seats with `driver`, on a free port.
@@ -1522,8 +1563,15 @@ mod tests {
             .route(
                 "/v1/seats/{id}/viewer-tokens",
                 post(
-                    move |State(asked): State<Shared>, headers: axum::http::HeaderMap| async move {
+                    move |State(asked): State<Shared>,
+                          headers: axum::http::HeaderMap,
+                          axum::Json(body): axum::Json<Value>| async move {
                         record(&asked, &headers);
+                        asked
+                            .lock()
+                            .expect("lock")
+                            .token_ttls
+                            .push(body["ttlSeconds"].clone());
                         axum::Json(json!({ "token": "tok.sig" }))
                     },
                 ),
@@ -1597,6 +1645,184 @@ mod tests {
         let asked = asked.lock().expect("lock");
         assert_eq!(asked.seats_created, 1);
         assert_eq!(asked.authorization, ["Bearer k", "Bearer k"]);
+        // A person's viewer lasts as long as a token may; the host
+        // disconnects it when idle.
+        assert_eq!(asked.token_ttls, [json!(MAX_TTL_SECONDS)]);
+    }
+
+    /// Runs each Seat as a guest that says `Ready` and then nothing, until
+    /// the test hangs it up, as a VM that dies would.
+    #[derive(Default)]
+    struct HangUpDriver {
+        /// Each Seat's guest, in the order they started: dropping its
+        /// sender hangs it up.
+        guests: std::sync::Mutex<Vec<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl HangUpDriver {
+        fn hang_up(&self, seat: usize) {
+            drop(self.guests.lock().expect("lock").remove(seat));
+        }
+    }
+
+    struct HangUpSeat {
+        transport: hotseat_host::GuestTransport,
+        dir: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl hotseat_host::SeatDriver for HangUpDriver {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Libkrun
+        }
+
+        fn supports_snapshots(&self) -> bool {
+            false
+        }
+
+        fn supports_egress(&self) -> bool {
+            false
+        }
+
+        async fn create(
+            &self,
+            spec: &SeatSpec,
+            _egress: &Arc<EgressGuard>,
+        ) -> hotseat_host::Result<Box<dyn hotseat_host::RunningSeat>> {
+            use std::io::Write as _;
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "hs-cli-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir)?;
+            let socket = dir.join("guest.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+            let ready = hotseat_proto::encode_guest_message(&hotseat_proto::GuestMessage::Ready {
+                viewport: spec.viewport,
+                mode: SeatMode::Agent,
+            })
+            .expect("encodes");
+            let (sender, until_hung_up) = std::sync::mpsc::channel::<()>();
+            self.guests.lock().expect("lock").push(sender);
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept()
+                    && stream.write_all(&ready).is_ok()
+                {
+                    let _ = until_hung_up.recv();
+                }
+            });
+            Ok(Box::new(HangUpSeat {
+                transport: hotseat_host::GuestTransport::Unix(socket),
+                dir,
+            }))
+        }
+
+        async fn restore(
+            &self,
+            _snapshot: &Path,
+            _spec: &SeatSpec,
+            _egress: &Arc<EgressGuard>,
+            _lease: &mut Option<hotseat_host::profiles::ProfileLease>,
+        ) -> hotseat_host::Result<Box<dyn hotseat_host::RunningSeat>> {
+            Err(HostError::SnapshotsUnsupported(DriverKind::Libkrun))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hotseat_host::RunningSeat for HangUpSeat {
+        fn transport(&self) -> &hotseat_host::GuestTransport {
+            &self.transport
+        }
+
+        async fn pause(&self, _target: &Path) -> hotseat_host::Result<()> {
+            Err(HostError::SnapshotsUnsupported(DriverKind::Libkrun))
+        }
+
+        async fn destroy(self: Box<Self>) -> hotseat_host::Result<()> {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            Ok(())
+        }
+    }
+
+    /// `up`'s Seat stopping on its own ends `up`, but only once nothing
+    /// else runs on its host.
+    #[tokio::test]
+    async fn ups_seat_stopping_ends_up_once_nothing_else_runs() {
+        let within = Duration::from_secs(20);
+        let driver = Arc::new(HangUpDriver::default());
+        let manager = SeatManager::new(
+            Arc::clone(&driver) as Arc<dyn hotseat_host::SeatDriver>,
+            TokenSigner::generate().expect("a signer"),
+        )
+        .expect("a manager");
+        let ups = manager
+            .create_seat(SeatSpec::default())
+            .await
+            .expect("starts")
+            .id;
+        let other = manager
+            .create_seat(SeatSpec::default())
+            .await
+            .expect("starts")
+            .id;
+        let stopped = seat_stopped(&manager, &ups);
+        tokio::pin!(stopped);
+
+        // Another Seat still runs: `up` keeps serving it.
+        driver.hang_up(0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut stopped)
+                .await
+                .is_err()
+        );
+        manager.destroy_seat(&other).await.expect("destroys");
+        let alone = seat_stopped(&manager, &ups);
+        tokio::time::timeout(within, alone)
+            .await
+            .expect("stopped in time");
+
+        // Alone, its Seat stopping ends `up` at once.
+        let ups = manager
+            .create_seat(SeatSpec::default())
+            .await
+            .expect("starts")
+            .id;
+        let stopped = seat_stopped(&manager, &ups);
+        tokio::pin!(stopped);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut stopped)
+                .await
+                .is_err(),
+            "runs while its guest does"
+        );
+        driver.hang_up(1);
+        tokio::time::timeout(within, stopped)
+            .await
+            .expect("stopped in time");
+        assert_eq!(
+            CliError::SeatStopped(ups.clone()).to_string(),
+            format!("seat {ups} stopped")
+        );
+        // An expected hang-up (such as a guest closing while pausing) does not
+        // end `up`.
+        let pausing = manager
+            .create_seat(SeatSpec::default())
+            .await
+            .expect("starts")
+            .id;
+        let stopped = seat_stopped(&manager, &pausing);
+        tokio::pin!(stopped);
+        manager.guest(&pausing).expect("guest").expect_hang_up();
+        driver.hang_up(1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut stopped)
+                .await
+                .is_err(),
+            "an expected hang-up while pausing never stops `up`"
+        );
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]

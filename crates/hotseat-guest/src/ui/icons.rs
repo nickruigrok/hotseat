@@ -529,6 +529,8 @@ const FOLDER: [(f32, f32); 6] = [
     (7.0, 5.5),
     (-7.0, 5.5),
 ];
+/// How far back along its sides a folder's corner is rounded.
+const CORNER: f32 = 1.5;
 /// A page's outline, its top-right corner cut, and the fold.
 const PAGE: [(f32, f32); 5] = [
     (-5.0, -7.0),
@@ -656,7 +658,7 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
     let identity = Transform::identity();
     match kind {
         Glyph::Folder => {
-            if let Some(folder) = polyline((x, y), &FOLDER, true) {
+            if let Some(folder) = rounded_polygon((x, y), &FOLDER, CORNER) {
                 let tint = with_alpha(color, color.alpha() / 4);
                 draw::fill_path(pixmap, &folder, tint, identity);
                 stroke_round(pixmap, &folder, STROKE, color);
@@ -670,11 +672,13 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
             );
         }
         Glyph::NewFolder => {
-            if let Some(folder) = polyline((x, y), &FOLDER, true) {
+            if let Some(folder) = rounded_polygon((x, y), &FOLDER, CORNER) {
                 stroke_round(pixmap, &folder, STROKE, color);
             }
+            // Centered on the folder's body, below its tab, on whole
+            // pixels where the stroke allows.
             let plus: [&[(f32, f32)]; 2] =
-                [&[(-2.75, 1.0), (2.75, 1.0)], &[(0.0, -1.75), (0.0, 3.75)]];
+                [&[(-2.5, 0.75), (2.5, 0.75)], &[(0.0, -1.75), (0.0, 3.25)]];
             lines(pixmap, (x, y), &plus, STROKE, color);
         }
         Glyph::File | Glyph::Text | Glyph::Code | Glyph::Pdf | Glyph::Archive => {
@@ -713,14 +717,14 @@ fn paint_line_glyph(pixmap: &mut Pixmap, kind: Glyph, (x, y): (f32, f32), color:
         }
         Glyph::Eye => {
             let mut eye = PathBuilder::new();
-            eye.move_to(x - 7.5, y);
-            eye.quad_to(x, y - 7.5, x + 7.5, y);
-            eye.quad_to(x, y + 7.5, x - 7.5, y);
+            eye.move_to(x - 7.0, y);
+            eye.cubic_to(x - 4.0, y - 4.75, x + 4.0, y - 4.75, x + 7.0, y);
+            eye.cubic_to(x + 4.0, y + 4.75, x - 4.0, y + 4.75, x - 7.0, y);
             eye.close();
             if let Some(eye) = eye.finish() {
                 stroke_round(pixmap, &eye, STROKE, color);
             }
-            draw::fill_circle(pixmap, (x, y), 2.25, color, identity);
+            draw::stroke_circle(pixmap, (x, y), 2.25, STROKE, color, identity);
         }
         Glyph::Close => {
             let cross: [&[(f32, f32)]; 2] =
@@ -785,6 +789,30 @@ fn polyline((x, y): (f32, f32), points: &[(f32, f32)], closed: bool) -> Option<P
     if closed {
         path.close();
     }
+    path.finish()
+}
+
+/// A closed path through `points` around `center`, each corner rounded
+/// `radius` pixels back along both its sides (at most half of a side).
+fn rounded_polygon((x, y): (f32, f32), points: &[(f32, f32)], radius: f32) -> Option<Path> {
+    let count = points.len();
+    let mut path = PathBuilder::new();
+    for (index, &(corner_x, corner_y)) in points.iter().enumerate() {
+        let toward = |(to_x, to_y): (f32, f32)| {
+            let (dx, dy) = (to_x - corner_x, to_y - corner_y);
+            let share = (radius / dx.hypot(dy)).min(0.5);
+            (x + corner_x + dx * share, y + corner_y + dy * share)
+        };
+        let (from_x, from_y) = toward(points[(index + count - 1) % count]);
+        let (to_x, to_y) = toward(points[(index + 1) % count]);
+        if index == 0 {
+            path.move_to(from_x, from_y);
+        } else {
+            path.line_to(from_x, from_y);
+        }
+        path.quad_to(x + corner_x, y + corner_y, to_x, to_y);
+    }
+    path.close();
     path.finish()
 }
 
@@ -997,6 +1025,37 @@ mod tests {
             (alpha(9), alpha(10), alpha(29), alpha(30)),
             (0, 255, 255, 0)
         );
+    }
+
+    /// The toolbar's glyphs are drawn in thin strokes: the eye is mirrored
+    /// left to right around an iris that is a ring with a clear middle, and
+    /// the new folder's plus is solid at the middle of the folder's body,
+    /// its arms alike.
+    #[test]
+    fn toolbar_glyphs_are_thin_strokes_centered_and_mirrored() {
+        let white = rgb(0xFF, 0xFF, 0xFF);
+        let draw = |kind| {
+            let mut pixmap = Pixmap::new(20, 20).expect("pixmap");
+            glyph(&mut pixmap, kind, (10, 10), white);
+            pixmap
+        };
+        let alpha = |pixmap: &Pixmap, x: u32, y: u32| pixmap.pixel(x, y).expect("pixel").alpha();
+        let eye = draw(Glyph::Eye);
+        assert_eq!(alpha(&eye, 10, 10), 0, "the iris is hollow");
+        assert!(alpha(&eye, 12, 10) > 128, "the iris ring is drawn");
+        let folder = draw(Glyph::NewFolder);
+        assert_eq!(alpha(&folder, 10, 10), 255, "the plus's middle is solid");
+        assert_eq!(alpha(&folder, 8, 10), alpha(&folder, 11, 10), "its arms");
+        for y in 0..20 {
+            // The glyph's center is the corner between pixels 9 and 10.
+            for x in 0..10 {
+                let (left, right) = (alpha(&eye, x, y), alpha(&eye, 19 - x, y));
+                assert!(
+                    left.abs_diff(right) <= 32,
+                    "mirrored at {x},{y}: {left} {right}"
+                );
+            }
+        }
     }
 
     #[test]

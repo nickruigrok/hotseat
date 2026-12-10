@@ -514,15 +514,31 @@ pub(crate) fn open_red_toplevel(
     xdg_surface::XdgSurface,
     xdg_toplevel::XdgToplevel,
 ) {
+    open_red_toplevel_framed_by(client, None)
+}
+
+/// Opens a toplevel whose frame is drawn as `mode` asks, or as the
+/// compositor chooses, and draws it red, returning its objects.
+pub(crate) fn open_red_toplevel_framed_by(
+    client: &mut Client,
+    mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+) -> (
+    wl_surface::WlSurface,
+    xdg_surface::XdgSurface,
+    xdg_toplevel::XdgToplevel,
+) {
     let qh = client.queue.handle();
     let surface = client.compositor.create_surface(&qh, ());
     let xdg = client.wm_base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg.get_toplevel(&qh, ());
     toplevel.set_title("Inbox".to_owned());
     toplevel.set_app_id("test.mail".to_owned());
-    client
+    let decoration = client
         .decorations
         .get_toplevel_decoration(&toplevel, &qh, ());
+    if let Some(mode) = mode {
+        decoration.set_mode(mode);
+    }
     surface.commit();
     client.roundtrip();
     let (width, height) = client.app.configured.expect("initial configure");

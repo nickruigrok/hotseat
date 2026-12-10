@@ -3,9 +3,10 @@
 //! - An idle screen sends nothing.
 //! - Small or infrequent changes (typing, clicks, menus) send lossless
 //!   WebP tiles of just the damage, so text stays sharp.
-//! - Motion (a quarter of the screen or more, or 8 updates a second or
-//!   more) sends whole H.264 frames; 150 ms after it stops, one lossless
-//!   tile of the whole screen makes text crisp again.
+//! - Motion (a tenth of the screen or more, or 3 updates within 250 ms)
+//!   sends whole H.264 frames; 150 ms after it stops, lossless tiles of
+//!   the whole screen make text crisp again. A frame that arrives while
+//!   they encode cuts them short.
 //! - A recorded Seat sends every change as H.264, small ones too, since its
 //!   replay keeps the video alone; the crisp tile still follows for
 //!   viewers.
@@ -17,6 +18,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::num::NonZero;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -30,7 +32,7 @@ use openh264::encoder::{
     BitRate, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode,
     UsageType,
 };
-use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
+use openh264::formats::YUVSource;
 use thiserror::Error;
 use tiny_skia::Pixmap;
 
@@ -39,9 +41,12 @@ use crate::damage::{DamageTracker, Rect, area_ratio};
 /// How long after motion stops the crisp refresh follows.
 pub const IDLE_REFRESH: Duration = Duration::from_millis(150);
 /// Damage covering this share of the screen or more is motion.
-pub const MOTION_AREA: f64 = 0.25;
-/// This many updates within a second or more is motion.
-pub const MOTION_RATE: usize = 8;
+pub const MOTION_AREA: f64 = 0.10;
+/// This many updates within [`MOTION_WINDOW`] is motion: scrolling and
+/// dragging, but not typing.
+pub const MOTION_RATE: usize = 3;
+/// How recent the updates [`MOTION_RATE`] counts are.
+pub const MOTION_WINDOW: Duration = Duration::from_millis(250);
 /// Interleaved stereo samples in one 20 ms chunk at 48 kHz.
 pub const AUDIO_FRAME_SAMPLES: usize = 2 * 960;
 
@@ -54,7 +59,10 @@ const SILENCE_PEAK: u16 = 8;
 const AUDIO_HANGOVER: u8 = 5;
 /// The largest Opus packet.
 const MAX_OPUS_PACKET: usize = 4000;
-const VIDEO_BITRATE: u32 = 6_000_000;
+/// High enough that text stays legible while it scrolls.
+const VIDEO_BITRATE: u32 = 14_000_000;
+/// The most threads `OpenH264` encodes with.
+const VIDEO_MAX_THREADS: usize = 4;
 const VIDEO_MAX_FPS: f32 = 60.0;
 /// The largest frame `OpenH264` encodes, either way round.
 const H264_MAX_LONG_SIDE: usize = 3840;
@@ -66,6 +74,9 @@ const WEBP_MAX_SIDE: i32 = 16_383;
 /// Payload bytes before a tile's or video frame's data.
 const TILE_HEADER: usize = 8;
 const VIDEO_HEADER: usize = 9;
+/// The rows of each tile of a crisp refresh: between them, a frame that
+/// arrived cuts the refresh short.
+const REFRESH_BAND: i32 = 256;
 /// Frames waiting for the encoder thread; more replace the oldest.
 const FRAME_QUEUE: usize = 2;
 /// Audio chunks waiting, 80 ms.
@@ -102,8 +113,8 @@ pub enum EncodeError {
 /// A rendered frame and what changed in it.
 #[derive(Debug, Clone)]
 pub struct VideoFrame {
-    /// The whole screen, premultiplied RGBA.
-    pub pixmap: Pixmap,
+    /// The whole screen, premultiplied RGBA, shared with the renderer.
+    pub pixmap: Arc<Pixmap>,
     /// What changed since the previous frame.
     pub damage: Vec<Rect>,
     /// When it was rendered.
@@ -121,7 +132,7 @@ pub struct VideoEncoder {
     /// When the last [`MOTION_RATE`] updates happened, for the update rate.
     recent: VecDeque<Instant>,
     last_motion: Option<Instant>,
-    last_frame: Option<Pixmap>,
+    last_frame: Option<Arc<Pixmap>>,
     last_ts: Option<u64>,
     /// Every change goes out as H.264, for the Seat's replay.
     recording: bool,
@@ -175,7 +186,7 @@ impl VideoEncoder {
         while self
             .recent
             .front()
-            .is_some_and(|&then| at.saturating_duration_since(then) >= Duration::from_secs(1))
+            .is_some_and(|&then| at.saturating_duration_since(then) >= MOTION_WINDOW)
         {
             self.recent.pop_front();
         }
@@ -209,23 +220,40 @@ impl VideoEncoder {
         self.last_motion.map(|at| at + IDLE_REFRESH)
     }
 
-    /// Once motion has stopped for [`IDLE_REFRESH`], returns one lossless
-    /// tile of the whole screen, so text snaps sharp; nothing otherwise.
+    /// Once motion has stopped for [`IDLE_REFRESH`], returns lossless
+    /// tiles of the whole screen, so text snaps sharp; nothing otherwise.
+    /// Every H.264 frame repaints the whole screen, so the refresh covers
+    /// all of it. Between its bands of [`REFRESH_BAND`] rows, `preempt`
+    /// says a newer frame waits: the bands so far are returned, and the
+    /// refresh stays due, after that frame.
     ///
     /// # Errors
     ///
     /// When the WebP encoder fails.
-    pub fn poll_idle_refresh(&mut self, now: Instant) -> Result<Vec<StreamFrame>, EncodeError> {
+    pub fn poll_idle_refresh(
+        &mut self,
+        now: Instant,
+        preempt: impl Fn() -> bool,
+    ) -> Result<Vec<StreamFrame>, EncodeError> {
         if self.idle_deadline().is_none_or(|deadline| now < deadline) {
             return Ok(Vec::new());
         }
-        self.last_motion = None;
-        let Some(frame) = &self.last_frame else {
+        let Some(frame) = self.last_frame.clone() else {
+            self.last_motion = None;
             return Ok(Vec::new());
         };
-        let screen = Rect::new(0, 0, side(frame.width())?, side(frame.height())?)
-            .ok_or(EncodeError::ScreenTooLarge)?;
-        tiles(frame, &[screen])
+        let (width, height) = (side(frame.width())?, side(frame.height())?);
+        let mut refreshed = Vec::new();
+        for top in (0..height).step_by(usize::try_from(REFRESH_BAND).unwrap_or(1)) {
+            if top > 0 && preempt() {
+                return Ok(refreshed);
+            }
+            let band = Rect::new(0, top, width, REFRESH_BAND.min(height - top))
+                .ok_or(EncodeError::ScreenTooLarge)?;
+            refreshed.extend(tiles(&frame, &[band])?);
+        }
+        self.last_motion = None;
+        Ok(refreshed)
     }
 
     /// Makes the next H.264 frame a keyframe and schedules a crisp full
@@ -248,12 +276,10 @@ impl VideoEncoder {
     }
 }
 
-/// `OpenH264` with its conversion buffers.
+/// `OpenH264` with its conversion buffer.
 struct H264 {
     encoder: H264Encoder,
-    yuv: Option<YUVBuffer>,
-    /// The frame padded to even width and height, when it isn't already.
-    padded: Vec<u8>,
+    yuv: I420,
 }
 
 impl fmt::Debug for H264 {
@@ -265,45 +291,37 @@ impl fmt::Debug for H264 {
 impl H264 {
     fn new() -> Result<Self, EncodeError> {
         // Screen content tuning and Baseline (no B-frames), so each frame
-        // goes out as soon as it is encoded. Holding the bitrate may skip a
-        // frame; the next one, or the idle refresh, catches up. One thread:
-        // left to itself `OpenH264` starts a worker per core (up to four),
-        // beside the guest's own three, and slices frames by the core count.
+        // goes out as soon as it is encoded. No frame is ever skipped to
+        // hold the bitrate, so scrolling never stutters; a burst goes over
+        // it instead. A thread per core, up to four, each encoding its own
+        // slice of the frame.
+        let threads = thread::available_parallelism()
+            .map_or(1, NonZero::get)
+            .clamp(1, VIDEO_MAX_THREADS);
         let config = EncoderConfig::new()
-            .num_threads(1)
+            .num_threads(u16::try_from(threads).unwrap_or(1))
             .usage_type(UsageType::ScreenContentRealTime)
             .profile(Profile::Baseline)
-            .rate_control_mode(RateControlMode::Bitrate)
+            .rate_control_mode(RateControlMode::Bufferbased)
             .bitrate(BitRate::from_bps(VIDEO_BITRATE))
             .max_frame_rate(FrameRate::from_hz(VIDEO_MAX_FPS))
+            .skip_frames(false)
             .adaptive_quantization(false)
             .background_detection(false);
         Ok(Self {
             encoder: H264Encoder::with_api_config(openh264::OpenH264API::from_source(), config)?,
-            yuv: None,
-            padded: Vec::new(),
+            yuv: I420::default(),
         })
     }
 
     fn encode(&mut self, pixmap: &Pixmap, ts_us: u64) -> Result<Option<StreamFrame>, EncodeError> {
         let width = usize::try_from(pixmap.width()).map_err(|_| EncodeError::ScreenTooLarge)?;
         let height = usize::try_from(pixmap.height()).map_err(|_| EncodeError::ScreenTooLarge)?;
-        let (even_width, even_height) = (width + width % 2, height + height % 2);
-        let source = if (even_width, even_height) == (width, height) {
-            pixmap.data()
-        } else {
-            pad_even(pixmap.data(), width, height, &mut self.padded);
-            &self.padded
-        };
-        let yuv = match &mut self.yuv {
-            Some(yuv) if yuv.dimensions() == (even_width, even_height) => yuv,
-            slot => slot.insert(YUVBuffer::new(even_width, even_height)),
-        };
         // The desktop is opaque, so premultiplied RGBA is the picture.
-        yuv.read_rgba8(RgbaSliceU8::new(source, (even_width, even_height)));
+        self.yuv.read_rgba(pixmap.data(), width, height);
         let stream = self
             .encoder
-            .encode_at(&*yuv, Timestamp::from_millis(ts_us / 1000))?;
+            .encode_at(&self.yuv, Timestamp::from_millis(ts_us / 1000))?;
         let keyframe = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
         let h264 = stream.to_vec();
         if h264.is_empty() {
@@ -320,19 +338,108 @@ impl H264 {
     }
 }
 
-/// Copies `width` by `height` RGBA into `out`, repeating the last column
-/// and row to make both sides even, as 4:2:0 chroma needs.
-fn pad_even(data: &[u8], width: usize, height: usize, out: &mut Vec<u8>) {
-    out.clear();
-    let row_bytes = width * 4;
-    for row in 0..height + height % 2 {
-        let start = row.min(height - 1) * row_bytes;
-        let line = &data[start..start + row_bytes];
-        out.extend_from_slice(line);
-        if width % 2 == 1 {
-            out.extend_from_slice(&line[row_bytes - 4..]);
+/// A picture in I420, the 4:2:0 YUV `OpenH264` takes, in BT.601 limited
+/// range, as decoders assume without other colour information. Its planes
+/// are reused from frame to frame.
+#[derive(Debug, Default)]
+struct I420 {
+    width: usize,
+    height: usize,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+impl I420 {
+    /// Converts `width` by `height` opaque RGBA, padding an odd side to an
+    /// even one by repeating its last column or row, as 4:2:0 chroma needs.
+    /// Each chroma sample is the mean of its 2 by 2 pixels.
+    fn read_rgba(&mut self, rgba: &[u8], width: usize, height: usize) {
+        let (even_width, even_height) = (width + width % 2, height + height % 2);
+        let half = even_width / 2;
+        self.width = even_width;
+        self.height = even_height;
+        self.y.resize(even_width * even_height, 0);
+        self.u.resize(half * (even_height / 2), 0);
+        self.v.resize(half * (even_height / 2), 0);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let stride = width * 4;
+        let row = |index: usize| {
+            let start = index.min(height - 1) * stride;
+            rgba.get(start..start + stride).unwrap_or_default()
+        };
+        let pixel = |line: &[u8], column: usize| -> [u8; 3] {
+            let start = column.min(width - 1) * 4;
+            match line.get(start..start + 3) {
+                Some(&[red, green, blue]) => [red, green, blue],
+                _ => [0; 3],
+            }
+        };
+        for pair in 0..even_height / 2 {
+            let lines = [row(2 * pair), row(2 * pair + 1)];
+            for column in 0..half {
+                let mut sum = [0_i32; 3];
+                for (dy, line) in lines.iter().enumerate() {
+                    for dx in 0..2 {
+                        let rgb = pixel(line, 2 * column + dx);
+                        let at = (2 * pair + dy) * even_width + 2 * column + dx;
+                        if let Some(luma) = self.y.get_mut(at) {
+                            *luma = bt601_luma(rgb);
+                        }
+                        for (total, channel) in sum.iter_mut().zip(rgb) {
+                            *total += i32::from(channel);
+                        }
+                    }
+                }
+                let (u, v) = bt601_chroma(sum);
+                let at = pair * half + column;
+                if let (Some(cb), Some(cr)) = (self.u.get_mut(at), self.v.get_mut(at)) {
+                    (*cb, *cr) = (u, v);
+                }
+            }
         }
     }
+}
+
+impl YUVSource for I420 {
+    fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    fn strides(&self) -> (usize, usize, usize) {
+        (self.width, self.width / 2, self.width / 2)
+    }
+
+    fn y(&self) -> &[u8] {
+        &self.y
+    }
+
+    fn u(&self) -> &[u8] {
+        &self.u
+    }
+
+    fn v(&self) -> &[u8] {
+        &self.v
+    }
+}
+
+/// BT.601 limited-range luma, 16 to 235, in 8-bit fixed point.
+fn bt601_luma([red, green, blue]: [u8; 3]) -> u8 {
+    let luma = (66 * u32::from(red) + 129 * u32::from(green) + 25 * u32::from(blue) + 128) >> 8;
+    u8::try_from(luma + 16).unwrap_or(u8::MAX)
+}
+
+/// BT.601 limited-range chroma, 16 to 240, of the sums of four pixels'
+/// red, green and blue.
+fn bt601_chroma([red, green, blue]: [i32; 3]) -> (u8, u8) {
+    // Four pixels' sums, so 10 bits of fixed point in place of 8.
+    let scale = |value: i32| u8::try_from((((value + 512) >> 10) + 128).clamp(0, 255)).unwrap_or(0);
+    (
+        scale(-38 * red - 74 * green + 112 * blue),
+        scale(112 * red - 94 * green - 18 * blue),
+    )
 }
 
 fn fits_h264(pixmap: &Pixmap) -> bool {
@@ -435,23 +542,41 @@ fn webp(pixmap: &Pixmap, rect: Rect) -> Result<Vec<u8>, EncodeError> {
         index(rect.height())?,
     );
     let pixels = pixmap.pixels();
-    let mut rgba = Vec::with_capacity(width * height * 4);
+    let mut lines = Vec::with_capacity(height);
     for row in y..y + height {
         let start = row * stride + x;
-        let line = pixels
-            .get(start..start + width)
-            .ok_or(EncodeError::ScreenTooLarge)?;
-        for pixel in line {
+        lines.push(
+            pixels
+                .get(start..start + width)
+                .ok_or(EncodeError::ScreenTooLarge)?,
+        );
+    }
+    // The desktop is opaque nearly everywhere: there, premultiplied is
+    // straight, and RGB is a quarter smaller and faster to encode.
+    let opaque = lines
+        .iter()
+        .flat_map(|line| line.iter())
+        .all(|pixel| pixel.alpha() == u8::MAX);
+    let (color_type, channels) = if opaque {
+        (ColorType::Rgb8, 3)
+    } else {
+        (ColorType::Rgba8, 4)
+    };
+    let mut data = Vec::with_capacity(width * height * channels);
+    for pixel in lines.into_iter().flatten() {
+        if opaque {
+            data.extend_from_slice(&[pixel.red(), pixel.green(), pixel.blue()]);
+        } else {
             let color = pixel.demultiply();
-            rgba.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+            data.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
         }
     }
     let mut webp = Vec::new();
     WebPEncoder::new(&mut webp).encode(
-        &rgba,
+        &data,
         u32::try_from(width).map_err(|_| EncodeError::ScreenTooLarge)?,
         u32::try_from(height).map_err(|_| EncodeError::ScreenTooLarge)?,
-        ColorType::Rgba8,
+        color_type,
     )?;
     Ok(webp)
 }
@@ -773,7 +898,7 @@ fn run(
             // goes first, as a refresh of the one before it would be
             // stale, and followed by another once that frame is encoded.
             recv(idle) -> _ => if frames.is_empty() {
-                video.poll_idle_refresh(Instant::now())
+                video.poll_idle_refresh(Instant::now(), || !frames.is_empty())
             } else {
                 continue;
             },
@@ -826,12 +951,26 @@ mod tests {
         }
     }
 
-    fn decode_webp(webp: &[u8]) -> Vec<u8> {
+    /// A tile's pixels as straight RGBA, and whether it kept an alpha
+    /// channel.
+    fn decode_tile(webp: &[u8]) -> (Vec<u8>, bool) {
         let mut decoder = WebPDecoder::new(Cursor::new(webp)).expect("valid WebP");
-        assert!(decoder.has_alpha());
-        let mut rgba = vec![0; decoder.output_buffer_size().expect("size")];
-        decoder.read_image(&mut rgba).expect("decodes");
-        rgba
+        let mut pixels = vec![0; decoder.output_buffer_size().expect("size")];
+        decoder.read_image(&mut pixels).expect("decodes");
+        if decoder.has_alpha() {
+            return (pixels, true);
+        }
+        let rgba = pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[red, green, blue]| [red, green, blue, u8::MAX])
+            .collect();
+        (rgba, false)
+    }
+
+    fn decode_webp(webp: &[u8]) -> Vec<u8> {
+        decode_tile(webp).0
     }
 
     /// The straight RGBA of `area` in `pixmap`.
@@ -859,7 +998,7 @@ mod tests {
 
     fn frame(pixmap: &Pixmap, damage: Vec<Rect>, at: Instant) -> VideoFrame {
         VideoFrame {
-            pixmap: pixmap.clone(),
+            pixmap: Arc::new(pixmap.clone()),
             damage,
             at,
             restart: false,
@@ -879,7 +1018,7 @@ mod tests {
         assert_eq!(video.idle_deadline(), None);
         assert_eq!(
             video
-                .poll_idle_refresh(start + Duration::from_secs(5))
+                .poll_idle_refresh(start + Duration::from_secs(5), || false)
                 .expect("polls"),
             []
         );
@@ -919,6 +1058,118 @@ mod tests {
         };
         assert_eq!((*x, *y, *width, *height), (10, 5, 8, 6));
         assert_eq!(decode_webp(webp), straight(&screen, changed));
+    }
+
+    #[test]
+    fn opaque_tiles_drop_the_alpha_channel_and_stay_lossless() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let mut screen = pixmap(64, 48, ColorU8::from_rgba(240, 240, 240, 255));
+        let changed = rect(3, 4, 9, 7);
+        paint(
+            &mut screen,
+            rect(3, 4, 4, 7),
+            ColorU8::from_rgba(12, 200, 99, 255).premultiply(),
+        );
+        let frames = video
+            .encode(frame(&screen, vec![changed], start))
+            .expect("encodes");
+        let [StreamFrame::Tile { webp, .. }] = frames.as_slice() else {
+            panic!("expected one tile, got {frames:?}");
+        };
+        let (rgba, alpha) = decode_tile(webp);
+        assert!(!alpha, "an opaque tile needs no alpha channel");
+        assert_eq!(rgba, straight(&screen, changed));
+    }
+
+    #[test]
+    fn three_quick_updates_are_motion_but_typing_paced_ones_stay_tiles() {
+        let start = Instant::now();
+        let screen = pixmap(200, 200, ColorU8::from_rgba(0, 0, 0, 255));
+        let kinds = |gap: Duration| {
+            let mut video = VideoEncoder::new(start).expect("encoder");
+            (0..5_u32)
+                .map(|i| {
+                    let frames = video
+                        .encode(frame(&screen, vec![rect(0, 0, 4, 4)], start + gap * i))
+                        .expect("encodes");
+                    matches!(frames.as_slice(), [StreamFrame::Video { .. }])
+                })
+                .collect::<Vec<_>>()
+        };
+        // A key every 150 ms: never three within the window.
+        assert_eq!(kinds(Duration::from_millis(150)), [false; 5]);
+        // A scroll at 60 frames a second: H.264 from the third frame on.
+        assert_eq!(
+            kinds(Duration::from_millis(16)),
+            [false, false, true, true, true]
+        );
+        // A tenth of the screen at once is motion straight away.
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let frames = video
+            .encode(frame(&screen, vec![rect(0, 0, 200, 20)], start))
+            .expect("encodes");
+        assert!(matches!(frames.as_slice(), [StreamFrame::Video { .. }]));
+    }
+
+    #[test]
+    fn a_frame_waiting_cuts_the_crisp_refresh_short_until_it_runs_whole() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let (width, height) = (64, 600);
+        let screen = pixmap(width, height, ColorU8::from_rgba(30, 60, 90, 255));
+        let full = rect(0, 0, 64, 600);
+        let motion = video
+            .encode(frame(&screen, vec![full], start))
+            .expect("encodes");
+        assert!(matches!(motion.as_slice(), [StreamFrame::Video { .. }]));
+        let due = start + IDLE_REFRESH;
+        let bands = |frames: &[StreamFrame]| {
+            frames
+                .iter()
+                .map(|frame| match frame {
+                    StreamFrame::Tile {
+                        x: 0,
+                        y,
+                        width: 64,
+                        height,
+                        ..
+                    } => (*y, *height),
+                    other => panic!("expected a band, got {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let cut = video.poll_idle_refresh(due, || true).expect("polls");
+        assert_eq!(bands(&cut), [(0, 256)], "only the first band");
+        assert_eq!(video.idle_deadline(), Some(due), "the refresh stays due");
+
+        let whole = video.poll_idle_refresh(due, || false).expect("polls");
+        assert_eq!(bands(&whole), [(0, 256), (256, 256), (512, 88)]);
+        let painted: Vec<u8> = whole
+            .iter()
+            .flat_map(|tile| match tile {
+                StreamFrame::Tile { webp, .. } => decode_webp(webp),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(painted, straight(&screen, full));
+        assert_eq!(video.idle_deadline(), None);
+    }
+
+    #[test]
+    fn rgba_converts_to_bt601_i420_with_odd_sides_padded() {
+        // White, black and red in a row, three pixels wide and one tall.
+        let rgba = [255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255];
+        let mut yuv = I420::default();
+        yuv.read_rgba(&rgba, 3, 1);
+        assert_eq!(yuv.dimensions(), (4, 2));
+        assert_eq!(yuv.strides(), (4, 2, 2));
+        // The last column and row repeat.
+        assert_eq!(yuv.y(), [235, 16, 82, 82, 235, 16, 82, 82]);
+        // Chroma of white and black averaged is neutral; red's is not.
+        assert_eq!((yuv.u()[0], yuv.v()[0]), (128, 128));
+        assert_eq!((yuv.u()[1], yuv.v()[1]), (90, 240));
     }
 
     #[test]
@@ -971,12 +1222,12 @@ mod tests {
 
         assert_eq!(
             video
-                .poll_idle_refresh(moved + Duration::from_millis(100))
+                .poll_idle_refresh(moved + Duration::from_millis(100), || false)
                 .expect("polls"),
             []
         );
         let refresh = video
-            .poll_idle_refresh(moved + IDLE_REFRESH)
+            .poll_idle_refresh(moved + IDLE_REFRESH, || false)
             .expect("polls");
         let [
             StreamFrame::Tile {
@@ -993,7 +1244,7 @@ mod tests {
         assert_eq!(decode_webp(webp), straight(&screen, full));
         assert_eq!(
             video
-                .poll_idle_refresh(moved + Duration::from_secs(1))
+                .poll_idle_refresh(moved + Duration::from_secs(1), || false)
                 .expect("polls"),
             []
         );
@@ -1119,12 +1370,12 @@ mod tests {
             // Viewers get the screen crisp again once it settles.
             assert_eq!(
                 recorded
-                    .poll_idle_refresh(at + IDLE_REFRESH / 2)
+                    .poll_idle_refresh(at + IDLE_REFRESH / 2, || false)
                     .expect("polls"),
                 []
             );
             let refresh = recorded
-                .poll_idle_refresh(at + IDLE_REFRESH)
+                .poll_idle_refresh(at + IDLE_REFRESH, || false)
                 .expect("polls");
             let [StreamFrame::Tile { webp, .. }] = refresh.as_slice() else {
                 panic!("expected one full tile, got {refresh:?}");

@@ -273,6 +273,8 @@ pub struct AppLauncher {
     args: Vec<OsString>,
     env: Vec<(&'static str, OsString)>,
     user: Option<SeatUser>,
+    /// Where apps start, such as a terminal's first directory.
+    home: PathBuf,
 }
 
 impl AppLauncher {
@@ -298,8 +300,11 @@ impl AppLauncher {
             ("WAYLAND_DISPLAY", display),
             ("XDG_RUNTIME_DIR", runtime_dir.as_os_str().to_owned()),
             ("XDG_SESSION_TYPE", OsString::from("wayland")),
-            ("HOME", home.into_os_string()),
+            ("HOME", home.clone().into_os_string()),
             ("PATH", OsString::from(APP_PATH)),
+            // UTF-8 text without a locale installed, which a terminal
+            // otherwise warns about.
+            ("LANG", OsString::from("C.UTF-8")),
             // Apps expose their accessibility trees, which `a11y_tree`
             // reads, without waiting for a screen reader to ask. GTK 3 and
             // 4 bridge to AT-SPI2 themselves; Chromium and Qt need asking.
@@ -315,6 +320,7 @@ impl AppLauncher {
             args,
             env,
             user,
+            home,
         }
     }
 
@@ -413,7 +419,7 @@ impl AppLauncher {
     }
 
     /// Spawns `program` on its own, with only the Seat's environment, as
-    /// the apps' user.
+    /// the apps' user, in its home.
     fn spawn<'a>(&self, program: &OsStr, args: impl Iterator<Item = &'a OsStr>) -> io::Result<()> {
         let mut command = Command::new(program);
         command
@@ -423,6 +429,9 @@ impl AppLauncher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .process_group(0);
+        if self.home.is_dir() {
+            command.current_dir(&self.home);
+        }
         if let Some(user) = self.user {
             user.apply(&mut command);
         }
@@ -839,10 +848,10 @@ mod tests {
     }
 
     #[test]
-    fn apps_start_with_only_the_seat_environment() {
+    fn apps_start_in_their_home_with_only_the_seat_environment() {
         let out = std::env::temp_dir().join(format!("hotseat-launch-{}", std::process::id()));
         let _ = fs::remove_file(&out);
-        let script = format!("env > {}", out.display());
+        let script = format!("env > {}; echo \"CWD=$(pwd -P)\" >> {0}", out.display());
         let launcher = AppLauncher::new(
             "/bin/sh",
             vec!["-c".into(), script.into()],
@@ -856,7 +865,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let env = loop {
             if let Ok(env) = fs::read_to_string(&out)
-                && env.contains("PULSE_SERVER")
+                && env.contains("CWD=")
             {
                 break env;
             }
@@ -867,7 +876,7 @@ mod tests {
         let mut vars: Vec<&str> = env
             .lines()
             .filter_map(|line| line.split('=').next())
-            .filter(|name| !matches!(*name, "PWD" | "SHLVL" | "_" | "OLDPWD"))
+            .filter(|name| !matches!(*name, "PWD" | "SHLVL" | "_" | "OLDPWD" | "CWD"))
             .collect();
         vars.sort_unstable();
         assert_eq!(
@@ -877,6 +886,7 @@ mod tests {
                 "AT_SPI_BUS_ADDRESS",
                 "DBUS_SESSION_BUS_ADDRESS",
                 "HOME",
+                "LANG",
                 "PATH",
                 "PULSE_SERVER",
                 "QT_ACCESSIBILITY",
@@ -888,6 +898,13 @@ mod tests {
         );
         assert!(env.contains("WAYLAND_DISPLAY=wayland-0\n"));
         assert!(env.contains("AT_SPI_BUS_ADDRESS=unix:path=/run/hotseat/bus\n"));
+        assert!(env.contains("LANG=C.UTF-8\n"));
+        let home = seat_home(None).canonicalize().expect("a home");
+        assert!(
+            env.contains(&format!("CWD={}\n", home.display())),
+            "starts in {}: {env}",
+            home.display()
+        );
     }
 
     #[test]

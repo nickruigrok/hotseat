@@ -67,7 +67,12 @@ export interface ForwardedInput {
   forget: () => void;
   /** Whether the person holds Control down on the Seat. */
   controlHeld: () => boolean;
+  /** Sends the movement queued for the next frame now, before other input. */
+  flush: () => void;
 }
+
+/** Movement waiting for the next frame: the latest move, or the wheel's sum. */
+type Queued = Extract<InputEvent, { kind: "pointer_move" | "wheel" }>;
 
 /** The buttons the Seat holds down for a pointer, and where it last was. */
 interface Press {
@@ -78,9 +83,11 @@ interface Press {
 
 /**
  * Forwards the canvas's pointer, wheel and keyboard events to the Seat while
- * a person drives it, and leaves them to the page otherwise. Forgetting the
- * keys and buttons held is for when the person stops driving: the Seat
- * releases them itself then.
+ * a person drives it, and leaves them to the page otherwise. Pointer moves
+ * and wheel turns go at most once an animation frame, the latest move or
+ * the wheel's sum, so a fast pointer can't flood the Seat; any other event
+ * sends them first, keeping the order. Forgetting the keys and buttons held
+ * is for when the person stops driving: the Seat releases them itself then.
  */
 export const forwardInput = (
   canvas: HTMLCanvasElement,
@@ -93,6 +100,60 @@ export const forwardInput = (
 
   const pointOf = (event: MouseEvent): SeatPoint | null =>
     seatPoint(canvas, viewport(), event);
+
+  const view = canvas.ownerDocument.defaultView;
+  let queued: Queued | null = null;
+  let frame: number | null = null;
+  /** Drops the queued movement and its frame. */
+  const drop = (): void => {
+    if (frame !== null) {
+      view?.cancelAnimationFrame(frame);
+      frame = null;
+    }
+    queued = null;
+  };
+  /** Sends the queued movement now. */
+  const flush = (): void => {
+    const event = queued;
+    drop();
+    if (
+      !event ||
+      (event.kind === "wheel" && event.dx === 0 && event.dy === 0)
+    ) {
+      return;
+    }
+    send(event);
+  };
+  /** Sends `event` after the movement before it. */
+  const sendNext = (event: InputEvent): void => {
+    flush();
+    send(event);
+  };
+  /**
+   * Queues a move or a wheel turn for the next frame: a move replaces the
+   * one before it, a turn adds to the one before it, and either sends the
+   * other kind first.
+   */
+  const enqueue = (event: Queued): void => {
+    if (queued?.kind === "wheel" && event.kind === "wheel") {
+      queued = {
+        ...event,
+        dx: clamp(queued.dx + event.dx, -I32_MAX, I32_MAX),
+        dy: clamp(queued.dy + event.dy, -I32_MAX, I32_MAX),
+      };
+    } else {
+      if (queued?.kind !== event.kind) {
+        flush();
+      }
+      queued = event;
+    }
+    if (view) {
+      frame ??= view.requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
+  };
+  signal.addEventListener("abort", drop, { once: true });
 
   const wheelPixels = (delta: number, mode: number): number => {
     const page = viewport()?.height ?? 0;
@@ -126,7 +187,7 @@ export const forwardInput = (
     for (const { name } of BUTTONS) {
       if (before.has(name) !== buttons.has(name)) {
         const kind = buttons.has(name) ? "pointer_down" : "pointer_up";
-        send({ button: name, kind, x, y });
+        sendNext({ button: name, kind, x, y });
       }
     }
   };
@@ -147,7 +208,7 @@ export const forwardInput = (
     }
     held.delete(code);
     if (driving()) {
-      send({ code, keysym, kind: "key_up" });
+      sendNext({ code, keysym, kind: "key_up" });
     }
   };
 
@@ -159,7 +220,7 @@ export const forwardInput = (
       if (!point || !driving()) {
         return;
       }
-      send({ kind: "pointer_move", ...point });
+      enqueue({ kind: "pointer_move", ...point });
       // Only a pointer that went down on the canvas: one pressed elsewhere
       // and dragged in presses nothing.
       if (pressed.has(event.pointerId)) {
@@ -220,7 +281,7 @@ export const forwardInput = (
       const dx = wheelPixels(event.deltaX, event.deltaMode);
       const dy = wheelPixels(event.deltaY, event.deltaMode);
       if (dx !== 0 || dy !== 0) {
-        send({ dx, dy, kind: "wheel", ...point });
+        enqueue({ dx, dy, kind: "wheel", ...point });
       }
     },
     { passive: false, signal }
@@ -237,7 +298,7 @@ export const forwardInput = (
       event.preventDefault();
       if (!event.repeat) {
         held.set(event.code, keysym);
-        send({ code: event.code, keysym, kind: "key_down" });
+        sendNext({ code: event.code, keysym, kind: "key_down" });
       }
     },
     options
@@ -276,9 +337,11 @@ export const forwardInput = (
   );
   return {
     controlHeld: () => held.has("ControlLeft") || held.has("ControlRight"),
+    flush,
     forget: () => {
       held.clear();
       pressed.clear();
+      drop();
     },
   };
 };
