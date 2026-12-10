@@ -71,11 +71,13 @@ struct Cli {
 struct SandboxArgs {
     /// The Seat root file system: a directory built by
     /// `image/rootfs/build.sh --format=dir` for libkrun and gVisor, or its
-    /// `rootfs.squashfs` for Firecracker. In the data directory by default.
+    /// `rootfs.squashfs` for Firecracker. In the data directory's
+    /// `releases/v<version>` by default (the data directory itself for a
+    /// development build), downloaded there when missing.
     #[arg(long, env = "HOTSEAT_ROOTFS")]
     rootfs: Option<PathBuf>,
     /// The guest kernel Firecracker boots, built by `image/kernel/build.sh`.
-    /// `vmlinux` in the data directory by default.
+    /// `vmlinux` beside the default root file system by default.
     #[arg(long, env = "HOTSEAT_KERNEL")]
     kernel: Option<PathBuf>,
     /// Where root file systems, kernels and persistent profiles live.
@@ -91,10 +93,11 @@ struct SandboxArgs {
 }
 
 impl SandboxArgs {
-    /// What the `kind` driver boots from: what was asked for, or the
-    /// data directory's.
+    /// What the `kind` driver boots from: what was asked for, or this
+    /// version's images in the data directory.
     fn config(&self, kind: DriverKind) -> DriverConfig {
         let data_dir = self.data_dir.clone().unwrap_or_else(default_data_dir);
+        let images = assets::default_images_dir(&data_dir, env!("CARGO_PKG_VERSION"));
         let rootfs_name = match kind {
             DriverKind::Firecracker => "rootfs.squashfs",
             DriverKind::Libkrun | DriverKind::Gvisor => "rootfs",
@@ -103,11 +106,11 @@ impl SandboxArgs {
             rootfs: self
                 .rootfs
                 .clone()
-                .unwrap_or_else(|| data_dir.join(rootfs_name)),
+                .unwrap_or_else(|| images.join(rootfs_name)),
             kernel: self
                 .kernel
                 .clone()
-                .unwrap_or_else(|| data_dir.join("vmlinux")),
+                .unwrap_or_else(|| images.join("vmlinux")),
             data_dir,
             firecracker_bin: self.firecracker_bin.clone(),
             runsc_bin: self.runsc_bin.clone(),
@@ -1281,14 +1284,27 @@ mod tests {
             sandbox
         };
         let sandbox = parse(&["hotseat", "doctor", "--data-dir", "/data"]);
+        let images = assets::default_images_dir(Path::new("/data"), env!("CARGO_PKG_VERSION"));
         let firecracker = sandbox.config(DriverKind::Firecracker);
-        assert_eq!(firecracker.rootfs, Path::new("/data/rootfs.squashfs"));
-        assert_eq!(firecracker.kernel, Path::new("/data/vmlinux"));
+        assert_eq!(firecracker.rootfs, images.join("rootfs.squashfs"));
+        assert_eq!(firecracker.kernel, images.join("vmlinux"));
         assert_eq!(firecracker.firecracker_bin, Path::new("firecracker"));
         let gvisor = sandbox.config(DriverKind::Gvisor);
-        assert_eq!(gvisor.rootfs, Path::new("/data/rootfs"));
+        assert_eq!(gvisor.rootfs, images.join("rootfs"));
         assert_eq!(gvisor.runsc_bin, Path::new("runsc"));
+        // Profiles, snapshots and libkrun stay in the data directory itself.
         assert_eq!(gvisor.data_dir, Path::new("/data"));
+
+        // A release's images have a directory of their own; a development
+        // build's are where `image/rootfs/build.sh` puts them.
+        assert_eq!(
+            assets::default_images_dir(Path::new("/data"), "0.1.0"),
+            Path::new("/data/releases/v0.1.0")
+        );
+        assert_eq!(
+            assets::default_images_dir(Path::new("/data"), "0.0.0"),
+            Path::new("/data")
+        );
 
         let sandbox = parse(&[
             "hotseat",

@@ -1,6 +1,7 @@
 # Builds a release: `hotseat` for Linux and macOS (with libkrun bundled
-# and signed), the Seat root file systems and guest kernels, each with its
-# SHA-256. A `v*` tag publishes them as a GitHub release, then the npm
+# and signed), the Seat root file systems and guest kernels, and one
+# SHA256SUMS.txt for them all. A `v*` tag publishes them as a GitHub
+# release, then the npm
 # packages; run by hand, it only builds. Actions are pinned by commit, with
 # the release as a comment; nothing is restored from a cache.
 name: Release
@@ -252,7 +253,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            debootstrap debian-archive-keyring squashfs-tools
+            debootstrap debian-archive-keyring squashfs-tools zstd
       # The image's timestamps are the last commit's; sudo drops the
       # environment but what it is told to keep.
       - run: |
@@ -265,13 +266,13 @@ jobs:
       # Renamed for the architecture, each with a .sha256 naming its new name.
       - run: |
           mkdir -p dist
-          for format in squashfs tar.gz; do
+          for format in squashfs tar.zst; do
             sudo mv "build/rootfs.$format" "dist/rootfs-$ARCH.$format"
           done
           sudo chown -R "$(id -u):$(id -g)" dist
           cd dist
           sha256sum "rootfs-$ARCH.squashfs" >"rootfs-$ARCH.squashfs.sha256"
-          sha256sum "rootfs-$ARCH.tar.gz" >"rootfs-$ARCH.tar.gz.sha256"
+          sha256sum "rootfs-$ARCH.tar.zst" >"rootfs-$ARCH.tar.zst.sha256"
         env:
           ARCH: ${{ matrix.arch }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -330,11 +331,15 @@ jobs:
         with:
           path: release
           merge-multiple: true
+      # Each build's .sha256 checks its artifact came through whole; the
+      # release then publishes one SHA256SUMS.txt in their place, which
+      # install.sh and `hotseat` read.
       - run: |
           cd release
           sha256sum -c --strict ./*.sha256
-          sha256sum hotseat-*.tar.gz rootfs-*.squashfs rootfs-*.tar.gz vmlinux-arm64 vmlinux-amd64 \
+          sha256sum hotseat-*.tar.gz rootfs-*.squashfs rootfs-*.tar.zst vmlinux-arm64 vmlinux-amd64 \
             >SHA256SUMS.txt
+          rm -f ./*.sha256
           cat SHA256SUMS.txt
       - run: |
           args=(--repo "$GITHUB_REPOSITORY" --generate-notes)
