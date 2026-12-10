@@ -18,13 +18,12 @@ use crate::ui::draw::{self, BADGE, BODY, CAPTION, CAPTION_STRONG, HERO, LabelCac
 use crate::ui::icons::{self, Glyph};
 use crate::ui::motion::ColorFade;
 use crate::ui::tokens::{
-    CARD_INSET, CONTROL_HEIGHT, CONTROL_RADIUS, PAGE_PADDING, PILL_RADIUS, ROW_HEIGHT,
-    TALL_ROW_HEIGHT,
+    CARD_INSET, CONTROL_HEIGHT, CONTROL_RADIUS, PAGE_PADDING, ROW_HEIGHT, TALL_ROW_HEIGHT,
 };
 use crate::ui::widgets::{PAGE_TITLE_GAP, TOGGLE_SIZE, Ui};
 use crate::ui::window::{AppView, PointerEvent};
 use crate::ui::{pane, wallpaper};
-use crate::wayland::keys::SHIFT;
+use crate::wayland::keys::{KEY_DOWN, KEY_ENTER, KEY_SPACE, KEY_TAB, KEY_UP, SHIFT};
 
 /// The gap between wallpaper tiles, and between a tile and its name.
 const TILE_GAP: i32 = 16;
@@ -48,14 +47,6 @@ const HEADER_HEIGHT: i32 = 2 * CARD_INSET + HERO_LINE + 4 + CAPTION_LINE;
 /// How long a toggle's knob slides, and a new accent eases in.
 const SLIDE: Duration = Duration::from_millis(120);
 const ACCENT_FADE: Duration = Duration::from_millis(180);
-/// The Linux input codes of the arrow keys that move between sections,
-/// of Tab that moves between a section's controls, and of Enter and Space
-/// that press the one in focus.
-const KEY_UP: u32 = 103;
-const KEY_DOWN: u32 = 108;
-const KEY_TAB: u32 = 15;
-const KEY_ENTER: u32 = 28;
-const KEY_SPACE: u32 = 57;
 /// The focus ring's width, and how far out of its control it draws.
 const FOCUS_RING: i32 = 2;
 
@@ -470,7 +461,7 @@ impl AppView for SettingsView {
         match event {
             PointerEvent::Motion { x, y } => self.pointer = Some((x, y)),
             PointerEvent::Leave => self.pointer = None,
-            PointerEvent::Press { x, y } => {
+            PointerEvent::Press { x, y, .. } => {
                 self.pointer = Some((x, y));
                 unfocused = self.focus.take().is_some();
                 if let Some(action) = self.hovered() {
@@ -478,7 +469,7 @@ impl AppView for SettingsView {
                     return true;
                 }
             }
-            PointerEvent::Release { .. } => {}
+            PointerEvent::Release { .. } | PointerEvent::Menu { .. } => {}
         }
         unfocused || self.hovered() != before
     }
@@ -614,17 +605,10 @@ impl SettingsView {
 
     /// Draws the current section from `top`; returns where it ends.
     fn page(&mut self, ui: &mut Ui<'_, Action>, left: i32, top: i32, width: i32) -> i32 {
-        let palette = ui.palette;
         let mut y = ui.page_title(self.section.title(), left, top, width);
         if let Some(notice) = self.notice {
             y += PAGE_TITLE_GAP;
-            let rect = Rect::new_clamped(left, y, width, 34);
-            ui.fill(
-                rect,
-                to_f32(PILL_RADIUS),
-                draw::with_alpha(palette.close, 30),
-            );
-            ui.label_in(notice, rect.inset(12), CAPTION, palette.close, false);
+            ui.notice(Rect::new_clamped(left, y, width, 34), notice, None);
             y += 34;
         }
         match self.section {
@@ -1027,7 +1011,7 @@ mod tests {
         };
         let (x, y) = (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2);
         view.on_pointer(PointerEvent::Motion { x, y });
-        assert!(view.on_pointer(PointerEvent::Press { x, y }));
+        assert!(view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 }));
         view.on_pointer(PointerEvent::Release { x, y });
     }
 
@@ -1107,7 +1091,7 @@ mod tests {
             .find(|(_, hit)| *hit == Action::TogglePicker)
             .map(|(rect, _)| (rect.x() + 1, rect.y() + 1))
             .expect("the picker's button is on screen");
-        view.on_pointer(PointerEvent::Press { x, y });
+        view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
         assert!(!view.picker_open);
         let scroll = view.scroll;
         draw_at(&mut view, (780, 360));
@@ -1307,7 +1291,9 @@ mod tests {
             while reader.read_line(&mut line).expect("reads") > 0 {
                 let request: ShellRequest = serde_json::from_str(&line).expect("request");
                 let info = match request {
-                    ShellRequest::GetInfo => server_state.lock().expect("lock").clone(),
+                    ShellRequest::GetInfo
+                    | ShellRequest::Download { .. }
+                    | ShellRequest::Open { .. } => server_state.lock().expect("lock").clone(),
                     ShellRequest::SetTheme { theme } => {
                         server_received.lock().expect("lock").push(theme.clone());
                         let mut guard = server_state.lock().expect("lock");

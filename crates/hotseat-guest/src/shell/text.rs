@@ -191,6 +191,34 @@ impl TextRenderer {
         }
     }
 
+    /// The horizontal pen position, in pixels, of byte offset `bytes` within
+    /// `text` when `text` is shaped as one run in `style` (so kerning across
+    /// `bytes` matches the rendered label).
+    #[must_use]
+    pub fn cursor_x(&mut self, text: &str, bytes: usize, style: TextStyle) -> i32 {
+        let text = clip_label(text);
+        let bytes = text.floor_char_boundary(bytes.min(text.len()));
+        if bytes == 0 || !(style.size > 0.0 && style.size <= MAX_FONT_SIZE) {
+            return 0;
+        }
+        if let Some(loaded) = &self.font {
+            let mut pen = 0.0;
+            for (start, _, advance) in clusters_of(&mut self.shape, loaded.as_ref(), text, style) {
+                if usize::try_from(start).unwrap_or(usize::MAX) >= bytes {
+                    break;
+                }
+                pen += advance;
+            }
+            to_i32(pen.round())
+        } else {
+            let scale = to_i32((style.size / 8.0).round()).max(1);
+            let count = text.get(..bytes).map_or(0, |prefix| prefix.chars().count());
+            i32::try_from(count)
+                .unwrap_or(i32::MAX)
+                .saturating_mul(BITMAP_ADVANCE * scale)
+        }
+    }
+
     /// `text` set in `style` in `color`, cut with an ellipsis to fit
     /// `max_width`. The pixmap is one line tall, with capital letters
     /// centered in it and the baseline at the same place for every label
@@ -312,13 +340,17 @@ fn outline_line(
     let size = style.size;
     let max_width = to_f32(max_width);
     let clusters = clusters_of(shape, font, text, style);
-    let ellipsis = (clusters.iter().map(|(_, advance)| advance).sum::<f32>() > max_width)
+    let ellipsis = (clusters.iter().map(|(_, _, advance)| advance).sum::<f32>() > max_width)
         .then(|| clusters_of(shape, font, ELLIPSIS, style));
-    let ellipsis_width: f32 = ellipsis.iter().flatten().map(|(_, advance)| advance).sum();
+    let ellipsis_width: f32 = ellipsis
+        .iter()
+        .flatten()
+        .map(|(_, _, advance)| advance)
+        .sum();
 
     let mut glyphs = Vec::new();
     let mut pen = 0.0;
-    for (cluster, advance) in clusters {
+    for (_, cluster, advance) in clusters {
         if ellipsis.is_some() && pen + advance + ellipsis_width > max_width {
             break;
         }
@@ -332,7 +364,7 @@ fn outline_line(
         if pen + ellipsis_width > max_width {
             return None;
         }
-        for (cluster, advance) in ellipsis {
+        for (_, cluster, advance) in ellipsis {
             glyphs.extend(cluster.into_iter().map(|glyph| Placed {
                 id: glyph.id,
                 x: pen + glyph.x,
@@ -399,14 +431,14 @@ fn outline_line(
     Some(line)
 }
 
-/// Shapes `text` into clusters, each with its glyphs (positioned from the
-/// cluster's origin) and advance.
+/// Shapes `text` into clusters, each with its starting byte offset in `text`,
+/// its glyphs (positioned from the cluster's origin) and its advance.
 fn clusters_of(
     shape: &mut ShapeContext,
     font: FontRef<'_>,
     text: &str,
     style: TextStyle,
-) -> Vec<(Vec<Placed>, f32)> {
+) -> Vec<(u32, Vec<Placed>, f32)> {
     let tracking = style.tracking();
     let mut shaper = shape
         .builder(font)
@@ -417,6 +449,7 @@ fn clusters_of(
     shaper.add_str(text);
     let mut clusters = Vec::new();
     shaper.shape_with(|cluster| {
+        let start = cluster.source.start;
         let mut pen = 0.0;
         let glyphs = cluster
             .glyphs
@@ -438,7 +471,7 @@ fn clusters_of(
         } else {
             advance
         };
-        clusters.push((glyphs, advance));
+        clusters.push((start, glyphs, advance));
     });
     clusters
 }

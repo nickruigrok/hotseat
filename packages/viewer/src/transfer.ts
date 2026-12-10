@@ -1,0 +1,436 @@
+import { MAX_DROP_PATHS } from "./frames.ts";
+import type { InputEvent, StreamFrame } from "./types.ts";
+
+/** The largest file a Seat takes, as the host checks it: 8 MiB. */
+export const MAX_FILE_BYTES = 8 * 1024 * 1024;
+
+/** The longest name of a file on the Seat, in UTF-8 bytes. */
+const MAX_NAME_BYTES = 255;
+/** The longest relative file path on the Seat, in UTF-8 bytes. */
+const MAX_PATH_BYTES = 4096;
+/** How long a downloaded file's object URL lives before revocation. */
+const REVOKE_DELAY_MS = 60_000;
+const PNG = "image/png";
+const TEXT_MIME = "text/plain;charset=utf-8";
+const CONTROL_LEFT = 0xff_e3;
+const LOWER_V = 0x76;
+// Path separators and control characters: what can't be in one segment.
+// oxlint-disable-next-line no-control-regex
+const UNSAFE = /[/\\\u0000-\u001F\u007F]/gu;
+// Backslash or ASCII control characters forbidden anywhere in a Seat file path.
+// oxlint-disable-next-line no-control-regex
+const FORBIDDEN_PATH_CHAR = /[\\\u0000-\u001F\u007F]/u;
+const EXTENSION = /^(?<stem>.+?)(?<extension>\.[^.]*)?$/u;
+const utf8 = new TextEncoder();
+
+const truncateUtf8 = (text: string, maxBytes: number): string => {
+  let out = "";
+  let bytes = 0;
+  // Whole characters only, as a person reads them.
+  for (const { segment } of new Intl.Segmenter().segment(text)) {
+    bytes += utf8.encode(segment).length;
+    if (bytes > maxBytes) {
+      break;
+    }
+    out += segment;
+  }
+  return out;
+};
+
+/** Whether `path` is a valid relative file path under the Seat's files folder. */
+const isValidSeatPath = (path: string): boolean => {
+  const totalBytes = utf8.encode(path).length;
+  if (totalBytes === 0 || totalBytes > MAX_PATH_BYTES) {
+    return false;
+  }
+  return path.split("/").every((segment) => {
+    const len = utf8.encode(segment).length;
+    return (
+      len > 0 &&
+      len <= MAX_NAME_BYTES &&
+      segment !== "." &&
+      segment !== ".." &&
+      !FORBIDDEN_PATH_CHAR.test(segment)
+    );
+  });
+};
+
+/** A point on the Seat's screen. */
+export interface SeatPoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * The Seat's files URL for its stream URL: `wss://…/v1/seats/:id/stream`
+ * is `https://…/v1/seats/:id/files`.
+ */
+export const filesUrl = (streamUrl: string): string => {
+  const url = new URL(streamUrl);
+  url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+  url.pathname = url.pathname.replace(/\/stream$/u, "/files");
+  url.search = "";
+  url.hash = "";
+  return url.href;
+};
+
+/**
+ * A file's name as one segment of a path on the Seat: separators and control
+ * characters as `_`, at most 255 bytes, and never empty, `.` or `..`.
+ */
+export const safeName = (name: string): string => {
+  const safe = truncateUtf8(name.replaceAll(UNSAFE, "_"), MAX_NAME_BYTES);
+  return safe === "" || safe === "." || safe === ".." ? "file" : safe;
+};
+
+/** `names`, each made unique: a repeat gets ` (2)`, ` (3)`… before its extension. */
+const uniqueNames = (names: readonly string[]): string[] => {
+  const taken = new Set<string>();
+  return names.map((name) => {
+    const { stem = name, extension = "" } = EXTENSION.exec(name)?.groups ?? {};
+    let unique = name;
+    for (let count = 2; taken.has(unique); count += 1) {
+      const suffix = ` (${count})`;
+      const suffixBytes = utf8.encode(suffix).length;
+      const extBytes = utf8.encode(extension).length;
+      const keptExt = extBytes + suffixBytes < MAX_NAME_BYTES ? extension : "";
+      const keptExtBytes = keptExt === "" ? 0 : extBytes;
+      const keptStem = truncateUtf8(
+        stem,
+        Math.max(0, MAX_NAME_BYTES - suffixBytes - keptExtBytes)
+      );
+      unique = `${keptStem}${suffix}${keptExt}`;
+    }
+    taken.add(unique);
+    return unique;
+  });
+};
+
+/** A path on the Seat as a URL path, each segment escaped. */
+const urlPath = (path: string): string =>
+  path.split("/").map(encodeURIComponent).join("/");
+
+const bearer = (token: string): HeadersInit => ({
+  authorization: `Bearer ${token}`,
+});
+
+/**
+ * Uploads `files` to the Seat's files at `base`, each under a safe name
+ * unique among them, and returns the paths uploaded: none over
+ * {@link MAX_FILE_BYTES}, and no more than one drop carries.
+ */
+export const uploadFiles = async (
+  base: string,
+  token: string,
+  files: readonly File[]
+): Promise<string[]> => {
+  const fitting = files
+    .filter((file) => file.size <= MAX_FILE_BYTES)
+    .slice(0, MAX_DROP_PATHS);
+  const names = uniqueNames(fitting.map((file) => safeName(file.name)));
+  const uploaded = await Promise.all(
+    fitting.map(async (file, index) => {
+      const name = names[index] ?? "file";
+      try {
+        const response = await fetch(`${base}/${urlPath(name)}`, {
+          body: file,
+          headers: bearer(token),
+          method: "PUT",
+        });
+        return response.ok ? [name] : [];
+      } catch {
+        return [];
+      }
+    })
+  );
+  return uploaded.flat();
+};
+
+/**
+ * Saves the Seat's file at `path` to the person's computer. The token goes as
+ * the request's bearer, never in a URL: the file is fetched, then saved from
+ * a short-lived object URL.
+ */
+export const saveFile = async (
+  base: string,
+  token: string,
+  path: string
+): Promise<void> => {
+  if (!isValidSeatPath(path)) {
+    throw new Error(`invalid Seat file path: ${path}`);
+  }
+  const response = await fetch(`${base}/${urlPath(path)}?download=1`, {
+    headers: bearer(token),
+  });
+  if (!response.ok) {
+    throw new Error(`the Seat answered ${response.status} for ${path}`);
+  }
+  const href = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = path.split("/").at(-1) ?? path;
+  link.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(href);
+  }, REVOKE_DELAY_MS);
+};
+
+/**
+ * The page's clipboard, as far as the browser has it: none on a page that
+ * isn't served securely, and only some of its methods in some browsers.
+ */
+const pageClipboard = (): Partial<Clipboard> | undefined =>
+  globalThis.navigator.clipboard;
+
+/**
+ * Puts the Seat's clipboard on the page's: text as text, a PNG as an image.
+ * A browser that refuses, or lacks the API, keeps its own.
+ */
+export const copyToPage = (mime: string, data: Uint8Array): void => {
+  const clipboard = pageClipboard();
+  let written: Promise<void> | undefined;
+  if (mime.toLowerCase().startsWith("text/")) {
+    written = clipboard?.writeText?.(new TextDecoder().decode(data));
+  } else if (mime === PNG && typeof ClipboardItem !== "undefined") {
+    const image = new Blob([new Uint8Array(data)], { type: PNG });
+    written = clipboard?.write?.([new ClipboardItem({ [PNG]: image })]);
+  }
+  written?.catch(() => {
+    // No permission, or the page lost focus: the person copies again.
+  });
+};
+
+/** Whether this is a Mac, where Command, not Control, pastes. */
+const onMac = (): boolean =>
+  /Mac|iPhone|iPad/u.test(globalThis.navigator.platform);
+
+/**
+ * What a key press does for pasting: `native` lets the browser paste, which
+ * fires `paste` on the canvas; `read` reads the page's clipboard first,
+ * for Control+V on a Mac and any paste in full screen, where the keyboard
+ * is locked to the Seat and the browser doesn't paste. `null` for any
+ * other key.
+ */
+export const pasteKey = (event: KeyboardEvent): "native" | "read" | null => {
+  if (event.altKey || event.key.toLowerCase() !== "v") {
+    return null;
+  }
+  const shortcut = onMac() ? event.metaKey : event.ctrlKey;
+  if (shortcut && event.target instanceof Node) {
+    const fullscreen = event.target.ownerDocument?.fullscreenElement ?? null;
+    if (fullscreen === null) {
+      return "native";
+    }
+  }
+  return shortcut || event.ctrlKey ? "read" : null;
+};
+
+const textClip = (text: string): { mime: string; data: Uint8Array } => ({
+  data: new TextEncoder().encode(text),
+  mime: TEXT_MIME,
+});
+
+const bytesOf = async (blob: Blob): Promise<Uint8Array> =>
+  new Uint8Array(await blob.arrayBuffer());
+
+/** The page's clipboard, read through the Clipboard API if it lets us. */
+const readClipboard = async (): Promise<{
+  mime: string;
+  data: Uint8Array;
+} | null> => {
+  const clipboard = pageClipboard();
+  try {
+    // What was copied last is the first item.
+    const [item] = (await clipboard?.read?.()) ?? [];
+    const types = item?.types ?? [];
+    if (item && types.includes(PNG)) {
+      return { data: await bytesOf(await item.getType(PNG)), mime: PNG };
+    }
+    if (item && types.includes("text/plain")) {
+      const text = await item.getType("text/plain");
+      return textClip(await text.text());
+    }
+  } catch {
+    // No permission: the text alone may still be readable.
+  }
+  try {
+    const text = (await clipboard?.readText?.()) ?? "";
+    return text === "" ? null : textClip(text);
+  } catch {
+    return null;
+  }
+};
+
+/** An image as PNG bytes: as it is when it already is one. */
+const pngOf = async (image: File): Promise<Uint8Array | null> => {
+  if (image.type === PNG) {
+    return await bytesOf(image);
+  }
+  try {
+    const bitmap = await createImageBitmap(image);
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    return await bytesOf(await canvas.convertToBlob({ type: PNG }));
+  } catch {
+    return null;
+  }
+};
+
+export interface TransferOptions {
+  /** Whether a person drives the Seat. */
+  driving: () => boolean;
+  /** Where a pointer event is on the Seat's screen. */
+  seatPoint: (event: MouseEvent) => SeatPoint | null;
+  send: (frame: StreamFrame) => void;
+  /** The Seat's files URL, which uploads go to. */
+  files: string;
+  /** The viewer token, the uploads' bearer. */
+  token: string;
+  /** Removes every listener when aborted. */
+  signal: AbortSignal;
+}
+
+/**
+ * Moves files and the clipboard from the page to the Seat while a person
+ * drives it: files dropped on the canvas or pasted are uploaded and dropped
+ * on the Seat's screen, and a pasted image or text goes to the Seat's
+ * clipboard, then pastes there with Control+V.
+ */
+export const forwardTransfers = (
+  canvas: HTMLCanvasElement,
+  { driving, seatPoint, send, files, token, signal }: TransferOptions
+): void => {
+  const options = { signal };
+  /** Where the pointer last was on the Seat, where pasted files drop. */
+  let last: SeatPoint = { x: 0, y: 0 };
+
+  const sendSafely = (frame: StreamFrame): void => {
+    try {
+      send(frame);
+    } catch {
+      // Over the stream's frame limit: the Seat keeps its clipboard.
+    }
+  };
+  const key = (
+    kind: InputEvent["kind"],
+    code: string,
+    keysym: number
+  ): void => {
+    if (kind === "key_down" || kind === "key_up") {
+      send({ event: { code, keysym, kind }, type: "input" });
+    }
+  };
+  /** Pastes in the Seat's focused app. */
+  const pressPaste = (): void => {
+    key("key_down", "ControlLeft", CONTROL_LEFT);
+    key("key_down", "KeyV", LOWER_V);
+    key("key_up", "KeyV", LOWER_V);
+    key("key_up", "ControlLeft", CONTROL_LEFT);
+  };
+  /** Puts a clipboard on the Seat's and pastes it there. */
+  const paste = (clip: { mime: string; data: Uint8Array } | null): void => {
+    if (!driving()) {
+      return;
+    }
+    if (clip) {
+      sendSafely({ ...clip, type: "clipboard" });
+    }
+    pressPaste();
+  };
+  const pasteImage = async (image: File): Promise<void> => {
+    const png = await pngOf(image);
+    paste(
+      png && png.length <= MAX_FILE_BYTES ? { data: png, mime: PNG } : null
+    );
+  };
+  const pasteRead = async (): Promise<void> => {
+    paste(await readClipboard());
+  };
+  const drop = async (at: SeatPoint, dropped: File[]): Promise<void> => {
+    const paths = await uploadFiles(files, token, dropped);
+    if (paths.length > 0 && driving()) {
+      send({ paths, type: "file_drop", ...at });
+    }
+  };
+
+  canvas.addEventListener(
+    "pointermove",
+    (event) => {
+      last = seatPoint(event) ?? last;
+    },
+    options
+  );
+
+  const dragging = (event: DragEvent): boolean =>
+    driving() && (event.dataTransfer?.types.includes("Files") ?? false);
+  for (const type of ["dragenter", "dragover"] as const) {
+    canvas.addEventListener(
+      type,
+      (event) => {
+        if (!dragging(event)) {
+          return;
+        }
+        event.preventDefault();
+        if (event.dataTransfer) {
+          event.dataTransfer.dropEffect = "copy";
+        }
+        canvas.dataset.dropActive = "true";
+      },
+      options
+    );
+  }
+  canvas.addEventListener(
+    "dragleave",
+    () => {
+      delete canvas.dataset.dropActive;
+    },
+    options
+  );
+  canvas.addEventListener(
+    "drop",
+    (event) => {
+      delete canvas.dataset.dropActive;
+      const dropped = [...(event.dataTransfer?.files ?? [])];
+      if (!driving() || dropped.length === 0) {
+        return;
+      }
+      event.preventDefault();
+      void drop(seatPoint(event) ?? last, dropped);
+    },
+    options
+  );
+
+  canvas.addEventListener(
+    "paste",
+    (event) => {
+      if (!driving()) {
+        return;
+      }
+      event.preventDefault();
+      const data = event.clipboardData;
+      const pasted = [...(data?.files ?? [])];
+      const image = pasted.find((file) => file.type.startsWith("image/"));
+      const text = data?.getData("text/plain") ?? "";
+      if (pasted.some((file) => !file.type.startsWith("image/"))) {
+        void drop(last, pasted);
+      } else if (image) {
+        void pasteImage(image);
+      } else if (text !== "") {
+        paste(textClip(text));
+      }
+    },
+    options
+  );
+  canvas.addEventListener(
+    "keydown",
+    (event) => {
+      if (!driving() || event.repeat || pasteKey(event) !== "read") {
+        return;
+      }
+      event.preventDefault();
+      void pasteRead();
+    },
+    options
+  );
+};

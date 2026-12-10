@@ -4,6 +4,7 @@
 //! - [`icons`]: app icons, the launcher's glyph and line glyphs.
 //! - [`motion`]: short eased transitions.
 //! - [`pane`]: a window's sidebar and scrolling content sheet.
+//! - [`text_field`]: a one-line text field's text, caret and selection.
 //! - [`tokens`]: Clarity's radii, spacing and sizes, shared by everything.
 //! - [`wallpaper`]: the built-in wallpapers and custom images.
 //! - [`widgets`]: the controls the built-in apps are made of.
@@ -13,6 +14,8 @@ pub mod draw;
 pub mod icons;
 pub mod motion;
 pub mod pane;
+#[cfg(unix)]
+pub mod text_field;
 pub mod tokens;
 pub mod wallpaper;
 pub mod widgets;

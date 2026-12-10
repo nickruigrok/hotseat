@@ -18,6 +18,10 @@
 //!   it stays open while a person drives. The one-shot
 //!   `POST /v1/seats/:id/actions` `{ "type": "cdp" }` is an agent action,
 //!   refused by the arbiter unless the agent drives.
+//! - `PUT` and `GET /v1/seats/:id/files/*path` take the API key, or a
+//!   `human` viewer token for that Seat as `Authorization: Bearer <token>`,
+//!   so the person driving can drop files in and save files out. An
+//!   `observe` token is refused with `403`: watching moves no files.
 //! - A browser page from another origin gets nothing without one of those:
 //!   its requests are refused by their `Origin`. Without an API key the
 //!   host answers only requests addressed to an IP address or `localhost`,
@@ -46,8 +50,9 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hotseat_proto::{
-    ActionData, ActionOutcome, CdpTarget, ControlAction, HostMessage, MAX_CDP_MESSAGE_BYTES,
-    MAX_FILE_BYTES, MAX_PAYLOAD_LEN, SeatId, SeatMode, SeatSpec, StreamFrame, UpdateSeatSpec,
+    ActionData, ActionOutcome, CdpTarget, ControlAction, FrameTag, HostMessage,
+    MAX_CDP_MESSAGE_BYTES, MAX_FILE_BYTES, MAX_PAYLOAD_LEN, SeatId, SeatMode, SeatSpec,
+    StreamFrame, UpdateSeatSpec,
 };
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
@@ -137,19 +142,25 @@ pub fn router(manager: Arc<SeatManager>, config: ApiConfig) -> Router {
         .route("/v1/seats/{id}/pause", post(pause_seat))
         .route("/v1/seats/{id}/resume", post(resume_seat))
         .route("/v1/seats/{id}/replay", get(replay))
+        .route("/v1/seats/{id}/cdp", get(cdp))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_api_key,
+        ));
+    let files = Router::new()
         .route(
             "/v1/seats/{id}/files/{*path}",
             get(get_file)
                 .put(put_file)
                 .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
-        .route("/v1/seats/{id}/cdp", get(cdp))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
-            require_api_key,
+            require_file_access,
         ));
     Router::new()
         .merge(keyed)
+        .merge(files)
         .route("/v1/health", get(health))
         .route("/v1/seats/{id}/stream", get(stream))
         .route("/v1/seats/{id}/events", get(events))
@@ -401,6 +412,56 @@ async fn require_api_key(State(state): State<AppState>, request: Request, next: 
     }
 }
 
+/// Lets a file route through for the API key, or for a `human` viewer
+/// token for the route's Seat as `Authorization: Bearer <token>`: any other
+/// token answers `401`, and an `observe` one `403`.
+async fn require_file_access(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if has_api_key(state.api_key.as_deref(), request.headers()) {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    match driving_viewer(&state, &mut parts).await {
+        Ok(()) => next.run(Request::from_parts(parts, body)).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Whether the request bears a `human` viewer token for its route's Seat.
+async fn driving_viewer(state: &AppState, parts: &mut Parts) -> ApiResult<()> {
+    let refused = || {
+        ApiError::unauthorized(
+            "this route needs `Authorization: Bearer <api key or human viewer token>`",
+        )
+    };
+    let token = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned)
+        .ok_or_else(refused)?;
+    // No token is for a Seat id that doesn't parse.
+    let SeatPath(id) = SeatPath::from_request_parts(parts, state)
+        .await
+        .map_err(|_| refused())?;
+    let claims = state
+        .manager
+        .verify_viewer_token(&id, &token)
+        .map_err(|error| ApiError::unauthorized(&error.to_string()))?;
+    match claims.mode {
+        ViewerScope::Human => Ok(()),
+        ViewerScope::Observe => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "an observe viewer token moves no files",
+        )),
+    }
+}
+
 /// The request's `Host`, if it is a plain `host[:port]`: an authority with
 /// no user info and, if it names a port, a valid one. Only the characters
 /// of a host and port pass, as it goes into the viewer page's policy and
@@ -471,7 +532,9 @@ async fn guard_browsers(State(state): State<AppState>, request: Request, next: N
         .iter()
         .any(|origin| !same_origin(origin, host));
     // A page can't set `Authorization` across origins without a preflight,
-    // which the host never grants, nor name a token it doesn't hold. A
+    // which the host never grants, nor name a token it doesn't hold. So
+    // the viewer page's own `fetch` of a file, same-origin with a viewer
+    // token as its bearer, passes, and another site's can't be sent. A
     // token counts only where one is checked: anywhere else a made-up one
     // would pass for a credential.
     let token = takes_viewer_token(request.uri().path()) && offered_token(headers).is_some();
@@ -724,13 +787,15 @@ async fn put_file(
     Ok(Json(json!({ "path": path, "bytes": bytes })).into_response())
 }
 
-/// `GET /v1/seats/:id/files/*path`: the file's bytes, in any mode.
+/// `GET /v1/seats/:id/files/*path[?download=1]`: the file's bytes, in any
+/// mode; with `download=1`, as an attachment named after the file.
 async fn get_file(
     State(state): State<AppState>,
     SeatFile { id, path }: SeatFile,
+    uri: axum::http::Uri,
 ) -> ApiResult<Response> {
     let data = state.manager.get_file(&id, &path).await?;
-    Ok((
+    let mut response = (
         [
             (
                 header::CONTENT_TYPE,
@@ -743,7 +808,32 @@ async fn get_file(
         ],
         data,
     )
-        .into_response())
+        .into_response();
+    let download = uri
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "download=1"));
+    if download && let Some(disposition) = attachment(&path) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    Ok(response)
+}
+
+/// `attachment; filename="<name>"` for the last segment of `path`, every
+/// byte that can't stand in a quoted header value as `_`.
+fn attachment(path: &str) -> Option<HeaderValue> {
+    let name: String = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            let quotable = c == ' ' || (c.is_ascii_graphic() && !matches!(c, '"' | '\\'));
+            if quotable { c } else { '_' }
+        })
+        .collect();
+    HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")).ok()
 }
 
 async fn viewer(SeatPath(_id): SeatPath, headers: HeaderMap) -> Response {
@@ -993,6 +1083,7 @@ async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerCl
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
+                Ok(frame) if !reaches_viewer(&frame, claims.mode) => {}
                 Ok(frame) => {
                     if !viewer.send(Message::Binary(frame), conn.closed()).await {
                         return;
@@ -1024,10 +1115,27 @@ async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerCl
     }
 }
 
+/// Whether a frame from the guest goes to a viewer of `scope`: a download
+/// goes only to the person driving, never to someone watching, and only for
+/// a valid relative file path.
+fn reaches_viewer(frame: &[u8], scope: ViewerScope) -> bool {
+    if frame.first() != Some(&(FrameTag::FileDownload as u8)) {
+        return true;
+    }
+    if scope != ViewerScope::Human {
+        return false;
+    }
+    matches!(
+        StreamFrame::decode(frame),
+        Ok((StreamFrame::FileDownload { path }, used))
+            if used == frame.len() && hotseat_proto::file_path_segments(&path).is_ok()
+    )
+}
+
 /// The frame a viewer sent, if its token lets it reach the guest. An
-/// `observe` viewer only watches: its input, resizes, clipboard and mode
-/// requests are dropped, so it can never take over. A `human` viewer's
-/// mode requests carry its token's actor, not one it names.
+/// `observe` viewer only watches: its input, resizes, clipboard, drops and
+/// mode requests are dropped, so it can never take over. A `human`
+/// viewer's mode requests carry its token's actor, not one it names.
 fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamFrame> {
     if scope != ViewerScope::Human {
         return None;
@@ -1037,9 +1145,10 @@ fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamF
         return None;
     }
     match frame {
-        StreamFrame::Input(_) | StreamFrame::Resize(_) | StreamFrame::Clipboard { .. } => {
-            Some(frame)
-        }
+        StreamFrame::Input(_)
+        | StreamFrame::Resize(_)
+        | StreamFrame::Clipboard { .. }
+        | StreamFrame::FileDrop { .. } => Some(frame),
         StreamFrame::Mode { mode, reason, .. } => Some(StreamFrame::Mode {
             mode,
             actor_id: actor.to_owned(),
@@ -1049,7 +1158,8 @@ fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamF
         | StreamFrame::Tile { .. }
         | StreamFrame::Video { .. }
         | StreamFrame::Cursor { .. }
-        | StreamFrame::Audio { .. } => None,
+        | StreamFrame::Audio { .. }
+        | StreamFrame::FileDownload { .. } => None,
     }
 }
 
@@ -1378,12 +1488,60 @@ mod tests {
                 actor_id: String::new(),
                 reason: None,
             },
+            StreamFrame::FileDrop {
+                x: 1,
+                y: 2,
+                paths: vec!["a.txt".to_owned()],
+            },
         ];
         for frame in frames {
             let data = Bytes::from(frame.encode().expect("encodes"));
             assert_eq!(viewer_frame(&data, ViewerScope::Observe, "viewer_x"), None);
             assert!(viewer_frame(&data, ViewerScope::Human, "viewer_x").is_some());
         }
+    }
+
+    #[test]
+    fn downloads_reach_only_the_driver_and_never_come_from_a_viewer() {
+        let download = StreamFrame::FileDownload {
+            path: "q1.pdf".to_owned(),
+        }
+        .encode()
+        .expect("encodes");
+        assert!(reaches_viewer(&download, ViewerScope::Human));
+        assert!(!reaches_viewer(&download, ViewerScope::Observe));
+        let traversal = StreamFrame::FileDownload {
+            path: "../../other/files/secret.txt".to_owned(),
+        }
+        .encode()
+        .expect("encodes");
+        assert!(!reaches_viewer(&traversal, ViewerScope::Human));
+        let cursor = StreamFrame::Cursor {
+            hot_x: 0,
+            hot_y: 0,
+            image: hotseat_proto::CursorImage::Css("text".to_owned()),
+        }
+        .encode()
+        .expect("encodes");
+        assert!(reaches_viewer(&cursor, ViewerScope::Observe));
+        let data = Bytes::from(download);
+        assert_eq!(viewer_frame(&data, ViewerScope::Human, "viewer_x"), None);
+    }
+
+    #[test]
+    fn an_attachment_is_named_after_its_files_last_segment() {
+        assert_eq!(
+            attachment("reports/q1 final.pdf")
+                .as_ref()
+                .map(HeaderValue::as_bytes),
+            Some(&b"attachment; filename=\"q1 final.pdf\""[..])
+        );
+        assert_eq!(
+            attachment("a\"b;\u{e9}.txt")
+                .as_ref()
+                .map(HeaderValue::as_bytes),
+            Some(&b"attachment; filename=\"a_b;_.txt\""[..])
+        );
     }
 
     #[test]

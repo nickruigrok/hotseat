@@ -1,4 +1,6 @@
 import { keysymOf } from "./keysym.ts";
+import { pasteKey } from "./transfer.ts";
+import type { SeatPoint } from "./transfer.ts";
 import type { InputEvent, MouseButton, Viewport } from "./types.ts";
 
 /** The Seat's buttons by DOM `MouseEvent.button`, with their `buttons` bit. */
@@ -23,6 +25,31 @@ const I32_MAX = 0x7f_ff_ff_ff;
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(Math.max(value, min), max);
+
+/**
+ * Where a pointer event is on the Seat's screen `seat`, scaled from the
+ * canvas's box and kept on the screen; `null` while either has no size.
+ */
+export const seatPoint = (
+  canvas: HTMLCanvasElement,
+  seat: Viewport | null,
+  { clientX, clientY }: MouseEvent
+): SeatPoint | null => {
+  if (!seat || seat.width === 0 || seat.height === 0) {
+    return null;
+  }
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.floor(((clientX - rect.left) / rect.width) * seat.width);
+  const y = Math.floor(((clientY - rect.top) / rect.height) * seat.height);
+  // A canvas the page doesn't show has no positions.
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return null;
+  }
+  return {
+    x: clamp(x, 0, seat.width - 1),
+    y: clamp(y, 0, seat.height - 1),
+  };
+};
 
 export interface InputOptions {
   /** Whether input goes to the Seat: only while a person drives it. */
@@ -56,26 +83,8 @@ export const forwardInput = (
     canvas.tabIndex = 0;
   }
 
-  const seatPoint = ({
-    clientX,
-    clientY,
-  }: MouseEvent): { x: number; y: number } | null => {
-    const seat = viewport();
-    if (!seat || seat.width === 0 || seat.height === 0) {
-      return null;
-    }
-    const rect = canvas.getBoundingClientRect();
-    const x = Math.floor(((clientX - rect.left) / rect.width) * seat.width);
-    const y = Math.floor(((clientY - rect.top) / rect.height) * seat.height);
-    // A canvas the page doesn't show has no positions.
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      return null;
-    }
-    return {
-      x: clamp(x, 0, seat.width - 1),
-      y: clamp(y, 0, seat.height - 1),
-    };
-  };
+  const pointOf = (event: MouseEvent): SeatPoint | null =>
+    seatPoint(canvas, viewport(), event);
 
   const wheelPixels = (delta: number, mode: number): number => {
     const page = viewport()?.height ?? 0;
@@ -117,7 +126,7 @@ export const forwardInput = (
   const lift = (pointerId: number, event?: PointerEvent): void => {
     const last = pressed.get(pointerId);
     if (last) {
-      press(pointerId, NONE, (event && seatPoint(event)) ?? last);
+      press(pointerId, NONE, (event && pointOf(event)) ?? last);
     }
   };
 
@@ -138,7 +147,7 @@ export const forwardInput = (
   canvas.addEventListener(
     "pointermove",
     (event) => {
-      const point = seatPoint(event);
+      const point = pointOf(event);
       if (!point || !driving()) {
         return;
       }
@@ -155,7 +164,7 @@ export const forwardInput = (
     "pointerdown",
     (event) => {
       const button = BUTTONS[event.button];
-      const point = button && driving() ? seatPoint(event) : null;
+      const point = button && driving() ? pointOf(event) : null;
       const before = pressed.get(event.pointerId)?.buttons ?? NONE;
       if (!button || !point || before.has(button.name)) {
         return;
@@ -195,7 +204,7 @@ export const forwardInput = (
   canvas.addEventListener(
     "wheel",
     (event) => {
-      const point = seatPoint(event);
+      const point = pointOf(event);
       if (!point || !driving()) {
         return;
       }
@@ -212,7 +221,8 @@ export const forwardInput = (
     "keydown",
     (event) => {
       const keysym = event.isComposing ? null : keysymOf(event);
-      if (keysym === null || !driving()) {
+      // A paste is the page's to read first: it presses Control+V itself.
+      if (keysym === null || !driving() || pasteKey(event) !== null) {
         return;
       }
       // The Seat's own key repeat handles held keys.

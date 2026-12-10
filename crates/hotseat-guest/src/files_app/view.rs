@@ -1,0 +1,2163 @@
+//! Files' window: places in a sidebar on the window's glass, and on the
+//! content sheet a toolbar, the folder's sortable list under a pinned
+//! header, and a status bar, drawn in the desktop's own theme.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use tiny_skia::{Color, ColorU8, Pixmap, Transform};
+
+use super::{
+    Column, Entry, Kind, copy_into, list, modified_label, move_into, new_folder, remove, rename,
+    size_label, sort,
+};
+use crate::damage::Rect;
+use crate::shell::{ShellStyle, to_f32};
+use crate::shell_ipc::{ShellClient, ShellInfo, ShellRequest};
+use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, LabelCache, STRONG, with_alpha};
+use crate::ui::icons::{self, Direction, Glyph};
+use crate::ui::pane;
+use crate::ui::text_field::TextField;
+use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS, PILL_RADIUS};
+use crate::ui::widgets::{MenuEntry, MenuItem, Ui};
+use crate::ui::window::{AppView, PointerEvent};
+use crate::wayland::keys::{
+    ALT, CONTROL, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC,
+    KEY_F, KEY_F2, KEY_F5, KEY_H, KEY_HOME, KEY_KPENTER, KEY_LEFT, KEY_N, KEY_PAGEDOWN, KEY_PAGEUP,
+    KEY_R, KEY_RIGHT, KEY_TAB, KEY_UP, KEY_V, KEY_X, SHIFT,
+};
+
+/// The toolbar's height, its hairline on the last row, and its buttons'
+/// inset from the sheet's edges, which puts the Back glyph's center on
+/// the rows' icon axis.
+const TOOLBAR_HEIGHT: i32 = 48;
+const TOOLBAR_PADDING: i32 = 14;
+const TOOL_BUTTON: i32 = 28;
+const TOOL_GAP: i32 = 4;
+const TOOL_TOP: i32 = 10;
+/// The band a notice takes under the toolbar: 8, its 34, and 8.
+const NOTICE_BAND: i32 = 50;
+const NOTICE_HEIGHT: i32 = 34;
+/// The column header's height, its hairline on the last row, and the
+/// status bar's, its hairline on the first.
+const HEADER_HEIGHT: i32 = 32;
+const STATUS_HEIGHT: i32 = 28;
+/// The rows' inset from the sheet's sides, their text's padding inside
+/// them, and the list's padding above the first and below the last.
+const LIST_INSET: i32 = 8;
+const CELL_PADDING: i32 = 12;
+const LIST_PADDING: i32 = 4;
+/// A row, its icon and the gap after it, and the gap after a column.
+const ROW: i32 = 36;
+const ICON: i32 = 16;
+const ICON_GAP: i32 = 8;
+const GUTTER: i32 = 12;
+/// The fixed columns' widths, and the least the name keeps.
+const MODIFIED_WIDTH: i32 = 132;
+const TYPE_WIDTH: i32 = 112;
+const SIZE_WIDTH: i32 = 88;
+const NAME_MIN: i32 = 180;
+/// The fixed columns shown, the first set that leaves the name enough.
+const COLUMN_SETS: [&[Column]; 3] = [
+    &[Column::Modified, Column::Type, Column::Size],
+    &[Column::Modified, Column::Size],
+    &[Column::Size],
+];
+/// The inline rename field's height.
+const FIELD_HEIGHT: i32 = 26;
+/// The search field's widest and narrowest, and the room the rest of the
+/// toolbar keeps.
+const SEARCH_WIDTH: (i32, i32) = (120, 200);
+const SEARCH_ROOM: i32 = 440;
+/// A breadcrumb's padding on each side, its height, and the slot of the
+/// chevron between two.
+const CRUMB_PADDING: i32 = 6;
+const CRUMB_HEIGHT: i32 = 24;
+const CRUMB_SEPARATOR: i32 = 16;
+/// Two presses on one item within this open it.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// A selected row's accent tint.
+const SELECTED_ALPHA: u8 = 34;
+/// An empty folder's group: its chip, and its height, lifted a little
+/// above center to look centered.
+const EMPTY_CHIP: i32 = 40;
+const EMPTY_GROUP: i32 = 88;
+const EMPTY_LIFT: i32 = 8;
+
+/// A place in the sidebar, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Home,
+    Files,
+    Downloads,
+    Desktop,
+}
+
+impl Place {
+    const ALL: [Self; 4] = [Self::Home, Self::Files, Self::Downloads, Self::Desktop];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Files => "Files",
+            Self::Downloads => "Downloads",
+            Self::Desktop => "Desktop",
+        }
+    }
+
+    const fn glyph(self) -> Glyph {
+        match self {
+            Self::Home => Glyph::Home,
+            Self::Files => Glyph::Folder,
+            Self::Downloads => Glyph::Download,
+            Self::Desktop => Glyph::Desktop,
+        }
+    }
+}
+
+/// Where the keys go when no menu, confirmation or rename takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    List,
+    Search,
+}
+
+/// What a click does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Place(Place),
+    Back,
+    Forward,
+    Up,
+    Crumb(usize),
+    SearchField,
+    ClearSearch,
+    NewFolder,
+    ToggleHidden,
+    Sort(Column),
+    /// The `i`th row shown.
+    Row(usize),
+    Background,
+    RenameField,
+    DismissNotice,
+    /// The menu's `i`th line.
+    Menu(usize),
+}
+
+/// What a menu's item does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Open,
+    Download,
+    Cut,
+    Copy,
+    Paste,
+    CopyPath,
+    Rename,
+    Delete,
+    NewFolder,
+    ToggleHidden,
+    Refresh,
+    ConfirmDelete,
+    Cancel,
+}
+
+impl Item {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Download => "Download to computer",
+            Self::Cut => "Cut",
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
+            Self::CopyPath => "Copy path",
+            Self::Rename => "Rename",
+            Self::Delete | Self::ConfirmDelete => "Delete",
+            Self::NewFolder => "New folder",
+            Self::ToggleHidden => "Show hidden files",
+            Self::Refresh => "Refresh",
+            Self::Cancel => "Cancel",
+        }
+    }
+
+    const fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::Open | Self::ConfirmDelete => Some("Enter"),
+            Self::Download => None,
+            Self::Cut => Some("Ctrl+X"),
+            Self::Copy => Some("Ctrl+C"),
+            Self::Paste => Some("Ctrl+V"),
+            Self::CopyPath => Some("Ctrl+Shift+C"),
+            Self::Rename => Some("F2"),
+            Self::Delete => Some("Del"),
+            Self::NewFolder => Some("Ctrl+Shift+N"),
+            Self::ToggleHidden => Some("Ctrl+H"),
+            Self::Refresh => Some("F5"),
+            Self::Cancel => Some("Esc"),
+        }
+    }
+
+    const fn danger(self) -> bool {
+        matches!(self, Self::Delete | Self::ConfirmDelete)
+    }
+}
+
+/// A menu's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Line {
+    Item(Item),
+    Caption(String),
+    Divider,
+}
+
+/// An open context menu, or a delete's confirmation.
+#[derive(Debug)]
+struct Menu {
+    /// Where it was opened, in window coordinates.
+    at: (i32, i32),
+    lines: Vec<Line>,
+    highlight: Option<usize>,
+    /// The row it was opened on.
+    target: Option<OsString>,
+    /// What a confirmation deletes.
+    delete: Vec<OsString>,
+    /// Its card, once drawn.
+    card: Option<Rect>,
+}
+
+impl Menu {
+    fn new(at: (i32, i32), groups: Vec<Vec<Line>>, target: Option<OsString>) -> Self {
+        // A divider only between groups that have something.
+        let mut lines = Vec::new();
+        for group in groups.into_iter().filter(|group| !group.is_empty()) {
+            if !lines.is_empty() {
+                lines.push(Line::Divider);
+            }
+            lines.extend(group);
+        }
+        Self {
+            at,
+            lines,
+            highlight: None,
+            target,
+            delete: Vec::new(),
+            card: None,
+        }
+    }
+
+    /// The lines that are items, by index.
+    fn items(&self) -> impl Iterator<Item = usize> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line, Line::Item(_)))
+            .map(|(index, _)| index)
+    }
+}
+
+/// A rename in progress: the item's name, and the field taking the new
+/// one.
+#[derive(Debug)]
+struct Rename {
+    name: OsString,
+    field: TextField,
+}
+
+/// Where a window of one size has its parts, in window coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Layout {
+    sheet: Rect,
+    back: Rect,
+    forward: Rect,
+    up: Rect,
+    new_folder: Rect,
+    hidden: Rect,
+    search: Rect,
+    /// The breadcrumbs' room, from its left to its right.
+    crumbs: (i32, i32),
+    /// The column header's top.
+    header: i32,
+    /// The scrolling list.
+    list: Rect,
+    /// The rows' text: from its left, and its width.
+    content: (i32, i32),
+    /// The columns shown, each with its left and width, Name first.
+    columns: Vec<(Column, i32, i32)>,
+}
+
+impl Layout {
+    fn new(size: (i32, i32), notice: bool) -> Self {
+        let sheet = pane::sheet(size, true);
+        let (sx, sw) = (sheet.x(), sheet.width());
+        let tool = |x| Rect::new_clamped(x, TOOL_TOP, TOOL_BUTTON, TOOL_BUTTON);
+        let pitch = TOOL_BUTTON + TOOL_GAP;
+        let back = tool(sx + TOOLBAR_PADDING);
+        let search_width = (sw - SEARCH_ROOM).clamp(SEARCH_WIDTH.0, SEARCH_WIDTH.1);
+        let search = Rect::new_clamped(
+            sx + sw - TOOLBAR_PADDING - search_width,
+            TOOL_TOP,
+            search_width,
+            TOOL_BUTTON,
+        );
+        let hidden = tool(search.x() - 8 - TOOL_BUTTON);
+        let new_folder = tool(hidden.x() - pitch);
+        let up = tool(back.x() + 2 * pitch);
+        let header = TOOLBAR_HEIGHT + if notice { NOTICE_BAND } else { 0 };
+        let list_top = header + HEADER_HEIGHT;
+        let content = (sx + 20, sw - 40);
+        let widths = |set: &[Column]| set.iter().map(|&column| width(column)).sum::<i32>();
+        let set = COLUMN_SETS
+            .into_iter()
+            .find(|set| content.1 - widths(set) >= NAME_MIN)
+            .unwrap_or(COLUMN_SETS[2]);
+        let mut columns = vec![(Column::Name, content.0, content.1 - widths(set))];
+        let mut x = content.0 + content.1 - widths(set);
+        for &column in set {
+            columns.push((column, x, width(column)));
+            x += width(column);
+        }
+        Self {
+            sheet,
+            back,
+            forward: tool(back.x() + pitch),
+            up,
+            new_folder,
+            hidden,
+            search,
+            crumbs: (up.right() + GUTTER, new_folder.x() - GUTTER),
+            header,
+            list: Rect::new_clamped(sx, list_top, sw, size.1 - STATUS_HEIGHT - list_top),
+            content,
+            columns,
+        }
+    }
+
+    /// The Name column's width.
+    fn name_width(&self) -> i32 {
+        self.columns.first().map_or(0, |&(_, _, width)| width)
+    }
+
+    /// A row's rectangle on the list's layer, scrolled by `scroll`.
+    fn row(&self, index: usize, scroll: i32) -> Rect {
+        let index = i32::try_from(index).unwrap_or(i32::MAX);
+        Rect::new_clamped(
+            LIST_INSET,
+            LIST_PADDING.saturating_add(index.saturating_mul(ROW)) - scroll,
+            self.list.width() - 2 * LIST_INSET,
+            ROW,
+        )
+    }
+}
+
+/// A fixed column's width.
+const fn width(column: Column) -> i32 {
+    match column {
+        Column::Name => 0,
+        Column::Modified => MODIFIED_WIDTH,
+        Column::Type => TYPE_WIDTH,
+        Column::Size => SIZE_WIDTH,
+    }
+}
+
+/// Files' state and drawing.
+#[derive(Debug)]
+pub struct FilesView {
+    info: ShellInfo,
+    style: ShellStyle,
+    client: Option<ShellClient>,
+    home: PathBuf,
+    dir: PathBuf,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    /// What `dir` holds, sorted.
+    entries: Vec<Entry>,
+    /// The entries shown, by index, after hidden files and the search.
+    shown: Vec<usize>,
+    /// The column sorted by, and whether descending.
+    sort: (Column, bool),
+    show_hidden: bool,
+    search: TextField,
+    /// Names in `dir`, always among those shown.
+    selected: HashSet<OsString>,
+    anchor: Option<OsString>,
+    cursor: Option<OsString>,
+    /// Files cut (`true`) or copied, to paste.
+    clipboard: Option<(bool, Vec<PathBuf>)>,
+    rename: Option<Rename>,
+    menu: Option<Menu>,
+    notice: Option<String>,
+    focus: Focus,
+    /// Whether the keyboard moved last, which shows the cursor's ring.
+    keyboard: bool,
+    /// Whether the window has the keyboard focus.
+    focused: bool,
+    pointer: Option<(i32, i32)>,
+    hits: Vec<(Rect, Action)>,
+    scroll: i32,
+    size: (i32, i32),
+    /// The last plain press on a row, for a double click.
+    last_press: Option<(OsString, Instant)>,
+    /// The list's offscreen layer, kept between frames.
+    layer: Option<Pixmap>,
+    /// Paths copied to the system clipboard, until the window takes them.
+    copied: Option<String>,
+}
+
+impl FilesView {
+    /// Files on a desktop described by `info`, for the user whose home is
+    /// `home`, open at the files folder. Without a client, files neither
+    /// open nor download.
+    #[must_use]
+    pub fn new(info: ShellInfo, home: PathBuf) -> Self {
+        let (width, height) = super::WINDOW_SIZE;
+        let dir = info.files_dir.clone();
+        let mut view = Self {
+            style: ShellStyle::resolve(&info.theme),
+            info,
+            client: None,
+            home,
+            dir: dir.clone(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            entries: Vec::new(),
+            shown: Vec::new(),
+            sort: (Column::Name, false),
+            show_hidden: false,
+            search: TextField::default(),
+            selected: HashSet::new(),
+            anchor: None,
+            cursor: None,
+            clipboard: None,
+            rename: None,
+            menu: None,
+            notice: None,
+            focus: Focus::List,
+            keyboard: false,
+            focused: true,
+            pointer: None,
+            hits: Vec::new(),
+            scroll: 0,
+            size: (
+                i32::try_from(width).unwrap_or(0),
+                i32::try_from(height).unwrap_or(0),
+            ),
+            last_press: None,
+            layer: None,
+            copied: None,
+        };
+        view.show(dir);
+        view
+    }
+
+    /// Opens and downloads files through the desktop's `client`.
+    #[must_use]
+    pub fn with_client(mut self, client: ShellClient) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    // ---- Places and navigation ----------------------------------------------
+
+    fn place_path(&self, place: Place) -> PathBuf {
+        match place {
+            Place::Home => self.home.clone(),
+            Place::Files => self.info.files_dir.clone(),
+            Place::Downloads => self.home.join("Downloads"),
+            Place::Desktop => self.home.join("Desktop"),
+        }
+    }
+
+    /// The sidebar entry holding `dir` most closely, or none.
+    fn selected_place(&self) -> usize {
+        Place::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, &place)| (index, self.place_path(place)))
+            .filter(|(_, path)| self.dir.starts_with(path))
+            .max_by_key(|(_, path)| path.components().count())
+            .map_or(usize::MAX, |(index, _)| index)
+    }
+
+    /// Where Up stops: the home when `dir` is in it, else the files folder.
+    fn root(&self) -> &Path {
+        if self.dir.starts_with(&self.home) {
+            &self.home
+        } else {
+            &self.info.files_dir
+        }
+    }
+
+    /// The folders from the root to `dir`, each with its label: a place's
+    /// name where it is one, else its own.
+    fn crumbs(&self) -> Vec<(PathBuf, String)> {
+        let root = self.root().to_path_buf();
+        let mut paths = vec![root.clone()];
+        if let Ok(rest) = self.dir.strip_prefix(&root) {
+            for component in rest.components() {
+                let next = paths
+                    .last()
+                    .map(|last| last.join(component))
+                    .unwrap_or_default();
+                paths.push(next);
+            }
+        }
+        paths
+            .into_iter()
+            .map(|path| {
+                let place = Place::ALL
+                    .into_iter()
+                    .find(|&place| self.place_path(place) == path);
+                let label = place.map_or_else(|| label(&path), |place| place.name().to_owned());
+                (path, label)
+            })
+            .collect()
+    }
+
+    /// Shows `path`, its search, selection and scroll cleared; on failure,
+    /// stays put with a notice.
+    fn show(&mut self, path: PathBuf) -> bool {
+        match list(&path) {
+            Ok(entries) => {
+                self.dir = path;
+                self.entries = entries;
+                self.search.clear();
+                self.notice = None;
+                self.focus = Focus::List;
+                self.clear_selection();
+                self.scroll = 0;
+                self.resort();
+                true
+            }
+            Err(error) => {
+                self.notice = Some(failed("open", &[(label(&path), error)]).unwrap_or_default());
+                false
+            }
+        }
+    }
+
+    /// Goes to `path`, remembering where it came from; coming up out of a
+    /// folder selects that folder.
+    fn go(&mut self, path: PathBuf, history: History) {
+        self.commit_rename();
+        self.menu = None;
+        let from = self.dir.clone();
+        if !self.show(path) {
+            return;
+        }
+        match history {
+            History::Push => {
+                self.back.push(from.clone());
+                self.forward.clear();
+            }
+            History::Back => self.forward.push(from.clone()),
+            History::Forward => self.back.push(from.clone()),
+        }
+        let child = from
+            .strip_prefix(&self.dir)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .map(|child| child.as_os_str().to_owned());
+        if let Some(child) = child {
+            self.select_only(&child);
+            self.reveal(&child);
+        }
+    }
+
+    fn go_back(&mut self) {
+        if let Some(path) = self.back.pop() {
+            self.go(path, History::Back);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(path) = self.forward.pop() {
+            self.go(path, History::Forward);
+        }
+    }
+
+    fn go_up(&mut self) {
+        if self.dir.as_path() == self.root() {
+            return;
+        }
+        if let Some(parent) = self.dir.parent() {
+            self.go(parent.to_path_buf(), History::Push);
+        }
+    }
+
+    fn go_place(&mut self, place: Place) {
+        let path = self.place_path(place);
+        if matches!(place, Place::Downloads | Place::Desktop)
+            && let Err(error) = std::fs::create_dir_all(&path)
+        {
+            self.notice = failed("create", &[(place.name().to_owned(), error)]);
+            return;
+        }
+        self.go(path, History::Push);
+    }
+
+    /// Lists `dir` again, keeping the selection and scroll by name; a
+    /// folder that is gone gives way to its nearest ancestor that lists.
+    fn refresh(&mut self) {
+        loop {
+            if let Ok(entries) = list(&self.dir) {
+                self.entries = entries;
+                break;
+            }
+            self.notice = Some(format!("\"{}\" is no longer available.", label(&self.dir)));
+            self.clear_selection();
+            match self.dir.parent().map(Path::to_path_buf) {
+                Some(parent) if self.dir.as_path() != self.root() => self.dir = parent,
+                _ => {
+                    self.entries.clear();
+                    break;
+                }
+            }
+        }
+        self.resort();
+    }
+
+    fn resort(&mut self) {
+        sort(&mut self.entries, self.sort.0, self.sort.1);
+        self.filter();
+    }
+
+    /// Shows what the hidden-files switch and the search let through, and
+    /// keeps the selection to it.
+    fn filter(&mut self) {
+        let query = self.search.text().to_lowercase();
+        let show_hidden = self.show_hidden;
+        self.shown = (0..self.entries.len())
+            .filter(|&index| {
+                let entry = &self.entries[index];
+                (show_hidden || !entry.hidden())
+                    && (query.is_empty() || entry.label.to_lowercase().contains(&query))
+            })
+            .collect();
+        let shown: HashSet<OsString> = self.shown_names().collect();
+        self.selected.retain(|name| shown.contains(name));
+        for kept in [&mut self.anchor, &mut self.cursor] {
+            if kept.as_ref().is_some_and(|name| !shown.contains(name)) {
+                *kept = None;
+            }
+        }
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|rename| !shown.contains(&rename.name))
+        {
+            self.rename = None;
+        }
+    }
+
+    // ---- Selection ------------------------------------------------------------
+
+    fn shown_names(&self) -> impl Iterator<Item = OsString> + '_ {
+        self.shown
+            .iter()
+            .map(|&index| self.entries[index].name.clone())
+    }
+
+    fn shown_at(&self, position: usize) -> Option<&Entry> {
+        self.entries.get(*self.shown.get(position)?)
+    }
+
+    fn position(&self, name: &OsStr) -> Option<usize> {
+        self.shown
+            .iter()
+            .position(|&index| self.entries[index].name == name)
+    }
+
+    fn entry(&self, name: &OsStr) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+
+    fn select_only(&mut self, name: &OsStr) {
+        self.selected = HashSet::from([name.to_owned()]);
+        self.anchor = Some(name.to_owned());
+        self.cursor = Some(name.to_owned());
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.cursor = None;
+        self.last_press = None;
+    }
+
+    /// Selects the rows from the anchor to `to`, the cursor going there.
+    fn select_to(&mut self, to: usize) {
+        let from = self
+            .anchor
+            .as_deref()
+            .and_then(|anchor| self.position(anchor))
+            .unwrap_or(to);
+        let names: Vec<OsString> = self
+            .shown_names()
+            .skip(from.min(to))
+            .take(from.abs_diff(to) + 1)
+            .collect();
+        self.cursor = self.shown_at(to).map(|entry| entry.name.clone());
+        self.selected = names.into_iter().collect();
+        if self.anchor.is_none() {
+            self.anchor.clone_from(&self.cursor);
+        }
+    }
+
+    /// The selected names, in the order shown.
+    fn targets(&self) -> Vec<OsString> {
+        self.shown_names()
+            .filter(|name| self.selected.contains(name))
+            .collect()
+    }
+
+    /// Scrolls the list so the row of `name` shows.
+    fn reveal(&mut self, name: &OsStr) {
+        if let Some(position) = self.position(name) {
+            self.reveal_row(position);
+        }
+    }
+
+    fn reveal_row(&mut self, position: usize) {
+        let layout = self.layout();
+        let row = layout.row(position, 0);
+        let height = layout.list.height();
+        if row.y() - LIST_PADDING < self.scroll {
+            self.scroll = row.y() - LIST_PADDING;
+        } else if row.bottom() + LIST_PADDING > self.scroll + height {
+            self.scroll = row.bottom() + LIST_PADDING - height;
+        }
+        self.clamp_scroll();
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::new(self.size, self.notice.is_some())
+    }
+
+    /// The list's height with every row shown.
+    fn content_height(&self) -> i32 {
+        let rows = i32::try_from(self.shown.len()).unwrap_or(i32::MAX);
+        rows.saturating_mul(ROW).saturating_add(2 * LIST_PADDING)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max = (self.content_height() - self.layout().list.height()).max(0);
+        self.scroll = self.scroll.clamp(0, max);
+    }
+
+    // ---- What the items do ----------------------------------------------------
+
+    /// Opens `name`, or the cursor's item: a folder here, a file in the
+    /// browser.
+    fn open(&mut self, name: Option<OsString>) {
+        let Some(name) = name.or_else(|| self.cursor.clone()) else {
+            return;
+        };
+        let Some(entry) = self.entry(&name) else {
+            return;
+        };
+        let path = self.dir.join(&name);
+        if entry.is_folder() {
+            self.go(path, History::Push);
+        } else {
+            let label = entry.label.clone();
+            self.request("open", &label, &ShellRequest::Open { path });
+        }
+    }
+
+    /// The selected item's path in the files folder, joined with `/`, when
+    /// it alone is selected and is a regular file the person can download.
+    fn download_path(&self) -> Option<String> {
+        let [name] = self.targets().try_into().ok()?;
+        if !self.entry(&name)?.regular {
+            return None;
+        }
+        let path = self.dir.join(name);
+        let relative = path.strip_prefix(&self.info.files_dir).ok()?;
+        let segments: Option<Vec<&str>> = relative
+            .components()
+            .map(|component| match component {
+                Component::Normal(segment) => segment.to_str(),
+                _ => None,
+            })
+            .collect();
+        Some(segments?.join("/"))
+    }
+
+    fn download(&mut self) {
+        let Some(path) = self.download_path() else {
+            return;
+        };
+        let label = path.rsplit('/').next().unwrap_or_default().to_owned();
+        self.request("download", &label, &ShellRequest::Download { path });
+    }
+
+    /// Asks the desktop to `verb` the item `label` with `request`, with a
+    /// notice when it can't.
+    fn request(&mut self, verb: &str, label: &str, request: &ShellRequest) {
+        let Some(client) = &mut self.client else {
+            return;
+        };
+        match client.request(request) {
+            Ok(info) => {
+                self.style = ShellStyle::resolve(&info.theme);
+                self.info = info;
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some(format!("Couldn't {verb} \"{label}\": {error}.")),
+        }
+    }
+
+    /// Reads the desktop's theme again; returns whether it changed.
+    fn refresh_info(&mut self) -> bool {
+        let Some(client) = &mut self.client else {
+            return false;
+        };
+        let Ok(info) = client.request(&ShellRequest::GetInfo) else {
+            return false;
+        };
+        let changed = info != self.info;
+        self.style = ShellStyle::resolve(&info.theme);
+        self.info = info;
+        changed
+    }
+
+    fn set_clipboard(&mut self, cut: bool) {
+        let paths: Vec<PathBuf> = self
+            .targets()
+            .into_iter()
+            .map(|name| self.dir.join(name))
+            .collect();
+        if !paths.is_empty() {
+            self.clipboard = Some((cut, paths));
+        }
+    }
+
+    /// Puts the selection's paths, one per line, on the system clipboard.
+    fn copy_paths(&mut self) {
+        let paths: Vec<String> = self
+            .targets()
+            .into_iter()
+            .map(|name| self.dir.join(name).to_string_lossy().into_owned())
+            .collect();
+        if !paths.is_empty() {
+            self.copied = Some(paths.join("\n"));
+        }
+    }
+
+    /// Pastes what was cut or copied into `dir`: never over anything, and
+    /// never a folder into itself.
+    fn paste(&mut self) {
+        let Some((cut, paths)) = self.clipboard.clone() else {
+            return;
+        };
+        let into_itself = paths.iter().any(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+                && super::is_into_itself(path, &self.dir)
+        });
+        if into_itself {
+            self.notice = Some("Can't paste a folder into itself.".to_owned());
+            return;
+        }
+        let dir = self.dir.clone();
+        let (verb, outcome) = if cut {
+            ("move", move_all(&paths, &dir))
+        } else {
+            let copied = paths.iter().map(|path| (path, copy_into(path, &dir)));
+            ("paste", collect(copied))
+        };
+        if cut {
+            self.clipboard = None;
+        }
+        self.finish(verb, outcome);
+    }
+
+    /// Lists `dir` again after an operation: what it `made` selected, the
+    /// first in view, and a notice of what failed.
+    fn finish(&mut self, verb: &str, (made, failures): Outcome) {
+        self.refresh();
+        self.notice = failed(verb, &failures);
+        let made: Vec<OsString> = made
+            .iter()
+            .filter(|path| path.parent() == Some(self.dir.as_path()))
+            .filter_map(|path| path.file_name().map(OsStr::to_owned))
+            .collect();
+        if let Some(first) = made.first() {
+            self.select_only(first);
+            self.selected.extend(made.iter().cloned());
+            self.reveal(first);
+        }
+    }
+
+    fn create_folder(&mut self) {
+        self.search.clear();
+        let made = new_folder(&self.dir);
+        let name = made
+            .as_ref()
+            .ok()
+            .and_then(|path| path.file_name())
+            .map(OsStr::to_owned);
+        let outcome = match made {
+            Ok(path) => (vec![path], Vec::new()),
+            Err(error) => (Vec::new(), vec![("New folder".to_owned(), error)]),
+        };
+        self.finish("create", outcome);
+        if let Some(name) = name {
+            self.start_rename(&name);
+            if let Some(rename) = &mut self.rename {
+                rename.field.select_all();
+            }
+        }
+    }
+
+    /// Starts renaming `name` in place, its stem selected.
+    fn start_rename(&mut self, name: &OsStr) {
+        let Some(entry) = self.entry(name) else {
+            return;
+        };
+        let mut field = TextField::new(&entry.label);
+        let stem = match entry.label.rfind('.') {
+            Some(dot) if dot > 0 && !entry.is_folder() => dot,
+            _ => entry.label.len(),
+        };
+        field.select(0..stem);
+        self.rename = Some(Rename {
+            name: name.to_owned(),
+            field,
+        });
+        self.reveal(name);
+    }
+
+    /// Renames the item being renamed to what was typed, if it changed and
+    /// is a valid name nobody has.
+    fn commit_rename(&mut self) {
+        let Some(Rename { name, field }) = self.rename.take() else {
+            return;
+        };
+        let typed = field.text();
+        if typed.trim().is_empty() || OsStr::new(typed) == name {
+            return;
+        }
+        if typed.contains(['/', '\0']) || typed == "." || typed == ".." {
+            self.notice = Some(format!("\"{typed}\" isn't a valid name."));
+            return;
+        }
+        match rename(&self.dir.join(&name), &self.dir.join(typed)) {
+            Ok(()) => self.finish("rename", (vec![self.dir.join(typed)], Vec::new())),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.notice = Some(format!("\"{typed}\" already exists."));
+            }
+            Err(error) => {
+                let label = name.to_string_lossy().into_owned();
+                self.notice = failed("rename", &[(label, error)]);
+            }
+        }
+    }
+
+    fn delete(&mut self, names: &[OsString]) {
+        let failures = names
+            .iter()
+            .filter_map(|name| {
+                let error = remove(&self.dir.join(name)).err()?;
+                Some((name.to_string_lossy().into_owned(), error))
+            })
+            .collect();
+        self.finish("delete", (Vec::new(), failures));
+    }
+
+    fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.filter();
+    }
+
+    fn sort_by(&mut self, column: Column) {
+        self.sort = if self.sort.0 == column {
+            (column, !self.sort.1)
+        } else {
+            // Newest and largest first; names and types from A.
+            (column, matches!(column, Column::Modified | Column::Size))
+        };
+        self.resort();
+    }
+
+    // ---- Menus ------------------------------------------------------------------
+
+    /// The menu for a right click on the row of `target`.
+    fn item_menu(&self, at: (i32, i32), target: OsString) -> Menu {
+        let mut open = vec![Line::Item(Item::Open)];
+        if self.download_path().is_some() {
+            open.push(Line::Item(Item::Download));
+        }
+        let mut edit = vec![Line::Item(Item::Cut), Line::Item(Item::Copy)];
+        if self.clipboard.is_some() {
+            edit.push(Line::Item(Item::Paste));
+        }
+        edit.push(Line::Item(Item::CopyPath));
+        let mut change = Vec::new();
+        if self.selected.len() == 1 {
+            change.push(Line::Item(Item::Rename));
+        }
+        change.push(Line::Item(Item::Delete));
+        Menu::new(at, vec![open, edit, change], Some(target))
+    }
+
+    /// The menu for a right click on the list around the rows.
+    fn background_menu(&self, at: (i32, i32)) -> Menu {
+        let mut make = vec![Line::Item(Item::NewFolder)];
+        if self.clipboard.is_some() {
+            make.push(Line::Item(Item::Paste));
+        }
+        let view = vec![Line::Item(Item::ToggleHidden), Line::Item(Item::Refresh)];
+        Menu::new(at, vec![make, view], None)
+    }
+
+    /// Asks before deleting the selection for good, in a menu at `at`.
+    fn confirm_delete(&mut self, at: (i32, i32)) {
+        let delete = self.targets();
+        let question = match delete.as_slice() {
+            [] => return,
+            [name] => format!("Permanently delete \"{}\"?", name.to_string_lossy()),
+            _ => format!("Permanently delete {} items?", delete.len()),
+        };
+        let mut menu = Menu::new(
+            at,
+            vec![
+                vec![Line::Caption(question)],
+                vec![Line::Item(Item::ConfirmDelete), Line::Item(Item::Cancel)],
+            ],
+            None,
+        );
+        let first = menu.items().next();
+        menu.highlight = first;
+        menu.delete = delete;
+        self.menu = Some(menu);
+    }
+
+    /// Runs the open menu's `index`th line, if it is an item.
+    fn run_menu(&mut self, index: usize) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        let Some(&Line::Item(item)) = menu.lines.get(index) else {
+            self.menu = Some(menu);
+            return;
+        };
+        match item {
+            Item::Open => self.open(menu.target),
+            Item::Download => self.download(),
+            Item::Cut => self.set_clipboard(true),
+            Item::Copy => self.set_clipboard(false),
+            Item::Paste => self.paste(),
+            Item::CopyPath => self.copy_paths(),
+            Item::Rename => {
+                if let Some(target) = menu.target {
+                    self.start_rename(&target);
+                }
+            }
+            Item::Delete => self.confirm_delete(menu.at),
+            Item::NewFolder => self.create_folder(),
+            Item::ToggleHidden => self.toggle_hidden(),
+            Item::Refresh => self.refresh(),
+            Item::ConfirmDelete => self.delete(&menu.delete),
+            Item::Cancel => {}
+        }
+    }
+
+    // ---- Input ------------------------------------------------------------------
+
+    /// The click target at `x`, `y`: the last drawn there wins.
+    fn hit_at(&self, x: i32, y: i32) -> Option<Action> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|&(_, action)| action)
+    }
+
+    fn hovered(&self) -> Option<Action> {
+        let (x, y) = self.pointer?;
+        self.hit_at(x, y)
+    }
+
+    /// The name of the row `action` is, if it is one.
+    fn row_name(&self, action: Option<Action>) -> Option<OsString> {
+        match action {
+            Some(Action::Row(position)) => self.shown_at(position).map(|entry| entry.name.clone()),
+            _ => None,
+        }
+    }
+
+    fn press(&mut self, (x, y): (i32, i32), modifiers: u32) {
+        let hovered = self.hovered();
+        if let Some(menu) = &self.menu {
+            match hovered {
+                Some(Action::Menu(index)) => self.run_menu(index),
+                _ if menu.card.is_some_and(|card| card.contains(x, y)) => {}
+                _ => self.menu = None,
+            }
+            return;
+        }
+        let Some(action) = hovered else {
+            return;
+        };
+        if action == Action::RenameField {
+            if let Some(rename) = &mut self.rename {
+                rename.field.click_at(x);
+            }
+            return;
+        }
+        let row = self.row_name(hovered);
+        self.commit_rename();
+        if !matches!(action, Action::SearchField | Action::ClearSearch) {
+            self.focus = Focus::List;
+        }
+        match action {
+            Action::Place(place) => self.go_place(place),
+            Action::Back => self.go_back(),
+            Action::Forward => self.go_forward(),
+            Action::Up => self.go_up(),
+            Action::Crumb(depth) => {
+                if let Some((path, _)) = self.crumbs().into_iter().nth(depth) {
+                    self.go(path, History::Push);
+                }
+            }
+            Action::SearchField => {
+                self.focus = Focus::Search;
+                self.search.click_at(x);
+            }
+            Action::ClearSearch => {
+                self.search.clear();
+                self.filter();
+            }
+            Action::NewFolder => self.create_folder(),
+            Action::ToggleHidden => self.toggle_hidden(),
+            Action::Sort(column) => self.sort_by(column),
+            Action::Row(_) => {
+                if let Some(name) = row {
+                    self.click_row(name, modifiers);
+                }
+            }
+            Action::Background => self.clear_selection(),
+            Action::DismissNotice => self.notice = None,
+            Action::RenameField | Action::Menu(_) => {}
+        }
+    }
+
+    /// A press on the row of `name`: Ctrl toggles it, Shift selects up to
+    /// it from the anchor, and a second plain press soon after opens it.
+    fn click_row(&mut self, name: OsString, modifiers: u32) {
+        if modifiers & SHIFT != 0 {
+            if let Some(position) = self.position(&name) {
+                self.select_to(position);
+            }
+        } else if modifiers & CONTROL != 0 {
+            if !self.selected.remove(&name) {
+                self.selected.insert(name.clone());
+            }
+            self.anchor = Some(name.clone());
+            self.cursor = Some(name);
+        } else {
+            let double = self
+                .last_press
+                .take()
+                .is_some_and(|(last, at)| last == name && at.elapsed() < DOUBLE_CLICK);
+            self.select_only(&name);
+            if double {
+                self.open(Some(name));
+            } else {
+                self.last_press = Some((name, Instant::now()));
+            }
+        }
+    }
+
+    /// A right click at `at`: a row's menu, or the list's.
+    fn context_menu(&mut self, at: (i32, i32)) {
+        self.menu = None;
+        let hovered = self.hovered();
+        let row = self.row_name(hovered);
+        self.commit_rename();
+        self.focus = Focus::List;
+        if let Some(name) = row {
+            if !self.selected.contains(&name) {
+                self.select_only(&name);
+            }
+            self.menu = Some(self.item_menu(at, name));
+        } else if matches!(hovered, Some(Action::Background | Action::RenameField)) {
+            self.clear_selection();
+            self.menu = Some(self.background_menu(at));
+        }
+    }
+
+    fn menu_key(&mut self, key: u32) -> bool {
+        let Some(menu) = &mut self.menu else {
+            return false;
+        };
+        let items: Vec<usize> = menu.items().collect();
+        let at = menu
+            .highlight
+            .and_then(|highlight| items.iter().position(|&item| item == highlight));
+        match key {
+            KEY_ESC => self.menu = None,
+            KEY_DOWN => {
+                let next = at.map_or(0, |at| (at + 1).min(items.len().saturating_sub(1)));
+                menu.highlight = items.get(next).copied();
+            }
+            KEY_UP => {
+                let next = at.map_or(items.len().saturating_sub(1), |at| at.saturating_sub(1));
+                menu.highlight = items.get(next).copied();
+            }
+            KEY_ENTER | KEY_KPENTER => {
+                if let Some(highlight) = menu.highlight {
+                    self.run_menu(highlight);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn rename_key(&mut self, key: u32, modifiers: u32) -> bool {
+        match key {
+            KEY_ENTER | KEY_KPENTER => self.commit_rename(),
+            KEY_ESC => self.rename = None,
+            _ => {
+                return self
+                    .rename
+                    .as_mut()
+                    .is_some_and(|rename| rename.field.edit(key, modifiers));
+            }
+        }
+        true
+    }
+
+    /// A key for the search field; keys it doesn't take go to the list.
+    fn search_key(&mut self, key: u32, modifiers: u32) -> bool {
+        match key {
+            KEY_ESC if self.search.text().is_empty() => self.focus = Focus::List,
+            KEY_ESC => {
+                self.search.clear();
+                self.filter();
+            }
+            KEY_ENTER | KEY_KPENTER | KEY_DOWN | KEY_TAB => {
+                self.focus = Focus::List;
+                if self.selected.is_empty()
+                    && let Some(first) = self.shown_at(0).map(|entry| entry.name.clone())
+                {
+                    self.select_only(&first);
+                }
+            }
+            _ if self.search.edit(key, modifiers) => self.filter(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn list_key(&mut self, key: u32, modifiers: u32) -> bool {
+        let (ctrl, shift, alt) = (
+            modifiers & CONTROL != 0,
+            modifiers & SHIFT != 0,
+            modifiers & ALT != 0,
+        );
+        match key {
+            KEY_UP if alt => self.go_up(),
+            KEY_LEFT if alt => self.go_back(),
+            KEY_RIGHT if alt => self.go_forward(),
+            KEY_UP | KEY_DOWN | KEY_HOME | KEY_END | KEY_PAGEUP | KEY_PAGEDOWN if !ctrl => {
+                self.step(key, shift);
+            }
+            KEY_ENTER | KEY_KPENTER => self.open(None),
+            KEY_BACKSPACE => self.go_up(),
+            KEY_F2 => {
+                if let [name] = self.targets().as_slice() {
+                    self.start_rename(&name.clone());
+                }
+            }
+            KEY_DELETE => self.delete_key(),
+            KEY_A if ctrl => {
+                self.selected = self.shown_names().collect();
+                if self.cursor.is_none() {
+                    self.cursor = self.shown_at(0).map(|entry| entry.name.clone());
+                }
+            }
+            KEY_ESC if !self.search.text().is_empty() => {
+                self.search.clear();
+                self.filter();
+            }
+            KEY_ESC => self.clear_selection(),
+            KEY_C if ctrl && shift => self.copy_paths(),
+            KEY_C if ctrl => self.set_clipboard(false),
+            KEY_X if ctrl => self.set_clipboard(true),
+            KEY_V if ctrl => self.paste(),
+            KEY_F if ctrl => {
+                self.focus = Focus::Search;
+                self.search.select_all();
+            }
+            KEY_H if ctrl => self.toggle_hidden(),
+            KEY_N if ctrl && shift => self.create_folder(),
+            KEY_F5 => self.refresh(),
+            KEY_R if ctrl => self.refresh(),
+            KEY_TAB => self.focus = Focus::Search,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Moves the cursor for an arrow, Home, End or a page key, selecting
+    /// from the anchor with `extend`.
+    fn step(&mut self, key: u32, extend: bool) {
+        let last = self.shown.len().saturating_sub(1);
+        if self.shown.is_empty() {
+            return;
+        }
+        let page = usize::try_from(self.layout().list.height() / ROW - 1)
+            .unwrap_or(1)
+            .max(1);
+        let current = self.cursor.as_deref().and_then(|name| self.position(name));
+        let target = match (key, current) {
+            (KEY_DOWN, None) | (KEY_HOME, _) => 0,
+            (KEY_UP, None) | (KEY_END, _) => last,
+            (KEY_DOWN, Some(at)) => (at + 1).min(last),
+            (KEY_UP, Some(at)) => at.saturating_sub(1),
+            (KEY_PAGEDOWN, at) => (at.unwrap_or(0) + page).min(last),
+            (_, at) => at.unwrap_or(0).saturating_sub(page),
+        };
+        if extend {
+            self.select_to(target);
+        } else if let Some(name) = self.shown_at(target).map(|entry| entry.name.clone()) {
+            self.select_only(&name);
+        }
+        self.keyboard = true;
+        self.reveal_row(target);
+    }
+
+    /// The Delete key: asks under the cursor's row (or first selected row),
+    /// scrolled into view.
+    fn delete_key(&mut self) {
+        let position = self
+            .cursor
+            .as_deref()
+            .and_then(|name| self.position(name))
+            .or_else(|| {
+                self.shown
+                    .iter()
+                    .position(|&index| self.selected.contains(&self.entries[index].name))
+            });
+        let Some(position) = position else {
+            return;
+        };
+        self.reveal_row(position);
+        let layout = self.layout();
+        let row = layout.row(position, self.scroll);
+        let at = (layout.sheet.x() + 44, layout.list.y() + row.bottom() + 4);
+        self.confirm_delete(at);
+    }
+}
+
+/// Which way a navigation moves through the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum History {
+    Push,
+    Back,
+    Forward,
+}
+
+/// What an operation made, and what failed, by name.
+type Outcome = (Vec<PathBuf>, Vec<(String, io::Error)>);
+
+/// Moves each of `paths` into `dir`, skipping those already in it.
+fn move_all(paths: &[PathBuf], dir: &Path) -> Outcome {
+    let moved = paths
+        .iter()
+        .filter(|path| path.parent() != Some(dir))
+        .map(|path| (path, move_into(path, dir)));
+    collect(moved)
+}
+
+fn collect<'a>(results: impl Iterator<Item = (&'a PathBuf, io::Result<PathBuf>)>) -> Outcome {
+    let mut outcome: Outcome = (Vec::new(), Vec::new());
+    for (path, result) in results {
+        match result {
+            Ok(made) => outcome.0.push(made),
+            Err(error) => outcome.1.push((label(path), error)),
+        }
+    }
+    outcome
+}
+
+/// The notice for what failed to `verb`, if anything did.
+fn failed(verb: &str, failures: &[(String, io::Error)]) -> Option<String> {
+    match failures {
+        [] => None,
+        [(name, error)] => Some(format!("Couldn't {verb} \"{name}\": {}.", error.kind())),
+        [(_, error), ..] => Some(format!(
+            "Couldn't {verb} {} items: {}.",
+            failures.len(),
+            error.kind()
+        )),
+    }
+}
+
+/// A path's last part as shown.
+fn label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// "1 item" or "3 items".
+fn items(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{count} items")
+    }
+}
+
+impl AppView for FilesView {
+    const MIN_SIZE: (i32, i32) = (640, 360);
+
+    fn title(&self) -> &'static str {
+        "Files"
+    }
+
+    fn app_id(&self) -> &'static str {
+        "hotseat-files"
+    }
+
+    fn font(&self) -> Option<&str> {
+        self.style.font.as_deref()
+    }
+
+    fn render(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache, width: u32, height: u32) {
+        self.size = (
+            i32::try_from(width).unwrap_or(i32::MAX),
+            i32::try_from(height).unwrap_or(i32::MAX),
+        );
+        self.clamp_scroll();
+        self.draw(pixmap, labels);
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent) -> bool {
+        match event {
+            PointerEvent::Motion { x, y } => {
+                let before = self.hovered();
+                self.pointer = Some((x, y));
+                let hovered = self.hovered();
+                if let (Some(menu), Some(Action::Menu(index))) = (&mut self.menu, hovered)
+                    && menu.highlight != Some(index)
+                    && matches!(menu.lines.get(index), Some(Line::Item(_)))
+                {
+                    menu.highlight = Some(index);
+                    return true;
+                }
+                hovered != before
+            }
+            PointerEvent::Leave => self.pointer.take().is_some(),
+            PointerEvent::Press { x, y, modifiers } => {
+                self.pointer = Some((x, y));
+                self.keyboard = false;
+                self.press((x, y), modifiers);
+                true
+            }
+            PointerEvent::Release { .. } => false,
+            PointerEvent::Menu { x, y } => {
+                self.pointer = Some((x, y));
+                self.keyboard = false;
+                self.context_menu((x, y));
+                true
+            }
+        }
+    }
+
+    fn on_scroll(&mut self, _x: i32, _y: i32, delta: f32) -> bool {
+        if self.menu.is_some() {
+            return false;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "float to int casts saturate, and a wheel step is small"
+        )]
+        let delta = delta.round() as i32;
+        let before = self.scroll;
+        self.scroll = self.scroll.saturating_add(delta);
+        self.clamp_scroll();
+        self.scroll != before
+    }
+
+    fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
+        if !pressed {
+            return false;
+        }
+        if self.menu.is_some() {
+            return self.menu_key(key);
+        }
+        if self.rename.is_some() {
+            return self.rename_key(key, modifiers);
+        }
+        if self.focus == Focus::Search && self.search_key(key, modifiers) {
+            return true;
+        }
+        self.list_key(key, modifiers)
+    }
+
+    fn on_resize(&mut self, width: u32, height: u32) {
+        self.size = (
+            i32::try_from(width).unwrap_or(i32::MAX),
+            i32::try_from(height).unwrap_or(i32::MAX),
+        );
+        self.clamp_scroll();
+    }
+
+    fn on_focus(&mut self, focused: bool) -> bool {
+        self.focused = focused;
+        if focused {
+            self.refresh_info();
+            self.refresh();
+        } else {
+            self.menu = None;
+        }
+        true
+    }
+
+    fn on_configure(&mut self) -> bool {
+        self.refresh_info()
+    }
+
+    fn take_clipboard(&mut self) -> Option<String> {
+        self.copied.take()
+    }
+
+    fn on_drop(&mut self, x: i32, y: i32, paths: Vec<PathBuf>) -> bool {
+        let into = match self.row_name(self.hit_at(x, y)) {
+            Some(name) if self.entry(&name).is_some_and(Entry::is_folder) => self.dir.join(name),
+            _ => self.dir.clone(),
+        };
+        let outcome = move_all(&paths, &into);
+        self.finish("move", outcome);
+        true
+    }
+}
+
+// ---- Drawing --------------------------------------------------------------------
+
+impl FilesView {
+    /// Draws the window, from the back: the sheet, the sidebar, the bars,
+    /// the list, the sheet's edge and the menu over all.
+    fn draw(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache) {
+        let palette = self.style.palette;
+        let layout = self.layout();
+        let pane = pane::begin(pixmap, &palette, self.size, true);
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
+        // Nothing under an open menu lights up.
+        let pointer = if self.menu.is_some() {
+            None
+        } else {
+            self.pointer
+        };
+        let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
+        {
+            let mut ui = Ui::new(pixmap, labels, palette, (0, 0), window, pointer, &mut hits);
+            let places =
+                Place::ALL.map(|place| (place.glyph(), place.name(), Action::Place(place)));
+            let sidebar = pane.sidebar.map_or(0, Rect::width);
+            ui.sidebar(sidebar, &places, self.selected_place());
+        }
+        {
+            let mut ui = Ui::new(
+                pixmap,
+                labels,
+                palette,
+                (0, 0),
+                pane.sheet,
+                pointer,
+                &mut hits,
+            );
+            self.toolbar(&mut ui, &layout);
+            if let Some(notice) = &self.notice {
+                let sheet = layout.sheet;
+                let rect = Rect::new_clamped(
+                    sheet.x() + LIST_INSET,
+                    TOOLBAR_HEIGHT + LIST_INSET,
+                    sheet.width() - 2 * LIST_INSET,
+                    NOTICE_HEIGHT,
+                );
+                ui.notice(rect, notice, Some(Action::DismissNotice));
+            }
+            self.header(&mut ui, &layout);
+            self.status(&mut ui, &layout);
+        }
+        let mut layer = self
+            .layer
+            .take()
+            .filter(|layer| {
+                (draw::pixmap_width(layer), draw::pixmap_height(layer))
+                    == (layout.list.width(), layout.list.height())
+            })
+            .or_else(|| {
+                let side = |pixels: i32| u32::try_from(pixels).unwrap_or(1);
+                Pixmap::new(side(layout.list.width()), side(layout.list.height()))
+            });
+        if let Some(layer) = &mut layer {
+            layer.fill(Color::TRANSPARENT);
+            let origin = (layout.list.x(), layout.list.y());
+            let mut ui = Ui::new(
+                layer,
+                labels,
+                palette,
+                origin,
+                layout.list,
+                pointer,
+                &mut hits,
+            );
+            self.list(&mut ui, &layout);
+            draw::blit(pixmap, ui.pixmap(), layout.list.x(), layout.list.y());
+        }
+        self.layer = layer;
+        {
+            let mut ui = Ui::new(
+                pixmap,
+                labels,
+                palette,
+                (0, 0),
+                pane.sheet,
+                pointer,
+                &mut hits,
+            );
+            pane.end_in(&mut ui, layout.list, self.scroll, self.content_height());
+        }
+        if let Some(menu) = &mut self.menu {
+            let mut ui = Ui::new(
+                pixmap,
+                labels,
+                palette,
+                (0, 0),
+                window,
+                self.pointer,
+                &mut hits,
+            );
+            menu.card = Some(draw_menu(&mut ui, menu, self.show_hidden));
+        }
+        self.hits = hits;
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui<'_, Action>, layout: &Layout) {
+        let back = (!self.back.is_empty()).then_some(Action::Back);
+        ui.tool_button(layout.back, Glyph::Chevron(Direction::Left), false, back);
+        let forward = (!self.forward.is_empty()).then_some(Action::Forward);
+        ui.tool_button(
+            layout.forward,
+            Glyph::Chevron(Direction::Right),
+            false,
+            forward,
+        );
+        let up = (self.dir.as_path() != self.root()).then_some(Action::Up);
+        ui.tool_button(layout.up, Glyph::Up, false, up);
+        self.breadcrumbs(ui, layout.crumbs);
+        let new_folder = Some(Action::NewFolder);
+        ui.tool_button(layout.new_folder, Glyph::NewFolder, false, new_folder);
+        let hidden = Some(Action::ToggleHidden);
+        ui.tool_button(layout.hidden, Glyph::Eye, self.show_hidden, hidden);
+        self.search_field(ui, layout.search);
+        ui.divider(layout.sheet.x(), TOOLBAR_HEIGHT - 1, layout.sheet.width());
+    }
+
+    /// The folders from the root to `dir`, in `left..right`: as many of the
+    /// last as fit after an ellipsis when not all do.
+    fn breadcrumbs(&self, ui: &mut Ui<'_, Action>, (left, right): (i32, i32)) {
+        let palette = ui.palette;
+        let crumbs = self.crumbs();
+        let current = crumbs.len() - 1;
+        let style = |depth: usize| if depth == current { STRONG } else { BODY };
+        let widths: Vec<i32> = crumbs
+            .iter()
+            .enumerate()
+            .map(|(depth, (_, label))| ui.text_width(label, style(depth)) + 2 * CRUMB_PADDING)
+            .collect();
+        let room = right - left;
+        let span = |from: usize| {
+            widths[from..].iter().sum::<i32>()
+                + CRUMB_SEPARATOR * i32::try_from(current - from).unwrap_or(0)
+        };
+        let ellipsis = ui.text_width("…", BODY) + 2 * CRUMB_PADDING;
+        let center_y = TOOL_TOP + TOOL_BUTTON / 2;
+        let mut x = left;
+        let first = if span(0) <= room {
+            0
+        } else if let Some(first) =
+            (1..=current).find(|&from| ellipsis + CRUMB_SEPARATOR + span(from) <= room)
+        {
+            ui.label_centered(
+                "…",
+                (x + CRUMB_PADDING, center_y),
+                BODY,
+                palette.text_muted,
+                ellipsis,
+            );
+            x += ellipsis + CRUMB_SEPARATOR;
+            icons::glyph(
+                ui.pixmap(),
+                Glyph::SmallChevron(Direction::Right),
+                (x - CRUMB_SEPARATOR / 2, center_y),
+                palette.text_muted,
+            );
+            first
+        } else {
+            current
+        };
+        for (depth, (_, label)) in crumbs.iter().enumerate().skip(first) {
+            let width = widths[depth].min(right - x);
+            let rect = Rect::new_clamped(x, TOOL_TOP + 2, width, CRUMB_HEIGHT);
+            let color = if depth == current {
+                palette.text
+            } else if ui.hit(rect, Action::Crumb(depth)) {
+                ui.fill(rect, to_f32(CONTROL_RADIUS), palette.hover);
+                palette.text
+            } else {
+                palette.text_muted
+            };
+            let room = width - 2 * CRUMB_PADDING;
+            ui.label_centered(
+                label,
+                (x + CRUMB_PADDING, center_y),
+                style(depth),
+                color,
+                room,
+            );
+            x += width;
+            if depth < current {
+                let chevron = (x + CRUMB_SEPARATOR / 2, center_y);
+                icons::glyph(
+                    ui.pixmap(),
+                    Glyph::SmallChevron(Direction::Right),
+                    chevron,
+                    palette.text_muted,
+                );
+                x += CRUMB_SEPARATOR;
+            }
+        }
+    }
+
+    fn search_field(&mut self, ui: &mut Ui<'_, Action>, search: Rect) {
+        let palette = ui.palette;
+        let focused = self.focus == Focus::Search && self.focused;
+        ui.hit(search, Action::SearchField);
+        ui.field(search, PILL_RADIUS, focused);
+        let center_y = search.y() + search.height() / 2;
+        icons::glyph(
+            ui.pixmap(),
+            Glyph::Search,
+            (search.x() + 16, center_y),
+            palette.text_muted,
+        );
+        let empty = self.search.text().is_empty();
+        let end = search.right() - if empty { 10 } else { 28 };
+        let inner = Rect::new_clamped(
+            search.x() + 30,
+            search.y(),
+            end - search.x() - 30,
+            search.height(),
+        );
+        ui.field_text(inner, &mut self.search, focused, "Search");
+        if !empty {
+            // Inset 2, so its corners are concentric with the field's.
+            let clear = Rect::new_clamped(search.right() - 26, search.y() + 2, 24, 24);
+            ui.tool_button(clear, Glyph::Close, false, Some(Action::ClearSearch));
+        }
+    }
+
+    /// The column header, pinned over the list: each column's label, the
+    /// sorted one's with a chevron, clickable to sort.
+    fn header(&self, ui: &mut Ui<'_, Action>, layout: &Layout) {
+        let palette = ui.palette;
+        let top = layout.header;
+        let center_y = top + 15;
+        let last = layout.columns.len() - 1;
+        let content_right = layout.content.0 + layout.content.1;
+        for (index, &(column, x, width)) in layout.columns.iter().enumerate() {
+            let left = if index == 0 {
+                layout.sheet.x() + LIST_INSET
+            } else {
+                x
+            };
+            let right = if index == last {
+                layout.sheet.right() - LIST_INSET
+            } else {
+                x + width
+            };
+            let hovered = ui.hit(
+                Rect::new_clamped(left, top, right - left, HEADER_HEIGHT - 1),
+                Action::Sort(column),
+            );
+            let active = self.sort.0 == column;
+            let color = if active || hovered {
+                palette.text
+            } else {
+                palette.text_muted
+            };
+            let text = match column {
+                Column::Name => "Name",
+                Column::Modified => "Modified",
+                Column::Type => "Type",
+                Column::Size => "Size",
+            };
+            let text_width = ui.text_width(text, CAPTION_STRONG);
+            let (label_x, chevron_x) = if column == Column::Size {
+                (content_right - text_width, content_right - text_width - 7)
+            } else {
+                (x, x + text_width + 7)
+            };
+            ui.label_centered(text, (label_x, center_y), CAPTION_STRONG, color, text_width);
+            if active {
+                let direction = if self.sort.1 {
+                    Direction::Down
+                } else {
+                    Direction::Up
+                };
+                icons::glyph(
+                    ui.pixmap(),
+                    Glyph::SmallChevron(direction),
+                    (chevron_x, center_y),
+                    color,
+                );
+            }
+        }
+        ui.divider(
+            layout.sheet.x(),
+            top + HEADER_HEIGHT - 1,
+            layout.sheet.width(),
+        );
+    }
+
+    /// The status bar: how many items and what is selected on the left,
+    /// what is cut or copied and whether hidden files show on the right.
+    fn status(&self, ui: &mut Ui<'_, Action>, layout: &Layout) {
+        let palette = ui.palette;
+        let (sx, sw) = (layout.sheet.x(), layout.sheet.width());
+        let height = self.size.1;
+        ui.divider(sx, height - STATUS_HEIGHT, sw);
+        let center_y = height - STATUS_HEIGHT / 2;
+        let shown = self.shown.len();
+        let mut left = items(shown);
+        if !self.selected.is_empty() {
+            left = format!("{} of {left} selected", self.selected.len());
+            let bytes: u64 = self
+                .selected
+                .iter()
+                .filter_map(|name| self.entry(name))
+                .filter(|entry| !entry.is_folder())
+                .filter_map(|entry| entry.size)
+                .sum();
+            let files = self
+                .selected
+                .iter()
+                .filter_map(|name| self.entry(name))
+                .any(|entry| !entry.is_folder());
+            if files {
+                left = format!("{left} · {}", size_label(bytes));
+            }
+        }
+        let mut right = Vec::new();
+        if let Some((cut, paths)) = &self.clipboard {
+            let verb = if *cut { "cut" } else { "copied" };
+            right.push(format!("{} {verb}", items(paths.len())));
+        }
+        if self.show_hidden {
+            right.push("Showing hidden files".to_owned());
+        }
+        let right = right.join(" · ");
+        let right_width = ui.text_width(&right, CAPTION).min(sw - 40);
+        let edge = sx + sw - 20;
+        ui.label_centered(
+            &right,
+            (edge - right_width, center_y),
+            CAPTION,
+            palette.text_muted,
+            right_width,
+        );
+        let room = sw - 40 - right_width - if right.is_empty() { 0 } else { 16 };
+        ui.label_centered(
+            &left,
+            (sx + 20, center_y),
+            CAPTION,
+            palette.text_muted,
+            room,
+        );
+    }
+
+    /// What the list shows when it shows nothing: its glyph, title and
+    /// subtitle.
+    fn empty_state(&self) -> Option<(Glyph, &'static str, &'static str)> {
+        if !self.shown.is_empty() {
+            return None;
+        }
+        Some(if self.search.text().is_empty() {
+            (
+                Glyph::Folder,
+                "This folder is empty",
+                "Drop files here or create a new folder.",
+            )
+        } else {
+            (
+                Glyph::Search,
+                "No matching files",
+                "Try a different search term.",
+            )
+        })
+    }
+
+    /// The list on its own layer: the rows in view, or the empty state.
+    fn list(&mut self, ui: &mut Ui<'_, Action>, layout: &Layout) {
+        let (width, height) = (layout.list.width(), layout.list.height());
+        ui.hit(Rect::new_clamped(0, 0, width, height), Action::Background);
+        if let Some((glyph, title, subtitle)) = self.empty_state() {
+            empty_state(ui, (width, height), glyph, (title, subtitle));
+            return;
+        }
+        let first = usize::try_from((self.scroll - LIST_PADDING) / ROW).unwrap_or(0);
+        let count = usize::try_from(height / ROW + 2).unwrap_or(0);
+        let now = SystemTime::now();
+        for position in first..(first + count).min(self.shown.len()) {
+            self.row(ui, layout, position, now);
+        }
+        let Some(rename) = &mut self.rename else {
+            return;
+        };
+        let Some(position) = self
+            .shown
+            .iter()
+            .position(|&index| self.entries[index].name == rename.name)
+        else {
+            return;
+        };
+        let row = layout.row(position, self.scroll);
+        let content_x = layout.content.0 - layout.list.x();
+        let field = Rect::new_clamped(
+            content_x + ICON + ICON_GAP - 6,
+            row.y() + (ROW - FIELD_HEIGHT) / 2,
+            layout.name_width() - 24,
+            FIELD_HEIGHT,
+        );
+        ui.hit(field, Action::RenameField);
+        ui.field(field, CONTROL_RADIUS, true);
+        let inner = Rect::new_clamped(field.x() + 6, field.y(), field.width() - 12, FIELD_HEIGHT);
+        ui.field_text(inner, &mut rename.field, true, "");
+    }
+
+    /// The `position`th row shown, its icon, name and columns.
+    fn row(&self, ui: &mut Ui<'_, Action>, layout: &Layout, position: usize, now: SystemTime) {
+        let palette = ui.palette;
+        let Some(entry) = self.shown_at(position) else {
+            return;
+        };
+        let rect = layout.row(position, self.scroll);
+        let hovered = ui.hit(rect, Action::Row(position));
+        let selected = |position: Option<usize>| {
+            position
+                .and_then(|position| self.shown_at(position))
+                .is_some_and(|entry| self.selected.contains(&entry.name))
+        };
+        let path = self.dir.join(&entry.name);
+        let cut = self
+            .clipboard
+            .as_ref()
+            .is_some_and(|(cut, paths)| *cut && paths.contains(&path));
+        let fade = |color| fade(color, cut);
+        let radius = to_f32(CONTROL_RADIUS);
+        if selected(Some(position)) {
+            // Selected neighbours merge into one band.
+            let above = if selected(position.checked_sub(1)) {
+                0.0
+            } else {
+                radius
+            };
+            let below = if selected(Some(position + 1)) {
+                0.0
+            } else {
+                radius
+            };
+            let fill = if self.focused && self.focus == Focus::List {
+                with_alpha(palette.accent, SELECTED_ALPHA)
+            } else {
+                palette.pressed
+            };
+            draw::fill_rounded(
+                ui.pixmap(),
+                rect,
+                [above, above, below, below],
+                fade(fill),
+                Transform::identity(),
+            );
+        } else if hovered {
+            ui.fill(rect, radius, fade(palette.hover));
+        }
+        self.cells(ui, layout, entry, (rect.y() + ROW / 2, cut), now);
+        let ring =
+            self.keyboard && self.focus == Focus::List && self.cursor.as_ref() == Some(&entry.name);
+        if ring {
+            draw::stroke_rounded(
+                ui.pixmap(),
+                rect,
+                [radius; 4],
+                2.0,
+                palette.accent,
+                Transform::identity(),
+            );
+        }
+    }
+
+    /// A row's icon, name and columns, centered on `center_y`, faded when
+    /// the item is `cut`.
+    fn cells(
+        &self,
+        ui: &mut Ui<'_, Action>,
+        layout: &Layout,
+        entry: &Entry,
+        (center_y, cut): (i32, bool),
+        now: SystemTime,
+    ) {
+        let palette = ui.palette;
+        let fade = |color| fade(color, cut);
+        let content_x = layout.content.0 - layout.list.x();
+        let (glyph, glyph_color) = match entry.kind {
+            Kind::Folder => (Glyph::Folder, palette.accent),
+            Kind::Image => (Glyph::Image, palette.text_muted),
+            Kind::Pdf => (Glyph::Pdf, palette.text_muted),
+            Kind::Text => (Glyph::Text, palette.text_muted),
+            Kind::Code => (Glyph::Code, palette.text_muted),
+            Kind::Archive => (Glyph::Archive, palette.text_muted),
+            Kind::File => (Glyph::File, palette.text_muted),
+        };
+        icons::glyph(
+            ui.pixmap(),
+            glyph,
+            (content_x + ICON / 2, center_y),
+            fade(glyph_color),
+        );
+        let renaming = self
+            .rename
+            .as_ref()
+            .is_some_and(|rename| rename.name == entry.name);
+        if !renaming {
+            let room = layout.name_width() - ICON - ICON_GAP - CELL_PADDING;
+            ui.label_centered(
+                &entry.label,
+                (content_x + ICON + ICON_GAP, center_y),
+                BODY,
+                fade(palette.text),
+                room,
+            );
+        }
+        let muted = fade(palette.text_muted);
+        for &(column, x, width) in layout.columns.iter().skip(1) {
+            let x = x - layout.list.x();
+            match column {
+                Column::Modified => {
+                    let text = entry
+                        .modified
+                        .map(|modified| modified_label(modified, now))
+                        .unwrap_or_default();
+                    ui.label_centered(
+                        &text,
+                        (x, center_y),
+                        CAPTION.tabular(),
+                        muted,
+                        width - CELL_PADDING,
+                    );
+                }
+                Column::Type => {
+                    ui.label_centered(
+                        &entry.type_label,
+                        (x, center_y),
+                        CAPTION,
+                        muted,
+                        width - CELL_PADDING,
+                    );
+                }
+                Column::Size => {
+                    let text = entry
+                        .size
+                        .filter(|_| !entry.is_folder())
+                        .map_or_else(|| "—".to_owned(), size_label);
+                    let style = CAPTION.tabular();
+                    let room = width - CELL_PADDING;
+                    let text_width = ui.text_width(&text, style).min(room);
+                    let right = x + width;
+                    ui.label_centered(&text, (right - text_width, center_y), style, muted, room);
+                }
+                Column::Name => {}
+            }
+        }
+    }
+}
+
+/// `color`, at half its alpha for an item that is cut.
+const fn fade(color: ColorU8, cut: bool) -> ColorU8 {
+    if cut {
+        with_alpha(color, color.alpha() / 2)
+    } else {
+        color
+    }
+}
+
+/// An empty list's chip, title and subtitle, centered in a layer of
+/// `size`.
+fn empty_state(
+    ui: &mut Ui<'_, Action>,
+    (width, height): (i32, i32),
+    glyph: Glyph,
+    (title, subtitle): (&str, &str),
+) {
+    let palette = ui.palette;
+    let top = (height - EMPTY_GROUP) / 2 - EMPTY_LIFT;
+    let chip = Rect::new_clamped((width - EMPTY_CHIP) / 2, top, EMPTY_CHIP, EMPTY_CHIP);
+    ui.fill(chip, to_f32(CARD_RADIUS), palette.hover);
+    let center = (chip.x() + EMPTY_CHIP / 2, chip.y() + EMPTY_CHIP / 2);
+    icons::glyph(ui.pixmap(), glyph, center, palette.text_muted);
+    let room = width - 48;
+    for (text, style, color, center_y) in [
+        (title, STRONG, palette.text, chip.bottom() + 12 + 8),
+        (
+            subtitle,
+            CAPTION,
+            palette.text_muted,
+            chip.bottom() + 12 + 16 + 4 + 8,
+        ),
+    ] {
+        let text_width = ui.text_width(text, style).min(room);
+        ui.label_centered(
+            text,
+            ((width - text_width) / 2, center_y),
+            style,
+            color,
+            room,
+        );
+    }
+}
+
+/// Draws `menu`; returns its card.
+fn draw_menu(ui: &mut Ui<'_, Action>, menu: &Menu, show_hidden: bool) -> Rect {
+    let entries: Vec<MenuEntry<'_, Action>> = menu
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| match line {
+            Line::Item(item) => MenuEntry::Item(MenuItem {
+                label: item.label(),
+                shortcut: item.shortcut(),
+                checked: (*item == Item::ToggleHidden).then_some(show_hidden),
+                danger: item.danger(),
+                action: Action::Menu(index),
+            }),
+            Line::Caption(text) => MenuEntry::Caption(text),
+            Line::Divider => MenuEntry::Divider,
+        })
+        .collect();
+    ui.menu(menu.at, &entries, menu.highlight)
+}

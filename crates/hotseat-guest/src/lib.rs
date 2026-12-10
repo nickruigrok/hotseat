@@ -13,8 +13,10 @@
 //! - [`audio`]: the speaker, into the encoder.
 //! - [`control`]: the link to the host, and the session behind it.
 //! - [`files`]: files the host puts on the Seat and gets from it.
+//! - [`file_uri`]: `file:` URIs and the `text/uri-list`s that carry them.
 //! - [`shell_ipc`]: the desktop's local socket for the built-in apps.
 //! - [`settings`]: the built-in Settings app.
+//! - [`files_app`]: the built-in Files app.
 //! - [`cdp`]: the browser's `DevTools` protocol, on the Seat's loopback.
 //! - [`egress`]: the apps' way out, through the host's egress proxy.
 //! - [`init`]: PID 1's duties and starting apps.
@@ -35,7 +37,11 @@ pub mod damage;
 pub mod egress;
 pub mod encoder;
 #[cfg(unix)]
+pub mod file_uri;
+#[cfg(unix)]
 pub mod files;
+#[cfg(unix)]
+pub mod files_app;
 #[cfg(unix)]
 pub mod init;
 #[cfg(target_os = "linux")]

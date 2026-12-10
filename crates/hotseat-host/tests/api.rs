@@ -2043,6 +2043,110 @@ async fn files_go_to_the_seat_and_come_back_whoever_drives() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_driving_viewer_token_for_the_seat_moves_files() {
+    let host = Host::start(Some("k")).await;
+    let id = host.create_seat(json!({})).await;
+    let other = host.create_seat(json!({})).await;
+    let file = format!("/v1/seats/{id}/files/drops/q1 report.pdf");
+    let bearing = |token: &str| format!("Bearer {token}");
+    let put = |auth: String| {
+        let file = file.clone();
+        let host = &host;
+        async move {
+            host.send(
+                Method::PUT,
+                &file.replace(' ', "%20"),
+                &[("authorization", &auth)],
+                Bytes::from_static(b"%PDF"),
+            )
+            .await
+        }
+    };
+    let get = |auth: String, query: &'static str| {
+        let file = file.clone();
+        let host = &host;
+        async move {
+            host.request(
+                Method::GET,
+                &format!("{}{query}", file.replace(' ', "%20")),
+                &[("authorization", &auth)],
+                None,
+            )
+            .await
+        }
+    };
+
+    let human = host.viewer_token(&id, "human").await;
+    let written = put(bearing(&human)).await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.text());
+    let read = get(bearing(&human), "").await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text());
+    assert_eq!(read.body, &b"%PDF"[..]);
+    assert_eq!(read.headers.get("content-disposition"), None);
+    let saved = get(bearing(&human), "?download=1").await;
+    assert_eq!(saved.body, &b"%PDF"[..]);
+    assert_eq!(
+        saved
+            .headers
+            .get("content-disposition")
+            .map(HeaderValue::as_bytes),
+        Some(&b"attachment; filename=\"q1 report.pdf\""[..])
+    );
+    assert_eq!(
+        saved
+            .headers
+            .get("x-content-type-options")
+            .map(HeaderValue::as_bytes),
+        Some(&b"nosniff"[..])
+    );
+
+    // Watching moves no files.
+    let observe = host.viewer_token(&id, "observe").await;
+    assert_eq!(put(bearing(&observe)).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get(bearing(&observe), "").await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Another Seat's driver, a forged, an expired or no token gets nothing.
+    let for_other = host.viewer_token(&other, "human").await;
+    let expired = TokenSigner::from_key(KEY)
+        .sign(&id, ViewerScope::Human, 1, 1_000)
+        .expect("signs")
+        .token;
+    for auth in [
+        bearing(&for_other),
+        bearing("bogus.token"),
+        bearing(&expired),
+        String::new(),
+    ] {
+        assert_eq!(put(auth.clone()).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(get(auth, "").await.status, StatusCode::UNAUTHORIZED);
+    }
+    // A driver's token opens no other route.
+    let seat = host
+        .request(
+            Method::GET,
+            &format!("/v1/seats/{id}"),
+            &[("authorization", &bearing(&human))],
+            None,
+        )
+        .await;
+    assert_eq!(seat.status, StatusCode::UNAUTHORIZED);
+
+    // The API key still moves files.
+    let read = host
+        .call(
+            Method::GET,
+            &format!("/v1/seats/{id}/files/drops/q1%20report.pdf"),
+            None,
+        )
+        .await;
+    assert_eq!(read.body, &b"%PDF"[..]);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cdp_action_reaches_the_browser_while_the_agent_drives() {
     let fake = FakeCdp::start(|port| json!([page(port, "A"), page(port, "B")])).await;
     let host = Host::start_on(Arc::new(ThreadDriver::with_cdp(fake.port)), Some("key")).await;

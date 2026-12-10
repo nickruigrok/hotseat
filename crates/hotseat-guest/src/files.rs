@@ -10,6 +10,7 @@
 //! file is written under a fresh temporary name and renamed over the
 //! target, so nobody ever reads half of it.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -23,6 +24,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
+use crate::file_uri;
 use crate::init::{SeatUser, seat_home};
 
 /// The files directory under the apps' home.
@@ -175,7 +177,52 @@ impl FilesRoot {
         written.map(|()| u64::try_from(data.len()).unwrap_or(MAX_BYTES))
     }
 
+    /// Checks that `path`, relative to the directory, is a regular file
+    /// the host may get, as [`FilesRoot::get`] would read it.
+    ///
+    /// # Errors
+    ///
+    /// Why it can't be got.
+    pub fn check(&self, path: &str) -> Result<(), String> {
+        self.open_file(path)
+            .map(drop)
+            .map_err(|failure| failure.message)
+    }
+
+    /// `paths`, relative to the directory, as a `text/uri-list` of `file:`
+    /// URIs (RFC 8089), one per line ending in CRLF: what an app is handed
+    /// for files dropped on it. Paths [`file_path_segments`] refuses are
+    /// left out; `None` when none is left.
+    #[must_use]
+    pub fn uri_list(&self, paths: &[String]) -> Option<Vec<u8>> {
+        let mut list = Vec::new();
+        for path in paths {
+            let Ok(segments) = file_path_segments(path) else {
+                continue;
+            };
+            let path: PathBuf = std::iter::once(self.dir.as_os_str())
+                .chain(segments.iter().map(OsStr::new))
+                .collect();
+            list.extend_from_slice(file_uri::encode(&path).as_bytes());
+            list.extend_from_slice(b"\r\n");
+        }
+        (!list.is_empty()).then_some(list)
+    }
+
     fn try_get(&self, path: &str) -> Result<Vec<u8>, Failure> {
+        let fd = self.open_file(path)?;
+        let mut data = Vec::new();
+        File::from(fd).take(MAX_BYTES + 1).read_to_end(&mut data)?;
+        if data.len() > MAX_FILE_BYTES {
+            return Err(Failure::too_large());
+        }
+        Ok(data)
+    }
+
+    /// Opens the regular file at `path` for reading: one the Seat user
+    /// owns, no larger than [`MAX_FILE_BYTES`], reached through no symbolic
+    /// link.
+    fn open_file(&self, path: &str) -> Result<OwnedFd, Failure> {
         let segments = segments(path)?;
         let Some((name, dirs)) = segments.split_last() else {
             return Err(Failure::new("invalid_path", "the path is empty"));
@@ -207,12 +254,7 @@ impl FilesRoot {
         if u64::try_from(stat.st_size).map_or(true, |size| size > MAX_BYTES) {
             return Err(Failure::too_large());
         }
-        let mut data = Vec::new();
-        File::from(fd).take(MAX_BYTES + 1).read_to_end(&mut data)?;
-        if data.len() > MAX_FILE_BYTES {
-            return Err(Failure::too_large());
-        }
-        Ok(data)
+        Ok(fd)
     }
 
     /// Opens the directory itself, making it when `create` and it isn't
@@ -424,6 +466,35 @@ mod tests {
         assert_eq!(code(&root.put("link/planted", b"x")), "invalid_path");
         assert_eq!(code(&root.get("link/secret")), "invalid_path");
         assert!(!sandbox.outside().join("planted").exists());
+    }
+
+    #[test]
+    fn a_download_is_checked_as_a_get_would_read_it() {
+        let sandbox = Sandbox::new("check");
+        let root = sandbox.root();
+        assert!(matches!(
+            root.put("a/q1.pdf", b"%PDF"),
+            FileOutcome::PutOk { .. }
+        ));
+        symlink(sandbox.outside().join("secret"), sandbox.files().join("t")).expect("linked");
+        assert_eq!(root.check("a/q1.pdf"), Ok(()));
+        for refused in ["t", "a", "missing", "../outside/secret", ""] {
+            assert!(root.check(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn dropped_files_are_listed_as_file_uris_in_the_directory() {
+        let root = FilesRoot::new(PathBuf::from("/home/seat/my files"), None);
+        let paths = ["q1 report.pdf", "../escape", "a/ü#?.png", "/etc/passwd"].map(str::to_owned);
+        assert_eq!(
+            root.uri_list(&paths).as_deref(),
+            Some(
+                &b"file:///home/seat/my%20files/q1%20report.pdf\r\n\
+                   file:///home/seat/my%20files/a/%C3%BC%23%3F.png\r\n"[..]
+            )
+        );
+        assert_eq!(root.uri_list(&paths[1..2]), None);
     }
 
     #[test]

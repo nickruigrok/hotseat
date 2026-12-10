@@ -138,6 +138,16 @@ Comment=Appearance, desktop and system settings
 Exec=/sbin/hotseat-guest settings
 EOF
 chmod 0644 "$root/usr/local/share/applications/hotseat-settings.desktop"
+cat <<'EOF' >"$root/usr/local/share/applications/hotseat-files.desktop"
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Browse and manage files
+Exec=/sbin/hotseat-guest files
+Icon=hotseat-files
+Categories=System;FileManager;
+EOF
+chmod 0644 "$root/usr/local/share/applications/hotseat-files.desktop"
 for hidden in foot-server footclient; do
   cat <<'EOF' >"$root/usr/local/share/applications/${hidden}.desktop"
 [Desktop Entry]
