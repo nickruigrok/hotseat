@@ -154,7 +154,9 @@ pub fn move_to_trash(home: &Path, path: &Path) -> io::Result<TrashEntry> {
 /// When the Trash is there but can't be read.
 pub fn list_trash(home: &Path) -> io::Result<Vec<TrashEntry>> {
     let Some(TrashDirs {
-        _lock, files, info, ..
+        trash: _lock,
+        files,
+        info,
     }) = existing(home, FlockOperation::LockShared)?
     else {
         return Ok(Vec::new());
@@ -200,7 +202,9 @@ pub fn restore_from_trash(home: &Path, name: &OsStr) -> io::Result<PathBuf> {
     let name = plain(name)?;
     let home_fd = open_dir(CWD, home)?;
     let TrashDirs {
-        _lock, files, info, ..
+        trash: _lock,
+        files,
+        info,
     } = existing_in(&home_fd, FlockOperation::LockExclusive)?.ok_or(io::ErrorKind::NotFound)?;
     let info_name = info_name(name);
     let (original, _) =
@@ -227,38 +231,88 @@ pub fn restore_from_trash(home: &Path, name: &OsStr) -> io::Result<PathBuf> {
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a name that isn't one plain segment, or why it
+/// `InvalidInput` for `name` that isn't one plain segment, or why it
 /// couldn't be deleted.
 pub fn delete_permanently(home: &Path, name: &OsStr) -> io::Result<()> {
     let name = plain(name)?;
+    let home_fd = open_dir(CWD, home)?;
+    let owner = owner(&home_fd)?;
     let TrashDirs {
-        _lock, files, info, ..
-    } = existing(home, FlockOperation::LockExclusive)?.ok_or(io::ErrorKind::NotFound)?;
-    remove_at(&files, &CString::new(name.as_bytes())?, 0)?;
-    match unlinkat(&info, info_name(name).as_os_str(), AtFlags::empty()) {
+        trash, files, info, ..
+    } = existing_in(&home_fd, FlockOperation::LockExclusive)?.ok_or(io::ErrorKind::NotFound)?;
+    let stat = statat(&files, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let staged = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+        let (staging_name, staging) = make_staging(&trash, owner)?;
+        let c_name = CString::new(name.as_bytes())?;
+        if let Err(errno) = renameat_with(&files, name, &staging, name, RenameFlags::NOREPLACE) {
+            if errno == Errno::ACCESS {
+                let mode = Mode::from_raw_mode(stat.st_mode & 0o7777);
+                unlock_dir(&files, &c_name, mode | Mode::RWXU)?;
+                renameat_with(&files, name, &staging, name, RenameFlags::NOREPLACE)?;
+            } else {
+                let _ = unlinkat(&trash, staging_name.as_c_str(), AtFlags::REMOVEDIR);
+                return Err(errno.into());
+            }
+        }
+        Some(staging_name)
+    } else {
+        unlinkat(&files, name, AtFlags::empty())?;
+        None
+    };
+    let info_removed = match unlinkat(&info, info_name(name).as_os_str(), AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
-        Err(errno) => Err(errno.into()),
+        Err(errno) => Err(io::Error::from(errno)),
+    };
+    // Release the cross-process lock before recursively deleting directories
+    // so concurrent desktop/Files operations never stall behind a large delete.
+    drop((files, info));
+    let _ = flock(&trash, FlockOperation::Unlock);
+    if let Some(staging_name) = staged {
+        remove_at(&trash, &staging_name, 0)?;
     }
+    info_removed
 }
 
 /// Deletes everything in the Trash for good.
+///
+/// Swaps `files` and `info` into a private staging directory under `flock`
+/// in O(1) time, recreates fresh empty directories, releases `flock`, and
+/// removes the staged tree completely unlocked so large empties never block
+/// concurrent Trash operations on the desktop thread.
 ///
 /// # Errors
 ///
 /// Why something couldn't be deleted.
 pub fn empty_trash(home: &Path) -> io::Result<()> {
+    let home_fd = match open_dir(CWD, home) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(errno) => return Err(errno.into()),
+    };
+    let owner = owner(&home_fd)?;
     let Some(TrashDirs {
-        _lock, files, info, ..
-    }) = existing(home, FlockOperation::LockExclusive)?
+        trash, files, info, ..
+    }) = existing_in(&home_fd, FlockOperation::LockExclusive)?
     else {
         return Ok(());
     };
-    for dir in [&files, &info] {
-        for child in children(dir)? {
-            remove_at(dir, &child, 0)?;
-        }
+    let has_items = !children(&files)?.is_empty() || !children(&info)?.is_empty();
+    if !has_items {
+        return Ok(());
     }
-    Ok(())
+    let (staging_name, staging) = make_staging(&trash, owner)?;
+    drop((files, info));
+    renameat_with(&trash, FILES, &staging, FILES, RenameFlags::NOREPLACE)?;
+    if let Err(errno) = renameat_with(&trash, INFO, &staging, INFO, RenameFlags::NOREPLACE) {
+        let _ = renameat_with(&staging, FILES, &trash, FILES, RenameFlags::NOREPLACE);
+        let _ = unlinkat(&trash, staging_name.as_c_str(), AtFlags::REMOVEDIR);
+        return Err(errno.into());
+    }
+    let _ = walk(&trash, &[OsStr::new(FILES)], true, owner)?;
+    let _ = walk(&trash, &[OsStr::new(INFO)], true, owner)?;
+    drop(staging);
+    let _ = flock(&trash, FlockOperation::Unlock);
+    remove_at(&trash, &staging_name, 0)
 }
 
 /// Whether nothing is in the Trash: one look at its `files`, cheap enough
@@ -345,12 +399,34 @@ fn children(dir: &OwnedFd) -> io::Result<Vec<CString>> {
 }
 
 /// Open Trash folders, keeping the `flock` on `.local/share/Trash` held
-/// until dropped so concurrent moves, restores and empties never split a
-/// file from its `.trashinfo`.
+/// until unlocked or dropped so concurrent moves, restores and empties never
+/// split a file from its `.trashinfo`.
 struct TrashDirs {
-    _lock: OwnedFd,
+    trash: OwnedFd,
     files: OwnedFd,
     info: OwnedFd,
+}
+
+/// Creates a fresh private staging directory inside `trash` for unlocked
+/// recursive deletion.
+fn make_staging(trash: &OwnedFd, owner: Owner) -> io::Result<(CString, OwnedFd)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..MAX_NAME_ATTEMPTS {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = CString::new(format!(".emptying-{pid}-{seq}"))?;
+        match mkdirat(trash, name.as_c_str(), Mode::RWXU) {
+            Ok(()) => {
+                let fd = open_dir(trash, name.as_c_str())?;
+                chown(&fd, owner)?;
+                return Ok((name, fd));
+            }
+            Err(Errno::EXIST) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 fn lock_trash(trash: &OwnedFd, op: FlockOperation) -> io::Result<()> {
@@ -380,11 +456,7 @@ fn existing_in(home: &OwnedFd, op: FlockOperation) -> io::Result<Option<TrashDir
         lock_trash(&trash, op)?;
         let files = open_dir(&trash, FILES)?;
         let info = open_dir(&trash, INFO)?;
-        Ok(TrashDirs {
-            _lock: trash,
-            files,
-            info,
-        })
+        Ok(TrashDirs { trash, files, info })
     });
     match opened {
         Ok(trash) => Ok(Some(trash)),
