@@ -18,7 +18,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, renameat, statat, unlinkat};
 use rustix::io::Errno;
 use serde_json::{Map, Value};
 
@@ -27,6 +27,9 @@ use crate::init::SeatUser;
 
 /// The browser's user data folder, under the apps' home.
 const USER_DATA: [&str; 2] = [".config", "hotseat-chromium"];
+/// Chromium's profile lock symlink in the user data folder, created while
+/// a browser process owns the profile and removed on clean shutdown.
+const SINGLETON_LOCK: &str = "SingletonLock";
 /// The profile within it.
 const PROFILE: &str = "Default";
 /// Where the profile keeps its sessions.
@@ -52,6 +55,25 @@ pub fn user_data_dir(home: &Path) -> PathBuf {
         .fold(home.to_path_buf(), |dir, name| dir.join(name))
 }
 
+/// Whether Chromium's profile lock (`SingletonLock`) is present in the
+/// browser's user data folder in `home`, refusing symlinks and foreign
+/// owners along the path.
+///
+/// # Errors
+///
+/// When a link or another user's folder is in the way, or the folder can't
+/// be read.
+pub fn is_locked(home: &Path, user: Option<SeatUser>) -> io::Result<bool> {
+    let Some(user_data) = open_user_data(home, user)? else {
+        return Ok(false);
+    };
+    match statat(&user_data, SINGLETON_LOCK, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Removes the last session from the browser's profile in the apps'
 /// `home` and marks its last exit clean, so the browser starts with only
 /// the page it is given. A profile not made yet is ready as it is. `user`
@@ -62,19 +84,30 @@ pub fn user_data_dir(home: &Path) -> PathBuf {
 /// When a link or another user's folder or file is in the way, or the
 /// profile can't be read or written.
 pub fn forget_last_session(home: &Path, user: Option<SeatUser>) -> io::Result<()> {
-    let home = rustix::fs::open(home, DIR_FLAGS, Mode::empty())?;
-    owned(&home, user)?;
-    let mut profile = home;
-    for name in USER_DATA.into_iter().chain([PROFILE]) {
-        let Some(dir) = open_dir(&profile, name, user)? else {
-            return Ok(());
-        };
-        profile = dir;
-    }
+    let Some(user_data) = open_user_data(home, user)? else {
+        return Ok(());
+    };
+    let Some(profile) = open_dir(&user_data, PROFILE, user)? else {
+        return Ok(());
+    };
     if let Some(sessions) = open_dir(&profile, SESSIONS, user)? {
         remove_sessions(&sessions)?;
     }
     mark_clean_exit(&profile, user)
+}
+
+/// Opens the browser's user data folder in `home`, refusing links or
+/// another user's folder at every component; `None` if it doesn't exist.
+fn open_user_data(home: &Path, user: Option<SeatUser>) -> io::Result<Option<OwnedFd>> {
+    let mut dir = rustix::fs::open(home, DIR_FLAGS, Mode::empty())?;
+    owned(&dir, user)?;
+    for name in USER_DATA {
+        let Some(next) = open_dir(&dir, name, user)? else {
+            return Ok(None);
+        };
+        dir = next;
+    }
+    Ok(Some(dir))
 }
 
 /// The folder `name` in `dir`, refusing a link or a folder not `user`'s;
@@ -355,5 +388,13 @@ mod tests {
         assert!(forget_last_session(&dir, Some(stranger)).is_err());
         assert!(profile(&dir).join("Sessions/Session_13370001").exists());
         assert_eq!(preferences(&dir)["profile"]["exit_type"], "Crashed");
+    }
+
+    #[test]
+    fn singleton_lock_reports_whether_a_browser_holds_the_profile() {
+        let dir = crashed_profile();
+        assert!(!is_locked(&dir, Some(me())).expect("unlocked"));
+        symlink("seat-1234", user_data_dir(&dir).join(SINGLETON_LOCK)).expect("locked");
+        assert!(is_locked(&dir, Some(me())).expect("locked"));
     }
 }

@@ -1653,9 +1653,12 @@ impl Session {
         action: &ControlAction,
     ) -> Option<ActionOutcome> {
         let arbiter = &self.arbiter;
-        let run = || match run_action(arbiter, compositor, &lock(&self.refs), action) {
-            Ok(outcome) => Some(outcome),
-            Err(unseen) => self.scroll_first(id, action, unseen),
+        let run = || {
+            let mut refs = lock(&self.refs);
+            match run_action(arbiter, compositor, &refs, action) {
+                Ok(outcome) => Some(outcome),
+                Err(unseen) => self.scroll_first(id, action, unseen, &mut refs),
+            }
         };
         match arbiter.dispatch_agent_action(action, run) {
             Ok(outcome) => outcome,
@@ -1670,6 +1673,7 @@ impl Session {
         id: u64,
         action: &ControlAction,
         unseen: Box<Unseen>,
+        refs: &mut RefMap,
     ) -> Option<ActionOutcome> {
         let element_ref = unseen.element_ref.clone();
         let job = IoJob {
@@ -1685,7 +1689,18 @@ impl Session {
             .jobs
             .as_ref()
             .is_some_and(|jobs| jobs.send(job).is_ok());
-        (!sent).then(|| offscreen(&element_ref, "the Seat can't scroll it into view"))
+        if sent {
+            // Scrolling changes where every element in the window sits, so
+            // invalidate the cached pre-scroll positions before any later
+            // click can use them.
+            *refs = RefMap::default();
+            None
+        } else {
+            Some(offscreen(
+                &element_ref,
+                "the Seat can't scroll it into view",
+            ))
+        }
     }
 
     /// Clicks where a ref's element came to rest once scrolled into view,
@@ -2230,6 +2245,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         home: (!names_profile(&config.browser_args)).then(|| config.home.clone()),
         user: config.user,
         cdp_port: config.cdp_port,
+        last_launch: Mutex::new(None),
     };
     let mut compositor = Compositor::new(
         &socket,
@@ -2480,10 +2496,39 @@ struct FreshBrowser {
     user: Option<SeatUser>,
     /// Where its `DevTools` answer while it runs.
     cdp_port: u16,
+    /// When a browser launch last succeeded, so back-to-back launches do
+    /// not clean the profile while the first browser is still starting up.
+    last_launch: Mutex<Option<Instant>>,
 }
 
 /// How long the browser's `DevTools` have to answer on the loopback.
 const BROWSER_PROBE: Duration = Duration::from_millis(200);
+/// Window after spawning the browser during which it may still be starting
+/// up before creating `SingletonLock` or binding `DevTools`.
+const BROWSER_START_GRACE: Duration = Duration::from_secs(5);
+
+impl FreshBrowser {
+    fn recently_launched(&self) -> bool {
+        lock(&self.last_launch).is_some_and(|at| at.elapsed() < BROWSER_START_GRACE)
+    }
+
+    fn note_launch(&self) {
+        *lock(&self.last_launch) = Some(Instant::now());
+    }
+
+    fn profile_in_use(&self, home: &Path) -> bool {
+        if self.recently_launched() || browser_running(self.cdp_port) {
+            return true;
+        }
+        match profile::is_locked(home, self.user) {
+            Ok(locked) => locked,
+            Err(error) => {
+                tracing::warn!(%error, "couldn't check browser profile lock; leaving last session alone");
+                true
+            }
+        }
+    }
+}
 
 /// Starts what `request` asks for with `launcher`. A browser not yet
 /// running, asked for a page, forgets its last session first, so it opens
@@ -2497,14 +2542,24 @@ fn start_app(
         LaunchRequest::Browser(url) => {
             if url.is_some()
                 && let Some(home) = &fresh.home
-                && !browser_running(fresh.cdp_port)
+                && !fresh.profile_in_use(home)
                 && let Err(error) = profile::forget_last_session(home, fresh.user)
             {
                 tracing::warn!(%error, "the browser's last session stays; it may reopen its tabs");
             }
-            launcher.launch(url)
+            let started = launcher.launch(url);
+            if started.is_ok() {
+                fresh.note_launch();
+            }
+            started
         }
-        LaunchRequest::Program { program, args } => launcher.launch_command(program, args),
+        LaunchRequest::Program { program, args } => {
+            let started = launcher.launch_command(program, args);
+            if started.is_ok() && launcher.is_browser(program) {
+                fresh.note_launch();
+            }
+            started
+        }
     }
 }
 

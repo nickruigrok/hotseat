@@ -350,11 +350,17 @@ pub fn scroll_into_view(backend: &dyn A11yBackend, hidden: &Hidden) -> Result<Po
             .and_then(|bounds| shift_rect(bounds, dx, dy));
         let aimed = bounds.and_then(|bounds| aim(bounds, hidden.view));
         // At rest once two reads agree, so a click never chases a scroll.
-        let settled = aimed.is_some() && bounds == last;
-        if settled || Instant::now() >= deadline {
-            return aimed.ok_or_else(|| {
-                A11yError("it is still outside its window after scrolling".to_owned())
-            });
+        if let Some(point) = aimed
+            && bounds == last
+        {
+            return Ok(point);
+        }
+        if Instant::now() >= deadline {
+            return Err(A11yError(if aimed.is_some() {
+                "it didn't come to rest after scrolling".to_owned()
+            } else {
+                "it is still outside its window after scrolling".to_owned()
+            }));
         }
         last = bounds;
         thread::sleep(SCROLL_POLL);
@@ -739,6 +745,34 @@ mod tests {
         };
         assert!(scroll_into_view(&refusing, &hidden).is_err());
         assert!(scroll_into_view(&WindowsOnly, &hidden).is_err());
+    }
+
+    #[test]
+    fn an_element_that_keeps_moving_is_refused() {
+        #[derive(Debug)]
+        struct Moving(std::sync::atomic::AtomicI32);
+        impl A11yBackend for Moving {
+            fn snapshot(&self, _: &str, _: u8) -> Result<Vec<RawA11yNode>, A11yError> {
+                Ok(Vec::new())
+            }
+            fn scroll_to(&self, _: &Accessible) -> Result<(), A11yError> {
+                Ok(())
+            }
+            fn extents(&self, _: &Accessible) -> Result<Option<Rect>, A11yError> {
+                let y = 10 + self.0.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                Ok(rect(10, y, 80, 30))
+            }
+        }
+        let (_, refs) = build(
+            &request(12, None),
+            vec![scrollable("/send", rect(10, 800, 80, 30))],
+        );
+        let Aim::Hidden(hidden) = refs.resolve("e2").expect("hidden").1 else {
+            panic!("expected hidden");
+        };
+        let moving = Moving(std::sync::atomic::AtomicI32::new(0));
+        let unsettled = scroll_into_view(&moving, &hidden).expect_err("still moving");
+        assert!(unsettled.0.contains("come to rest"), "{unsettled}");
     }
 
     #[test]

@@ -1393,6 +1393,15 @@ fn a_ref_below_the_fold_is_scrolled_into_view_and_clicked_where_it_rests() {
         _ => None,
     });
     assert!(matches!(reported, ControlAction::Click(_)), "{reported:?}");
+    // Scrolling invalidates other cached pre-scroll refs in the window so a
+    // subsequent click cannot hit shifted coordinates.
+    let stale = seat.guest.act(ControlAction::Click(ClickAction {
+        target: ClickTarget::Ref("e1".to_owned()),
+        button: MouseButton::Left,
+        clicks: ClickCount::Single,
+        expected_window_id: None,
+    }));
+    assert_eq!(refused(stale), "element_not_found");
 }
 
 #[test]
@@ -1401,6 +1410,9 @@ fn a_ref_that_stays_below_the_fold_or_wont_scroll_clicks_nothing() {
     let id = seat.click(false);
     let still = seat.release(id, Rect::new(10, 4000, 40, 20));
     assert_eq!(refused(still), "element_offscreen");
+    // Refresh the accessibility tree before retrying, as the first scroll
+    // invalidated pre-scroll refs.
+    let _ = seat.guest.ok(a11y_tree(None));
     let id = seat.click(false);
     assert_eq!(refused(seat.release(id, None)), "element_offscreen");
     assert_eq!(seat.presses(), 0);

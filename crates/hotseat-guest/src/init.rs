@@ -441,7 +441,8 @@ impl AppLauncher {
     }
 
     /// Whether `program` is the browser, by its file name.
-    fn is_browser(&self, program: &OsStr) -> bool {
+    #[must_use]
+    pub fn is_browser(&self, program: &OsStr) -> bool {
         Path::new(program).file_name() == Path::new(&self.program).file_name()
     }
 
