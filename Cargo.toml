@@ -26,6 +26,9 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 crossbeam-channel = "0.5.17"
+flate2 = { version = "1.1.9", default-features = false, features = [
+  "rust_backend",
+] }
 futures-util = { version = "0.3.34", default-features = false, features = [
   "sink",
 ] }
@@ -45,6 +48,7 @@ serde_json = "1.0.157"
 sha2 = { version = "0.11.3", default-features = false }
 subtle = "2.6.1"
 swash = "0.2.10"
+tar = { version = "0.4.46", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = [
   "macros",
