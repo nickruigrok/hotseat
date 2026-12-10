@@ -16,7 +16,6 @@ path = "src/main.rs"
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
-flate2.workspace = true
 hotseat-host.workspace = true
 hotseat-mcp.workspace = true
 hotseat-proto.workspace = true
@@ -38,10 +37,13 @@ tokio = { workspace = true, features = [
 ] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+zstd.workspace = true
 
 [dev-dependencies]
 # A stand-in host for the client's tests.
 axum.workspace = true
+# Builds the `.tar.gz` a CLI release ships, for the installer's test.
+flate2.workspace = true
 
 [lints]
 workspace = true

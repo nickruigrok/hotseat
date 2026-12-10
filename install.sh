@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Hotseat from a GitHub release: the `hotseat` binary and, on
-# macOS, the libkrun it runs Seats with, each checked against the release's
-# SHA-256 before anything is put in place.
+# macOS, the libkrun it runs Seats with, checked against the release's
+# SHA256SUMS.txt before anything is put in place.
 #
 #   curl -fsSL https://raw.githubusercontent.com/nickruigrok/hotseat/main/install.sh | sh
 #
@@ -144,31 +144,41 @@ trap 'cleanup; exit 143' TERM
 
 say "downloading $archive from $base"
 fetch "$base/$archive" "$tmp/$archive" || die "couldn't download $base/$archive"
-fetch "$base/$archive.sha256" "$tmp/$archive.sha256" ||
-  die "couldn't download $base/$archive.sha256"
+fetch "$base/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" ||
+  die "couldn't download $base/SHA256SUMS.txt"
+# One `<sha256>  <file>` (or `<sha256> *<file>`) per line, as sha256sum
+# writes it, where only the file's own name counts: the archive's SHA-256
+# is the one line naming it.
 expected=''
-sum_file=''
-sum_extra=''
-sum_lines=0
-while IFS=$(printf ' \t\r') read -r f1 f2 f3 || [ -n "$f1" ]; do
-  [ -n "$f1" ] || continue
-  sum_lines=$((sum_lines + 1))
-  expected=$f1
-  sum_file=$f2
-  sum_extra=$f3
-done <"$tmp/$archive.sha256"
-[ "$sum_lines" -eq 1 ] && [ -z "$sum_extra" ] || die "$archive.sha256 holds no SHA-256"
-expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
-case $expected in
-  *[!0-9a-f]* | '') die "$archive.sha256 holds no SHA-256" ;;
-esac
-[ ${#expected} -eq 64 ] || die "$archive.sha256 holds no SHA-256"
-if [ -n "$sum_file" ]; then
-  sum_file=${sum_file#\*}
+matches=0
+cr=$(printf '\r')
+while IFS=$(printf ' \t') read -r f1 f2 f3 || [ -n "$f1$f2$f3" ]; do
+  if [ -n "$f3" ]; then
+    f3=${f3%"$cr"}
+  elif [ -n "$f2" ]; then
+    f2=${f2%"$cr"}
+  else
+    f1=${f1%"$cr"}
+  fi
+  [ -n "$f1$f2$f3" ] || continue
+  case $f1 in
+    *[!0-9A-Fa-f]*) die "SHA256SUMS.txt is malformed; nothing was installed" ;;
+  esac
+  [ ${#f1} -eq 64 ] && [ -n "$f2" ] && [ -z "$f3" ] ||
+    die "SHA256SUMS.txt is malformed; nothing was installed"
+  case $f2 in
+    *"$cr"*) die "SHA256SUMS.txt is malformed; nothing was installed" ;;
+  esac
+  sum_file=${f2#\*}
   sum_file=${sum_file##*/}
-  [ "$sum_file" = "$archive" ] ||
-    die "$archive.sha256 is for $sum_file, not $archive; nothing was installed"
-fi
+  if [ "$sum_file" = "$archive" ]; then
+    matches=$((matches + 1))
+    expected=$f1
+  fi
+done <"$tmp/SHA256SUMS.txt"
+[ "$matches" -eq 1 ] ||
+  die "SHA256SUMS.txt has no single SHA-256 for $archive; nothing was installed"
+expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
 actual=$($hasher <"$tmp/$archive" | sed 's/[[:space:]].*//' | tr 'A-F' 'a-f')
 [ "$actual" = "$expected" ] ||
   die "$archive doesn't match the SHA-256 published with it; nothing was installed"

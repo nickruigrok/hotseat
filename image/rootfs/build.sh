@@ -4,16 +4,17 @@
 # hotseat-guest at /sbin/hotseat-guest.
 #
 #   sudo image/rootfs/build.sh --guest target/release/hotseat-guest \
-#     [--arch arm64|amd64] [--format squashfs|dir|tar.gz|release] [--out dist] \
+#     [--arch arm64|amd64] [--format squashfs|dir|tar.zst|release] [--out dist] \
 #     [--mirror URL]
 #
 # --format squashfs (the default) writes rootfs.squashfs and its .sha256;
 # --format dir writes the tree as rootfs/, which libkrun boots as is;
-# --format tar.gz writes that tree as rootfs.tar.gz and its .sha256, as
+# --format tar.zst writes that tree as rootfs.tar.zst and its .sha256, as
 # `hotseat` downloads it for libkrun and gVisor; --format release writes
-# both rootfs.squashfs and rootfs.tar.gz from the same tree.
+# both rootfs.squashfs and rootfs.tar.zst from the same tree.
 # Runs as root on a Debian or Ubuntu host of the same architecture, with
-# debootstrap, debian-archive-keyring and, for squashfs, squashfs-tools.
+# debootstrap, debian-archive-keyring, squashfs-tools for squashfs and
+# zstd for tar.zst.
 # SOURCE_DATE_EPOCH (the last commit's time by default) pins every
 # timestamp in the image.
 set -euo pipefail
@@ -68,8 +69,8 @@ case $arch in
   *) die "--arch must be arm64 or amd64, not '$arch'" ;;
 esac
 case $format in
-  squashfs | dir | tar.gz | release) ;;
-  *) die "--format must be squashfs, dir, tar.gz or release, not '$format'" ;;
+  squashfs | dir | tar.zst | release) ;;
+  *) die "--format must be squashfs, dir, tar.zst or release, not '$format'" ;;
 esac
 [[ -n $guest && -f $guest ]] || die "--guest must name the hotseat-guest binary"
 # An empty --out would put the image, and its `rm -rf`, at the root.
@@ -80,6 +81,9 @@ esac
 command -v debootstrap >/dev/null || die "install debootstrap"
 if [[ $format == squashfs || $format == release ]]; then
   command -v mksquashfs >/dev/null || die "install squashfs-tools"
+fi
+if [[ $format == tar.zst || $format == release ]]; then
+  command -v zstd >/dev/null || die "install zstd"
 fi
 
 : "${SOURCE_DATE_EPOCH:=$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
@@ -252,26 +256,26 @@ build_squashfs() {
   echo "Built $out/rootfs.squashfs"
 }
 
-build_tar_gz() {
-  # Sorted, root-owned and dated SOURCE_DATE_EPOCH, gzip without a name or
-  # time: the same tree always gives the same archive.
+build_tar_zst() {
+  # Sorted, root-owned and dated SOURCE_DATE_EPOCH, then zstd, which keeps
+  # no name or time: the same tree always gives the same archive.
   tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
-    -C "$root" -cf - . | gzip -n >"$out/rootfs.tar.gz"
-  (cd "$out" && sha256sum rootfs.tar.gz >rootfs.tar.gz.sha256)
-  echo "Built $out/rootfs.tar.gz"
+    -C "$root" -cf - . | zstd -T0 -19 --quiet --force -o "$out/rootfs.tar.zst"
+  (cd "$out" && sha256sum rootfs.tar.zst >rootfs.tar.zst.sha256)
+  echo "Built $out/rootfs.tar.zst"
 }
 
 mkdir -p "$out"
 case $format in
   squashfs) build_squashfs ;;
-  tar.gz)
+  tar.zst)
     readable_tree
-    build_tar_gz
+    build_tar_zst
     ;;
   release)
     build_squashfs
     readable_tree
-    build_tar_gz
+    build_tar_zst
     ;;
   dir)
     readable_tree

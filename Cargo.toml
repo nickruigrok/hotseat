@@ -75,6 +75,8 @@ tiny-skia = { version = "0.12.0", default-features = false, features = [
   "simd",
   "png-format",
 ] }
+# The Seat root file system archive: native zstd, no default features.
+zstd = { version = "0.14.5", default-features = false }
 
 [workspace.lints.rust]
 # Allowed only per module in minimal FFI and syscall files, each unsafe block

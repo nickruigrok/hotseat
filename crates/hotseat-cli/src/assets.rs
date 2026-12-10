@@ -1,24 +1,26 @@
 //! Downloads the Seat images a driver boots from, the first time it needs
-//! them: from this version's GitHub release, each checked against the
-//! SHA-256 published beside it before it is unpacked or put in place.
+//! them: from this version's GitHub release into its own directory,
+//! `releases/v<version>` in the data directory, each checked against the
+//! release's `SHA256SUMS.txt` before it is unpacked or put in place. Once
+//! a release's images are in, earlier releases' go.
 //!
 //! Nothing is downloaded for a path someone gave (`--rootfs`, `--kernel`)
 //! or one that exists already, nor when the driver can't run here anyway,
 //! so its own error comes first. `curl` fetches; this process hashes what
-//! it hands over and writes it to a temporary file in the data directory,
+//! it hands over and writes it to a temporary file beside where it goes,
 //! which goes again on any failure, as does a half-unpacked root file
 //! system.
 
-use std::fs::{self, File, Permissions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use flate2::read::GzDecoder;
 use hotseat_host::driver::libkrun::{self, LibkrunStatus};
 use hotseat_host::driver::{GUEST_PATH, kvm_available};
 use hotseat_host::{DriverConfig, DriverKind};
@@ -36,8 +38,21 @@ const BASE_URL_ENV: &str = "HOTSEAT_RELEASE_BASE_URL";
 const RELEASES: &str = "https://github.com/nickruigrok/hotseat/releases";
 /// The plain-HTTP origins a base URL may name: this machine only.
 const LOOPBACK_ORIGINS: [&str; 3] = ["http://127.0.0.1", "http://localhost", "http://[::1]"];
-/// The largest `.sha256` file read: 4 KiB.
-const MAX_CHECKSUM_LEN: u64 = 4 * 1024;
+/// The version a development build carries: it has no release of its own.
+const DEV_VERSION: &str = "0.0.0";
+/// Where, in the data directory, each release's images go.
+const RELEASES_DIR: &str = "releases";
+/// Suffix of the sibling lock file beside each versioned release directory.
+const RELEASE_LOCK_SUFFIX: &str = ".lock";
+/// How many times acquiring a release lease retries if a concurrent pruner
+/// unlinks the lock file right before we lock it.
+const MAX_LOCK_ATTEMPTS: usize = 16;
+/// How long to wait before retrying a release lock held by a concurrent pruner.
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+/// The file of SHA-256s a release publishes for its assets.
+const CHECKSUMS: &str = "SHA256SUMS.txt";
+/// The largest `SHA256SUMS.txt` read: 64 KiB.
+const MAX_CHECKSUMS_LEN: u64 = 64 * 1024;
 /// The most `curl --head` may print: 64 KiB.
 const MAX_HEADERS_LEN: u64 = 64 * 1024;
 /// The most `curl` may print on standard error that is kept for a message.
@@ -116,8 +131,123 @@ async fn or_cancel<T>(
     }
 }
 
+/// A shared hold on one version's managed release directory, keeping
+/// concurrent hosts of newer versions from pruning its images while this
+/// process downloads into it or boots Seats from it.
+///
+/// The lock is an advisory `flock` on `<data_dir>/releases/v<version>.lock`,
+/// held shared by every download and running host of that version and taken
+/// exclusively by [`prune_releases`] before removing an older version's
+/// directory. Releasing it on drop (or process exit) leaves no stale lock.
+#[derive(Debug)]
+pub(crate) struct ReleaseLease {
+    lock: File,
+}
+
+impl Drop for ReleaseLease {
+    /// Unlocks explicitly rather than relying solely on closing: a child
+    /// process forked meanwhile, before `exec`, holds a copy of the lock.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
+}
+
+/// Whether `config` uses the managed `<data_dir>/releases/v<version>`
+/// directory for at least one asset of `kind`.
+fn uses_default_release(kind: DriverKind, sandbox: &SandboxArgs, version: &str) -> bool {
+    if version == DEV_VERSION {
+        return false;
+    }
+    match kind {
+        DriverKind::Libkrun | DriverKind::Gvisor => sandbox.rootfs.is_none(),
+        DriverKind::Firecracker => sandbox.rootfs.is_none() || sandbox.kernel.is_none(),
+    }
+}
+
+/// Sibling lock file path for a release directory entry named `name` inside
+/// `releases`.
+fn release_lock_path(releases: &Path, name: &OsStr) -> PathBuf {
+    let mut lock_name = OsString::from(name);
+    lock_name.push(RELEASE_LOCK_SUFFIX);
+    releases.join(lock_name)
+}
+
+/// Whether `file` still refers to the non-symlink path on disk at `path`.
+fn same_file(file: &File, path: &Path) -> bool {
+    let (Ok(open), Ok(on_disk)) = (file.metadata(), fs::symlink_metadata(path)) else {
+        return false;
+    };
+    !on_disk.file_type().is_symlink() && open.dev() == on_disk.dev() && open.ino() == on_disk.ino()
+}
+
+/// Attempts once to take a shared [`ReleaseLease`] on `version`'s directory
+/// under `<data_dir>/releases`. Returns `Ok(None)` while a concurrent pruner
+/// holds the exclusive lock.
+fn try_acquire_release_lease(data_dir: &Path, version: &str) -> io::Result<Option<ReleaseLease>> {
+    let releases = data_dir.join(RELEASES_DIR);
+    fs::create_dir_all(&releases)?;
+    let name = format!("v{version}");
+    let lock_path = release_lock_path(&releases, OsStr::new(&name));
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is a symbolic link", lock_path.display()),
+            ));
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match lock.try_lock_shared() {
+            Ok(()) => {
+                if same_file(&lock, &lock_path) {
+                    return Ok(Some(ReleaseLease { lock }));
+                }
+                let _ = lock.unlock();
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "couldn't acquire release lock {}",
+        lock_path.display()
+    )))
+}
+
+/// Waits for a shared [`ReleaseLease`] on `version`'s directory, stopping
+/// immediately if `cancel` fires while a concurrent pruner holds the lock.
+async fn acquire_release_lease(
+    data_dir: &Path,
+    version: &str,
+    cancel: &Cancel,
+) -> Result<ReleaseLease, CliError> {
+    loop {
+        if cancel.stop.load(Ordering::Relaxed) {
+            return Err(CliError::Interrupted);
+        }
+        if let Some(lease) = try_acquire_release_lease(data_dir, version)? {
+            return Ok(lease);
+        }
+        or_cancel(
+            async {
+                tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
+                Ok(())
+            },
+            cancel,
+        )
+        .await?;
+    }
+}
+
 /// Downloads what the `kind` driver boots from and `config` doesn't have
 /// yet, unless `sandbox` named it or the driver can't run here anyway.
+/// Returns a [`ReleaseLease`] whenever `config` uses this version's managed
+/// release directory; the caller keeps it alive until no Seat can boot from
+/// those images anymore.
 ///
 /// # Errors
 ///
@@ -128,25 +258,44 @@ pub(crate) async fn ensure_assets(
     kind: DriverKind,
     sandbox: &SandboxArgs,
     config: &DriverConfig,
-) -> Result<(), CliError> {
-    if !prerequisites_met(kind, config) || missing(kind, sandbox, config).is_empty() {
-        return Ok(());
+) -> Result<Option<ReleaseLease>, CliError> {
+    if !prerequisites_met(kind, config) && !missing(kind, sandbox, config).is_empty() {
+        return Ok(None);
     }
-    let base = release_base_url(std::env::var_os(BASE_URL_ENV).as_deref())?;
+    let version = env!("CARGO_PKG_VERSION");
     let (cancel, trigger) = Cancel::channel();
     let mut watcher = AbortOnDrop(tokio::spawn(async move {
         let signal = crate::shutdown_signal().await;
         trigger.trigger();
         signal
     }));
-    let result = download_missing(
-        &base,
-        kind,
-        sandbox,
-        config,
-        &mut Progress::stderr(),
-        &cancel,
-    )
+    let result: Result<Option<ReleaseLease>, CliError> = async {
+        let lease = if uses_default_release(kind, sandbox, version) {
+            Some(acquire_release_lease(&config.data_dir, version, &cancel).await?)
+        } else {
+            None
+        };
+        if missing(kind, sandbox, config).is_empty() {
+            if lease.is_some() {
+                prune_releases(&config.data_dir, version);
+            }
+            return Ok(lease);
+        }
+        if !prerequisites_met(kind, config) {
+            return Ok(None);
+        }
+        let base = release_base_url(std::env::var_os(BASE_URL_ENV).as_deref())?;
+        download_missing(
+            &base,
+            kind,
+            sandbox,
+            config,
+            &mut Progress::stderr(),
+            &cancel,
+        )
+        .await?;
+        Ok(lease)
+    }
     .await;
     if watcher.0.is_finished() {
         return match (&mut watcher.0).await {
@@ -198,7 +347,7 @@ impl Asset {
     /// Its file name in a release, for guests on `arch`.
     fn file_name(self, arch: &str) -> String {
         match self {
-            Self::RootfsTree => format!("rootfs-{arch}.tar.gz"),
+            Self::RootfsTree => format!("rootfs-{arch}.tar.zst"),
             Self::RootfsImage => format!("rootfs-{arch}.squashfs"),
             Self::Kernel => format!("vmlinux-{arch}"),
         }
@@ -238,7 +387,20 @@ fn missing<'a>(
         .collect()
 }
 
-/// Downloads, from the release at `base`, what [`missing`] names.
+/// Where the images of `version` go in `data_dir` by default: a directory
+/// of their own for a release, so an upgrade never boots an earlier
+/// release's, or the data directory itself for a development build, where
+/// `image/rootfs/build.sh` and `image/kernel/build.sh` output goes.
+pub(crate) fn default_images_dir(data_dir: &Path, version: &str) -> PathBuf {
+    if version == DEV_VERSION {
+        data_dir.to_owned()
+    } else {
+        data_dir.join(RELEASES_DIR).join(format!("v{version}"))
+    }
+}
+
+/// Downloads, from the release at `base`, what [`missing`] names, then
+/// deletes unused directories that earlier releases downloaded.
 async fn download_missing<W: Write>(
     base: &str,
     kind: DriverKind,
@@ -248,50 +410,134 @@ async fn download_missing<W: Write>(
     cancel: &Cancel,
 ) -> Result<(), CliError> {
     let wanted = missing(kind, sandbox, config);
-    if wanted.is_empty() {
+    let Some(&(first, _)) = wanted.first() else {
         return Ok(());
-    }
+    };
     let arch = guest_arch(std::env::consts::ARCH)?;
-    fs::create_dir_all(&config.data_dir)?;
-    for (asset, target) in wanted {
-        install_asset(
-            base,
-            asset,
-            arch,
-            target,
-            &config.data_dir,
-            progress,
-            cancel,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-/// Downloads `asset` for `arch` from `base`, checks it against its SHA-256
-/// and puts it at `target`, through a temporary file in `data_dir`.
-async fn install_asset<W: Write>(
-    base: &str,
-    asset: Asset,
-    arch: &str,
-    target: &Path,
-    data_dir: &Path,
-    progress: &mut Progress<W>,
-    cancel: &Cancel,
-) -> Result<(), CliError> {
-    let name = asset.file_name(arch);
-    let url = format!("{base}/{name}");
-    let flag = asset.flag();
+    let sums_url = format!("{base}/{CHECKSUMS}");
     let sums = or_cancel(
-        fetch_small(&format!("{url}.sha256"), &[], MAX_CHECKSUM_LEN, flag),
+        fetch_small(&sums_url, &[], MAX_CHECKSUMS_LEN, first.flag()),
         cancel,
     )
     .await?;
-    let expected = parse_checksum(&sums, &name).ok_or_else(|| {
-        CliError::Assets(format!(
-            "{url}.sha256 is no SHA-256 for {name}; pass {flag} with one you built"
-        ))
-    })?;
+    // Resolve every missing asset's checksum before downloading any of them,
+    // so a missing second entry fails fast instead of wasting a download.
+    let planned: Vec<(Asset, String, [u8; 32], &Path)> = wanted
+        .into_iter()
+        .map(|(asset, target)| {
+            let name = asset.file_name(arch);
+            let expected = lookup_checksum(&sums, &name).ok_or_else(|| {
+                CliError::Assets(format!(
+                    "{sums_url} has no single SHA-256 for {name}; pass {} with one you built",
+                    asset.flag()
+                ))
+            })?;
+            Ok((asset, name, expected, target))
+        })
+        .collect::<Result<_, CliError>>()?;
+    for (asset, name, expected, target) in planned {
+        install_asset(base, asset, &name, expected, target, progress, cancel).await?;
+    }
+    prune_releases(&config.data_dir, env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
+/// Deletes unused directories earlier releases' images went to, all in
+/// `<data_dir>/releases` but `version`'s. A directory whose sibling `.lock`
+/// is held by a running host or in-flight download is skipped, and removed on
+/// a later run once unused. Profiles, snapshots and libkrun stay where they
+/// are, in the data directory itself. Best effort: a directory this user
+/// can't change fails nothing.
+fn prune_releases(data_dir: &Path, version: &str) {
+    if version == DEV_VERSION {
+        return;
+    }
+    let keep = format!("v{version}");
+    let keep_lock = format!("v{version}{RELEASE_LOCK_SUFFIX}");
+    let releases = data_dir.join(RELEASES_DIR);
+    let Ok(entries) = fs::read_dir(&releases) else {
+        return;
+    };
+    let mut orphan_locks = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() && name != keep.as_str() {
+            prune_release_dir(&releases, &name, &entry.path());
+        } else if kind.is_file()
+            && name != keep_lock.as_str()
+            && entry.path().extension() == Some(OsStr::new("lock"))
+        {
+            orphan_locks.push(entry.path());
+        }
+    }
+    for lock_path in orphan_locks {
+        let Some(stem) = lock_path.file_stem() else {
+            continue;
+        };
+        let dir = releases.join(stem);
+        if fs::symlink_metadata(&dir).is_ok() {
+            continue;
+        }
+        let Ok(lock) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            if same_file(&lock, &lock_path) && fs::symlink_metadata(&dir).is_err() {
+                let _ = fs::remove_file(&lock_path);
+            }
+            let _ = lock.unlock();
+        }
+    }
+}
+
+/// Removes one stale release directory `dir` if no host or download holds a
+/// shared lease on its sibling lock file.
+fn prune_release_dir(releases: &Path, name: &OsStr, dir: &Path) {
+    let lock_path = release_lock_path(releases, name);
+    if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return;
+    }
+    let Ok(lock) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    else {
+        return;
+    };
+    if lock.try_lock().is_ok() {
+        if same_file(&lock, &lock_path) && fs::remove_dir_all(dir).is_ok() {
+            let _ = fs::remove_file(&lock_path);
+        }
+        let _ = lock.unlock();
+    }
+}
+
+/// Downloads `asset`, the file `name` at `base`, checks it against the
+/// SHA-256 `expected` and puts it at `target`, through a temporary file
+/// beside it.
+async fn install_asset<W: Write>(
+    base: &str,
+    asset: Asset,
+    name: &str,
+    expected: [u8; 32],
+    target: &Path,
+    progress: &mut Progress<W>,
+    cancel: &Cancel,
+) -> Result<(), CliError> {
+    let url = format!("{base}/{name}");
+    let flag = asset.flag();
+    // Beside `target`, so moving or linking it into place stays on one
+    // file system.
+    let dir = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
     // A HEAD request only sizes the progress bar: without it, the download
     // shows how much has come so far.
     let total = match or_cancel(
@@ -304,14 +550,14 @@ async fn install_asset<W: Write>(
         Err(CliError::Interrupted) => return Err(CliError::Interrupted),
         Err(_) => None,
     };
-    let (part, file) = Scratch::file(data_dir, &name)?;
-    progress.start(&name, total);
+    let (part, file) = Scratch::file(dir, name)?;
+    progress.start(name, total);
     let actual = or_cancel(
         fetch_to_file(&url, tokio::fs::File::from_std(file), flag, progress),
         cancel,
     )
     .await?;
-    progress.stage("Verifying", &name);
+    progress.stage("Verifying", name);
     if actual != expected {
         return Err(CliError::Assets(format!(
             "{name} from {url} doesn't match the SHA-256 published with it; nothing was \
@@ -319,8 +565,8 @@ async fn install_asset<W: Write>(
         )));
     }
     if asset == Asset::RootfsTree {
-        progress.stage("Extracting", &name);
-        let staging = Scratch::dir(data_dir, &name)?;
+        progress.stage("Extracting", name);
+        let staging = Scratch::dir(dir, name)?;
         let into = target.to_owned();
         let stop = Arc::clone(&cancel.stop);
         let mut handle =
@@ -347,7 +593,7 @@ async fn install_asset<W: Write>(
     } else {
         install_file(&part, target)?;
     }
-    progress.done("Installed", &name, target);
+    progress.done("Installed", name, target);
     Ok(())
 }
 
@@ -368,7 +614,7 @@ fn install_tree(
     target: &Path,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    extract_tar_gz_limited(&part.path, &staging.path, MAX_UNPACKED_LEN, stop)?;
+    extract_tar_zst_limited(&part.path, &staging.path, MAX_UNPACKED_LEN, stop)?;
     drop(part);
     if stop.load(Ordering::Relaxed) {
         return Err(io::Error::other(Stopped));
@@ -396,7 +642,7 @@ fn is_rootfs(dir: &Path) -> bool {
 /// The release to download from: `var`, the value of
 /// `HOTSEAT_RELEASE_BASE_URL`, when set, else this version's release, or
 /// the latest for a build that has none.
-fn release_base_url(var: Option<&std::ffi::OsStr>) -> Result<String, CliError> {
+fn release_base_url(var: Option<&OsStr>) -> Result<String, CliError> {
     let Some(value) = var.filter(|value| !value.is_empty()) else {
         return Ok(default_base_url(env!("CARGO_PKG_VERSION")));
     };
@@ -410,7 +656,7 @@ fn release_base_url(var: Option<&std::ffi::OsStr>) -> Result<String, CliError> {
 
 /// Where the release of `version` is: the latest for a development build.
 fn default_base_url(version: &str) -> String {
-    if version == "0.0.0" {
+    if version == DEV_VERSION {
         format!("{RELEASES}/latest/download")
     } else {
         format!("{RELEASES}/download/v{version}")
@@ -609,20 +855,28 @@ async fn copy_hashed<W: Write>(
     Ok(hasher.finalize().into())
 }
 
-/// The SHA-256 in `sums`, a `.sha256` file for `name`: `<hex>`, or
-/// `<hex>  <file>` or `<hex> *<file>` as `sha256sum` writes it, whose
-/// file's own name must be `name`.
-fn parse_checksum(sums: &[u8], name: &str) -> Option<[u8; 32]> {
-    let mut words = std::str::from_utf8(sums).ok()?.split_ascii_whitespace();
-    let digest = decode_hex(words.next()?)?;
-    match (words.next(), words.next()) {
-        (None, _) => Some(digest),
-        (Some(file), None) => {
-            let file = file.strip_prefix('*').unwrap_or(file);
-            (file.rsplit('/').next() == Some(name)).then_some(digest)
+/// The SHA-256 of `name` in `sums`, a `SHA256SUMS.txt` as `sha256sum`
+/// writes it: one `<hex>  <file>` or `<hex> *<file>` per line, where only
+/// the file's own name counts. `None` unless every line is one of those
+/// and exactly one names `name`.
+fn lookup_checksum(sums: &[u8], name: &str) -> Option<[u8; 32]> {
+    let mut found = None;
+    for line in std::str::from_utf8(sums).ok()?.lines() {
+        let mut words = line.split_ascii_whitespace();
+        let Some(hex) = words.next() else {
+            continue;
+        };
+        let digest = decode_hex(hex)?;
+        let file = words.next()?;
+        if words.next().is_some() {
+            return None;
         }
-        (Some(_), Some(_)) => None,
+        let file = file.strip_prefix('*').unwrap_or(file);
+        if file.rsplit('/').next() == Some(name) && found.replace(digest).is_some() {
+            return None;
+        }
     }
+    found
 }
 
 /// The 32 bytes 64 hex digits spell.
@@ -720,22 +974,22 @@ impl<R: Read> Read for BoundedRead<'_, R> {
     }
 }
 
-/// Unpacks the `.tar.gz` file `archive` into `dest`, an empty directory.
+/// Unpacks the `.tar.zst` file `archive` into `dest`, an empty directory.
 ///
 /// Nothing lands outside `dest`: every path is relative, without `..`, and
 /// never through a link the archive made, so links stay as they are inside
 /// it (Debian's `/sbin -> usr/sbin` included). Devices and other special
 /// files are refused, and so is an archive whose decompressed stream
-/// exceeds `limit` bytes or [`MAX_ENTRIES`] entries.
-fn extract_tar_gz_limited(
+/// exceeds `limit` bytes or [`MAX_ENTRIES`] entries. The decoder keeps
+/// zstd's default window limit, 128 MiB, whatever a frame asks for.
+fn extract_tar_zst_limited(
     archive: &Path,
     dest: &Path,
     limit: u64,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    let file = io::BufReader::new(File::open(archive)?);
     let limited = BoundedRead {
-        inner: GzDecoder::new(file),
+        inner: zstd::stream::read::Decoder::new(File::open(archive)?)?,
         remaining: limit,
         limit,
         stop,
@@ -788,7 +1042,7 @@ fn unpack_entry<R: Read>(entry: &mut tar::Entry<'_, R>, dest: &Path) -> io::Resu
         }
         EntryType::Regular | EntryType::Continuous => {
             replace_file(existing.as_ref(), &target, &path)?;
-            let mut file = fs::OpenOptions::new()
+            let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
@@ -876,7 +1130,7 @@ fn inside(dest: &Path, path: &Path) -> io::Result<PathBuf> {
     Ok(relative)
 }
 
-/// A temporary file or directory in the data directory, deleted with all
+/// A temporary file or directory beside an image, deleted with all
 /// it holds when dropped, unless kept.
 #[derive(Debug)]
 struct Scratch {
@@ -898,7 +1152,7 @@ impl Scratch {
     /// A new, empty file in `dir`, for downloading `name` into.
     fn file(dir: &Path, name: &str) -> io::Result<(Self, File)> {
         let path = Self::name(dir, name, "part");
-        let file = fs::OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o644)
@@ -1182,13 +1436,30 @@ mod tests {
             })
     }
 
-    /// `name` and its `.sha256` as `sha256sum` writes it.
+    /// `name`, and the release's `SHA256SUMS.txt` as `sha256sum` writes it,
+    /// listing another asset too.
     fn published(name: &str, data: Vec<u8>) -> Vec<(String, Vec<u8>)> {
-        let sums = format!("{}  {name}\n", sha256_hex(&data));
+        let sums = format!(
+            "{}  vmlinux-riscv64\n{}  {name}\n",
+            sha256_hex(b"another"),
+            sha256_hex(&data)
+        );
         vec![
             (name.to_owned(), data),
-            (format!("{name}.sha256"), sums.into_bytes()),
+            (CHECKSUMS.to_owned(), sums.into_bytes()),
         ]
+    }
+
+    /// `files` with `sums` as their `SHA256SUMS.txt` instead.
+    fn with_sums(mut files: Vec<(String, Vec<u8>)>, sums: &str) -> Vec<(String, Vec<u8>)> {
+        files.retain(|(name, _)| name != CHECKSUMS);
+        files.push((CHECKSUMS.to_owned(), sums.as_bytes().to_vec()));
+        files
+    }
+
+    /// Where this version's images go in `data_dir`.
+    fn images(data_dir: &Path) -> PathBuf {
+        default_images_dir(data_dir, env!("CARGO_PKG_VERSION"))
     }
 
     fn arch() -> &'static str {
@@ -1272,12 +1543,21 @@ mod tests {
         builder.append(&header, data).expect("appends");
     }
 
-    fn tar_gz(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    fn tar(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         build(&mut builder);
-        let tar = builder.into_inner().expect("finishes");
+        builder.into_inner().expect("finishes")
+    }
+
+    /// A Seat root file system archive, as a release publishes it.
+    fn tar_zst(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+        zstd::encode_all(tar(build).as_slice(), 1).expect("compresses")
+    }
+
+    /// A CLI archive, as a release publishes it.
+    fn tar_gz(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(&tar).expect("compresses");
+        gz.write_all(&tar(build)).expect("compresses");
         gz.finish().expect("finishes")
     }
 
@@ -1340,8 +1620,8 @@ mod tests {
     #[tokio::test]
     async fn a_root_file_system_tree_is_downloaded_checked_and_unpacked() {
         let data = TempDir::new();
-        let name = format!("rootfs-{}.tar.gz", arch());
-        let server = release(published(&name, tar_gz(merged_usr))).await;
+        let name = format!("rootfs-{}.tar.zst", arch());
+        let server = release(published(&name, tar_zst(merged_usr))).await;
         for kind in [DriverKind::Libkrun, DriverKind::Gvisor] {
             let sandbox = sandbox(&data.path().join(kind.name()));
             fetch(&server.base, kind, &sandbox).await.expect("installs");
@@ -1368,18 +1648,18 @@ mod tests {
                 "seat\n"
             );
             // Nothing temporary is left.
-            assert_eq!(names(&sandbox.config(kind).data_dir), ["rootfs"]);
+            assert_eq!(names(&images(&sandbox.config(kind).data_dir)), ["rootfs"]);
         }
 
         // Even if the destination starts as 0700 (as under `umask 077`),
         // unpacking restores a traversable root mode from `./`.
         let restricted = TempDir::new();
-        let archive = restricted.path().join("rootfs.tar.gz");
-        fs::write(&archive, tar_gz(merged_usr)).expect("writes");
+        let archive = restricted.path().join("rootfs.tar.zst");
+        fs::write(&archive, tar_zst(merged_usr)).expect("writes");
         let dest = restricted.path().join("dest");
         fs::create_dir(&dest).expect("mkdir");
         fs::set_permissions(&dest, Permissions::from_mode(0o700)).expect("chmod 0700");
-        extract_tar_gz_limited(&archive, &dest, MAX_UNPACKED_LEN, &AtomicBool::new(false))
+        extract_tar_zst_limited(&archive, &dest, MAX_UNPACKED_LEN, &AtomicBool::new(false))
             .expect("unpacks");
         assert_eq!(fs::metadata(&dest).expect("dest").mode() & 0o777, 0o755);
     }
@@ -1389,18 +1669,19 @@ mod tests {
         let data = TempDir::new();
         let image = format!("rootfs-{}.squashfs", arch());
         let kernel = format!("vmlinux-{}", arch());
+        // Plain, in `sha256sum --binary`'s form with a directory, and in
+        // capitals, beside the rest of the release.
+        let sums = format!(
+            "{}  {image}\r\n\n{} *dist/{kernel}\n{}  rootfs-{}.tar.zst\n",
+            sha256_hex(b"squashfs"),
+            sha256_hex(b"kernel").to_uppercase(),
+            sha256_hex(b"tree"),
+            arch()
+        );
         let server = release(vec![
             (image.clone(), b"squashfs".to_vec()),
-            // Bare, and in `sha256sum --binary`'s form.
-            (
-                format!("{image}.sha256"),
-                sha256_hex(b"squashfs").into_bytes(),
-            ),
             (kernel.clone(), b"kernel".to_vec()),
-            (
-                format!("{kernel}.sha256"),
-                format!("{} *dist/{kernel}\n", sha256_hex(b"kernel")).into_bytes(),
-            ),
+            (CHECKSUMS.to_owned(), sums.into_bytes()),
         ])
         .await;
         let sandbox = sandbox(data.path());
@@ -1410,30 +1691,207 @@ mod tests {
         let config = sandbox.config(DriverKind::Firecracker);
         assert_eq!(fs::read(&config.rootfs).expect("rootfs"), b"squashfs");
         assert_eq!(fs::read(&config.kernel).expect("kernel"), b"kernel");
-        assert_eq!(names(data.path()), ["rootfs.squashfs", "vmlinux"]);
+        assert_eq!(names(&images(data.path())), ["rootfs.squashfs", "vmlinux"]);
+        // One SHA256SUMS.txt for both, then each file.
+        assert_eq!(server.hits.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_release_downloads_into_its_own_directory_and_drops_earlier_ones() {
+        let data = TempDir::new();
+        let version = env!("CARGO_PKG_VERSION");
+        let older = data.path().join("releases/v0.0.1");
+        fs::create_dir_all(older.join("rootfs/sbin")).expect("mkdir");
+        fs::write(older.join("rootfs/sbin/hotseat-guest"), "old").expect("writes");
+        fs::write(older.join("vmlinux"), "old").expect("writes");
+        // A symlink pointing outside releases/ and a stray file stay untouched.
+        let outside = TempDir::new();
+        fs::write(outside.path().join("keep"), "outside").expect("writes");
+        std::os::unix::fs::symlink(outside.path(), data.path().join("releases/link"))
+            .expect("symlink");
+        fs::write(data.path().join("releases/note"), "keep").expect("writes");
+        for kept in ["profiles/work/home", "snapshots/base", "lib"] {
+            fs::create_dir_all(data.path().join(kept)).expect("mkdir");
+        }
+        fs::write(data.path().join("profiles/work/home/notes"), "mine").expect("writes");
+        fs::write(data.path().join("lib/libkrun.dylib"), "krun").expect("writes");
+
+        // Development builds (`0.0.0`) never prune earlier release directories.
+        prune_releases(data.path(), DEV_VERSION);
+        assert!(older.is_dir());
+
+        let name = format!("rootfs-{}.tar.zst", arch());
+        let server = release(published(&name, tar_zst(merged_usr))).await;
+        let sandbox = sandbox(data.path());
+        fetch(&server.base, DriverKind::Gvisor, &sandbox)
+            .await
+            .expect("installs");
+
+        let config = sandbox.config(DriverKind::Gvisor);
+        let ours = data.path().join(format!("releases/v{version}"));
+        assert_eq!(config.rootfs, ours.join("rootfs"));
+        assert_eq!(config.data_dir, data.path());
+        assert!(is_rootfs(&config.rootfs));
+        assert_eq!(
+            names(&data.path().join("releases")),
+            ["link", "note", &format!("v{version}")]
+        );
+        assert_eq!(
+            fs::read(outside.path().join("keep")).expect("outside untouched"),
+            b"outside"
+        );
+        assert_eq!(
+            names(data.path()),
+            ["lib", "profiles", "releases", "snapshots"]
+        );
+        assert_eq!(
+            fs::read(data.path().join("profiles/work/home/notes")).expect("reads"),
+            b"mine"
+        );
+        assert_eq!(
+            fs::read(data.path().join("lib/libkrun.dylib")).expect("reads"),
+            b"krun"
+        );
+        assert_eq!(names(&data.path().join("snapshots")), ["base"]);
+    }
+
+    #[tokio::test]
+    async fn pruning_keeps_releases_held_by_a_running_host_until_released() {
+        let data = TempDir::new();
+        let older = data.path().join("releases/v0.0.1");
+        fs::create_dir_all(older.join("rootfs/sbin")).expect("mkdir");
+        fs::write(older.join("rootfs/sbin/hotseat-guest"), "old").expect("writes");
+        let newer = data.path().join("releases/v0.1.0");
+        fs::create_dir_all(&newer).expect("mkdir");
+        let (cancel, _trigger) = Cancel::channel();
+
+        // Two concurrent hosts of the same version both acquire shared leases.
+        let lease_a = acquire_release_lease(data.path(), "0.0.1", &cancel)
+            .await
+            .expect("first lease");
+        let lease_b = acquire_release_lease(data.path(), "0.0.1", &cancel)
+            .await
+            .expect("second lease");
+
+        // Pruning for a newer version skips the in-use directory and its lock.
+        prune_releases(data.path(), "0.1.0");
+        assert_eq!(
+            fs::read(older.join("rootfs/sbin/hotseat-guest")).expect("still present"),
+            b"old"
+        );
+
+        // Dropping only one of two hosts still keeps the directory protected.
+        drop(lease_a);
+        prune_releases(data.path(), "0.1.0");
+        assert!(older.is_dir());
+
+        // Once every host of v0.0.1 exits, pruning removes both the directory
+        // and its lock file, while keeping v0.1.0 intact.
+        drop(lease_b);
+        prune_releases(data.path(), "0.1.0");
+        assert!(!older.exists());
+        assert!(!data.path().join("releases/v0.0.1.lock").exists());
+        assert!(newer.is_dir());
+
+        // An orphan lock file with no directory is removed only when unlocked.
+        let orphan_lease = acquire_release_lease(data.path(), "0.0.2", &cancel)
+            .await
+            .expect("orphan lease");
+        prune_releases(data.path(), "0.1.0");
+        assert!(data.path().join("releases/v0.0.2.lock").is_file());
+        drop(orphan_lease);
+        prune_releases(data.path(), "0.1.0");
+        assert!(!data.path().join("releases/v0.0.2.lock").exists());
+
+        // A symlink in place of a lock file is refused and left untouched.
+        let target = data.path().join("outside");
+        fs::write(&target, "keep").expect("writes");
+        let bad_dir = data.path().join("releases/v0.0.3");
+        fs::create_dir_all(&bad_dir).expect("mkdir");
+        let bad_lock = data.path().join("releases/v0.0.3.lock");
+        std::os::unix::fs::symlink(&target, &bad_lock).expect("symlink");
+        assert!(
+            acquire_release_lease(data.path(), "0.0.3", &cancel)
+                .await
+                .is_err()
+        );
+        prune_releases(data.path(), "0.1.0");
+        assert!(bad_dir.is_dir());
+        assert_eq!(fs::read(&target).expect("outside untouched"), b"keep");
+
+        // Cancelling while a pruner holds the exclusive lock stops immediately.
+        let raced_lock = data.path().join("releases/v0.0.4.lock");
+        let pruner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&raced_lock)
+            .expect("opens lock");
+        pruner.lock().expect("exclusive lock");
+        let (stop_cancel, stop_trigger) = Cancel::channel();
+        let data_dir = data.path().to_path_buf();
+        let cancelled =
+            tokio::spawn(
+                async move { acquire_release_lease(&data_dir, "0.0.4", &stop_cancel).await },
+            );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stop_trigger.trigger();
+        let err = cancelled.await.expect("joins").expect_err("interrupted");
+        assert!(matches!(err, CliError::Interrupted), "{err}");
+
+        // A waiter waiting on a lock that a pruner unlinks before releasing
+        // retries cleanly onto a fresh lock file.
+        let data_dir = data.path().to_path_buf();
+        let retry_cancel = cancel.clone();
+        let waiter =
+            tokio::spawn(
+                async move { acquire_release_lease(&data_dir, "0.0.4", &retry_cancel).await },
+            );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        fs::remove_file(&raced_lock).expect("unlinks while locked");
+        pruner.unlock().expect("unlocks");
+        let lease = waiter.await.expect("joins").expect("retried lease");
+        assert!(same_file(&lease.lock, &raced_lock));
     }
 
     #[tokio::test]
     async fn a_download_that_doesnt_match_its_sha256_leaves_nothing() {
         let data = TempDir::new();
-        let name = format!("rootfs-{}.tar.gz", arch());
-        let mut files = published(&name, tar_gz(merged_usr));
-        files[1].1 = format!("{}  {name}\n", sha256_hex(b"something else")).into_bytes();
+        let name = format!("rootfs-{}.tar.zst", arch());
+        let archive = tar_zst(merged_usr);
+        let sum = sha256_hex(&archive);
+        let files = with_sums(
+            published(&name, archive.clone()),
+            &format!("{}  {name}\n", sha256_hex(b"something else")),
+        );
         let server = release(files).await;
         let error = fetch(&server.base, DriverKind::Libkrun, &sandbox(data.path()))
             .await
             .expect_err("refused");
         assert!(error.to_string().contains("SHA-256"), "{error}");
-        assert_eq!(names(data.path()), Vec::<String>::new());
+        assert_eq!(names(&images(data.path())), Vec::<String>::new());
+        fs::remove_dir_all(data.path().join("releases")).expect("cleans up");
 
-        // Nor does a checksum for another file, or a missing one.
-        let mut files = published(&name, tar_gz(merged_usr));
-        files[1].1 = format!("{}  other.tar.gz\n", sha256_hex(&files[0].1)).into_bytes();
-        let server = release(files).await;
-        let error = fetch(&server.base, DriverKind::Libkrun, &sandbox(data.path()))
-            .await
-            .expect_err("refused");
-        assert!(error.to_string().contains("no SHA-256"), "{error}");
+        // Nor does a SHA256SUMS.txt without the file, with it twice, with a
+        // line that is no checksum, or none at all.
+        for sums in [
+            format!("{sum}  other.tar.zst\n"),
+            format!("{sum}  {name}\n{sum}  dist/{name}\n"),
+            format!("{sum}  {name}\nnot-a-sha256  other.tar.zst\n"),
+            format!("{sum}  {name}\n{sum}  other.tar.zst trailing\n"),
+            format!("{sum}\n"),
+        ] {
+            let server = release(with_sums(published(&name, archive.clone()), &sums)).await;
+            let error = fetch(&server.base, DriverKind::Libkrun, &sandbox(data.path()))
+                .await
+                .expect_err("refused");
+            assert!(
+                error.to_string().contains("no single SHA-256"),
+                "{sums}: {error}"
+            );
+            assert_eq!(names(data.path()), Vec::<String>::new(), "{sums}");
+        }
         let server = release(Vec::new()).await;
         let error = fetch(&server.base, DriverKind::Libkrun, &sandbox(data.path()))
             .await
@@ -1463,21 +1921,21 @@ mod tests {
         let cases: Vec<(&str, Vec<u8>)> = vec![
             (
                 "points outside",
-                tar_gz(|b| {
+                tar_zst(|b| {
                     guest(b);
                     append(b, EntryType::Regular, b"../escape", b"", 0o644, b"x");
                 }),
             ),
             (
                 "points outside",
-                tar_gz(|b| {
+                tar_zst(|b| {
                     guest(b);
                     append(b, EntryType::Regular, &absolute, b"", 0o644, b"x");
                 }),
             ),
             (
                 "goes through the symlink",
-                tar_gz(|b| {
+                tar_zst(|b| {
                     guest(b);
                     append(b, EntryType::Symlink, b"evil", &out, 0o777, b"");
                     append(b, EntryType::Regular, b"evil/pwn", b"", 0o644, b"x");
@@ -1485,21 +1943,21 @@ mod tests {
             ),
             (
                 "points outside",
-                tar_gz(|b| {
+                tar_zst(|b| {
                     guest(b);
                     append(b, EntryType::Link, b"pwn", b"../../secret", 0o644, b"");
                 }),
             ),
             (
                 "points outside",
-                tar_gz(|b| {
+                tar_zst(|b| {
                     guest(b);
                     append(b, EntryType::Link, b"pwn", &through, 0o644, b"");
                 }),
             ),
             (
                 "goes through the symlink",
-                tar_gz(|b| {
+                tar_zst(|b| {
                     guest(b);
                     append(b, EntryType::Symlink, b"evil", &out, 0o777, b"");
                     append(b, EntryType::Link, b"pwn", b"evil/secret", 0o644, b"");
@@ -1507,13 +1965,13 @@ mod tests {
             ),
             (
                 "Fifo entry",
-                tar_gz(|b| {
+                tar_zst(|b| {
                     guest(b);
                     append(b, EntryType::Fifo, b"fifo", b"", 0o644, b"");
                 }),
             ),
         ];
-        let name = format!("rootfs-{}.tar.gz", arch());
+        let name = format!("rootfs-{}.tar.zst", arch());
         for (why, archive) in cases {
             let data = TempDir::new();
             let server = release(published(&name, archive)).await;
@@ -1521,11 +1979,8 @@ mod tests {
                 .await
                 .expect_err("refused");
             assert!(error.to_string().contains(why), "{why}: {error}");
-            assert!(
-                names(data.path()).is_empty(),
-                "{why}: {:?}",
-                names(data.path())
-            );
+            let images = images(data.path());
+            assert!(names(&images).is_empty(), "{why}: {:?}", names(&images));
             assert_eq!(names(outside.path()), ["secret"], "{why}");
             assert_eq!(
                 fs::metadata(outside.path().join("secret"))
@@ -1551,26 +2006,27 @@ mod tests {
         }
         // There already, even when it is no root file system.
         let default = sandbox(data.path());
-        fs::write(data.path().join("rootfs.squashfs"), "mine").expect("writes");
-        fs::write(data.path().join("vmlinux"), "my kernel").expect("writes");
-        fs::create_dir(data.path().join("rootfs")).expect("mkdir");
+        let images = images(data.path());
+        fs::create_dir_all(images.join("rootfs")).expect("mkdir");
+        fs::write(images.join("rootfs.squashfs"), "mine").expect("writes");
+        fs::write(images.join("vmlinux"), "my kernel").expect("writes");
         for kind in DriverKind::ALL {
             fetch(&server.base, kind, &default)
                 .await
                 .expect("nothing to do");
         }
         assert_eq!(server.hits.load(Ordering::SeqCst), 0);
-        assert_eq!(names(data.path()), ["rootfs", "rootfs.squashfs", "vmlinux"]);
+        assert_eq!(names(&images), ["rootfs", "rootfs.squashfs", "vmlinux"]);
         assert_eq!(
-            fs::read(data.path().join("rootfs.squashfs")).expect("reads"),
+            fs::read(images.join("rootfs.squashfs")).expect("reads"),
             b"mine"
         );
-        assert_eq!(names(&data.path().join("rootfs")), Vec::<String>::new());
+        assert_eq!(names(&images.join("rootfs")), Vec::<String>::new());
     }
 
     #[test]
     fn release_addresses_are_https_or_this_machine() {
-        let ok = |url: &str| release_base_url(Some(std::ffi::OsStr::new(url))).ok();
+        let ok = |url: &str| release_base_url(Some(OsStr::new(url))).ok();
         assert_eq!(
             ok("https://mirror.example/hotseat/").as_deref(),
             Some("https://mirror.example/hotseat")
@@ -1637,14 +2093,14 @@ mod tests {
     #[test]
     fn a_terminal_gets_one_line_redrawn_and_a_pipe_plain_lines() {
         let line = progress_line(
-            "rootfs.tar.gz",
+            "rootfs.tar.zst",
             42 * MIB,
             Some(100 * MIB),
             Duration::from_secs(2),
         );
         assert_eq!(
             line,
-            "Downloading rootfs.tar.gz  [==========>             ]  42%  42.0 / 100.0 MiB  21.0 MiB/s"
+            "Downloading rootfs.tar.zst  [==========>             ]  42%  42.0 / 100.0 MiB  21.0 MiB/s"
         );
         let full = progress_line("a", 3 * MIB, Some(3 * MIB), Duration::from_secs(1));
         assert!(
@@ -1721,12 +2177,8 @@ mod tests {
             .expect("runs sh")
     }
 
-    #[tokio::test]
-    async fn the_installer_puts_hotseat_and_its_libraries_in_place() {
-        let Some(target) = release_target() else {
-            return;
-        };
-        let archive = tar_gz(|b| {
+    fn installer_archive() -> Vec<u8> {
+        tar_gz(|b| {
             append(
                 b,
                 EntryType::Regular,
@@ -1760,7 +2212,15 @@ mod tests {
                 0o644,
                 b"GPL",
             );
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn the_installer_puts_hotseat_and_its_libraries_in_place() {
+        let Some(target) = release_target() else {
+            return;
+        };
+        let archive = installer_archive();
         let name = format!("hotseat-{target}.tar.gz");
         let server = release(published(&name, archive.clone())).await;
         let home = TempDir::new();
@@ -1783,9 +2243,36 @@ mod tests {
         );
         assert_eq!(names(&home.path().join("bin")), ["hotseat"]);
 
+        // CRLF, uppercase hex, `*dist/<name>` binary notation, and a missing
+        // trailing newline are all accepted.
+        let sum = sha256_hex(&archive);
+        let other = sha256_hex(b"other");
+        let crlf_sums = format!(
+            "{other}  other.tar.gz\r\n{} *dist/{name}",
+            sum.to_ascii_uppercase()
+        );
+        let server = release(with_sums(published(&name, archive), &crlf_sums)).await;
+        let home = TempDir::new();
+        let output = run_installer(&server.base, home.path()).await;
+        assert!(output.status.success(), "{output:?}");
+        assert!(home.path().join("bin/hotseat").is_file());
+    }
+
+    #[tokio::test]
+    async fn the_installer_refuses_bad_checksums_and_directory_destinations() {
+        let Some(target) = release_target() else {
+            return;
+        };
+        let archive = installer_archive();
+        let name = format!("hotseat-{target}.tar.gz");
+        let sum = sha256_hex(&archive);
+        let other = sha256_hex(b"other");
+
         // A tampered download installs nothing.
-        let mut files = published(&name, archive.clone());
-        files[1].1 = format!("{}  {name}\n", sha256_hex(b"other")).into_bytes();
+        let files = with_sums(
+            published(&name, archive.clone()),
+            &format!("{other}  {name}\n"),
+        );
         let server = release(files).await;
         let home = TempDir::new();
         let output = run_installer(&server.base, home.path()).await;
@@ -1796,18 +2283,19 @@ mod tests {
         );
         assert!(names(home.path()).is_empty(), "{:?}", names(home.path()));
 
-        // A checksum naming a different file or carrying extra lines is refused.
+        // A SHA256SUMS.txt without the archive, with it twice, with a CR
+        // prefix or embedded CR, or with a line that is no checksum is refused.
         for bad_sums in [
-            format!("{}  other.tar.gz\n", sha256_hex(&archive)),
-            format!(
-                "{}  {name}\n{}  other.tar.gz\n",
-                sha256_hex(&archive),
-                sha256_hex(b"other")
-            ),
+            format!("{sum}  other.tar.gz\n"),
+            format!("{sum}  {name}\n{sum} *dist/{name}\n"),
+            format!("{sum}  {name}\nnot-a-sha256  other.tar.gz\n"),
+            format!("{sum}  {name}\n{sum}  other.tar.gz trailing\n"),
+            format!("{sum}\n"),
+            format!("{sum}  {name}\n\rnot-a-sha256  other.tar.gz\n"),
+            format!("{sum}  {name}\r\n\r{other}  {name}\n"),
+            format!("{sum}  {name}\n\rgarbage"),
         ] {
-            let mut files = published(&name, archive.clone());
-            files[1].1 = bad_sums.into_bytes();
-            let server = release(files).await;
+            let server = release(with_sums(published(&name, archive.clone()), &bad_sums)).await;
             let home = TempDir::new();
             let output = run_installer(&server.base, home.path()).await;
             assert!(!output.status.success(), "{output:?}");
@@ -1852,7 +2340,7 @@ mod tests {
 
         // An oversized non-regular extended header (XGlobalHeader) must hit
         // the stream cap before the archive finishes.
-        let bomb = tar_gz(|b| {
+        let bomb = tar_zst(|b| {
             let payload = vec![b'a'; 8192];
             append(
                 b,
@@ -1865,12 +2353,12 @@ mod tests {
             merged_usr(b);
         });
         let data = TempDir::new();
-        let archive = data.path().join("bomb.tar.gz");
+        let archive = data.path().join("bomb.tar.zst");
         fs::write(&archive, &bomb).expect("writes");
         let dest = data.path().join("dest");
         fs::create_dir(&dest).expect("mkdir");
         let stop = AtomicBool::new(false);
-        let error = extract_tar_gz_limited(&archive, &dest, 2048, &stop).expect_err("too large");
+        let error = extract_tar_zst_limited(&archive, &dest, 2048, &stop).expect_err("too large");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("2048 bytes"), "{error}");
 
@@ -1901,14 +2389,14 @@ mod tests {
         let mid_error = io::copy(&mut mid, &mut io::sink()).expect_err("stops mid-copy");
         assert!(is_stopped(&mid_error), "{mid_error}");
 
-        let (part, mut file) = Scratch::file(data.path(), "rootfs.tar.gz").expect("part");
-        file.write_all(&tar_gz(merged_usr)).expect("writes");
+        let (part, mut file) = Scratch::file(data.path(), "rootfs.tar.zst").expect("part");
+        file.write_all(&tar_zst(merged_usr)).expect("writes");
         drop(file);
-        let staging = Scratch::dir(data.path(), "rootfs.tar.gz").expect("staging");
+        let staging = Scratch::dir(data.path(), "rootfs.tar.zst").expect("staging");
         let target = data.path().join("rootfs");
         let error = install_tree(part, staging, &target, &stop).expect_err("stopped");
         assert!(is_stopped(&error), "{error}");
         assert!(!target.exists());
-        assert_eq!(names(data.path()), ["bomb.tar.gz", "dest"]);
+        assert_eq!(names(data.path()), ["bomb.tar.zst", "dest"]);
     }
 }
