@@ -75,9 +75,7 @@ use crate::mime;
 use crate::shell::desktop::Stamp;
 use crate::shell::theme::ShellStyle;
 use crate::shell::wm::DesktopDrop;
-use crate::shell::{
-    DesktopDir, DesktopItem, ShellAction, ShellRenderer, WindowId, WindowManager,
-};
+use crate::shell::{DesktopDir, DesktopItem, ShellAction, ShellRenderer, WindowId, WindowManager};
 use crate::ui::draw;
 use crate::xwayland::{Server, XWayland};
 
