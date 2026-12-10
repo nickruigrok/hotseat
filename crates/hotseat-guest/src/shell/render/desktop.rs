@@ -1,0 +1,349 @@
+//! The desktop's icons, drawn on the wallpaper under the windows, and the
+//! context menus, drawn over everything by the same widget as Files'.
+
+use tiny_skia::{Pixmap, PremultipliedColorU8};
+
+use super::{CachedWallpaper, Canvas};
+use crate::damage::Rect;
+use crate::shell::desktop::DesktopKind;
+use crate::shell::text::TextStyle;
+use crate::shell::wm::{
+    DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL_TOP, DESKTOP_LINE, Hover, MenuLine,
+    SHADOW_EXTENT, WindowManager,
+};
+use crate::shell::{to_f32, to_u8};
+use crate::ui::draw::{LabelCache, WHITE, pixmap_height, pixmap_width, rgb, with_alpha};
+use crate::ui::icons::AppIcon;
+use crate::ui::text_field::TextField;
+use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS};
+use crate::ui::widgets::{MENU_SHADOW_EXTENT, MenuEntry, MenuItem, Ui};
+
+/// A label's room in its tile, and its style: semibold so white text stays
+/// smooth and easy to read over any wallpaper.
+const LABEL_INSET: i32 = 5;
+const LABEL: TextStyle = TextStyle::new(12.5, 600);
+const BLACK: tiny_skia::ColorU8 = rgb(0, 0, 0);
+/// Padding around the icon for its hover/selection plate.
+const ICON_PLATE_PAD: i32 = 5;
+/// Padding around a selected label's accent pill.
+const LABEL_PILL_PAD_X: i32 = 6;
+const LABEL_PILL_RADIUS: f32 = 5.0;
+/// Soft blurred drop shadow around unselected labels: padded room on every
+/// side, wide blur radius, tight contact blur radius, and vertical drop.
+const SHADOW_PAD: i32 = 4;
+const SHADOW_WIDE_RADIUS: usize = 2;
+const SHADOW_TIGHT_RADIUS: usize = 1;
+const SHADOW_OFFSET_Y: i32 = 1;
+/// The name box's text inset from its sides, as Files' rename box.
+const RENAME_PADDING: i32 = 6;
+
+/// The icons on the canvas: a snug plate behind the hovered or selected
+/// icon, the icon itself, and a crisp white label with a soft drop shadow
+/// (or a tight accent pill when selected, or the rename field).
+pub(super) fn draw_desktop(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
+    let palette = canvas.palette;
+    let focused = wm.desktop_focused();
+    let selected = wm.desktop_selected();
+    let rename = wm.desktop_rename();
+    for (index, item) in wm.desktop_items().iter().enumerate() {
+        let Some(tile) = wm.desktop_tile(index) else {
+            continue;
+        };
+        if !canvas.visible(tile) {
+            continue;
+        }
+        let icon = Rect::new_clamped(
+            tile.x() + (tile.width() - DESKTOP_ICON) / 2,
+            tile.y() + DESKTOP_ICON_TOP,
+            DESKTOP_ICON,
+            DESKTOP_ICON,
+        );
+        let is_selected = selected == Some(index);
+        let is_hovered = wm.hover() == Some(Hover::DesktopIcon(index));
+        if is_selected || is_hovered {
+            let plate = icon.outset(ICON_PLATE_PAD);
+            let radii = [to_f32(CARD_RADIUS); 4];
+            if is_selected {
+                canvas.glass(plate, radii, palette.surface, CachedWallpaper::frosted);
+                let (tint, edge) = if palette.dark {
+                    (with_alpha(BLACK, 64), with_alpha(WHITE, 38))
+                } else {
+                    (with_alpha(BLACK, 24), with_alpha(BLACK, 26))
+                };
+                canvas.fill_round(plate, radii, tint);
+                canvas.outline(plate, radii, 1.0, edge);
+            } else {
+                let tint = if palette.dark {
+                    with_alpha(WHITE, 20)
+                } else {
+                    with_alpha(BLACK, 12)
+                };
+                canvas.fill_round(plate, radii, tint);
+            }
+        }
+        match &item.kind {
+            DesktopKind::Shortcut(app) => {
+                canvas.icon(&AppIcon::for_app(app), icon, palette.dark, labels);
+            }
+            DesktopKind::Folder => canvas.icon(&AppIcon::Files, icon, palette.dark, labels),
+            DesktopKind::File(glyph) => {
+                canvas.icon(&AppIcon::File(*glyph), icon, palette.dark, labels);
+            }
+        }
+        match rename {
+            Some((renamed, field, text)) if renamed == index => {
+                draw_rename(canvas, field, text, labels);
+            }
+            _ => draw_label(canvas, tile, item.label(), is_selected, focused, labels),
+        }
+    }
+}
+
+/// An icon's label, centered under it in up to two lines, the second cut
+/// with an ellipsis: pure white over a soft blurred drop shadow at rest,
+/// or inside a tight accent pill when selected.
+fn draw_label(
+    canvas: &mut Canvas<'_>,
+    tile: Rect,
+    text: &str,
+    selected: bool,
+    focused: bool,
+    labels: &mut LabelCache,
+) {
+    let palette = canvas.palette;
+    let room = tile.width() - 2 * LABEL_INSET;
+    let (first, second) = wrap(labels, text, room);
+    let rendered: Vec<std::sync::Arc<Pixmap>> = [Some(first), second]
+        .into_iter()
+        .flatten()
+        .filter_map(|line| labels.get(line, LABEL, WHITE, room).cloned())
+        .collect();
+    if rendered.is_empty() {
+        return;
+    }
+    let center_x = tile.x() + tile.width() / 2;
+    if selected {
+        let widest = rendered
+            .iter()
+            .map(|label| pixmap_width(label))
+            .max()
+            .unwrap_or(0);
+        let pill_w = (widest + 2 * LABEL_PILL_PAD_X).min(tile.width() - 2);
+        let count = i32::try_from(rendered.len()).unwrap_or(1);
+        let pill = Rect::new_clamped(
+            center_x - pill_w / 2,
+            tile.y() + DESKTOP_LABEL_TOP - 1,
+            pill_w,
+            count * DESKTOP_LINE + 2,
+        );
+        let fill = if focused {
+            palette.accent
+        } else if palette.dark {
+            with_alpha(rgb(0x47, 0x55, 0x69), 205)
+        } else {
+            with_alpha(rgb(0x64, 0x74, 0x8B), 180)
+        };
+        canvas.fill_round(pill, [LABEL_PILL_RADIUS; 4], fill);
+    }
+    for (line, label) in rendered.iter().enumerate() {
+        let center_y =
+            tile.y() + DESKTOP_LABEL_TOP + 8 + i32::try_from(line).unwrap_or(0) * DESKTOP_LINE;
+        let x = center_x - pixmap_width(label) / 2;
+        if !selected && let Some(shadow) = soft_label_shadow(label) {
+            let y = center_y - pixmap_height(label) / 2;
+            canvas.image(&shadow, x - SHADOW_PAD, y - SHADOW_PAD + SHADOW_OFFSET_Y);
+        }
+        canvas.label_centered(label, x, center_y);
+    }
+}
+
+/// A soft Gaussian-like drop shadow built from a rendered label's alpha
+/// mask: a wide 3-pass blur for smooth legibility over bright wallpapers
+/// combined with a subtle tight contact shadow.
+fn soft_label_shadow(label: &Pixmap) -> Option<Pixmap> {
+    let pad = usize::try_from(SHADOW_PAD).ok()?;
+    let src_w = usize::try_from(label.width()).ok()?;
+    let src_h = usize::try_from(label.height()).ok()?;
+    let width = src_w.checked_add(2 * pad)?;
+    let height = src_h.checked_add(2 * pad)?;
+    let mut wide = vec![0.0_f32; width * height];
+    let src = label.pixels();
+    for row in 0..src_h {
+        for col in 0..src_w {
+            wide[(row + pad) * width + (col + pad)] =
+                f32::from(src[row * src_w + col].alpha()) / 255.0;
+        }
+    }
+    let mut tight = wide.clone();
+    let mut scratch = vec![0.0_f32; width.max(height)];
+    for _ in 0..3 {
+        box_blur_2d(&mut wide, width, height, SHADOW_WIDE_RADIUS, &mut scratch);
+    }
+    box_blur_2d(&mut tight, width, height, SHADOW_TIGHT_RADIUS, &mut scratch);
+    let mut shadow = Pixmap::new(u32::try_from(width).ok()?, u32::try_from(height).ok()?)?;
+    for ((pixel, &w), &t) in shadow.pixels_mut().iter_mut().zip(&wide).zip(&tight) {
+        let alpha = (w * 0.62 + t * 0.34).min(1.0);
+        *pixel = PremultipliedColorU8::from_rgba(0, 0, 0, to_u8(alpha * 255.0))?;
+    }
+    Some(shadow)
+}
+
+/// Separable horizontal + vertical box blur over a `width` × `height`
+/// scalar buffer, with zero outside the bounds.
+fn box_blur_2d(values: &mut [f32], width: usize, height: usize, radius: usize, line: &mut [f32]) {
+    let span = 2 * radius + 1;
+    let divisor = f32::from(u16::try_from(span).unwrap_or(u16::MAX));
+    for row in 0..height {
+        let start = row * width;
+        line[..width].copy_from_slice(&values[start..start + width]);
+        for col in 0..width {
+            let from = col.saturating_sub(radius);
+            let to = (col + radius + 1).min(width);
+            let sum: f32 = line[from..to].iter().sum();
+            values[start + col] = sum / divisor;
+        }
+    }
+    for col in 0..width {
+        for row in 0..height {
+            line[row] = values[row * width + col];
+        }
+        for row in 0..height {
+            let from = row.saturating_sub(radius);
+            let to = (row + radius + 1).min(height);
+            let sum: f32 = line[from..to].iter().sum();
+            values[row * width + col] = sum / divisor;
+        }
+    }
+}
+
+/// `text` in at most two lines of `room` pixels: the first broken after
+/// the last space that fits, or else between characters; the second is
+/// the rest, which drawing cuts with an ellipsis.
+fn wrap<'a>(labels: &mut LabelCache, text: &'a str, room: i32) -> (&'a str, Option<&'a str>) {
+    let width = |labels: &mut LabelCache, bytes: usize| labels.cursor_x(text, bytes, LABEL);
+    if width(labels, text.len()) <= room {
+        return (text, None);
+    }
+    // The longest start that fits, by halving: the pen only moves on.
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
+    let (mut low, mut high) = (0, ends.len());
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if width(labels, ends[middle - 1]) <= room {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let Some(&fits) = low.checked_sub(1).and_then(|index| ends.get(index)) else {
+        return (text, None);
+    };
+    if text[fits..].starts_with(' ') {
+        return (&text[..fits], Some(text[fits..].trim_start()));
+    }
+    match text[..fits].rfind(' ').filter(|&space| space > 0) {
+        Some(space) => (&text[..space], Some(text[space + 1..].trim_start())),
+        None => (&text[..fits], Some(&text[fits..])),
+    }
+}
+
+/// The box a name is edited in, drawn as Files' rename box: a card with
+/// an accent ring, and the name scrolled to keep the caret in view, with
+/// its selection and caret.
+fn draw_rename(canvas: &mut Canvas<'_>, field: Rect, text: &TextField, labels: &mut LabelCache) {
+    let (area, palette) = (canvas.area, canvas.palette);
+    let mut hits: Vec<(Rect, ())> = Vec::new();
+    let mut ui = Ui::new(
+        &mut canvas.pixmap,
+        labels,
+        palette,
+        (area.x(), area.y()),
+        area,
+        None,
+        &mut hits,
+    );
+    let field = field.translate(-area.x(), -area.y());
+    ui.field(field, CONTROL_RADIUS, true);
+    let inner = Rect::new_clamped(
+        field.x() + RENAME_PADDING,
+        field.y(),
+        field.width() - 2 * RENAME_PADDING,
+        field.height(),
+    );
+    ui.field_line(inner, text, LABEL, true, "");
+}
+
+/// The open context menu, drawn over everything by the same widget as
+/// Files' menus, with the item under the pointer or the arrow keys lit.
+pub(super) fn draw_context_menu(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    labels: &mut LabelCache,
+) {
+    let Some(menu) = wm.context_menu() else {
+        return;
+    };
+    if !canvas.visible(menu.rect.outset(MENU_SHADOW_EXTENT)) {
+        return;
+    }
+    let entries: Vec<MenuEntry<'_, usize>> = menu
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| match line {
+            MenuLine::Item(command) => MenuEntry::Item(MenuItem {
+                label: command.label(),
+                shortcut: command.shortcut(),
+                checked: None,
+                danger: command.danger(),
+                action: index,
+            }),
+            MenuLine::Caption(text) => MenuEntry::Caption(text),
+            MenuLine::Divider => MenuEntry::Divider,
+        })
+        .collect();
+    let (area, palette) = (canvas.area, canvas.palette);
+    let mut hits = Vec::new();
+    let mut ui = Ui::new(
+        &mut canvas.pixmap,
+        labels,
+        palette,
+        (area.x(), area.y()),
+        area,
+        None,
+        &mut hits,
+    );
+    let card = menu.rect.translate(-area.x(), -area.y());
+    ui.menu_in(card, &entries, menu.hovered);
+}
+
+/// Where the open context menu draws, its shadow included.
+pub(super) fn context_menu_area(wm: &WindowManager) -> Option<Rect> {
+    wm.context_menu()
+        .map(|menu| menu.rect.outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::TextRenderer;
+
+    #[test]
+    fn wrap_never_splits_a_multibyte_character() {
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        for text in [
+            "résumé—日本語🚀file.txt",
+            "café über alles mit großen wörtern",
+            "aaaaébbbb",
+            "日本語ファイル名テスト.pdf",
+        ] {
+            for room in [8, 16, 24, 32, 48, 64, 80] {
+                let (first, second) = wrap(&mut labels, text, room);
+                assert!(!first.is_empty(), "{text:?} at {room}");
+                if let Some(rest) = second {
+                    assert!(text.ends_with(rest), "{text:?} -> ({first:?}, {rest:?})");
+                }
+            }
+        }
+    }
+}

@@ -158,7 +158,11 @@ mod guest {
         /// Appearance, desktop and system settings.
         Settings,
         /// Browse and manage files.
-        Files,
+        Files {
+            /// The folder to open at; by default the files folder.
+            #[arg(long)]
+            dir: Option<PathBuf>,
+        },
     }
 
     /// How a built-in app's run ends the process.
@@ -180,7 +184,9 @@ mod guest {
         let args = Args::parse();
         match args.app {
             Some(App::Settings) => return app_exit("Settings", hotseat_guest::settings::run()),
-            Some(App::Files) => return app_exit("Files", hotseat_guest::files_app::run()),
+            Some(App::Files { dir }) => {
+                return app_exit("Files", hotseat_guest::files_app::run(dir));
+            }
             None => {}
         }
         let pid1 = is_pid1();
@@ -328,7 +334,14 @@ mod guest {
             let args = Args::try_parse_from(["hotseat-guest", "settings"]).expect("parses");
             assert!(matches!(args.app, Some(App::Settings)));
             let args = Args::try_parse_from(["hotseat-guest", "files"]).expect("parses");
-            assert!(matches!(args.app, Some(App::Files)));
+            assert!(matches!(args.app, Some(App::Files { dir: None })));
+            let args =
+                Args::try_parse_from(["hotseat-guest", "files", "--dir", "/home/seat/Desktop"])
+                    .expect("parses");
+            let Some(App::Files { dir: Some(dir) }) = args.app else {
+                panic!("files at a folder");
+            };
+            assert_eq!(dir, std::path::Path::new("/home/seat/Desktop"));
             let args = Args::try_parse_from(["hotseat-guest", "--socket", "/s"]).expect("parses");
             assert!(args.app.is_none());
             assert!(Args::try_parse_from(["hotseat-guest", "--socket", "/s", "settings"]).is_err());

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tiny_skia::{Color, ColorU8, Pixmap, Transform};
 
 use super::{
-    Column, Entry, Kind, copy_into, list, modified_label, move_into, new_folder, remove, rename,
+    Column, Entry, copy_into, list, modified_label, move_into, new_folder, remove, rename,
     size_label, sort,
 };
 use crate::damage::Rect;
@@ -455,6 +455,19 @@ impl FilesView {
         };
         view.show(dir);
         view
+    }
+
+    /// Opens at `dir` instead of the files folder, such as a folder on the
+    /// desktop; a folder that doesn't list says so and stays at the files
+    /// folder.
+    #[must_use]
+    pub fn at(mut self, dir: PathBuf) -> Self {
+        if dir == self.place_path(Place::Desktop) && !dir.exists() {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        self.show(dir);
+        self
     }
 
     /// Opens and downloads files through the desktop's `client`.
@@ -2048,14 +2061,11 @@ impl FilesView {
         let palette = ui.palette;
         let fade = |color| fade(color, cut);
         let content_x = layout.content.0 - layout.list.x();
-        let (glyph, glyph_color) = match entry.kind {
-            Kind::Folder => (Glyph::Folder, palette.accent),
-            Kind::Image => (Glyph::Image, palette.text_muted),
-            Kind::Pdf => (Glyph::Pdf, palette.text_muted),
-            Kind::Text => (Glyph::Text, palette.text_muted),
-            Kind::Code => (Glyph::Code, palette.text_muted),
-            Kind::Archive => (Glyph::Archive, palette.text_muted),
-            Kind::File => (Glyph::File, palette.text_muted),
+        let glyph = entry.kind.glyph();
+        let glyph_color = if entry.is_folder() {
+            palette.accent
+        } else {
+            palette.text_muted
         };
         icons::glyph(
             ui.pixmap(),

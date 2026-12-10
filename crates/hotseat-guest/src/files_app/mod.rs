@@ -22,12 +22,13 @@ use thiserror::Error;
 pub use view::FilesView;
 
 use crate::shell_ipc::{self, ShellClient, ShellRequest};
+use crate::ui::icons::Glyph;
 use crate::ui::window::{self, WindowError};
 
 /// The window's size when it opens.
 pub const WINDOW_SIZE: (u32, u32) = (920, 600);
 /// How many numbered names are tried for a copy before giving up.
-const MAX_NAME_ATTEMPTS: u32 = 1000;
+pub(crate) const MAX_NAME_ATTEMPTS: u32 = 1000;
 /// Extensions, lowercased, by the kind of file they name.
 const IMAGES: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "heic", "ico", "tif", "tiff",
@@ -61,24 +62,29 @@ pub enum FilesError {
     Window(#[from] WindowError),
 }
 
-/// Opens the Files window on the files folder and runs it until it is
-/// closed.
+/// Opens the Files window on `dir`, or the files folder, and runs it
+/// until it is closed.
 ///
 /// # Errors
 ///
 /// When the desktop or its compositor can't be reached.
-pub fn run() -> Result<(), FilesError> {
+pub fn run(dir: Option<PathBuf>) -> Result<(), FilesError> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or(FilesError::NoRuntimeDir)?;
     let mut client = ShellClient::connect(&shell_ipc::socket_path(Path::new(&runtime_dir)))?;
     let info = client.request(&ShellRequest::GetInfo)?;
-    let view = FilesView::new(info, crate::init::seat_home(None)).with_client(client);
+    let mut view = FilesView::new(info, crate::init::seat_home(None));
+    if let Some(dir) = dir {
+        view = view.at(dir);
+    }
+    let view = view.with_client(client);
     window::run(view, WINDOW_SIZE)?;
     Ok(())
 }
 
-/// What a listed item is, by its type or its name's extension.
+/// What a listed item is, by its type or its name's extension: the
+/// desktop's icons too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Folder,
     Image,
     Pdf,
@@ -90,7 +96,7 @@ enum Kind {
 
 impl Kind {
     /// A file's kind by its extension, ignoring case.
-    fn of(name: &OsStr) -> Self {
+    pub(crate) fn of(name: &OsStr) -> Self {
         let Some(extension) = extension(name) else {
             return Self::File;
         };
@@ -107,6 +113,19 @@ impl Kind {
             Self::Archive
         } else {
             Self::File
+        }
+    }
+
+    /// The glyph it is drawn with.
+    pub(crate) const fn glyph(self) -> Glyph {
+        match self {
+            Self::Folder => Glyph::Folder,
+            Self::Image => Glyph::Image,
+            Self::Pdf => Glyph::Pdf,
+            Self::Text => Glyph::Text,
+            Self::Code => Glyph::Code,
+            Self::Archive => Glyph::Archive,
+            Self::File => Glyph::File,
         }
     }
 }
@@ -351,7 +370,7 @@ const fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// The `n`th name to try for `name`: itself, then "report 2.pdf",
 /// "report 3.pdf"... A folder's name, or one whose only dot leads it, is
 /// numbered whole.
-fn nth_name(name: &OsStr, n: u32, folder: bool) -> OsString {
+pub(crate) fn nth_name(name: &OsStr, n: u32, folder: bool) -> OsString {
     if n <= 1 {
         return name.to_owned();
     }

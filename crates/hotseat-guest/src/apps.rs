@@ -18,11 +18,12 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{Mode, OFlags, fstat, openat};
 use tiny_skia::Pixmap;
 
 /// The programs apps find, and nothing from the guest's own environment.
@@ -85,6 +86,8 @@ pub struct AppEntry {
     /// Its own icon, from its entry's `Icon`, at most
     /// [`crate::ui::icons::STORED_ICON`] pixels on a side.
     pub icon: Option<Arc<Pixmap>>,
+    /// Its entry's `Icon` as written, so a shortcut to it names the same.
+    pub icon_name: Option<String>,
 }
 
 /// Where desktop entries are, most important first: the user's own, then
@@ -232,6 +235,12 @@ fn read_entry(path: &Path) -> Option<String> {
     String::from_utf8(read_small(path, MAX_ENTRY_LEN)?).ok()
 }
 
+/// The text of the desktop entry open as `file`, when it is a small UTF-8
+/// regular file.
+pub(crate) fn read_entry_file(file: File) -> Option<String> {
+    String::from_utf8(read_limited(file, MAX_ENTRY_LEN)?).ok()
+}
+
 /// The bytes of the regular file at `path`, when it holds at most `max`.
 /// It is opened without blocking and checked before it is read, so a FIFO
 /// or device in its place never holds up the Seat's boot.
@@ -242,7 +251,11 @@ fn read_small(path: &Path, max: u64) -> Option<Vec<u8>> {
         Mode::empty(),
     )
     .ok()?;
-    let file = File::from(fd);
+    read_limited(File::from(fd), max)
+}
+
+/// The bytes of `file`, when it is a regular file holding at most `max`.
+fn read_limited(file: File, max: u64) -> Option<Vec<u8>> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -278,12 +291,95 @@ fn find_icon(icon: &str, icon_dirs: &[PathBuf]) -> Option<Arc<Pixmap>> {
 /// names an image at most [`MAX_ICON_SIDE`] on a side, decoded.
 fn load_icon(path: &Path) -> Option<Arc<Pixmap>> {
     let bytes = read_small(path, MAX_ICON_BYTES)?;
-    let (width, height) = png_size(&bytes)?;
+    decode_icon(&bytes)
+}
+
+/// Decodes a small PNG icon and shrinks it to [`crate::ui::icons::STORED_ICON`].
+fn decode_icon(bytes: &[u8]) -> Option<Arc<Pixmap>> {
+    let (width, height) = png_size(bytes)?;
     if width > MAX_ICON_SIDE || height > MAX_ICON_SIDE {
         return None;
     }
-    let image = Pixmap::decode_png(&bytes).ok()?;
+    let image = Pixmap::decode_png(bytes).ok()?;
     crate::ui::icons::shrink(image).map(Arc::new)
+}
+
+/// Looks up a plain icon name (never an absolute path) for an untrusted
+/// user-owned desktop entry without following symlinks on the icon file or
+/// bypassing `owner_uid`'s read/traverse permissions when running as root.
+fn find_untrusted_icon(
+    icon: &str,
+    icon_dirs: &[PathBuf],
+    owner_uid: Option<u32>,
+) -> Option<Arc<Pixmap>> {
+    let path = Path::new(icon);
+    if path.is_absolute() {
+        return None;
+    }
+    let name = icon.strip_suffix(".png").unwrap_or(icon);
+    if name.is_empty() || name.starts_with('.') || name.contains('/') {
+        return None;
+    }
+    let file = format!("{name}.png");
+    icon_dirs
+        .iter()
+        .find_map(|dir| load_untrusted_icon(dir, &file, owner_uid))
+}
+
+/// Opens `file` inside `dir` with `O_NOFOLLOW`, rejecting symlinked
+/// directories/files and any path `owner_uid` cannot traverse and read.
+fn load_untrusted_icon(dir: &Path, file: &str, owner_uid: Option<u32>) -> Option<Arc<Pixmap>> {
+    let dir_fd = match owner_uid {
+        Some(uid) => open_untrusted_dir(dir, uid)?,
+        None => rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    };
+    let fd = openat(
+        &dir_fd,
+        file,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    if let Some(uid) = owner_uid {
+        let stat = fstat(&fd).ok()?;
+        let readable = stat.st_uid == uid || (stat.st_mode & 0o004 != 0);
+        if !readable {
+            return None;
+        }
+    }
+    let bytes = read_limited(File::from(fd), MAX_ICON_BYTES)?;
+    decode_icon(&bytes)
+}
+
+/// Opens `dir` step by step from `/` with `O_NOFOLLOW` on every component,
+/// verifying `uid` can traverse each ancestor and read/traverse `dir`.
+fn open_untrusted_dir(dir: &Path, uid: u32) -> Option<OwnedFd> {
+    let mut components = dir.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = rustix::fs::open("/", flags, Mode::empty()).ok()?;
+    for component in components {
+        let Component::Normal(segment) = component else {
+            return None;
+        };
+        let stat = fstat(&current).ok()?;
+        if stat.st_uid != uid && (stat.st_mode & 0o001 == 0) {
+            return None;
+        }
+        current = openat(&current, segment, flags, Mode::empty()).ok()?;
+    }
+    let stat = fstat(&current).ok()?;
+    if stat.st_uid != uid && (stat.st_mode & 0o005 != 0o005) {
+        return None;
+    }
+    Some(current)
 }
 
 /// A PNG's width and height, from its `IHDR` chunk, which comes first,
@@ -311,6 +407,7 @@ fn browser_entry(browser: &OsStr, icon_dirs: &[PathBuf]) -> AppEntry {
         args: Vec::new(),
         is_browser: true,
         icon: name.and_then(|name| find_icon(name, icon_dirs)),
+        icon_name: name.map(str::to_owned),
     }
 }
 
@@ -331,7 +428,37 @@ pub(crate) fn is_browser(program: &OsStr, browser: &OsStr) -> bool {
 
 /// The app the desktop entry `text`, named `id`, describes, if the menu
 /// shows it.
-fn parse_entry(id: &str, text: &str, icon_dirs: &[PathBuf], browser: &OsStr) -> Option<AppEntry> {
+pub(crate) fn parse_entry(
+    id: &str,
+    text: &str,
+    icon_dirs: &[PathBuf],
+    browser: &OsStr,
+) -> Option<AppEntry> {
+    parse_entry_inner(id, text, icon_dirs, browser, true, None)
+}
+
+/// Like [`parse_entry`], for an untrusted user-owned desktop shortcut read
+/// by the root compositor: ignores `TryExec` (avoiding root-privileged path
+/// probes) and refuses absolute or symlinked `Icon` files outside
+/// `owner_uid`'s permissions.
+pub(crate) fn parse_untrusted_entry(
+    id: &str,
+    text: &str,
+    icon_dirs: &[PathBuf],
+    browser: &OsStr,
+    owner_uid: Option<u32>,
+) -> Option<AppEntry> {
+    parse_entry_inner(id, text, icon_dirs, browser, false, owner_uid)
+}
+
+fn parse_entry_inner(
+    id: &str,
+    text: &str,
+    icon_dirs: &[PathBuf],
+    browser: &OsStr,
+    trusted: bool,
+    owner_uid: Option<u32>,
+) -> Option<AppEntry> {
     let mut in_entry = false;
     let mut keys: Vec<(&str, &str)> = Vec::new();
     for line in text.lines() {
@@ -364,7 +491,8 @@ fn parse_entry(id: &str, text: &str, icon_dirs: &[PathBuf], browser: &OsStr) -> 
     if flag("Terminal") {
         return None;
     }
-    if let Some(try_exec) = get("TryExec")
+    if trusted
+        && let Some(try_exec) = get("TryExec")
         && !program_exists(&unescape(try_exec))
     {
         return None;
@@ -376,6 +504,14 @@ fn parse_entry(id: &str, text: &str, icon_dirs: &[PathBuf], browser: &OsStr) -> 
     let mut command = split_exec(&unescape(get("Exec")?), &name)?.into_iter();
     let program = OsString::from(command.next()?);
     let comment = get("Comment").map(unescape).filter(|text| !text.is_empty());
+    let icon_name = get("Icon").map(unescape).filter(|icon| !icon.is_empty());
+    let icon = icon_name.as_deref().and_then(|icon| {
+        if trusted {
+            find_icon(icon, icon_dirs)
+        } else {
+            find_untrusted_icon(icon, icon_dirs, owner_uid)
+        }
+    });
     Some(AppEntry {
         id: id.to_owned(),
         is_browser: is_browser(&program, browser),
@@ -383,7 +519,8 @@ fn parse_entry(id: &str, text: &str, icon_dirs: &[PathBuf], browser: &OsStr) -> 
         comment,
         program,
         args: command.map(OsString::from).collect(),
-        icon: get("Icon").and_then(|icon| find_icon(&unescape(icon), icon_dirs)),
+        icon,
+        icon_name,
     })
 }
 
@@ -571,6 +708,7 @@ mod tests {
                 args: Vec::new(),
                 is_browser: false,
                 icon: None,
+                icon_name: None,
             }
         );
     }
@@ -722,6 +860,7 @@ mod tests {
                     args: Vec::new(),
                     is_browser: true,
                     icon: None,
+                    icon_name: Some("chromium".to_owned()),
                 }]
             );
         }
@@ -1002,5 +1141,118 @@ mod tests {
             .filter_map(|(name, ok)| ok.then_some(name))
             .collect();
         assert_eq!(accepted, ["fine"]);
+    }
+
+    #[test]
+    fn untrusted_entries_refuse_absolute_and_symlink_icons_and_ignore_try_exec() {
+        use std::os::unix::fs::MetadataExt;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // Use `/tmp` (canonicalized, world-traversable 1777) with explicit
+        // 0755 permissions so `other_uid` checks actually reach `private.png`
+        // and `sealed/` on macOS too (where `$TMPDIR` is 0700).
+        let tmp = fs::canonicalize("/tmp").expect("canonicalizes /tmp");
+        let root_path = tmp.join(format!("hotseat-untrusted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_path);
+        let dir_real = root_path.join("entry");
+        let outside_real = root_path.join("outside");
+        fs::create_dir_all(&dir_real).expect("mkdir");
+        fs::create_dir_all(&outside_real).expect("mkdir");
+        for path in [&root_path, &dir_real, &outside_real] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let _cleanup = Cleanup(root_path);
+        let my_uid = fs::metadata(&dir_real).expect("meta").uid();
+        let other_uid = my_uid.wrapping_add(1);
+
+        let real_icon = dir_real.join("app.png");
+        let secret_icon = outside_real.join("secret.png");
+        fs::write(&real_icon, png(32, 32)).expect("writes");
+        fs::set_permissions(&real_icon, fs::Permissions::from_mode(0o644)).expect("chmod");
+        fs::write(&secret_icon, png(32, 32)).expect("writes");
+        std::os::unix::fs::symlink(&secret_icon, dir_real.join("link.png")).expect("symlink");
+
+        // A private 0600 file and a private 0700 directory for DAC checks.
+        let private_icon = dir_real.join("private.png");
+        fs::write(&private_icon, png(32, 32)).expect("writes");
+        fs::set_permissions(&private_icon, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let private_dir = dir_real.join("sealed");
+        fs::create_dir_all(private_dir.join("pixmaps")).expect("mkdir");
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let nested_icon = private_dir.join("pixmaps/hidden.png");
+        fs::write(&nested_icon, png(32, 32)).expect("writes");
+        fs::set_permissions(&nested_icon, fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        // Intermediate symlink ancestor (`share -> outside/tree`) and leaf
+        // symlink icon dir (`leaf_link -> outside/tree/pixmaps`).
+        let target_tree = outside_real.join("tree");
+        let target_pixmaps = target_tree.join("pixmaps");
+        fs::create_dir_all(&target_pixmaps).expect("mkdir");
+        fs::set_permissions(&target_tree, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(&target_pixmaps, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let linked_icon = target_pixmaps.join("smuggled.png");
+        fs::write(&linked_icon, png(32, 32)).expect("writes");
+        fs::set_permissions(&linked_icon, fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::os::unix::fs::symlink(&target_tree, dir_real.join("share")).expect("symlink");
+        std::os::unix::fs::symlink(&target_pixmaps, dir_real.join("leaf_link")).expect("symlink");
+
+        let icon_dirs = vec![
+            dir_real.clone(),
+            dir_real.join("share/pixmaps"),
+            dir_real.join("leaf_link"),
+            private_dir.join("pixmaps"),
+        ];
+        let browser = OsStr::new("chromium");
+
+        // Absolute Icon= paths are refused and TryExec= is ignored.
+        let abs = format!(
+            "[Desktop Entry]\nType=Application\nName=Abs\nExec=/usr/bin/true\n\
+             TryExec=/nonexistent/root-only-probe\nIcon={}\n",
+            secret_icon.display()
+        );
+        let parsed = parse_untrusted_entry("abs", &abs, &icon_dirs, browser, Some(my_uid))
+            .expect("TryExec is ignored for untrusted entries");
+        assert!(parsed.icon.is_none(), "absolute Icon= is never loaded");
+
+        // Symlinked icon file, symlinked ancestor dir, and symlinked leaf dir
+        // are all refused with owner_uid = Some(..).
+        for (id, icon) in [("sym-file", "link"), ("sym-ancestor", "smuggled")] {
+            let text = format!(
+                "[Desktop Entry]\nType=Application\nName={id}\nExec=/usr/bin/true\nIcon={icon}\n"
+            );
+            let parsed = parse_untrusted_entry(id, &text, &icon_dirs, browser, Some(my_uid))
+                .expect("parses");
+            assert!(parsed.icon.is_none(), "{id} must be refused");
+        }
+
+        // Non-world-readable icon file and 0700 ancestor directory are refused
+        // when owner_uid is a different user.
+        for (id, icon) in [("priv-file", "private"), ("priv-dir", "hidden")] {
+            let text = format!(
+                "[Desktop Entry]\nType=Application\nName={id}\nExec=/usr/bin/true\nIcon={icon}\n"
+            );
+            let parsed = parse_untrusted_entry(id, &text, &icon_dirs, browser, Some(other_uid))
+                .expect("parses");
+            assert!(parsed.icon.is_none(), "{id} must be refused for other uid");
+        }
+
+        // Plain regular icon inside a real world-readable directory loads for
+        // both its owner and another uid (proving priv-file/priv-dir above
+        // failed on their own modes, not on a temp ancestor).
+        let ok = "[Desktop Entry]\nType=Application\nName=Ok\nExec=/usr/bin/true\nIcon=app\n";
+        let parsed =
+            parse_untrusted_entry("ok", ok, &icon_dirs, browser, Some(my_uid)).expect("parses");
+        assert!(parsed.icon.is_some(), "regular icon loads for its owner");
+        let parsed =
+            parse_untrusted_entry("ok", ok, &icon_dirs, browser, Some(other_uid)).expect("parses");
+        assert!(
+            parsed.icon.is_some(),
+            "world-readable icon loads for other uid"
+        );
     }
 }
