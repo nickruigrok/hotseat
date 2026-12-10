@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "hotseat-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "hotseat-guest"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "hotseat-host"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "hotseat-mcp"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "hotseat-proto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "serde",
