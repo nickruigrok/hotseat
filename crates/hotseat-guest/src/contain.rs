@@ -1468,4 +1468,80 @@ mod tests {
             libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EPERM).expect("EPERM")
         );
     }
+
+    /// Verifies that the real Linux kernel accepts [`filter`], enforces
+    /// `no_new_privs` and seccomp filter mode, rejects `AF_VSOCK` and
+    /// `mount` with `EPERM`, and still allows `AF_UNIX` sockets.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confine_unprivileged_enforces_real_kernel_seccomp() {
+        let exe = std::env::current_exe().expect("test executable");
+        let mut command = Command::new(exe);
+        command
+            .args([
+                "--exact",
+                "contain::tests::probe_confined_child",
+                "--nocapture",
+            ])
+            .env("HOTSEAT_CONTAIN_PROBE", "1");
+        confine_unprivileged(&mut command);
+        let output = command.output().expect("runs confined probe");
+        assert!(
+            output.status.success(),
+            "confined probe failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// Child half of [`confine_unprivileged_enforces_real_kernel_seccomp`].
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_confined_child() {
+        if std::env::var_os("HOTSEAT_CONTAIN_PROBE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let status = std::fs::read_to_string("/proc/self/status").expect("reads /proc/self/status");
+        assert!(
+            status.lines().any(|line| line == "NoNewPrivs:\t1"),
+            "expected NoNewPrivs=1 in:\n{status}"
+        );
+        assert!(
+            status.lines().any(|line| line == "Seccomp:\t2"),
+            "expected Seccomp=2 (filter) in:\n{status}"
+        );
+        let vsock = rustix::net::AddressFamily::from_raw(40);
+        assert_eq!(
+            rustix::net::socket(vsock, rustix::net::SocketType::STREAM, None).expect_err("blocked"),
+            rustix::io::Errno::PERM
+        );
+        assert_eq!(
+            rustix::net::socketpair(
+                vsock,
+                rustix::net::SocketType::STREAM,
+                rustix::net::SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect_err("blocked"),
+            rustix::io::Errno::PERM
+        );
+        assert_eq!(
+            rustix::mount::mount(
+                "tmpfs",
+                "/tmp",
+                "tmpfs",
+                rustix::mount::MountFlags::empty(),
+                c"",
+            )
+            .expect_err("blocked"),
+            rustix::io::Errno::PERM
+        );
+        rustix::net::socket(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            None,
+        )
+        .expect("AF_UNIX stays allowed");
+    }
 }
