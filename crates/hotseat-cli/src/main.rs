@@ -4,6 +4,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod assets;
+mod update;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -235,6 +236,20 @@ enum Command {
         #[command(subcommand)]
         command: SnapshotCommand,
     },
+    /// Replace this `hotseat` with the latest release, and on macOS the
+    /// libkrun it runs Seats with.
+    Update {
+        /// Install this release instead, such as v0.2.0, even when it is
+        /// older.
+        #[arg(long, value_name = "TAG", value_parser = update::parse_tag)]
+        version: Option<String>,
+        /// Only say whether a newer release is out.
+        #[arg(long, conflicts_with = "version")]
+        check: bool,
+        /// Where libkrun goes. `$XDG_DATA_HOME/hotseat` by default.
+        #[arg(long, env = "HOTSEAT_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+    },
     /// Run one libkrun VM in this process; the libkrun driver starts it.
     #[command(name = "_krun-vm", hide = true)]
     KrunVm {
@@ -358,9 +373,47 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs `command`; `overrides` are the sandbox flags given on `up`'s
-/// command line.
+/// Where the once-a-day update check keeps its record for `command`, or
+/// `None` for a command that never checks: `mcp`, whose standard output is
+/// its protocol, `update` itself, and the builders.
+fn update_check_dir(command: &Command) -> Option<PathBuf> {
+    let sandbox = match command {
+        Command::Serve { sandbox, .. }
+        | Command::Up { sandbox, .. }
+        | Command::Doctor { sandbox } => Some(sandbox),
+        Command::Ls { .. }
+        | Command::Open { .. }
+        | Command::Pause { .. }
+        | Command::Resume { .. }
+        | Command::Rm { .. } => None,
+        Command::Mcp { .. }
+        | Command::Update { .. }
+        | Command::Image { .. }
+        | Command::Snapshot { .. }
+        | Command::KrunVm { .. } => return None,
+    };
+    let data_dir = match sandbox {
+        Some(sandbox) => sandbox.data_dir.clone(),
+        None => std::env::var_os("HOTSEAT_DATA_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from),
+    };
+    Some(data_dir.unwrap_or_else(default_data_dir))
+}
+
+/// Runs `command`, checking for a newer release meanwhile when it is one
+/// that does; `overrides` are the sandbox flags given on `up`'s command
+/// line.
 async fn run(command: Command, overrides: &[&str]) -> Result<(), CliError> {
+    let check = update_check_dir(&command).map(update::spawn_check);
+    let result = run_command(command, overrides).await;
+    if let Some(check) = check {
+        update::finish_check(check).await;
+    }
+    result
+}
+
+async fn run_command(command: Command, overrides: &[&str]) -> Result<(), CliError> {
     match command {
         Command::Serve {
             listen,
@@ -420,6 +473,11 @@ async fn run(command: Command, overrides: &[&str]) -> Result<(), CliError> {
             Ok(())
         }
         Command::Mcp { host, seat } => mcp(&host, seat).await,
+        Command::Update {
+            version,
+            check,
+            data_dir,
+        } => update::update(version, check, data_dir).await,
         Command::Doctor { sandbox } => doctor(&sandbox),
         Command::Image { .. } => Err(CliError::NotYetImplemented {
             command: "image build",
@@ -1345,6 +1403,67 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn only_commands_run_at_a_terminal_check_for_updates() {
+        let check_dir = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).expect("parses");
+            update_check_dir(&cli.command)
+        };
+        for args in [
+            &["hotseat", "up"][..],
+            &["hotseat", "serve"],
+            &["hotseat", "ls"],
+            &["hotseat", "open", "seat_1"],
+            &["hotseat", "pause", "seat_1"],
+            &["hotseat", "resume", "seat_1"],
+            &["hotseat", "rm", "seat_1"],
+            &["hotseat", "doctor"],
+        ] {
+            assert!(check_dir(args).is_some(), "{args:?}");
+        }
+        for args in [
+            &["hotseat", "mcp"][..],
+            &["hotseat", "update"],
+            &["hotseat", "update", "--check"],
+            &["hotseat", "image", "build"],
+            &["hotseat", "snapshot", "build", "--out", "/golden"],
+            &[
+                "hotseat",
+                "_krun-vm",
+                "--root",
+                "/r",
+                "--socket",
+                "/s",
+                "--egress-socket",
+                "/e",
+                "--vcpus",
+                "1",
+                "--memory-mb",
+                "512",
+            ],
+        ] {
+            assert_eq!(check_dir(args), None, "{args:?}");
+        }
+        assert_eq!(
+            check_dir(&["hotseat", "up", "--data-dir", "/data"]),
+            Some(PathBuf::from("/data"))
+        );
+    }
+
+    #[test]
+    fn update_takes_a_release_tag_or_checks() {
+        let cli = Cli::try_parse_from(["hotseat", "update", "--version", "0.2.0"]).expect("parses");
+        assert!(matches!(
+            cli.command,
+            Command::Update { version: Some(ref tag), check: false, .. } if tag == "v0.2.0"
+        ));
+        assert!(Cli::try_parse_from(["hotseat", "update", "--check"]).is_ok());
+        assert!(Cli::try_parse_from(["hotseat", "update", "--version", "../x"]).is_err());
+        assert!(
+            Cli::try_parse_from(["hotseat", "update", "--check", "--version", "v1.0.0"]).is_err()
+        );
     }
 
     #[test]

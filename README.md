@@ -67,6 +67,8 @@ A Seat has no network unless you give it one: `hotseat up --egress allow` opens 
 
 The installer puts `hotseat` in `~/.local/bin`, checked against the release's SHA-256; on macOS it bundles libkrun, so there is nothing else to install. The first `hotseat up` downloads the Seat image for your machine and verifies it the same way. On Linux, Seats run in Firecracker when `/dev/kvm` is available and in gVisor otherwise; `hotseat doctor` names what is missing.
 
+`hotseat update` replaces `hotseat`, and on macOS its libkrun, with the latest release, checked the same way; `--check` only says whether one is out, and `--version v0.1.0` installs that release instead. At a terminal, `hotseat` looks for a newer release at most once a day and mentions it on standard error; `HOTSEAT_NO_UPDATE_CHECK=1` turns that off.
+
 ### Build from source
 
 Prerequisites: Rust (stable), Node.js 24, and pnpm 12.

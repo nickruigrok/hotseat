@@ -33,13 +33,13 @@ use tokio::sync::watch;
 use crate::{CliError, SandboxArgs, find_program};
 
 /// Overrides where releases are downloaded from: a mirror, or a test server.
-const BASE_URL_ENV: &str = "HOTSEAT_RELEASE_BASE_URL";
+pub(crate) const BASE_URL_ENV: &str = "HOTSEAT_RELEASE_BASE_URL";
 /// Hotseat's releases on GitHub.
-const RELEASES: &str = "https://github.com/nickruigrok/hotseat/releases";
+pub(crate) const RELEASES: &str = "https://github.com/nickruigrok/hotseat/releases";
 /// The plain-HTTP origins a base URL may name: this machine only.
 const LOOPBACK_ORIGINS: [&str; 3] = ["http://127.0.0.1", "http://localhost", "http://[::1]"];
 /// The version a development build carries: it has no release of its own.
-const DEV_VERSION: &str = "0.0.0";
+pub(crate) const DEV_VERSION: &str = "0.0.0";
 /// Where, in the data directory, each release's images go.
 const RELEASES_DIR: &str = "releases";
 /// Suffix of the sibling lock file beside each versioned release directory.
@@ -50,11 +50,11 @@ const MAX_LOCK_ATTEMPTS: usize = 16;
 /// How long to wait before retrying a release lock held by a concurrent pruner.
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// The file of SHA-256s a release publishes for its assets.
-const CHECKSUMS: &str = "SHA256SUMS.txt";
+pub(crate) const CHECKSUMS: &str = "SHA256SUMS.txt";
 /// The largest `SHA256SUMS.txt` read: 64 KiB.
-const MAX_CHECKSUMS_LEN: u64 = 64 * 1024;
+pub(crate) const MAX_CHECKSUMS_LEN: u64 = 64 * 1024;
 /// The most `curl --head` may print: 64 KiB.
-const MAX_HEADERS_LEN: u64 = 64 * 1024;
+pub(crate) const MAX_HEADERS_LEN: u64 = 64 * 1024;
 /// The most `curl` may print on standard error that is kept for a message.
 const MAX_CURL_ERROR_LEN: u64 = 4 * 1024;
 /// The largest image downloaded: 4 GiB.
@@ -73,13 +73,13 @@ const CHUNK_LEN: usize = 64 * 1024;
 
 /// Shared stop signal for downloads and the blocking archive unpacker.
 #[derive(Clone)]
-struct Cancel {
-    stop: Arc<AtomicBool>,
+pub(crate) struct Cancel {
+    pub(crate) stop: Arc<AtomicBool>,
     rx: watch::Receiver<bool>,
 }
 
 impl Cancel {
-    fn channel() -> (Self, CancelTrigger) {
+    pub(crate) fn channel() -> (Self, CancelTrigger) {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = watch::channel(false);
         (
@@ -91,13 +91,13 @@ impl Cancel {
         )
     }
 
-    async fn wait(&self) {
+    pub(crate) async fn wait(&self) {
         let mut rx = self.rx.clone();
         let _ = rx.wait_for(|&stopped| stopped).await;
     }
 }
 
-struct CancelTrigger {
+pub(crate) struct CancelTrigger {
     stop: Arc<AtomicBool>,
     tx: watch::Sender<bool>,
 }
@@ -109,7 +109,7 @@ impl CancelTrigger {
     }
 }
 
-/// Aborts the background signal watcher if `ensure_assets` is dropped early.
+/// Aborts the background signal watcher if [`with_cancel`] is dropped early.
 struct AbortOnDrop(tokio::task::JoinHandle<io::Result<()>>);
 
 impl Drop for AbortOnDrop {
@@ -121,7 +121,7 @@ impl Drop for AbortOnDrop {
 /// Runs `future` unless `cancel` fires first, in which case `future` is
 /// dropped (killing any in-flight `curl`) and [`CliError::Interrupted`] is
 /// returned.
-async fn or_cancel<T>(
+pub(crate) async fn or_cancel<T>(
     future: impl Future<Output = Result<T, CliError>>,
     cancel: &Cancel,
 ) -> Result<T, CliError> {
@@ -263,13 +263,7 @@ pub(crate) async fn ensure_assets(
         return Ok(None);
     }
     let version = env!("CARGO_PKG_VERSION");
-    let (cancel, trigger) = Cancel::channel();
-    let mut watcher = AbortOnDrop(tokio::spawn(async move {
-        let signal = crate::shutdown_signal().await;
-        trigger.trigger();
-        signal
-    }));
-    let result: Result<Option<ReleaseLease>, CliError> = async {
+    with_cancel(|cancel| async move {
         let lease = if uses_default_release(kind, sandbox, version) {
             Some(acquire_release_lease(&config.data_dir, version, &cancel).await?)
         } else {
@@ -295,8 +289,25 @@ pub(crate) async fn ensure_assets(
         )
         .await?;
         Ok(lease)
-    }
-    .await;
+    })
+    .await
+}
+
+/// Runs `work` with a [`Cancel`] that Ctrl+C or `SIGTERM` fires, and
+/// returns [`CliError::Interrupted`] if either came while it ran, whatever
+/// `work` returned.
+pub(crate) async fn with_cancel<T, F>(work: impl FnOnce(Cancel) -> F) -> Result<T, CliError>
+where
+    F: Future<Output = Result<T, CliError>>,
+{
+    let (cancel, trigger) = Cancel::channel();
+    let stop = Arc::clone(&cancel.stop);
+    let mut watcher = AbortOnDrop(tokio::spawn(async move {
+        let signal = crate::shutdown_signal().await;
+        trigger.trigger();
+        signal
+    }));
+    let result = work(cancel).await;
     if watcher.0.is_finished() {
         return match (&mut watcher.0).await {
             Ok(Ok(())) => Err(CliError::Interrupted),
@@ -304,7 +315,7 @@ pub(crate) async fn ensure_assets(
             Err(_) => result,
         };
     }
-    if cancel.stop.load(Ordering::Relaxed) {
+    if stop.load(Ordering::Relaxed) {
         return Err(CliError::Interrupted);
     }
     result
@@ -359,6 +370,11 @@ impl Asset {
             Self::RootfsTree | Self::RootfsImage => "--rootfs",
             Self::Kernel => "--kernel",
         }
+    }
+
+    /// What else to do when it can't be downloaded.
+    fn fallback(self) -> String {
+        format!("pass {} with one you built", self.flag())
     }
 }
 
@@ -416,7 +432,7 @@ async fn download_missing<W: Write>(
     let arch = guest_arch(std::env::consts::ARCH)?;
     let sums_url = format!("{base}/{CHECKSUMS}");
     let sums = or_cancel(
-        fetch_small(&sums_url, &[], MAX_CHECKSUMS_LEN, first.flag()),
+        fetch_small(&sums_url, &[], MAX_CHECKSUMS_LEN, &first.fallback()),
         cancel,
     )
     .await?;
@@ -530,7 +546,6 @@ async fn install_asset<W: Write>(
     cancel: &Cancel,
 ) -> Result<(), CliError> {
     let url = format!("{base}/{name}");
-    let flag = asset.flag();
     // Beside `target`, so moving or linking it into place stays on one
     // file system.
     let dir = target
@@ -538,32 +553,16 @@ async fn install_asset<W: Write>(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
-    // A HEAD request only sizes the progress bar: without it, the download
-    // shows how much has come so far.
-    let total = match or_cancel(
-        fetch_small(&url, &["--head", "--max-time", "10"], MAX_HEADERS_LEN, flag),
-        cancel,
-    )
-    .await
-    {
-        Ok(headers) => content_length(&headers),
-        Err(CliError::Interrupted) => return Err(CliError::Interrupted),
-        Err(_) => None,
-    };
-    let (part, file) = Scratch::file(dir, name)?;
-    progress.start(name, total);
-    let actual = or_cancel(
-        fetch_to_file(&url, tokio::fs::File::from_std(file), flag, progress),
+    let part = download_verified(
+        &url,
+        name,
+        expected,
+        dir,
+        &asset.fallback(),
+        progress,
         cancel,
     )
     .await?;
-    progress.stage("Verifying", name);
-    if actual != expected {
-        return Err(CliError::Assets(format!(
-            "{name} from {url} doesn't match the SHA-256 published with it; nothing was \
-             installed. Try again, or pass {flag} with one you built"
-        )));
-    }
     if asset == Asset::RootfsTree {
         progress.stage("Extracting", name);
         let staging = Scratch::dir(dir, name)?;
@@ -595,6 +594,52 @@ async fn install_asset<W: Write>(
     }
     progress.done("Installed", name, target);
     Ok(())
+}
+
+/// Downloads `url`, the file `name`, into a temporary file in `dir`,
+/// showing `progress`, and checks it against the SHA-256 `expected`. An
+/// error says to try again or `fallback`, and leaves nothing behind.
+pub(crate) async fn download_verified<W: Write>(
+    url: &str,
+    name: &str,
+    expected: [u8; 32],
+    dir: &Path,
+    fallback: &str,
+    progress: &mut Progress<W>,
+    cancel: &Cancel,
+) -> Result<Scratch, CliError> {
+    // A HEAD request only sizes the progress bar: without it, the download
+    // shows how much has come so far.
+    let total = match or_cancel(
+        fetch_small(
+            url,
+            &["--head", "--max-time", "10"],
+            MAX_HEADERS_LEN,
+            fallback,
+        ),
+        cancel,
+    )
+    .await
+    {
+        Ok(headers) => content_length(&headers),
+        Err(CliError::Interrupted) => return Err(CliError::Interrupted),
+        Err(_) => None,
+    };
+    let (part, file) = Scratch::file(dir, name)?;
+    progress.start(name, total);
+    let actual = or_cancel(
+        fetch_to_file(url, tokio::fs::File::from_std(file), fallback, progress),
+        cancel,
+    )
+    .await?;
+    progress.stage("Verifying", name);
+    if actual != expected {
+        return Err(CliError::Assets(format!(
+            "{name} from {url} doesn't match the SHA-256 published with it; nothing was \
+             installed. Try again, or {fallback}"
+        )));
+    }
+    Ok(part)
 }
 
 /// Puts the downloaded file `part` at `target` without replacing anything
@@ -643,15 +688,26 @@ fn is_rootfs(dir: &Path) -> bool {
 /// `HOTSEAT_RELEASE_BASE_URL`, when set, else this version's release, or
 /// the latest for a build that has none.
 fn release_base_url(var: Option<&OsStr>) -> Result<String, CliError> {
+    Ok(url_from_env(BASE_URL_ENV, var)?
+        .unwrap_or_else(|| default_base_url(env!("CARGO_PKG_VERSION"))))
+}
+
+/// The address `var`, the value of the environment variable `name`, gives,
+/// when set: refused unless [`checked_base_url`] takes it.
+pub(crate) fn url_from_env(name: &str, var: Option<&OsStr>) -> Result<Option<String>, CliError> {
     let Some(value) = var.filter(|value| !value.is_empty()) else {
-        return Ok(default_base_url(env!("CARGO_PKG_VERSION")));
+        return Ok(None);
     };
-    value.to_str().and_then(checked_base_url).ok_or_else(|| {
-        CliError::Usage(format!(
-            "{BASE_URL_ENV} must be an https:// address, or http:// on 127.0.0.1, localhost \
-                 or [::1], with no spaces, `?`, `#` or `@`"
-        ))
-    })
+    value
+        .to_str()
+        .and_then(checked_base_url)
+        .map(Some)
+        .ok_or_else(|| {
+            CliError::Usage(format!(
+                "{name} must be an https:// address, or http:// on 127.0.0.1, localhost or \
+                 [::1], with no spaces, `?`, `#` or `@`"
+            ))
+        })
 }
 
 /// Where the release of `version` is: the latest for a development build.
@@ -667,7 +723,7 @@ fn default_base_url(version: &str) -> String {
 /// HTTPS, or plain HTTP to this machine alone. Nothing that could pass as
 /// an option, a query, a fragment or credentials gets through, so no
 /// address can hide another host behind a loopback name.
-fn checked_base_url(url: &str) -> Option<String> {
+pub(crate) fn checked_base_url(url: &str) -> Option<String> {
     let url = url.trim_end_matches('/');
     if url
         .chars()
@@ -749,18 +805,19 @@ fn curl(url: &str, extra: &[&str]) -> Command {
     command
 }
 
-/// Starts `command`, `curl` fetching `url`.
-fn spawn_curl(mut command: Command, url: &str, flag: &str) -> Result<Child, CliError> {
+/// Starts `command`, `curl` fetching `url`; an error says to install curl
+/// or `fallback`.
+fn spawn_curl(mut command: Command, url: &str, fallback: &str) -> Result<Child, CliError> {
     command.spawn().map_err(|error| {
         CliError::Assets(format!(
-            "couldn't run curl to download {url} ({error}); install curl, or pass {flag} with \
-             one you built"
+            "couldn't run curl to download {url} ({error}); install curl, or {fallback}"
         ))
     })
 }
 
-/// Waits for `curl`, fetching `url`, to finish, and fails as it did.
-async fn finish_curl(mut child: Child, url: &str, flag: &str) -> Result<(), CliError> {
+/// Waits for `curl`, fetching `url`, to finish, and fails as it did,
+/// saying to check the connection or `fallback`.
+async fn finish_curl(mut child: Child, url: &str, fallback: &str) -> Result<(), CliError> {
     let mut message = Vec::new();
     if let Some(stderr) = child.stderr.take() {
         // Only for the message: a read that fails leaves it shorter.
@@ -774,20 +831,20 @@ async fn finish_curl(mut child: Child, url: &str, flag: &str) -> Result<(), CliE
         return Ok(());
     }
     Err(CliError::Assets(format!(
-        "couldn't download {url}: {}; check the connection, or pass {flag} with one you built",
+        "couldn't download {url}: {}; check the connection, or {fallback}",
         String::from_utf8_lossy(&message).trim()
     )))
 }
 
 /// The standard output of `curl` fetching `url` with `extra` options, at
-/// most `limit` bytes of it.
-async fn fetch_small(
+/// most `limit` bytes of it. An error says what else to do: `fallback`.
+pub(crate) async fn fetch_small(
     url: &str,
     extra: &[&str],
     limit: u64,
-    flag: &str,
+    fallback: &str,
 ) -> Result<Vec<u8>, CliError> {
-    let mut child = spawn_curl(curl(url, extra), url, flag)?;
+    let mut child = spawn_curl(curl(url, extra), url, fallback)?;
     let mut body = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         stdout.take(limit + 1).read_to_end(&mut body).await?;
@@ -798,7 +855,7 @@ async fn fetch_small(
             "{url} is larger than {limit} bytes"
         )));
     }
-    finish_curl(child, url, flag).await?;
+    finish_curl(child, url, fallback).await?;
     Ok(body)
 }
 
@@ -807,10 +864,10 @@ async fn fetch_small(
 async fn fetch_to_file<W: Write>(
     url: &str,
     mut file: tokio::fs::File,
-    flag: &str,
+    fallback: &str,
     progress: &mut Progress<W>,
 ) -> Result<[u8; 32], CliError> {
-    let mut child = spawn_curl(curl(url, &[]), url, flag)?;
+    let mut child = spawn_curl(curl(url, &[]), url, fallback)?;
     let Some(mut stdout) = child.stdout.take() else {
         return Err(CliError::Io(io::Error::other(
             "curl's output is not a pipe",
@@ -821,7 +878,7 @@ async fn fetch_to_file<W: Write>(
         child.kill().await?;
     }
     let digest = digest?;
-    finish_curl(child, url, flag).await?;
+    finish_curl(child, url, fallback).await?;
     file.flush().await?;
     Ok(digest)
 }
@@ -859,7 +916,7 @@ async fn copy_hashed<W: Write>(
 /// writes it: one `<hex>  <file>` or `<hex> *<file>` per line, where only
 /// the file's own name counts. `None` unless every line is one of those
 /// and exactly one names `name`.
-fn lookup_checksum(sums: &[u8], name: &str) -> Option<[u8; 32]> {
+pub(crate) fn lookup_checksum(sums: &[u8], name: &str) -> Option<[u8; 32]> {
     let mut found = None;
     for line in std::str::from_utf8(sums).ok()?.lines() {
         let mut words = line.split_ascii_whitespace();
@@ -897,7 +954,7 @@ fn decode_hex(hex: &str) -> Option<[u8; 32]> {
 
 /// The `Content-Length` of the last response in `headers`, what
 /// `curl --head --location` printed.
-fn content_length(headers: &[u8]) -> Option<u64> {
+pub(crate) fn content_length(headers: &[u8]) -> Option<u64> {
     let mut length = None;
     for line in String::from_utf8_lossy(headers).lines() {
         if line.starts_with("HTTP/") {
@@ -915,7 +972,7 @@ fn content_length(headers: &[u8]) -> Option<u64> {
 // ---- Unpacking ------------------------------------------------------------------
 
 /// The error an archive that can't be unpacked safely gives.
-fn invalid(message: String) -> io::Error {
+pub(crate) fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
@@ -924,7 +981,7 @@ fn invalid(message: String) -> io::Error {
 /// `std::io::copy` and `Read::read_to_end` unwind immediately instead of
 /// retrying forever as `EINTR`.
 #[derive(Debug)]
-struct Stopped;
+pub(crate) struct Stopped;
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -935,7 +992,7 @@ impl std::fmt::Display for Stopped {
 impl std::error::Error for Stopped {}
 
 /// Whether `error` is a cancellation raised by [`BoundedRead`] or the unpacker.
-fn is_stopped(error: &io::Error) -> bool {
+pub(crate) fn is_stopped(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Stopped>)
@@ -943,11 +1000,11 @@ fn is_stopped(error: &io::Error) -> bool {
 
 /// Caps the entire decompressed tar stream (headers, extended headers and
 /// payloads alike) and stops promptly when `stop` is set.
-struct BoundedRead<'a, R> {
-    inner: R,
-    remaining: u64,
-    limit: u64,
-    stop: &'a AtomicBool,
+pub(crate) struct BoundedRead<'a, R> {
+    pub(crate) inner: R,
+    pub(crate) remaining: u64,
+    pub(crate) limit: u64,
+    pub(crate) stop: &'a AtomicBool,
 }
 
 impl<R: Read> Read for BoundedRead<'_, R> {
@@ -1133,8 +1190,8 @@ fn inside(dest: &Path, path: &Path) -> io::Result<PathBuf> {
 /// A temporary file or directory beside an image, deleted with all
 /// it holds when dropped, unless kept.
 #[derive(Debug)]
-struct Scratch {
-    path: PathBuf,
+pub(crate) struct Scratch {
+    pub(crate) path: PathBuf,
     keep: bool,
 }
 
@@ -1150,7 +1207,7 @@ impl Scratch {
     }
 
     /// A new, empty file in `dir`, for downloading `name` into.
-    fn file(dir: &Path, name: &str) -> io::Result<(Self, File)> {
+    pub(crate) fn file(dir: &Path, name: &str) -> io::Result<(Self, File)> {
         let path = Self::name(dir, name, "part");
         let file = OpenOptions::new()
             .write(true)
@@ -1172,7 +1229,7 @@ impl Scratch {
     }
 
     /// Leaves what is at the path there: it was moved into place.
-    fn keep(mut self) {
+    pub(crate) fn keep(mut self) {
         self.keep = true;
     }
 }
@@ -1196,7 +1253,7 @@ impl Drop for Scratch {
 /// What a download shows on standard error: a line redrawn in place on a
 /// terminal, plain lines otherwise.
 #[derive(Debug)]
-struct Progress<W: Write> {
+pub(crate) struct Progress<W: Write> {
     out: W,
     tty: bool,
     name: String,
@@ -1208,7 +1265,7 @@ struct Progress<W: Write> {
 }
 
 impl Progress<io::Stderr> {
-    fn stderr() -> Self {
+    pub(crate) fn stderr() -> Self {
         let out = io::stderr();
         let tty = out.is_terminal();
         Self::new(out, tty)
@@ -1216,7 +1273,7 @@ impl Progress<io::Stderr> {
 }
 
 impl<W: Write> Progress<W> {
-    fn new(out: W, tty: bool) -> Self {
+    pub(crate) fn new(out: W, tty: bool) -> Self {
         Self {
             out,
             tty,
@@ -1259,7 +1316,7 @@ impl<W: Write> Progress<W> {
     }
 
     /// The download of `name` goes on to its next step, `verb`.
-    fn stage(&mut self, verb: &str, name: &str) {
+    pub(crate) fn stage(&mut self, verb: &str, name: &str) {
         if self.tty {
             self.redraw(&format!("{verb} {name}"), false);
         } else {
@@ -1354,7 +1411,7 @@ fn per_second(bytes: u64, elapsed: Duration) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::fmt::Write as _;
     use std::os::unix::fs::MetadataExt;
@@ -1370,10 +1427,10 @@ mod tests {
 
     /// A directory under the system's temporary directory, deleted when
     /// dropped.
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static COUNT: AtomicU64 = AtomicU64::new(0);
             let count = COUNT.fetch_add(1, Ordering::Relaxed);
             let path =
@@ -1382,7 +1439,7 @@ mod tests {
             Self(path.canonicalize().expect("canonical"))
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -1427,7 +1484,7 @@ mod tests {
         }
     }
 
-    fn sha256_hex(data: &[u8]) -> String {
+    pub(crate) fn sha256_hex(data: &[u8]) -> String {
         Sha256::digest(data)
             .iter()
             .fold(String::new(), |mut hex, byte| {
@@ -1476,7 +1533,7 @@ mod tests {
         }
     }
 
-    fn names(dir: &Path) -> Vec<String> {
+    pub(crate) fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .expect("lists")
             .map(|entry| {
@@ -1507,7 +1564,7 @@ mod tests {
 
     /// A header for `path` and `link`, written as given, unchecked: with a
     /// GNU long name or link before it when one doesn't fit.
-    fn append(
+    pub(crate) fn append(
         builder: &mut tar::Builder<Vec<u8>>,
         kind: EntryType,
         path: &[u8],
@@ -1543,7 +1600,7 @@ mod tests {
         builder.append(&header, data).expect("appends");
     }
 
-    fn tar(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    pub(crate) fn tar(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         build(&mut builder);
         builder.into_inner().expect("finishes")
@@ -1555,7 +1612,7 @@ mod tests {
     }
 
     /// A CLI archive, as a release publishes it.
-    fn tar_gz(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    pub(crate) fn tar_gz(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(&tar(build)).expect("compresses");
         gz.finish().expect("finishes")
