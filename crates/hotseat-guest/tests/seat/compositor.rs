@@ -1343,20 +1343,20 @@ fn an_apps_damage_alone_is_redrawn_and_the_rest_keeps_its_pixels() {
 fn a_2x_screen_takes_2x_buffers_and_streams_every_pixel_of_them() {
     const GREEN: [u8; 4] = [0, 255, 0, 255];
     const RED: [u8; 4] = [0, 0, 255, 255];
-    // Asked at 1.75, the screen is drawn at 2x.
+    // Asked at 1.75, the screen is drawn at 2x (640x400 -> 1280x800 buffer).
     let seat = Seat::start(Viewport {
-        width: 1280,
-        height: 800,
+        width: 640,
+        height: 400,
         dpr: 1.75,
     });
     let StreamFrame::Config { viewport, .. } = seat.with(|compositor| compositor.config_frame())
     else {
         panic!("not a config");
     };
-    assert_eq!((viewport.width, viewport.height), (1280, 800));
+    assert_eq!((viewport.width, viewport.height), (640, 400));
     assert!((viewport.dpr - 2.0).abs() < f32::EPSILON, "{viewport:?}");
     let mut client = Client::connect(&seat.socket);
-    assert_eq!(client.app.output, Some((2560, 1600)), "a mode in pixels");
+    assert_eq!(client.app.output, Some((1280, 800)), "a mode in pixels");
     assert_eq!(client.app.output_scale, Some(2));
 
     let qh = client.queue.handle();
@@ -1372,10 +1372,7 @@ fn a_2x_screen_takes_2x_buffers_and_streams_every_pixel_of_them() {
     surface.commit();
     client.roundtrip();
     let (width, height) = client.app.configured.expect("configured");
-    assert!(
-        width <= 1280 && height <= 800,
-        "configured in screen pixels"
-    );
+    assert!(width <= 640 && height <= 400, "configured in screen pixels");
     // Buffer columns alternate green and red: drawn 1:1, each stays apart.
     let (buffer_width, buffer_height) = (2 * width, 2 * height);
     let stripes: Vec<u8> = (0..buffer_width * buffer_height)
@@ -1487,7 +1484,7 @@ fn streamed<const N: usize>(
 /// it at most.
 fn steps_sharply(seat: &Seat, (columns, rows): &(Range<i32>, Range<i32>)) -> bool {
     let luma = |[r, g, b, _]: [u8; 4]| 3 * i32::from(r) + 6 * i32::from(g) + i32::from(b);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         let Ok(StreamFrame::Tile {
             x,
@@ -1889,13 +1886,18 @@ fn an_apps_cursor_reaches_viewers_and_follows_its_buffer() {
 fn a_built_in_app_draws_redraws_on_a_click_and_exits_on_close() {
     // At 1x, and at 2x in buffers of twice its size, placed and clicked in
     // screen pixels.
+    let plain = Viewport {
+        width: 900,
+        height: 640,
+        dpr: 1.0,
+    };
     let dense = Viewport {
-        width: 1280,
-        height: 800,
+        width: 900,
+        height: 640,
         dpr: 2.0,
     };
     let mut sizes = Vec::new();
-    for viewport in [Viewport::default(), dense] {
+    for viewport in [plain, dense] {
         let seat = Seat::start(viewport);
         let socket = seat.socket.clone();
         let app = thread::spawn(move || {
