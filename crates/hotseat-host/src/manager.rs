@@ -35,8 +35,10 @@ use crate::{HostError, Result};
 
 /// How long a Seat may take to boot and say `Ready`.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a stopping guest gets to hang up by itself.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// How long a stopping guest gets to stop its app container (up to 6 s
+/// for apps that ignore `SIGTERM`), flush its data disk with `sync()`,
+/// and hang up by itself before the host kills the VM.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// How long `set_mode` waits for the guest to confirm the new mode.
 const MODE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// The largest side of a Seat's screen, as the guest's compositor allows.
