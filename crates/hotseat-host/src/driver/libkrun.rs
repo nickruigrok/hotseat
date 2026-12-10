@@ -114,10 +114,16 @@ pub enum LibkrunStatus {
 }
 
 /// The paths `libkrun` is loaded from, in order, each once: `env`, the
-/// value of [`LIBRARY_ENV`]; the copy the installer put in `data_dir`; the
-/// copy beside `exe`, the running `hotseat`, as a release unpacks or an
-/// install prefix lays it out; then the system's.
-fn candidate_paths(env: Option<&OsStr>, data_dir: &Path, exe: Option<&Path>) -> Vec<PathBuf> {
+/// value of [`LIBRARY_ENV`]; the copy in `data_dir` (when given) and in
+/// `default_data_dir` (where the installer puts it); the copy beside `exe`,
+/// the running `hotseat`, as a release unpacks or an install prefix lays it
+/// out; then the system's.
+fn candidate_paths(
+    env: Option<&OsStr>,
+    data_dir: Option<&Path>,
+    default_data_dir: &Path,
+    exe: Option<&Path>,
+) -> Vec<PathBuf> {
     let exe_dir = exe.and_then(Path::parent);
     let bundled = exe_dir.into_iter().flat_map(|dir| {
         [
@@ -125,11 +131,15 @@ fn candidate_paths(env: Option<&OsStr>, data_dir: &Path, exe: Option<&Path>) -> 
             dir.join("../share/hotseat/lib").join(LIBRARY_NAME),
         ]
     });
+    let data_dirs = data_dir
+        .into_iter()
+        .chain(std::iter::once(default_data_dir))
+        .map(|dir| dir.join("lib").join(LIBRARY_NAME));
     let all = env
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .into_iter()
-        .chain([data_dir.join("lib").join(LIBRARY_NAME)])
+        .chain(data_dirs)
         .chain(bundled)
         .chain(SYSTEM_CANDIDATES.iter().map(PathBuf::from));
     let mut paths = Vec::new();
@@ -160,14 +170,15 @@ pub fn probe_in(data_dir: Option<&Path>) -> LibkrunStatus {
     LibkrunStatus::Missing { tried }
 }
 
-/// [`candidate_paths`] for this process, with `data_dir`, or the default
-/// data directory when `None`.
+/// [`candidate_paths`] for this process, with `data_dir` ahead of the
+/// default data directory when given.
 fn candidates_in(data_dir: Option<&Path>) -> Vec<PathBuf> {
-    let data_dir = data_dir.map_or_else(default_data_dir, Path::to_path_buf);
+    let default_dir = default_data_dir();
     let exe = std::env::current_exe().ok();
     candidate_paths(
         std::env::var_os(LIBRARY_ENV).as_deref(),
-        &data_dir,
+        data_dir,
+        &default_dir,
         exe.as_deref(),
     )
 }
@@ -613,12 +624,19 @@ mod tests {
 
     #[test]
     fn libkrun_is_looked_for_in_order_each_path_once() {
-        let data = Path::new("/data/hotseat");
+        let custom_data = Path::new("/tmp/seat-data");
+        let default_data = Path::new("/data/hotseat");
         let exe = Path::new("/opt/hotseat/bin/hotseat");
-        let paths = candidate_paths(Some(OsStr::new("/custom/libkrun")), data, Some(exe));
+        let paths = candidate_paths(
+            Some(OsStr::new("/custom/libkrun")),
+            Some(custom_data),
+            default_data,
+            Some(exe),
+        );
         let bundled: Vec<PathBuf> = vec![
             PathBuf::from("/custom/libkrun"),
-            data.join("lib").join(LIBRARY_NAME),
+            custom_data.join("lib").join(LIBRARY_NAME),
+            default_data.join("lib").join(LIBRARY_NAME),
             Path::new("/opt/hotseat/bin/lib").join(LIBRARY_NAME),
             Path::new("/opt/hotseat/bin/../share/hotseat/lib").join(LIBRARY_NAME),
         ];
@@ -626,13 +644,18 @@ mod tests {
         assert_eq!(paths, [bundled, system.clone()].concat());
 
         // An empty override is none; a path given twice is tried once, first.
-        let twice = data.join("lib").join(LIBRARY_NAME);
-        let paths = candidate_paths(Some(twice.as_os_str()), data, None);
+        let twice = default_data.join("lib").join(LIBRARY_NAME);
+        let paths = candidate_paths(
+            Some(twice.as_os_str()),
+            Some(default_data),
+            default_data,
+            None,
+        );
         assert_eq!(paths, [vec![twice], system.clone()].concat());
-        let paths = candidate_paths(Some(OsStr::new("")), data, None);
+        let paths = candidate_paths(Some(OsStr::new("")), None, default_data, None);
         assert_eq!(
             paths,
-            [vec![data.join("lib").join(LIBRARY_NAME)], system].concat()
+            [vec![default_data.join("lib").join(LIBRARY_NAME)], system].concat()
         );
     }
 

@@ -148,10 +148,15 @@ pub(crate) async fn ensure_assets(
         &cancel,
     )
     .await;
-    if watcher.0.is_finished()
-        && let Ok(Err(error)) = (&mut watcher.0).await
-    {
-        return Err(CliError::from(error));
+    if watcher.0.is_finished() {
+        return match (&mut watcher.0).await {
+            Ok(Ok(())) => Err(CliError::Interrupted),
+            Ok(Err(error)) => Err(CliError::from(error)),
+            Err(_) => result,
+        };
+    }
+    if cancel.stop.load(Ordering::Relaxed) {
+        return Err(CliError::Interrupted);
     }
     result
 }
@@ -759,9 +764,10 @@ fn unpack_entry<R: Read>(entry: &mut tar::Entry<'_, R>, dest: &Path) -> io::Resu
     let mode = entry.header().mode()? & 0o777;
     let target = dest.join(&relative);
     if relative.as_os_str().is_empty() {
-        // The archive's own root, `./`: `dest` itself.
+        // The archive's own root, `./`: `dest` itself. Restore its mode so
+        // guest apps can traverse `/` even under a restrictive host umask.
         return if kind.is_dir() {
-            Ok(())
+            fs::set_permissions(dest, Permissions::from_mode(mode | 0o700))
         } else {
             Err(invalid(format!("{} is not a directory", path.display())))
         };
@@ -904,6 +910,10 @@ impl Scratch {
     fn dir(dir: &Path, name: &str) -> io::Result<Self> {
         let path = Self::name(dir, name, "staging");
         fs::DirBuilder::new().mode(0o755).create(&path)?;
+        // `DirBuilder::mode` is masked by the process umask; set `0755`
+        // explicitly so guest users can traverse `/` even when the host runs
+        // under `umask 077` and the archive omits a `./` entry.
+        fs::set_permissions(&path, Permissions::from_mode(0o755))?;
         Ok(Self { path, keep: false })
     }
 
@@ -1336,6 +1346,10 @@ mod tests {
             let sandbox = sandbox(&data.path().join(kind.name()));
             fetch(&server.base, kind, &sandbox).await.expect("installs");
             let rootfs = sandbox.config(kind).rootfs;
+            assert_eq!(
+                fs::metadata(&rootfs).expect("root dir").mode() & 0o777,
+                0o755
+            );
             assert!(
                 fs::symlink_metadata(rootfs.join("sbin"))
                     .expect("sbin")
@@ -1356,6 +1370,18 @@ mod tests {
             // Nothing temporary is left.
             assert_eq!(names(&sandbox.config(kind).data_dir), ["rootfs"]);
         }
+
+        // Even if the destination starts as 0700 (as under `umask 077`),
+        // unpacking restores a traversable root mode from `./`.
+        let restricted = TempDir::new();
+        let archive = restricted.path().join("rootfs.tar.gz");
+        fs::write(&archive, tar_gz(merged_usr)).expect("writes");
+        let dest = restricted.path().join("dest");
+        fs::create_dir(&dest).expect("mkdir");
+        fs::set_permissions(&dest, Permissions::from_mode(0o700)).expect("chmod 0700");
+        extract_tar_gz_limited(&archive, &dest, MAX_UNPACKED_LEN, &AtomicBool::new(false))
+            .expect("unpacks");
+        assert_eq!(fs::metadata(&dest).expect("dest").mode() & 0o777, 0o755);
     }
 
     #[tokio::test]
@@ -1787,6 +1813,23 @@ mod tests {
             assert!(!output.status.success(), "{output:?}");
             assert!(names(home.path()).is_empty(), "{:?}", names(home.path()));
         }
+
+        // An existing directory at the destination is refused without leaving
+        // hidden temporary files behind.
+        let server = release(published(&name, archive)).await;
+        let home = TempDir::new();
+        fs::create_dir_all(home.path().join("bin/hotseat")).expect("mkdir");
+        let output = run_installer(&server.base, home.path()).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("is a directory"),
+            "{output:?}"
+        );
+        assert_eq!(names(&home.path().join("bin")), ["hotseat"]);
+        assert_eq!(
+            names(&home.path().join("bin/hotseat")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

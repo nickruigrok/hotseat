@@ -118,18 +118,24 @@ fetch() {
 # place SOURCE DESTINATION: copies SOURCE, with its mode, beside
 # DESTINATION, then moves it over in one step, so nothing ever runs or
 # loads a half-written file.
+staging_file=''
 place() {
+  [ ! -d "$2" ] || die "$2 is a directory; remove it or choose another destination"
   part=$(dirname "$2")/.$(basename "$2").$$
+  staging_file=$part
   if cp -p "$1" "$part" && mv -f "$part" "$2"; then
+    staging_file=''
     return 0
   fi
   rm -f "$part"
+  staging_file=''
   die "couldn't install $2"
 }
 
 archive=hotseat-$target.tar.gz
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t hotseat)
 cleanup() {
+  [ -n "$staging_file" ] && rm -f "$staging_file"
   rm -rf "$tmp"
 }
 trap cleanup EXIT
