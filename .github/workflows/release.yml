@@ -301,7 +301,8 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends make flex bison bc xz-utils gcc
+          sudo apt-get install --yes --no-install-recommends \
+            make flex bison bc xz-utils gcc libelf-dev
       - run: image/kernel/build.sh --arch "$ARCH" --out build
         env:
           ARCH: ${{ matrix.arch }}
