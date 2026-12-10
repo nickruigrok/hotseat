@@ -916,6 +916,19 @@
               break;
             }
             case "video": {
+              // Reset a decoder whose queue backs up so live playback catches
+              // up at the next keyframe instead of lagging unboundedly.
+              if (
+                decoder &&
+                decoder.state === "configured" &&
+                decoder.decodeQueueSize >= 12
+              ) {
+                resetDecoder();
+                if (!f.keyframe) {
+                  requestKeyframe();
+                  break;
+                }
+              }
               // Delta frames need the pictures before them: one joining
               // mid-stream, or after an error, waits for the next keyframe,
               // and asks for it.

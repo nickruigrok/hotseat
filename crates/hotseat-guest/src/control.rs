@@ -1791,7 +1791,7 @@ fn run_action(
                     y,
                     dx,
                     dy,
-                    continuous: false,
+                    continuous: true,
                 },
             ],
         ),

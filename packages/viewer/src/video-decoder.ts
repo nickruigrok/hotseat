@@ -11,6 +11,11 @@ const KEYFRAME_REQUEST_INTERVAL = 1000;
  * before those the decoder still gave nothing for count as dropped.
  */
 const DROPPED_AFTER = 200;
+/**
+ * Frames allowed in the decoder's queue before resetting to catch up at a
+ * keyframe: absorbs normal 60 FPS bursts while bounding lag on slow decoders.
+ */
+const MAX_DECODE_QUEUE = 12;
 
 export interface VideoOptions {
   /** Paints the pictures in line with the stream's tiles. */
@@ -34,9 +39,10 @@ interface Decoding {
  * connection: after {@link close} it paints nothing more. Does nothing
  * where the browser has no `VideoDecoder`.
  *
- * A decoder never drops frames to catch up, as each needs the ones before
- * it; one that fails starts over at a keyframe, asked of the Seat at once,
- * and decodes in software from then on, in case the hardware was the fault.
+ * A decoder that falls behind ({@link MAX_DECODE_QUEUE}) resets and resumes
+ * at a keyframe; one that fails starts over at a keyframe, asked of the Seat
+ * at once, and decodes in software from then on, in case the hardware was
+ * the fault.
  */
 export class VideoPlayer {
   readonly #options: VideoOptions;
@@ -63,6 +69,18 @@ export class VideoPlayer {
     keyframe,
     tsUs,
   }: Extract<StreamFrame, { type: "video" }>): void {
+    // A slow decoder (e.g. after software fallback) resets when its queue
+    // backs up so the live picture never falls unboundedly behind.
+    if (
+      this.#decoder?.state === "configured" &&
+      this.#decoder.decodeQueueSize >= MAX_DECODE_QUEUE
+    ) {
+      this.#reset();
+      if (!keyframe) {
+        this.#requestKeyframe();
+        return;
+      }
+    }
     // Delta frames need the pictures before them: one joining mid-stream, or
     // after an error, waits for the next keyframe, and asks for it.
     const decoder = keyframe ? this.#start() : this.#decoder;

@@ -225,10 +225,10 @@ describe("a Seat's media", () => {
       });
     });
 
-    it("keeps every frame of a backed-up decoder, as each needs the last", () => {
+    it("keeps every frame while a decoder stays under its backlog cap", () => {
       const { socket } = connectedSeat("agent");
       socket.receive(video(true, 1n));
-      lastDecoder().decodeQueueSize = 30;
+      lastDecoder().decodeQueueSize = 11;
       socket.receive(video(false, 2n));
       socket.receive(video(false, 3n));
 
@@ -371,6 +371,31 @@ describe("a Seat's media", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it("resets a decoder whose queue falls behind and resumes at a keyframe", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const slow = lastDecoder();
+      slow.decodeQueueSize = 12;
+      socket.receive(video(false, 2n));
+      expect(slow.state).toBe("closed");
+      expect(keyframeRequests(socket)).toBe(1);
+      socket.receive(video(false, 3n));
+      socket.receive(video(true, 4n));
+      expect(FakeDecoder.made).toHaveLength(2);
+      expect(chunkTypes(lastDecoder())).toStrictEqual(["key"]);
+    });
+
+    it("resets and decodes immediately when a keyframe arrives on a backed-up decoder", () => {
+      const { socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const slow = lastDecoder();
+      slow.decodeQueueSize = 12;
+      socket.receive(video(true, 2n));
+      expect(slow.state).toBe("closed");
+      expect(FakeDecoder.made).toHaveLength(2);
+      expect(chunkTypes(lastDecoder())).toStrictEqual(["key"]);
     });
 
     it("draws nothing once the viewer closes, and still closes the picture", () => {
