@@ -102,18 +102,18 @@ const UNDO_DEPTH: usize = 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Home,
-    Files,
-    Downloads,
     Desktop,
+    Downloads,
+    Files,
     Trash,
 }
 
 impl Place {
     const ALL: [Self; 5] = [
         Self::Home,
-        Self::Files,
-        Self::Downloads,
         Self::Desktop,
+        Self::Downloads,
+        Self::Files,
         Self::Trash,
     ];
     /// How many come before the divider.
@@ -122,9 +122,9 @@ impl Place {
     const fn name(self) -> &'static str {
         match self {
             Self::Home => "Home",
-            Self::Files => "Files",
-            Self::Downloads => "Downloads",
             Self::Desktop => "Desktop",
+            Self::Downloads => "Downloads",
+            Self::Files => "Files",
             Self::Trash => "Trash",
         }
     }
@@ -132,9 +132,9 @@ impl Place {
     const fn glyph(self) -> Glyph {
         match self {
             Self::Home => Glyph::Home,
-            Self::Files => Glyph::Folder,
-            Self::Downloads => Glyph::Download,
             Self::Desktop => Glyph::Desktop,
+            Self::Downloads => Glyph::Download,
+            Self::Files => Glyph::Folder,
             Self::Trash => Glyph::Trash,
         }
     }
