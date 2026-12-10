@@ -23,6 +23,8 @@ use hotseat_proto::{
     WindowInfo, decode_guest_message, encode_host_message,
 };
 
+use wayland_client::protocol::wl_data_device_manager;
+
 use crate::app::{Client, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel};
 
 /// How long the guest may take to answer.
@@ -1441,6 +1443,145 @@ fn a_persons_theme_outlasts_the_hosts_and_a_reboot() {
 }
 
 /// The configuration the guest shows, after the host's last message.
+/// Files a person drops reach the app under the point as `file:` URIs in
+/// the files directory, never outside it, and only while a person drives.
+#[test]
+fn a_persons_dropped_files_reach_the_app_under_them() {
+    let mut guest = Guest::start(Viewport::default());
+    let mut app = Client::connect(&guest.wayland);
+    open_red_window(&mut app);
+    let qh = app.queue.handle();
+    let manager: wl_data_device_manager::WlDataDeviceManager = app
+        .globals
+        .bind(&qh, 3..=3, ())
+        .expect("data device manager");
+    let _device = manager.get_data_device(&app.seat, &qh, ());
+    app.roundtrip();
+    let at = point(&guest.windows().remove(0), 5, 5);
+    let drop_at = |paths: &[&str]| {
+        HostMessage::Stream(StreamFrame::FileDrop {
+            x: at.x,
+            y: at.y,
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        })
+    };
+
+    // While the agent drives, a viewer's drop goes nowhere.
+    guest.send(&drop_at(&["q1 report.pdf"]));
+    guest.windows();
+    app.roundtrip();
+    assert_eq!(app.app.drag_offer, None);
+
+    guest.set_mode(SeatMode::Human, "person-1");
+    // Paths that climb out of the files directory are left out; none left,
+    // nothing is dropped.
+    guest.send(&drop_at(&["../escape", "/etc/passwd"]));
+    guest.windows();
+    app.roundtrip();
+    assert_eq!(app.app.drag_offer, None);
+    guest.send(&drop_at(&["../escape", "q1 report.pdf", "drops/ü.png"]));
+    guest.windows();
+    app.roundtrip();
+    let offer = app
+        .app
+        .drag_offer
+        .clone()
+        .expect("the drop reached the app");
+    let (mut ours, theirs) = UnixStream::pair().expect("pair");
+    offer.receive(
+        "text/uri-list".to_owned(),
+        std::os::fd::AsFd::as_fd(&theirs),
+    );
+    drop(theirs);
+    app.roundtrip();
+    let mut uris = String::new();
+    ours.read_to_string(&mut uris).expect("reads");
+    let files = guest.dir.join("files");
+    let files = files.to_str().expect("a UTF-8 test path");
+    assert_eq!(
+        uris,
+        format!("file://{files}/q1%20report.pdf\r\nfile://{files}/drops/%C3%BC.png\r\n")
+    );
+}
+
+/// A built-in app hands a file to the viewer of the person driving, only
+/// from the files directory, and one the host could get.
+#[test]
+fn an_app_downloads_only_a_file_in_the_files_directory() {
+    let dir = test_dir();
+    let socket = shell_ipc::socket_path(&dir.join("run"));
+    let files = dir.join("files");
+    let mut guest = Guest::start_in(dir, Viewport::default(), |_| {});
+    std::fs::create_dir_all(files.join("reports")).expect("files");
+    std::fs::write(files.join("reports/q1.pdf"), b"%PDF").expect("a file");
+    let mut app = ShellClient::connect(&socket).expect("connects");
+
+    let download = |path: &str| ShellRequest::Download {
+        path: path.to_owned(),
+    };
+    // While the agent drives, nobody's viewer gets it.
+    let error = app
+        .request(&download("reports/q1.pdf"))
+        .expect_err("the agent drives");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    guest.set_mode(SeatMode::Human, "person-1");
+    app.request(&download("reports/q1.pdf")).expect("downloads");
+    let path = guest.until(|message| match message {
+        GuestMessage::Stream(StreamFrame::FileDownload { path }) => Some(path),
+        _ => None,
+    });
+    assert_eq!(path, "reports/q1.pdf");
+
+    for refused in ["../host.sock", "/etc/passwd", "reports", "missing.pdf"] {
+        let error = app.request(&download(refused)).expect_err(refused);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{refused}");
+    }
+    // None of them reached the viewer: the next stream frame is the
+    // cursor the host asks for again.
+    guest.send(&HostMessage::Refresh);
+    guest.until(|message| match message {
+        GuestMessage::Stream(StreamFrame::FileDownload { path }) => panic!("downloaded {path}"),
+        GuestMessage::Stream(StreamFrame::Cursor { .. }) => Some(()),
+        _ => None,
+    });
+}
+
+/// A built-in app opens a file by its absolute path in the Seat's browser,
+/// as a `file:` URI.
+#[test]
+fn an_app_opens_a_file_in_the_browser() {
+    let dir = test_dir();
+    let socket = shell_ipc::socket_path(&dir.join("run"));
+    let started = dir.join("browser.txt");
+    let script = format!(
+        "printf '%s\\n' \"$@\" > {0}.tmp && mv {0}.tmp {0}",
+        started.display()
+    );
+    let _guest = Guest::start_in(dir, Viewport::default(), |config| {
+        config.browser = "/bin/sh".into();
+        config.browser_args = vec!["-c".into(), script.into(), "sh".into()];
+    });
+    let mut app = ShellClient::connect(&socket).expect("connects");
+    let open = |path: &str| ShellRequest::Open { path: path.into() };
+
+    let error = app.request(&open("notes.md")).expect_err("a relative path");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    app.request(&open("/home/seat/files/Q4 Summary.pdf"))
+        .expect("opens");
+    let deadline = Instant::now() + TIMEOUT;
+    let started = loop {
+        if let Ok(started) = std::fs::read_to_string(&started) {
+            break started;
+        }
+        assert!(Instant::now() < deadline, "the browser never started");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        started.lines().last(),
+        Some("file:///home/seat/files/Q4%20Summary.pdf")
+    );
+}
+
 fn configured(guest: &mut Guest, spec: SeatSpec) {
     guest.send(&HostMessage::ConfigureSeat { spec });
     guest.until(|message| match message {

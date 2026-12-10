@@ -5,7 +5,7 @@
 //! It speaks the subset a browser and the common toolkits need:
 //! `wl_compositor` and subsurfaces, `wl_shm`, `xdg_wm_base` toplevels and
 //! popups with server-side decorations, a pointer and keyboard seat, the
-//! clipboard, and one virtual `wl_output`. Every app window becomes a
+//! clipboard and drops from the viewer, and one virtual `wl_output`. Every app window becomes a
 //! [`WindowManager`] window, so the shell draws one uniform titlebar. X11
 //! apps join through a lazily started [Xwayland](crate::xwayland), whose
 //! windows the shell frames the same way.
@@ -58,6 +58,7 @@ use wayland_server::protocol::wl_pointer::{self, WlPointer};
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Client, Display, DisplayHandle, ListeningSocket, Resource};
 
+use self::data::{Clip, ClipKind, DropOffer};
 use self::mapping::Mapping;
 #[cfg(test)]
 pub(crate) use self::x11::MAX_X11_WINDOWS;
@@ -342,6 +343,7 @@ impl Compositor {
             .frame_deadline(now)
             .into_iter()
             .chain(self.state.clipboard_deadline())
+            .chain(self.state.drop_deadline())
             .chain(self.x11_server.as_ref().and_then(Server::deadline))
             .min()
             .map(|at| at.saturating_duration_since(now));
@@ -402,6 +404,7 @@ impl Compositor {
         if io_ready || !self.state.clipboard_writes.is_empty() {
             self.state.pump_clipboard();
         }
+        self.state.pump_drop(Instant::now());
         self.settle();
         Ok(extra_ready)
     }
@@ -863,18 +866,44 @@ impl Compositor {
         })
     }
 
-    /// The clipboard's text, as the last app or host set it.
+    /// The clipboard's text, or file list, as the last app or host set it;
+    /// `None` while it holds an image.
     #[must_use]
     pub fn clipboard(&self) -> Option<String> {
         self.state
             .clipboard
             .as_ref()
-            .map(|text| String::from_utf8_lossy(text).into_owned())
+            .filter(|clip| clip.kind != ClipKind::Png)
+            .map(|clip| String::from_utf8_lossy(&clip.data).into_owned())
     }
 
     /// Replaces the clipboard's text and offers it to the focused app.
     pub fn set_clipboard(&mut self, text: &[u8]) {
-        self.state.set_clipboard(Arc::from(text), false);
+        let clip = Clip {
+            kind: ClipKind::Text,
+            data: Arc::from(text),
+        };
+        self.state.set_clipboard(clip, false);
+    }
+
+    /// Replaces the clipboard with `data` as `mime` names it (any
+    /// `text/plain`, `image/png` or `text/uri-list`) and offers it to the
+    /// focused app. `false`, changing nothing, for another type or more
+    /// than the clipboard holds of it.
+    pub fn set_clipboard_as(&mut self, mime: &str, data: &[u8]) -> bool {
+        let Some(clip) = Clip::new(mime, data) else {
+            return false;
+        };
+        self.state.set_clipboard(clip, false);
+        true
+    }
+
+    /// Drags the files of `uri_list`, a `text/uri-list`, onto the app under
+    /// screen point `x`, `y` and drops them there, to copy. `false` when no
+    /// app that takes drops is there.
+    pub fn drop_files(&mut self, x: u16, y: u16, uri_list: &[u8]) -> bool {
+        self.state
+            .drop_uris(i32::from(x), i32::from(y), Arc::from(uri_list))
     }
 
     /// Starts the browser, at `url` or blank.
@@ -1027,6 +1056,7 @@ struct KeyboardState {
 #[derive(Debug)]
 struct ClipboardRead {
     stream: UnixStream,
+    kind: ClipKind,
     data: Vec<u8>,
 }
 
@@ -1059,8 +1089,10 @@ pub(crate) struct State {
     keymap: File,
     pointer: PointerState,
     keyboard: KeyboardState,
-    clipboard: Option<Arc<[u8]>>,
+    clipboard: Option<Clip>,
     selection: Option<WlDataSource>,
+    /// The viewer's drop on its way into an app.
+    drop: Option<DropOffer>,
     clipboard_reads: Vec<ClipboardRead>,
     clipboard_writes: Vec<ClipboardWrite>,
     /// Serials of recent key, button and keyboard focus events, with the
@@ -1106,6 +1138,7 @@ impl State {
             keyboard: KeyboardState::default(),
             clipboard: None,
             selection: None,
+            drop: None,
             clipboard_reads: Vec::new(),
             clipboard_writes: Vec::new(),
             input_serials: VecDeque::new(),

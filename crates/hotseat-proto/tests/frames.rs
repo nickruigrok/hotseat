@@ -16,7 +16,7 @@ fn frames() -> BTreeMap<&'static str, StreamFrame> {
 }
 
 /// Frames the server sends (clipboard goes both ways).
-fn server_frames() -> [(&'static str, StreamFrame); 7] {
+fn server_frames() -> [(&'static str, StreamFrame); 8] {
     [
         (
             "config",
@@ -83,11 +83,17 @@ fn server_frames() -> [(&'static str, StreamFrame); 7] {
                 opus: vec![0xfc, 0xff, 0xfe],
             },
         ),
+        (
+            "file_download",
+            StreamFrame::FileDownload {
+                path: "reports/q1.pdf".to_owned(),
+            },
+        ),
     ]
 }
 
 /// Frames the viewer sends (mode goes both ways).
-fn client_frames() -> [(&'static str, StreamFrame); 9] {
+fn client_frames() -> [(&'static str, StreamFrame); 10] {
     [
         (
             "input_pointer_move",
@@ -131,6 +137,14 @@ fn client_frames() -> [(&'static str, StreamFrame); 9] {
                 keysym: 0xff0d,
                 code: "Enter".to_owned(),
             }),
+        ),
+        (
+            "file_drop",
+            StreamFrame::FileDrop {
+                x: 300,
+                y: 2,
+                paths: vec!["a.txt".to_owned(), "dir/b é.png".to_owned()],
+            },
         ),
         (
             "resize",

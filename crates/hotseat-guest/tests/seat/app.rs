@@ -31,6 +31,18 @@ pub(crate) enum PointerEvent {
     Axis(f64),
 }
 
+/// What an app saw of a drag over it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DragEvent {
+    Enter(f64, f64),
+    /// The actions the source offers.
+    SourceActions(u32),
+    /// The action the compositor chose.
+    Action(u32),
+    Drop,
+    Leave,
+}
+
 #[derive(Default)]
 pub(crate) struct App {
     /// The serial of the last pointer enter, for `set_cursor`.
@@ -53,6 +65,10 @@ pub(crate) struct App {
     pub(crate) output: Option<(i32, i32)>,
     pub(crate) selection: Option<wl_data_offer::WlDataOffer>,
     pub(crate) offered: Vec<String>,
+    /// The drag over the app: what it saw, its offer and its enter serial.
+    pub(crate) drag: Vec<DragEvent>,
+    pub(crate) drag_offer: Option<wl_data_offer::WlDataOffer>,
+    pub(crate) drag_serial: u32,
     pub(crate) released: usize,
     pub(crate) frames: usize,
     /// Data sources the compositor cancelled.
@@ -288,6 +304,15 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
         match event {
             wl_data_device::Event::DataOffer { .. } => app.offered.clear(),
             wl_data_device::Event::Selection { id } => app.selection = id,
+            wl_data_device::Event::Enter {
+                serial, x, y, id, ..
+            } => {
+                app.drag_serial = serial;
+                app.drag_offer = id;
+                app.drag.push(DragEvent::Enter(x, y));
+            }
+            wl_data_device::Event::Drop => app.drag.push(DragEvent::Drop),
+            wl_data_device::Event::Leave => app.drag.push(DragEvent::Leave),
             _ => {}
         }
     }
@@ -306,8 +331,15 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            app.offered.push(mime_type);
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => app.offered.push(mime_type),
+            wl_data_offer::Event::SourceActions {
+                source_actions: WEnum::Value(actions),
+            } => app.drag.push(DragEvent::SourceActions(actions.bits())),
+            wl_data_offer::Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => app.drag.push(DragEvent::Action(action.bits())),
+            _ => {}
         }
     }
 }

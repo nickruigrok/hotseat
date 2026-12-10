@@ -25,6 +25,9 @@ import { Writer } from "./writer.ts";
 /** The largest payload a frame may carry: 16 MiB. */
 export const MAX_PAYLOAD_LENGTH = 16 * 1024 * 1024;
 
+/** The most paths one `file_drop` frame carries. */
+export const MAX_DROP_PATHS = 64;
+
 const HEADER_LENGTH = 5;
 
 /** Each frame type's tag, its first byte. */
@@ -33,6 +36,8 @@ export const FRAME_TAGS = {
   clipboard: 0x05,
   config: 0x01,
   cursor: 0x04,
+  file_download: 0x07,
+  file_drop: 0x12,
   input: 0x10,
   mode: 0x20,
   resize: 0x11,
@@ -47,8 +52,10 @@ const FRAME_TYPES: readonly StreamFrame["type"][] = [
   "cursor",
   "clipboard",
   "audio",
+  "file_download",
   "input",
   "resize",
+  "file_drop",
   "mode",
 ];
 const TYPES_BY_TAG = new Map<number, StreamFrame["type"]>(
@@ -86,6 +93,13 @@ const rgbaLength = (width: number, height: number): number =>
 
 const invalid = (field: string): ProtocolError =>
   new ProtocolError("invalid_value", `${field} has an invalid value`);
+
+/** A drop carries 1 to {@link MAX_DROP_PATHS} paths. */
+const checkDropCount = (count: number): void => {
+  if (count < 1 || count > MAX_DROP_PATHS) {
+    throw invalid("path count");
+  }
+};
 
 const encodeCursor = (
   frame: Extract<StreamFrame, { type: "cursor" }>,
@@ -178,12 +192,26 @@ const encodePayload = (frame: StreamFrame, w: Writer): void => {
       w.bytes(frame.opus);
       break;
     }
+    case "file_download": {
+      w.str(frame.path, "path");
+      break;
+    }
     case "input": {
       encodeInput(frame.event, w);
       break;
     }
     case "resize": {
       w.viewport(frame.viewport);
+      break;
+    }
+    case "file_drop": {
+      checkDropCount(frame.paths.length);
+      w.u16(frame.x, "x");
+      w.u16(frame.y, "y");
+      w.u16(frame.paths.length, "path count");
+      for (const path of frame.paths) {
+        w.str(path, "path");
+      }
       break;
     }
     case "mode": {
@@ -313,6 +341,10 @@ const decodePayload = (type: StreamFrame["type"], r: Reader): StreamFrame => {
       const opus = r.rest();
       return { opus, tsUs, type };
     }
+    case "file_download": {
+      const path = r.str("path");
+      return { path, type };
+    }
     case "input": {
       const event = decodeInput(r);
       return { event, type };
@@ -320,6 +352,17 @@ const decodePayload = (type: StreamFrame["type"], r: Reader): StreamFrame => {
     case "resize": {
       const viewport = r.viewport();
       return { type, viewport };
+    }
+    case "file_drop": {
+      const x = r.u16();
+      const y = r.u16();
+      const count = r.u16();
+      checkDropCount(count);
+      const paths: string[] = [];
+      for (let index = 0; index < count; index += 1) {
+        paths.push(r.str("path"));
+      }
+      return { paths, type, x, y };
     }
     case "mode": {
       const mode = r.oneOf(MODES, "mode");

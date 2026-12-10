@@ -1,21 +1,23 @@
-//! The desktop and Settings drawn in light and dark. With
+//! The desktop, Settings and Files drawn in light and dark. With
 //! `HOTSEAT_RENDER_PREVIEWS_DIR` set, each is also written there as a PNG
 //! for review; `HOTSEAT_PREVIEW_FONT` names a font file to draw them with
 //! instead of the system's.
 #![cfg(test)]
 #![cfg(unix)]
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use hotseat_guest::apps::AppEntry;
 use hotseat_guest::damage::Rect;
+use hotseat_guest::files_app::{self, FilesView};
 use hotseat_guest::settings::{Section, SettingsView, WINDOW_SIZE};
 use hotseat_guest::shell::{ShellRenderer, ShellStyle, TextRenderer, WindowManager};
 use hotseat_guest::shell_ipc::ShellInfo;
 use hotseat_guest::ui::draw::LabelCache;
-use hotseat_guest::ui::window::AppView;
+use hotseat_guest::ui::window::{AppView, PointerEvent};
 use hotseat_proto::{ColorScheme, InputEvent, MouseButton, SeatMode, Theme, Viewport};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 
@@ -57,6 +59,13 @@ fn settings(scheme: ColorScheme, section: Section, width: u32, height: u32) -> P
 /// Settings on its own, over the scheme's base surface.
 fn settings_alone(scheme: ColorScheme, section: Section) -> Pixmap {
     let (width, height) = WINDOW_SIZE;
+    alone(scheme, &settings(scheme, section, width, height))
+}
+
+/// An app's window `app` on its own, over the scheme's base surface, as
+/// its sidebar shows without the shell's glass.
+fn alone(scheme: ColorScheme, app: &Pixmap) -> Pixmap {
+    let (width, height) = (app.width(), app.height());
     let surface = ShellStyle::resolve(&Theme::Mode(scheme)).palette.surface;
     let mut pixmap = Pixmap::new(width, height).expect("pixmap");
     pixmap.fill(Color::from_rgba8(
@@ -65,7 +74,6 @@ fn settings_alone(scheme: ColorScheme, section: Section) -> Pixmap {
         surface.blue(),
         surface.alpha(),
     ));
-    let app = settings(scheme, section, width, height);
     pixmap.draw_pixmap(
         0,
         0,
@@ -211,6 +219,174 @@ fn desktop(scheme: ColorScheme, start: Start, extra: &[(&str, &str)]) -> Pixmap 
     renderer.frame().clone()
 }
 
+/// Linux input codes and modifier bits the Files previews press.
+const KEY_F: u32 = 33;
+const KEY_A: u32 = 30;
+const KEY_R: u32 = 19;
+const KEY_F2: u32 = 60;
+const CONTROL: u32 = 1 << 2;
+
+/// A home whose files folder looks like a person's: two folders and a
+/// file of each kind, of real sizes and ages. Removed when dropped.
+struct SampleHome(PathBuf);
+
+impl SampleHome {
+    fn new() -> Self {
+        let home =
+            std::env::temp_dir().join(format!("hotseat-files-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let files = home.join("files");
+        let minutes = |count: u64| Duration::from_secs(60 * count);
+        for (folder, age) in [
+            ("Reports", minutes(2 * 24 * 60)),
+            ("Exports", minutes(5 * 60)),
+        ] {
+            std::fs::create_dir_all(files.join(folder)).expect("folder");
+            age_of(&files.join(folder), age);
+        }
+        for (name, bytes, age) in [
+            ("dashboard.png", 248_312, minutes(5)),
+            ("Q4-Summary.pdf", 1_412_096, minutes(3 * 24 * 60)),
+            ("deploy.rs", 4_210, minutes(42)),
+            ("backup.tar.gz", 48_210_944, minutes(40 * 24 * 60)),
+            ("notes.md", 1_187, Duration::ZERO),
+        ] {
+            let path = files.join(name);
+            File::create(&path)
+                .and_then(|file| file.set_len(bytes))
+                .expect("file");
+            age_of(&path, age);
+        }
+        Self(home)
+    }
+
+    fn info(&self, scheme: ColorScheme) -> ShellInfo {
+        ShellInfo {
+            files_dir: self.0.join("files"),
+            ..info(scheme)
+        }
+    }
+}
+
+impl Drop for SampleHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Sets when `path` last changed to `age` ago.
+fn age_of(path: &Path, age: Duration) {
+    File::open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - age))
+        .expect("sets the time");
+}
+
+/// What the Files previews show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilesScene {
+    /// The folder, with an image selected.
+    Folder,
+    /// A search typed, filtering the rows.
+    Search,
+    /// A file's context menu, with Copy lit.
+    Menu,
+    /// A file being renamed in place.
+    Rename,
+}
+
+/// Files as its window shows it at `size`, in `scene`.
+fn files(
+    home: &SampleHome,
+    scheme: ColorScheme,
+    scene: FilesScene,
+    (width, height): (u32, u32),
+) -> Pixmap {
+    let mut view = FilesView::new(home.info(scheme), home.0.clone());
+    let mut pixmap = Pixmap::new(width, height).expect("pixmap");
+    let mut labels = LabelCache::new(text());
+    let mut draw = |view: &mut FilesView| {
+        view.on_resize(width, height);
+        view.render(&mut pixmap, &mut labels, width, height);
+    };
+    view.on_focus(true);
+    draw(&mut view);
+    // Sorted folders first: Exports, Reports, backup.tar.gz,
+    // dashboard.png, deploy.rs, notes.md, Q4-Summary.pdf, a row of 36
+    // pixels each from 84.
+    let row = |index: i32| (420, 84 + 36 * index + 18);
+    let press = |view: &mut FilesView, (x, y): (i32, i32)| {
+        view.on_pointer(PointerEvent::Motion { x, y });
+        view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+        view.on_pointer(PointerEvent::Release { x, y });
+    };
+    let key = |view: &mut FilesView, key: u32, modifiers: u32| {
+        view.on_key(key, true, modifiers);
+        view.on_key(key, false, modifiers);
+    };
+    match scene {
+        FilesScene::Folder => press(&mut view, row(3)),
+        FilesScene::Search => {
+            key(&mut view, KEY_F, CONTROL);
+            key(&mut view, KEY_A, 0);
+            key(&mut view, KEY_R, 0);
+            draw(&mut view);
+            press(&mut view, row(1));
+        }
+        FilesScene::Menu => {
+            let (x, y) = row(3);
+            view.on_pointer(PointerEvent::Menu { x, y });
+            draw(&mut view);
+            // Over Copy, the menu's fourth item of 32 pixels after its
+            // padding of 4 and a divider of 9.
+            view.on_pointer(PointerEvent::Motion {
+                x: x + 40,
+                y: y + 4 + 32 * 3 + 9 + 16,
+            });
+        }
+        FilesScene::Rename => {
+            press(&mut view, row(4));
+            key(&mut view, KEY_F2, 0);
+        }
+    }
+    if scene != FilesScene::Menu {
+        view.on_pointer(PointerEvent::Leave);
+    }
+    draw(&mut view);
+    pixmap
+}
+
+/// The desktop on its Mist wallpaper, 1280 by 800, with a browser and a
+/// terminal open behind Files, focused on top.
+fn desktop_files(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
+    let (width, height) = (1280, 800);
+    let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Agent);
+    wm.set_clock("09:41");
+    for (title, app_id) in [
+        ("New Tab - Chromium", "chromium"),
+        ("seat@hotseat: ~", "foot"),
+    ] {
+        let id = wm.add_window(title);
+        wm.set_app_id(id, app_id);
+    }
+    let id = wm.add_window("Files");
+    wm.set_app_id(id, "hotseat-files");
+    let (app_width, app_height) = files_app::WINDOW_SIZE;
+    let side = |pixels: u32| i32::try_from(pixels).expect("fits");
+    wm.request_client_size(id, side(app_width), side(app_height));
+    let client = wm.client_rect(wm.window(id).expect("window"));
+    let side = |pixels: i32| u32::try_from(pixels).expect("on screen");
+    let app = files(
+        home,
+        scheme,
+        FilesScene::Folder,
+        (side(client.width()), side(client.height())),
+    );
+    wm.commit_client_buffer(id, app, &[]);
+    let mut renderer = ShellRenderer::with_text(&wm, text()).expect("renderer");
+    renderer.render(&wm, &[Rect::new_clamped(0, 0, width.into(), height.into())]);
+    renderer.frame().clone()
+}
+
 #[test]
 fn render_ui_previews() {
     let out = std::env::var_os("HOTSEAT_RENDER_PREVIEWS_DIR").map(PathBuf::from);
@@ -246,6 +422,20 @@ fn render_ui_previews() {
                 settings_alone(scheme, section),
             ));
         }
+        let home = SampleHome::new();
+        for (scene, slug) in [
+            (FilesScene::Folder, "folder"),
+            (FilesScene::Search, "search"),
+            (FilesScene::Menu, "menu"),
+            (FilesScene::Rename, "rename"),
+        ] {
+            let app = files(&home, scheme, scene, files_app::WINDOW_SIZE);
+            previews.push((format!("files-{slug}-{name}.png"), alone(scheme, &app)));
+        }
+        previews.push((
+            format!("desktop-files-{name}.png"),
+            desktop_files(&home, scheme),
+        ));
         for (file, pixmap) in previews {
             let first = pixmap.pixels().first().copied();
             assert!(

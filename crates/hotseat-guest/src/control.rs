@@ -59,9 +59,10 @@ use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
 use crate::cdp::{self, Browser, DefaultTarget};
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
+use crate::file_uri;
 use crate::files::FilesRoot;
 use crate::init::{self, AppLauncher, SeatUser, seat_home};
-use crate::shell_ipc::{self, ShellInfo, ShellRequest};
+use crate::shell_ipc::{self, ShellInfo, ShellRequest, ShellResponse};
 use crate::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
 use crate::xwayland::{X11Socket, XWayland, XWaylandConfig};
 
@@ -103,7 +104,7 @@ pub enum Command {
     /// A message from the host.
     Host(HostMessage),
     /// A built-in app's request on the shell socket, answered on `1`.
-    Shell(ShellRequest, oneshot::Sender<ShellInfo>),
+    Shell(ShellRequest, oneshot::Sender<ShellResponse>),
 }
 
 /// An action the [`Session`] admitted, for the I/O thread to run.
@@ -745,9 +746,16 @@ async fn read_host(
                 Ok((message, len)) => {
                     used += len;
                     match message {
-                        HostMessage::FilePut { id, path, data } => {
+                        HostMessage::FilePut {
+                            id,
+                            path,
+                            data,
+                            no_replace,
+                        } => {
                             in_flight.admit().await;
-                            transfer(serving, id, move |files| files.put(&path, &data));
+                            transfer(serving, id, move |files| {
+                                files.put(&path, &data, no_replace)
+                            });
                         }
                         HostMessage::FileGet { id, path } => {
                             in_flight.admit().await;
@@ -1087,8 +1095,9 @@ pub struct Session {
     refs: Arc<Mutex<RefMap>>,
     /// Counts host connections, as the I/O thread does.
     epoch: u64,
-    /// Where files put on the Seat go, for the built-in apps.
-    files_dir: PathBuf,
+    /// Where files put on the Seat go: for the built-in apps, drops and
+    /// downloads.
+    files: FilesRoot,
     /// The host's theme, as it last configured or updated it.
     host_theme: Theme,
     /// What a person chose in Settings, which wins over the host's theme
@@ -1117,24 +1126,24 @@ impl Session {
             a11y: Arc::new(WindowsOnly),
             refs: Arc::default(),
             epoch: 0,
-            files_dir: PathBuf::new(),
+            files: FilesRoot::new(PathBuf::new(), None),
             host_theme: Theme::default(),
             chosen_theme: None,
             saves: None,
         }
     }
 
-    /// Tells the built-in apps that files go to `files_dir`, keeps what a
-    /// person chose, `chosen_theme`, over the host's theme, and sends their
-    /// later choices to `saves`.
+    /// Tells the built-in apps that files go to `files`, which drops and
+    /// downloads use too, keeps what a person chose, `chosen_theme`, over
+    /// the host's theme, and sends their later choices to `saves`.
     #[must_use]
     pub fn with_shell(
         mut self,
-        files_dir: PathBuf,
+        files: FilesRoot,
         chosen_theme: Option<Theme>,
         saves: watch::Sender<Option<Theme>>,
     ) -> Self {
-        self.files_dir = files_dir;
+        self.files = files;
         self.chosen_theme = chosen_theme.map(|theme| shell_ipc::chosen(&theme));
         self.saves = Some(saves);
         self
@@ -1164,7 +1173,7 @@ impl Session {
             theme,
             viewport: compositor.viewport(),
             xwayland_active: compositor.xwayland_active(),
-            files_dir: self.files_dir.clone(),
+            files_dir: self.files.dir().to_path_buf(),
             apps_count: compositor.apps_count(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
@@ -1202,22 +1211,9 @@ impl Session {
             }
             Command::Host(message) => message,
             Command::Shell(request, reply) => {
-                // Only the desktop's look, and only what a person may
-                // choose of it: the theme is checked by its type, and the
-                // host's own fields are dropped.
-                if let ShellRequest::SetTheme { theme } = request {
-                    let earlier = self
-                        .chosen_theme
-                        .take()
-                        .unwrap_or_else(|| Theme::Config(Box::default()));
-                    self.keep_chosen(shell_ipc::chosen(&shell_ipc::personalize(
-                        earlier,
-                        Some(&theme),
-                    )));
-                    self.show_theme(compositor);
-                }
+                let response = self.shell_request(compositor, request);
                 // The app may have gone; then nobody waits.
-                let _ = reply.send(self.shell_info(compositor));
+                let _ = reply.send(response);
                 return ControlFlow::Continue(());
             }
         };
@@ -1287,7 +1283,57 @@ impl Session {
         ControlFlow::Continue(())
     }
 
-    /// A viewer's frame: input and clipboard only while a person drives.
+    /// Answers a built-in app.
+    fn shell_request(
+        &mut self,
+        compositor: &mut Compositor,
+        request: ShellRequest,
+    ) -> ShellResponse {
+        match request {
+            ShellRequest::GetInfo => {}
+            // Only the desktop's look, and only what a person may choose of
+            // it: the theme is checked by its type, and the host's own
+            // fields are dropped.
+            ShellRequest::SetTheme { theme } => {
+                let earlier = self
+                    .chosen_theme
+                    .take()
+                    .unwrap_or_else(|| Theme::Config(Box::default()));
+                self.keep_chosen(shell_ipc::chosen(&shell_ipc::personalize(
+                    earlier,
+                    Some(&theme),
+                )));
+                self.show_theme(compositor);
+            }
+            // Only to the person driving, and only a file the host could
+            // get: the viewer fetches it from there.
+            ShellRequest::Download { path } => {
+                if self.arbiter.mode() != SeatMode::Human {
+                    return ShellResponse::Error(
+                        "only a person driving the Seat can download files".to_owned(),
+                    );
+                }
+                if let Err(error) = self.files.check(&path) {
+                    return ShellResponse::Error(error);
+                }
+                compositor.emit(GuestMessage::Stream(StreamFrame::FileDownload { path }));
+            }
+            // The browser shows images, documents, media and pages, and only
+            // the desktop starts it with the Seat's flags.
+            ShellRequest::Open { path } => {
+                if !path.is_absolute() {
+                    return ShellResponse::Error("only an absolute path can be opened".to_owned());
+                }
+                if let Err(error) = compositor.launch(Some(&file_uri::encode(&path))) {
+                    return ShellResponse::Error(error.to_string());
+                }
+            }
+        }
+        ShellResponse::Info(self.shell_info(compositor))
+    }
+
+    /// A viewer's frame: input, clipboard and drops only while a person
+    /// drives.
     fn viewer_frame(&self, compositor: &mut Compositor, frame: StreamFrame) {
         match frame {
             StreamFrame::Input(event) => {
@@ -1295,9 +1341,23 @@ impl Session {
                     compositor.input(&event);
                 }
             }
-            StreamFrame::Clipboard { data, .. } => {
-                if self.arbiter.accepts_viewer_input() {
-                    compositor.set_clipboard(&data);
+            StreamFrame::Clipboard { mime, data } => {
+                if self.arbiter.accepts_viewer_input() && !compositor.set_clipboard_as(&mime, &data)
+                {
+                    tracing::debug!(mime, "a viewer's clipboard the Seat doesn't hold; ignored");
+                }
+            }
+            StreamFrame::FileDrop { x, y, paths } => {
+                if !self.arbiter.accepts_viewer_input() {
+                    return;
+                }
+                // Paths that leave the files directory are dropped here.
+                let dropped = self
+                    .files
+                    .uri_list(&paths)
+                    .is_some_and(|uris| compositor.drop_files(x, y, &uris));
+                if !dropped {
+                    tracing::debug!(x, y, "a viewer's drop landed on no app that takes it");
                 }
             }
             StreamFrame::Resize(viewport) => {
@@ -1325,7 +1385,8 @@ impl Session {
             | StreamFrame::Tile { .. }
             | StreamFrame::Video { .. }
             | StreamFrame::Cursor { .. }
-            | StreamFrame::Audio { .. } => {}
+            | StreamFrame::Audio { .. }
+            | StreamFrame::FileDownload { .. } => {}
         }
     }
 
@@ -1853,7 +1914,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config))
         .with_jobs(jobs_out)
         .with_a11y(a11y)
-        .with_shell(config.files().dir().to_path_buf(), chosen_theme, saves);
+        .with_shell(config.files(), chosen_theme, saves);
     drop(encoder);
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command)

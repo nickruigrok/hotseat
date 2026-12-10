@@ -1,10 +1,17 @@
 import { AudioPlayer } from "./audio-player.ts";
 import { SeatClipboardEvent } from "./clipboard-event.ts";
 import { cursorStyle } from "./cursor.ts";
+import { SeatFileDownloadEvent } from "./file-download-event.ts";
 import { decodeFrame, encodeFrame } from "./frames.ts";
-import { forwardInput } from "./input.ts";
+import { forwardInput, seatPoint } from "./input.ts";
 import { watchSize } from "./resize.ts";
 import type { Size } from "./resize.ts";
+import {
+  copyToPage,
+  filesUrl,
+  forwardTransfers,
+  saveFile,
+} from "./transfer.ts";
 import type { SeatMode, StreamFrame, Viewport } from "./types.ts";
 import { unreachable } from "./unreachable.ts";
 import { VideoPlayer } from "./video-decoder.ts";
@@ -54,8 +61,9 @@ export interface ConnectOptions {
   token: string;
   /**
    * The canvas the Seat's screen is drawn on. While a person drives the
-   * Seat, its pointer and keyboard input go to the Seat, and the Seat's
-   * screen follows its CSS size.
+   * Seat, its pointer and keyboard input go to the Seat, files dropped on
+   * it or pasted are uploaded to the Seat, and the Seat's screen follows
+   * its CSS size.
    */
   canvas: HTMLCanvasElement;
 }
@@ -66,6 +74,9 @@ interface Connection {
   readonly canvas: HTMLCanvasElement;
   readonly video: VideoPlayer;
   readonly audio: AudioPlayer;
+  /** The Seat's files URL, and the token that moves files. */
+  readonly files: string;
+  readonly token: string;
   /** Aborts every listener, observer and timer of the connection. */
   readonly listeners: AbortController;
   /** Forgets the keys and buttons a person holds, once they stop driving. */
@@ -103,8 +114,13 @@ const release = (connection: Connection): void => {
 
 /**
  * Streams a Seat onto a `<canvas>` and asks for takeover. Unstyled and
- * framework-free: listen for `change` events and read {@link state}, and for
- * `clipboard` events ({@link SeatClipboardEvent}).
+ * framework-free: listen for `change` events and read {@link state}, for
+ * `clipboard` events ({@link SeatClipboardEvent}), and for `filedownload`
+ * events ({@link SeatFileDownloadEvent}).
+ *
+ * While a person drives, the clipboard goes both ways on its own: what an
+ * app on the Seat copies lands on the page's clipboard while the page has
+ * focus, and what the person pastes into the canvas pastes on the Seat.
  */
 export class HotseatViewer extends EventTarget {
   #state: ViewerState = INITIAL_VIEWER_STATE;
@@ -124,23 +140,43 @@ export class HotseatViewer extends EventTarget {
     socket.binaryType = "arraybuffer";
     const listeners = new AbortController();
     const { signal } = listeners;
-    const forgetInput = forwardInput(canvas, {
-      driving: () => this.#state.connected && this.#state.mode === "human",
+    // What this connection sends, it sends only while it is the viewer's.
+    const current = (): boolean =>
+      !signal.aborted && this.#connection?.listeners === listeners;
+    const driving = (): boolean => current() && this.#driving();
+    const input = forwardInput(canvas, {
+      driving,
       send: (event) => {
         this.#send({ event, type: "input" });
       },
       signal,
       viewport: () => this.#state.viewport,
     });
+    const files = filesUrl(url);
+    forwardTransfers(canvas, {
+      controlHeld: input.controlHeld,
+      driving,
+      files,
+      seatPoint: (event) => seatPoint(canvas, this.#state.viewport, event),
+      send: (frame) => {
+        if (current()) {
+          this.#send(frame);
+        }
+      },
+      signal,
+      token,
+    });
     const connection: Connection = {
       asked: null,
       audio: new AudioPlayer(),
       canvas,
-      forgetInput,
+      files,
+      forgetInput: input.forget,
       generation: 0,
       listeners,
       size: null,
       socket,
+      token,
       video: new VideoPlayer(canvas),
     };
     this.#connection = connection;
@@ -234,15 +270,32 @@ export class HotseatViewer extends EventTarget {
   }
 
   /**
-   * Puts text on the Seat's clipboard. Throws a `ProtocolError` for text
-   * over the stream's frame limit.
+   * Puts text, or bytes of `mime` such as a PNG image, on the Seat's
+   * clipboard. Throws a `ProtocolError` for data over the stream's frame
+   * limit.
    */
-  sendClipboard(text: string, mime = TEXT_MIME): void {
+  sendClipboard(data: string | Uint8Array, mime = TEXT_MIME): void {
     this.#send({
-      data: new TextEncoder().encode(text),
+      data: typeof data === "string" ? new TextEncoder().encode(data) : data,
       mime,
       type: "clipboard",
     });
+  }
+
+  /**
+   * Saves the file at `path` in the Seat's files directory to the person's
+   * computer. Rejects when not connected or the host refuses the file.
+   */
+  async downloadFile(path: string): Promise<void> {
+    const connection = this.#connection;
+    if (!connection) {
+      throw new Error("the viewer is not connected");
+    }
+    await saveFile(connection.files, connection.token, path);
+  }
+
+  #driving(): boolean {
+    return this.#state.connected && this.#state.mode === "human";
   }
 
   #send(frame: StreamFrame): void {
@@ -311,16 +364,36 @@ export class HotseatViewer extends EventTarget {
       }
       case "clipboard": {
         this.dispatchEvent(new SeatClipboardEvent(frame.mime, frame.data));
+        if (this.#driving() && canvas.ownerDocument.hasFocus()) {
+          copyToPage(frame.mime, frame.data);
+        }
+        break;
+      }
+      case "file_download": {
+        this.#onFileDownload(frame.path);
         break;
       }
       case "input":
-      case "resize": {
+      case "resize":
+      case "file_drop": {
         // Only viewers send these.
         break;
       }
       default: {
         unreachable(frame);
       }
+    }
+  }
+
+  #onFileDownload(path: string): void {
+    if (!this.#driving()) {
+      return;
+    }
+    const download = new SeatFileDownloadEvent(path);
+    if (this.dispatchEvent(download)) {
+      this.downloadFile(path).catch(() => {
+        // The file went before it could be fetched: nothing to save.
+      });
     }
   }
 

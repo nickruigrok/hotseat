@@ -21,18 +21,19 @@ use hotseat_guest::ui::window;
 use hotseat_guest::wayland::{Compositor, CompositorError, Desktop};
 use hotseat_proto::CursorImage;
 use hotseat_proto::{
-    ActionData, ColorScheme, GuestMessage, InputEvent, MouseButton, SeatMode, StreamFrame, Theme,
-    Viewport, WindowInfo,
+    ActionData, ColorScheme, GuestMessage, InputEvent, MAX_FILE_BYTES, MouseButton, SeatMode,
+    StreamFrame, Theme, Viewport, WindowInfo,
 };
 use wayland_client::protocol::{
-    wl_data_device, wl_data_device_manager, wl_data_source, wl_output, wl_shm, wl_subcompositor,
-    wl_surface,
+    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output, wl_shm,
+    wl_subcompositor, wl_surface,
 };
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::{xdg_positioner, xdg_surface, xdg_toplevel};
 
 use crate::app::{
-    Client, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel, shm_file,
+    Client, DragEvent, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel,
+    shm_file,
 };
 
 type Job = Box<dyn FnOnce(&mut Compositor) + Send>;
@@ -676,6 +677,168 @@ fn a_copy_still_being_read_never_replaces_newer_text() {
         seat.with(|compositor| compositor.clipboard()),
         Some("from the host".to_owned())
     );
+}
+
+/// What the app reads when it pastes `offer` as `mime`.
+fn paste(client: &mut Client, offer: &wl_data_offer::WlDataOffer, mime: &str) -> Vec<u8> {
+    let (mut ours, theirs) = UnixStream::pair().expect("pair");
+    offer.receive(mime.to_owned(), theirs.as_fd());
+    drop(theirs);
+    client.roundtrip();
+    let mut pasted = Vec::new();
+    ours.read_to_end(&mut pasted).expect("paste");
+    pasted
+}
+
+#[test]
+fn images_and_file_lists_go_both_ways_between_apps_and_the_host() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let (manager, device) = data_device(&mut client);
+    let png = b"\x89PNG\r\n\x1a\nimage".to_vec();
+
+    for (mime, data) in [
+        ("image/png", png.clone()),
+        (
+            "text/uri-list",
+            b"file:///home/seat/files/a.txt\r\n".to_vec(),
+        ),
+    ] {
+        // The host's copy is offered as its type alone, and pastes as is.
+        let copy = data.clone();
+        assert!(seat.with(move |compositor| compositor.set_clipboard_as(mime, &copy)));
+        client.roundtrip();
+        assert_eq!(client.app.offered, [mime]);
+        let offer = client.app.selection.clone().expect("selection offered");
+        assert_eq!(paste(&mut client, &offer, mime), data);
+        // Not as text.
+        assert_eq!(paste(&mut client, &offer, "text/plain"), b"");
+
+        // An app's copy of that type alone reaches the host as it.
+        let source = manager.create_data_source(&client.queue.handle(), ());
+        source.offer(mime.to_owned());
+        device.set_selection(Some(&source), client.app.keyboard_serial);
+        client.roundtrip();
+        assert_eq!(
+            copied(&seat, &mut client),
+            Some((mime.to_owned(), b"from the app".to_vec()))
+        );
+    }
+    // An image is no text for the agent to read.
+    assert!(seat.with(move |compositor| compositor.set_clipboard_as("image/png", &png)));
+    assert_eq!(seat.with(|compositor| compositor.clipboard()), None);
+
+    // Any plain text is text, offered as every text type.
+    assert!(seat.with(|compositor| compositor.set_clipboard_as("Text/Plain", b"hi")));
+    client.roundtrip();
+    assert_eq!(
+        client.app.offered,
+        ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
+    );
+    // A type it doesn't hold, or an image larger than a file, changes
+    // nothing.
+    let huge = vec![0; MAX_FILE_BYTES + 1];
+    assert!(!seat.with(move |compositor| compositor.set_clipboard_as("image/png", &huge)));
+    assert!(!seat.with(|compositor| compositor.set_clipboard_as("text/html", b"<b>")));
+    assert_eq!(
+        seat.with(|compositor| compositor.clipboard()),
+        Some("hi".to_owned())
+    );
+}
+
+#[test]
+fn an_apps_text_wins_over_its_image_of_the_same_copy() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let (manager, device) = data_device(&mut client);
+    let source = manager.create_data_source(&client.queue.handle(), ());
+    for mime in ["text/uri-list", "image/png", "UTF8_STRING"] {
+        source.offer(mime.to_owned());
+    }
+    device.set_selection(Some(&source), client.app.keyboard_serial);
+    client.roundtrip();
+    assert_eq!(
+        copied(&seat, &mut client).map(|(mime, _)| mime),
+        Some("text/plain;charset=utf-8".to_owned())
+    );
+}
+
+const URIS: &[u8] = b"file:///home/seat/files/q1%20report.pdf\r\n";
+
+#[test]
+fn files_dropped_on_a_window_reach_its_app_to_copy() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let _device = data_device(&mut client);
+    client.roundtrip();
+    let window = only_window(&seat);
+
+    // Nothing takes a drop on the bare desktop.
+    assert!(!seat.with(|compositor| compositor.drop_files(1, 1, URIS)));
+    let (x, y) = at(&window, 30, 40);
+    assert!(seat.with(move |compositor| compositor.drop_files(x, y, URIS)));
+    client.roundtrip();
+    assert_eq!(client.app.offered, ["text/uri-list"]);
+    let copy = wl_data_device_manager::DndAction::Copy.bits();
+    assert_eq!(
+        client.app.drag,
+        [DragEvent::SourceActions(copy), DragEvent::Enter(30.0, 40.0)]
+    );
+    let offer = client.app.drag_offer.clone().expect("a drag offer");
+
+    // The app accepts the list and asks to copy: it drops at once.
+    offer.accept(client.app.drag_serial, Some("text/uri-list".to_owned()));
+    offer.set_actions(
+        wl_data_device_manager::DndAction::Copy,
+        wl_data_device_manager::DndAction::Copy,
+    );
+    client.roundtrip();
+    assert_eq!(
+        client.app.drag[2..],
+        [DragEvent::Action(copy), DragEvent::Drop]
+    );
+    assert_eq!(paste(&mut client, &offer, "text/uri-list"), URIS);
+    offer.finish();
+    client.roundtrip();
+    assert_eq!(client.app.drag.last(), Some(&DragEvent::Leave));
+}
+
+#[test]
+fn a_drop_lands_on_an_app_that_never_answers_and_a_new_one_ends_the_last() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let _device = data_device(&mut client);
+    client.roundtrip();
+    let (x, y) = at(&only_window(&seat), 10, 10);
+
+    assert!(seat.with(move |compositor| compositor.drop_files(x, y, URIS)));
+    client.roundtrip();
+    // A new drop before the app answered: the first leaves, unfinished.
+    assert!(seat.with(move |compositor| compositor.drop_files(x, y, URIS)));
+    client.roundtrip();
+    let entered = |drag: &[DragEvent]| {
+        drag.iter()
+            .filter(|event| matches!(event, DragEvent::Enter(..)))
+            .count()
+    };
+    assert_eq!(entered(&client.app.drag), 2);
+    assert!(client.app.drag.contains(&DragEvent::Leave));
+    assert!(!client.app.drag.contains(&DragEvent::Drop));
+
+    // Silence from the app: the drop lands anyway, shortly.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !client.app.drag.contains(&DragEvent::Drop) {
+        assert!(Instant::now() < deadline, "the drop never landed");
+        thread::sleep(Duration::from_millis(20));
+        seat.with(|_| ());
+        client.roundtrip();
+    }
+    let offer = client.app.drag_offer.clone().expect("a drag offer");
+    assert_eq!(paste(&mut client, &offer, "text/uri-list"), URIS);
 }
 
 /// A subsurface over the top-left corner of `parent`, drawn from a

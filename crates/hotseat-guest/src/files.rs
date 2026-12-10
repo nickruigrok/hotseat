@@ -8,8 +8,10 @@
 //! directory's own descriptor, with `*at` calls that never follow a
 //! symbolic link, and only a regular file the `seat` user owns is read. A
 //! file is written under a fresh temporary name and renamed over the
-//! target, so nobody ever reads half of it.
+//! target, so nobody ever reads half of it; a write that mustn't replace
+//! anything renames without replacing, so it never races another.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -19,10 +21,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hotseat_proto::{FileOutcome, MAX_FILE_BYTES, file_path_segments};
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, statat, unlinkat,
+    AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, fstat, mkdirat, openat, renameat_with,
+    statat, unlinkat,
 };
 use rustix::io::Errno;
 
+use crate::file_uri;
 use crate::init::{SeatUser, seat_home};
 
 /// The files directory under the apps' home.
@@ -129,11 +133,13 @@ impl FilesRoot {
     }
 
     /// Writes `data` to `path`, relative to the directory, making the
-    /// directories on the way: all of it or, on failure, nothing.
+    /// directories on the way: all of it or, on failure, nothing. With
+    /// `no_replace`, anything already at `path` stays, and the write fails
+    /// with `file_exists`.
     #[must_use]
-    pub fn put(&self, path: &str, data: &[u8]) -> FileOutcome {
+    pub fn put(&self, path: &str, data: &[u8], no_replace: bool) -> FileOutcome {
         outcome(
-            self.try_put(path, data)
+            self.try_put(path, data, no_replace)
                 .map(|bytes| FileOutcome::PutOk { bytes }),
         )
     }
@@ -144,7 +150,7 @@ impl FilesRoot {
         outcome(self.try_get(path).map(|data| FileOutcome::GetOk { data }))
     }
 
-    fn try_put(&self, path: &str, data: &[u8]) -> Result<u64, Failure> {
+    fn try_put(&self, path: &str, data: &[u8], no_replace: bool) -> Result<u64, Failure> {
         let segments = segments(path)?;
         let Some((name, dirs)) = segments.split_last() else {
             return Err(Failure::new("invalid_path", "the path is empty"));
@@ -154,6 +160,9 @@ impl FilesRoot {
         }
         let dir = self.walk(self.open_root(true)?, dirs, true)?;
         match statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) if no_replace => {
+                return Err(Failure::new("file_exists", "a file is already there"));
+            }
             Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
                 return Err(Errno::ISDIR.into());
             }
@@ -161,13 +170,23 @@ impl FilesRoot {
             Err(errno) => return Err(errno.into()),
         }
         let (temp, mut file) = create_temp(&dir)?;
+        let flags = if no_replace {
+            RenameFlags::NOREPLACE
+        } else {
+            RenameFlags::empty()
+        };
         let written = file
             .write_all(data)
             .map_err(Failure::from)
             .and_then(|()| self.chown(&file))
             .and_then(|()| {
                 // A symbolic link or FIFO there is replaced, never followed.
-                renameat(&dir, temp.as_str(), &dir, *name).map_err(Failure::from)
+                match renameat_with(&dir, temp.as_str(), &dir, *name, flags) {
+                    Err(Errno::EXIST) => {
+                        Err(Failure::new("file_exists", "a file is already there"))
+                    }
+                    renamed => renamed.map_err(Failure::from),
+                }
             });
         if written.is_err() {
             let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
@@ -175,7 +194,52 @@ impl FilesRoot {
         written.map(|()| u64::try_from(data.len()).unwrap_or(MAX_BYTES))
     }
 
+    /// Checks that `path`, relative to the directory, is a regular file
+    /// the host may get, as [`FilesRoot::get`] would read it.
+    ///
+    /// # Errors
+    ///
+    /// Why it can't be got.
+    pub fn check(&self, path: &str) -> Result<(), String> {
+        self.open_file(path)
+            .map(drop)
+            .map_err(|failure| failure.message)
+    }
+
+    /// `paths`, relative to the directory, as a `text/uri-list` of `file:`
+    /// URIs (RFC 8089), one per line ending in CRLF: what an app is handed
+    /// for files dropped on it. Paths [`file_path_segments`] refuses are
+    /// left out; `None` when none is left.
+    #[must_use]
+    pub fn uri_list(&self, paths: &[String]) -> Option<Vec<u8>> {
+        let mut list = Vec::new();
+        for path in paths {
+            let Ok(segments) = file_path_segments(path) else {
+                continue;
+            };
+            let path: PathBuf = std::iter::once(self.dir.as_os_str())
+                .chain(segments.iter().map(OsStr::new))
+                .collect();
+            list.extend_from_slice(file_uri::encode(&path).as_bytes());
+            list.extend_from_slice(b"\r\n");
+        }
+        (!list.is_empty()).then_some(list)
+    }
+
     fn try_get(&self, path: &str) -> Result<Vec<u8>, Failure> {
+        let fd = self.open_file(path)?;
+        let mut data = Vec::new();
+        File::from(fd).take(MAX_BYTES + 1).read_to_end(&mut data)?;
+        if data.len() > MAX_FILE_BYTES {
+            return Err(Failure::too_large());
+        }
+        Ok(data)
+    }
+
+    /// Opens the regular file at `path` for reading: one the Seat user
+    /// owns, no larger than [`MAX_FILE_BYTES`], reached through no symbolic
+    /// link.
+    fn open_file(&self, path: &str) -> Result<OwnedFd, Failure> {
         let segments = segments(path)?;
         let Some((name, dirs)) = segments.split_last() else {
             return Err(Failure::new("invalid_path", "the path is empty"));
@@ -207,12 +271,7 @@ impl FilesRoot {
         if u64::try_from(stat.st_size).map_or(true, |size| size > MAX_BYTES) {
             return Err(Failure::too_large());
         }
-        let mut data = Vec::new();
-        File::from(fd).take(MAX_BYTES + 1).read_to_end(&mut data)?;
-        if data.len() > MAX_FILE_BYTES {
-            return Err(Failure::too_large());
-        }
-        Ok(data)
+        Ok(fd)
     }
 
     /// Opens the directory itself, making it when `create` and it isn't
@@ -347,7 +406,7 @@ mod tests {
         let sandbox = Sandbox::new("round-trip");
         let root = sandbox.root();
         assert_eq!(
-            root.put("reports/2026/q1.bin", b"RIFF\0data"),
+            root.put("reports/2026/q1.bin", b"RIFF\0data", false),
             FileOutcome::PutOk { bytes: 9 }
         );
         assert_eq!(
@@ -375,10 +434,13 @@ mod tests {
         let sandbox = Sandbox::new("overwrite");
         let root = sandbox.root();
         assert!(matches!(
-            root.put("a.txt", &[b'x'; 4096]),
+            root.put("a.txt", &[b'x'; 4096], false),
             FileOutcome::PutOk { .. }
         ));
-        assert_eq!(root.put("a.txt", b"short"), FileOutcome::PutOk { bytes: 5 });
+        assert_eq!(
+            root.put("a.txt", b"short", false),
+            FileOutcome::PutOk { bytes: 5 }
+        );
         assert_eq!(
             root.get("a.txt"),
             FileOutcome::GetOk {
@@ -390,6 +452,40 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         assert_eq!(names, ["a.txt"]);
+    }
+
+    #[test]
+    fn a_write_that_mustnt_replace_keeps_what_is_there_and_leaves_nothing_behind() {
+        let sandbox = Sandbox::new("no-replace");
+        let root = sandbox.root();
+        assert_eq!(
+            root.put("a.txt", b"saved", true),
+            FileOutcome::PutOk { bytes: 5 }
+        );
+        assert_eq!(code(&root.put("a.txt", b"dropped", true)), "file_exists");
+        // Nor through a link planted where the file would go.
+        symlink(
+            sandbox.outside().join("secret"),
+            sandbox.files().join("planted"),
+        )
+        .expect("link");
+        assert_eq!(code(&root.put("planted", b"dropped", true)), "file_exists");
+        assert_eq!(
+            root.get("a.txt"),
+            FileOutcome::GetOk {
+                data: b"saved".to_vec()
+            }
+        );
+        assert_eq!(
+            std::fs::read(sandbox.outside().join("secret")).expect("kept"),
+            b"secret"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(sandbox.files())
+            .expect("listed")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "planted"]);
     }
 
     #[test]
@@ -406,7 +502,11 @@ mod tests {
             "a\\..\\b",
             "",
         ] {
-            assert_eq!(code(&root.put(path, b"x")), "invalid_path", "{path:?}");
+            assert_eq!(
+                code(&root.put(path, b"x", false)),
+                "invalid_path",
+                "{path:?}"
+            );
             assert_eq!(code(&root.get(path)), "invalid_path", "{path:?}");
         }
         assert_eq!(
@@ -419,22 +519,60 @@ mod tests {
     fn a_symbolic_link_on_the_way_is_never_followed() {
         let sandbox = Sandbox::new("symlink-parent");
         let root = sandbox.root();
-        assert!(matches!(root.put("keep", b"x"), FileOutcome::PutOk { .. }));
+        assert!(matches!(
+            root.put("keep", b"x", false),
+            FileOutcome::PutOk { .. }
+        ));
         symlink(sandbox.outside(), sandbox.files().join("link")).expect("linked");
-        assert_eq!(code(&root.put("link/planted", b"x")), "invalid_path");
+        assert_eq!(code(&root.put("link/planted", b"x", false)), "invalid_path");
         assert_eq!(code(&root.get("link/secret")), "invalid_path");
         assert!(!sandbox.outside().join("planted").exists());
+    }
+
+    #[test]
+    fn a_download_is_checked_as_a_get_would_read_it() {
+        let sandbox = Sandbox::new("check");
+        let root = sandbox.root();
+        assert!(matches!(
+            root.put("a/q1.pdf", b"%PDF", false),
+            FileOutcome::PutOk { .. }
+        ));
+        symlink(sandbox.outside().join("secret"), sandbox.files().join("t")).expect("linked");
+        assert_eq!(root.check("a/q1.pdf"), Ok(()));
+        for refused in ["t", "a", "missing", "../outside/secret", ""] {
+            assert!(root.check(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn dropped_files_are_listed_as_file_uris_in_the_directory() {
+        let root = FilesRoot::new(PathBuf::from("/home/seat/my files"), None);
+        let paths = ["q1 report.pdf", "../escape", "a/ü#?.png", "/etc/passwd"].map(str::to_owned);
+        assert_eq!(
+            root.uri_list(&paths).as_deref(),
+            Some(
+                &b"file:///home/seat/my%20files/q1%20report.pdf\r\n\
+                   file:///home/seat/my%20files/a/%C3%BC%23%3F.png\r\n"[..]
+            )
+        );
+        assert_eq!(root.uri_list(&paths[1..2]), None);
     }
 
     #[test]
     fn a_symbolic_link_at_the_file_is_replaced_and_never_read_through() {
         let sandbox = Sandbox::new("symlink-target");
         let root = sandbox.root();
-        assert!(matches!(root.put("keep", b"x"), FileOutcome::PutOk { .. }));
+        assert!(matches!(
+            root.put("keep", b"x", false),
+            FileOutcome::PutOk { .. }
+        ));
         let target = sandbox.files().join("t");
         symlink(sandbox.outside().join("secret"), &target).expect("linked");
         assert_eq!(code(&root.get("t")), "invalid_path");
-        assert_eq!(root.put("t", b"mine"), FileOutcome::PutOk { bytes: 4 });
+        assert_eq!(
+            root.put("t", b"mine", false),
+            FileOutcome::PutOk { bytes: 4 }
+        );
         assert!(
             std::fs::symlink_metadata(&target)
                 .expect("there")
@@ -453,7 +591,7 @@ mod tests {
         symlink(sandbox.outside(), sandbox.files()).expect("linked");
         let root = sandbox.root();
         assert_eq!(code(&root.get("secret")), "invalid_path");
-        assert_eq!(code(&root.put("planted", b"x")), "invalid_path");
+        assert_eq!(code(&root.put("planted", b"x", false)), "invalid_path");
         assert!(!sandbox.outside().join("planted").exists());
     }
 
@@ -461,7 +599,10 @@ mod tests {
     fn a_fifo_is_refused_without_waiting_for_a_writer() {
         let sandbox = Sandbox::new("fifo");
         let root = sandbox.root();
-        assert!(matches!(root.put("keep", b"x"), FileOutcome::PutOk { .. }));
+        assert!(matches!(
+            root.put("keep", b"x", false),
+            FileOutcome::PutOk { .. }
+        ));
         let status = std::process::Command::new("mkfifo")
             .arg(sandbox.files().join("pipe"))
             .status()
@@ -477,12 +618,12 @@ mod tests {
         let sandbox = Sandbox::new("oversize");
         let root = sandbox.root();
         assert_eq!(
-            code(&root.put("big", &vec![0; MAX_FILE_BYTES + 1])),
+            code(&root.put("big", &vec![0; MAX_FILE_BYTES + 1], false)),
             "payload_too_large"
         );
         assert!(!sandbox.files().join("big").exists());
         assert!(matches!(
-            root.put("max", &vec![1; MAX_FILE_BYTES]),
+            root.put("max", &vec![1; MAX_FILE_BYTES], false),
             FileOutcome::PutOk { .. }
         ));
         let file = File::options()
@@ -499,21 +640,25 @@ mod tests {
         let root = sandbox.root();
         assert_eq!(code(&root.get("nothing")), "file_not_found");
         assert!(matches!(
-            root.put("dir/file", b"x"),
+            root.put("dir/file", b"x", false),
             FileOutcome::PutOk { .. }
         ));
         assert_eq!(code(&root.get("dir/nothing")), "file_not_found");
         assert_eq!(code(&root.get("nope/file")), "file_not_found");
         assert_eq!(code(&root.get("dir")), "invalid_path");
-        assert_eq!(code(&root.put("dir", b"x")), "invalid_path");
-        assert_eq!(code(&root.put("dir/file/below", b"x")), "invalid_path");
+        assert_eq!(code(&root.put("dir", b"x", false)), "invalid_path");
+        assert_eq!(code(&root.put("dir", b"x", true)), "file_exists");
+        assert_eq!(
+            code(&root.put("dir/file/below", b"x", false)),
+            "invalid_path"
+        );
     }
 
     #[test]
     fn a_file_someone_else_owns_is_not_read_for_the_seat() {
         let sandbox = Sandbox::new("owner");
         assert!(matches!(
-            sandbox.root().put("mine", b"x"),
+            sandbox.root().put("mine", b"x", false),
             FileOutcome::PutOk { .. }
         ));
         let uid = std::fs::metadata(sandbox.files().join("mine"))

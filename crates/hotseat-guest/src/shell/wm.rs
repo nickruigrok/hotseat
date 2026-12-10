@@ -2106,6 +2106,17 @@ impl WindowManager {
         }
     }
 
+    /// The window or overlay whose app draws at screen point `x`, `y`, with
+    /// the point in its client area: where something dropped there lands.
+    #[must_use]
+    pub fn client_at(&self, x: i32, y: i32) -> Option<(WindowId, i32, i32)> {
+        let (Hit::Window(id, Part::Client) | Hit::Overlay(id)) = self.hit_test(x, y) else {
+            return None;
+        };
+        let client = self.client_area(id)?;
+        Some((id, x - client.x(), y - client.y()))
+    }
+
     fn pointer_action(&self, id: WindowId, x: i32, y: i32) -> Option<ShellAction> {
         let client = self.client_area(id)?;
         Some(ShellAction::Pointer {

@@ -122,6 +122,10 @@ pub enum HostMessage {
         /// Its contents, base64 on the wire.
         #[serde(with = "base64_bytes")]
         data: Vec<u8>,
+        /// Refuse, with `file_exists`, rather than replace anything already
+        /// at `path`. Left off the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_replace: bool,
     },
     /// Read a file under the Seat's files directory, answered by
     /// [`GuestMessage::FileResult`] with the same `id`.
@@ -494,6 +498,13 @@ mod tests {
                 id: 8,
                 path: "reports/q1.bin".to_owned(),
                 data: vec![0, 1, 2, 255],
+                no_replace: false,
+            },
+            HostMessage::FilePut {
+                id: 8,
+                path: "reports/q1.bin".to_owned(),
+                data: vec![0, 1, 2, 255],
+                no_replace: true,
             },
             HostMessage::FileGet {
                 id: 9,
@@ -622,11 +633,23 @@ mod tests {
             id: 1,
             path: "a.bin".to_owned(),
             data: b"RIFF".to_vec(),
+            no_replace: false,
         })
         .expect("encodes");
         assert_eq!(
             control_payload(&put),
             json!({ "type": "file_put", "id": 1, "path": "a.bin", "data": "UklGRg==" })
+        );
+        let put_new = encode_host_message(&HostMessage::FilePut {
+            id: 1,
+            path: "a.bin".to_owned(),
+            data: b"RIFF".to_vec(),
+            no_replace: true,
+        })
+        .expect("encodes");
+        assert_eq!(
+            control_payload(&put_new),
+            json!({ "type": "file_put", "id": 1, "path": "a.bin", "data": "UklGRg==", "noReplace": true })
         );
         let messages = [
             (
@@ -689,6 +712,7 @@ mod tests {
             id: u64::MAX,
             path: "a/".repeat(crate::files::MAX_FILE_PATH_LEN / 2 - 1) + "b",
             data: vec![0xff; crate::files::MAX_FILE_BYTES],
+            no_replace: true,
         };
         let bytes = encode_host_message(&message).expect("fits");
         assert_eq!(decode_host_message(&bytes), Ok((message, bytes.len())));

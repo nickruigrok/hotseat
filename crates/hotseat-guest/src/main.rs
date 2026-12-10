@@ -154,6 +154,19 @@ mod guest {
     enum App {
         /// Appearance, desktop and system settings.
         Settings,
+        /// Browse and manage files.
+        Files,
+    }
+
+    /// How a built-in app's run ends the process.
+    fn app_exit(name: &str, result: Result<(), impl std::fmt::Display>) -> ExitCode {
+        match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!(%error, "{name} stopped");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     pub(super) fn main() -> ExitCode {
@@ -162,14 +175,10 @@ mod guest {
             .with_target(false)
             .init();
         let args = Args::parse();
-        if let Some(App::Settings) = args.app {
-            return match hotseat_guest::settings::run() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    tracing::error!(%error, "Settings stopped");
-                    ExitCode::FAILURE
-                }
-            };
+        match args.app {
+            Some(App::Settings) => return app_exit("Settings", hotseat_guest::settings::run()),
+            Some(App::Files) => return app_exit("Files", hotseat_guest::files_app::run()),
+            None => {}
         }
         let pid1 = is_pid1();
         let sandbox = std::env::var_os(SANDBOX_ENV);
@@ -315,6 +324,8 @@ mod guest {
         fn settings_is_a_subcommand_beside_the_guests_own_flags() {
             let args = Args::try_parse_from(["hotseat-guest", "settings"]).expect("parses");
             assert!(matches!(args.app, Some(App::Settings)));
+            let args = Args::try_parse_from(["hotseat-guest", "files"]).expect("parses");
+            assert!(matches!(args.app, Some(App::Files)));
             let args = Args::try_parse_from(["hotseat-guest", "--socket", "/s"]).expect("parses");
             assert!(args.app.is_none());
             assert!(Args::try_parse_from(["hotseat-guest", "--socket", "/s", "settings"]).is_err());

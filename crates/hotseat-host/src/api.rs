@@ -18,10 +18,20 @@
 //!   it stays open while a person drives. The one-shot
 //!   `POST /v1/seats/:id/actions` `{ "type": "cdp" }` is an agent action,
 //!   refused by the arbiter unless the agent drives.
+//! - `PUT` and `GET /v1/seats/:id/files/*path` take the API key, or a
+//!   `human` viewer token for that Seat as `Authorization: Bearer <token>`,
+//!   so the person driving can drop files in and save files out. An
+//!   `observe` token is refused with `403`: watching moves no files.
 //! - A browser page from another origin gets nothing without one of those:
-//!   its requests are refused by their `Origin`. Without an API key the
-//!   host answers only requests addressed to an IP address or `localhost`,
-//!   so a page can't reach it through a DNS name it rebinds to the host.
+//!   its requests are refused by their `Origin`. The file routes alone
+//!   answer CORS, without credentials (`Access-Control-Allow-Origin: *`),
+//!   so a page that embeds the viewer can move files with its token: from
+//!   another origin they take only a real credential, never the open door
+//!   of a host without an API key. Without an API key the host answers
+//!   only requests addressed to an IP address or `localhost`, so a page
+//!   can't reach it through a DNS name it rebinds to the host.
+//! - `PUT` with `If-None-Match: *` writes only a file that isn't there yet,
+//!   and answers `412` for one that is.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -40,14 +50,15 @@ use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, options, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hotseat_proto::{
-    ActionData, ActionOutcome, CdpTarget, ControlAction, HostMessage, MAX_CDP_MESSAGE_BYTES,
-    MAX_FILE_BYTES, MAX_PAYLOAD_LEN, SeatId, SeatMode, SeatSpec, StreamFrame, UpdateSeatSpec,
+    ActionData, ActionOutcome, CdpTarget, ControlAction, FrameTag, HostMessage,
+    MAX_CDP_MESSAGE_BYTES, MAX_FILE_BYTES, MAX_PAYLOAD_LEN, SeatId, SeatMode, SeatSpec,
+    StreamFrame, UpdateSeatSpec,
 };
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
@@ -90,6 +101,8 @@ const WEBSOCKET_KEY_LEN: usize = 16;
 /// What a screenshot may be served as; anything else the guest names is
 /// served as bytes.
 const SCREENSHOT_TYPES: [&str; 3] = ["image/webp", "image/png", "image/jpeg"];
+/// How long a browser may keep the file routes' CORS preflight, in seconds.
+const FILES_PREFLIGHT_MAX_AGE: u32 = 600;
 
 /// How the API runs.
 #[derive(Clone)]
@@ -137,19 +150,28 @@ pub fn router(manager: Arc<SeatManager>, config: ApiConfig) -> Router {
         .route("/v1/seats/{id}/pause", post(pause_seat))
         .route("/v1/seats/{id}/resume", post(resume_seat))
         .route("/v1/seats/{id}/replay", get(replay))
+        .route("/v1/seats/{id}/cdp", get(cdp))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_api_key,
+        ));
+    let files = Router::new()
         .route(
             "/v1/seats/{id}/files/{*path}",
             get(get_file)
                 .put(put_file)
                 .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
-        .route("/v1/seats/{id}/cdp", get(cdp))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
-            require_api_key,
-        ));
+            require_file_access,
+        ))
+        .route_layer(middleware::map_response(allow_any_origin))
+        // The preflight carries no credentials, so it passes no check.
+        .route("/v1/seats/{id}/files/{*path}", options(files_preflight));
     Router::new()
         .merge(keyed)
+        .merge(files)
         .route("/v1/health", get(health))
         .route("/v1/seats/{id}/stream", get(stream))
         .route("/v1/seats/{id}/events", get(events))
@@ -249,6 +271,7 @@ impl From<HostError> for ApiError {
                 "file_not_found" => (StatusCode::NOT_FOUND, "file_not_found"),
                 "payload_too_large" => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
                 "permission_denied" => (StatusCode::FORBIDDEN, "permission_denied"),
+                "file_exists" => (StatusCode::PRECONDITION_FAILED, "precondition_failed"),
                 _ => (StatusCode::BAD_GATEWAY, "file_failed"),
             },
             HostError::Cdp { ref code, .. } => match code.as_str() {
@@ -401,6 +424,60 @@ async fn require_api_key(State(state): State<AppState>, request: Request, next: 
     }
 }
 
+/// Lets a file route through for the API key, or for a `human` viewer
+/// token for the route's Seat as `Authorization: Bearer <token>`: any other
+/// token answers `401`, and an `observe` one `403`.
+///
+/// From another origin, a host without an API key lets nothing through on
+/// that alone: only a viewer token counts there.
+async fn require_file_access(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let open_to_all = state.api_key.is_none() && cross_origin(request.headers());
+    if !open_to_all && has_api_key(state.api_key.as_deref(), request.headers()) {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    match driving_viewer(&state, &mut parts).await {
+        Ok(()) => next.run(Request::from_parts(parts, body)).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Whether the request bears a `human` viewer token for its route's Seat.
+async fn driving_viewer(state: &AppState, parts: &mut Parts) -> ApiResult<()> {
+    let refused = || {
+        ApiError::unauthorized(
+            "this route needs `Authorization: Bearer <api key or human viewer token>`",
+        )
+    };
+    let token = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned)
+        .ok_or_else(refused)?;
+    // No token is for a Seat id that doesn't parse.
+    let SeatPath(id) = SeatPath::from_request_parts(parts, state)
+        .await
+        .map_err(|_| refused())?;
+    let claims = state
+        .manager
+        .verify_viewer_token(&id, &token)
+        .map_err(|error| ApiError::unauthorized(&error.to_string()))?;
+    match claims.mode {
+        ViewerScope::Human => Ok(()),
+        ViewerScope::Observe => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "an observe viewer token moves no files",
+        )),
+    }
+}
+
 /// The request's `Host`, if it is a plain `host[:port]`: an authority with
 /// no user info and, if it names a port, a valid one. Only the characters
 /// of a host and port pass, as it goes into the viewer page's policy and
@@ -443,12 +520,74 @@ fn is_local_or_ip(host: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// Whether a request comes from a page at another origin. Every `Origin`
+/// counts: a request that bears two is cross-origin if either is.
+fn cross_origin(headers: &HeaderMap) -> bool {
+    let host = request_host(headers);
+    headers
+        .get_all(header::ORIGIN)
+        .iter()
+        .any(|origin| !same_origin(origin, host))
+}
+
+/// What follows a Seat's id in `path`, such as `stream` or `files/a.txt`.
+fn seat_route(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/seats/")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(id, route)| (!id.is_empty()).then_some(route))
+}
+
 /// Whether `path` is a route that checks a viewer token: a Seat's stream
 /// or events.
 fn takes_viewer_token(path: &str) -> bool {
-    path.strip_prefix("/v1/seats/")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(id, route)| !id.is_empty() && matches!(route, "stream" | "events"))
+    matches!(seat_route(path), Some("stream" | "events"))
+}
+
+/// Whether `path` is one of a Seat's files.
+fn is_file_route(path: &str) -> bool {
+    seat_route(path).is_some_and(|route| route.starts_with("files/"))
+}
+
+/// The file routes' CORS: any origin may call them, never with cookies,
+/// since each call bears its own credential.
+async fn allow_any_origin(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Content-Disposition"),
+    );
+    response
+}
+
+/// `OPTIONS /v1/seats/:id/files/*path`: the CORS preflight of a file call
+/// from another origin.
+async fn files_preflight() -> Response {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            ),
+            (
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, PUT, OPTIONS"),
+            ),
+            (
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Authorization, Content-Type, If-None-Match"),
+            ),
+            (
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from(FILES_PREFLIGHT_MAX_AGE),
+            ),
+        ],
+    )
+        .into_response()
 }
 
 /// Refuses what a browser page from elsewhere sends on its own, and, with
@@ -465,18 +604,17 @@ async fn guard_browsers(State(state): State<AppState>, request: Request, next: N
         )
         .into_response();
     }
-    // Every `Origin`: a request that bears two is cross-origin if either is.
-    let cross_origin = headers
-        .get_all(header::ORIGIN)
-        .iter()
-        .any(|origin| !same_origin(origin, host));
     // A page can't set `Authorization` across origins without a preflight,
-    // which the host never grants, nor name a token it doesn't hold. A
-    // token counts only where one is checked: anywhere else a made-up one
-    // would pass for a credential.
-    let token = takes_viewer_token(request.uri().path()) && offered_token(headers).is_some();
+    // which the host grants only for the file routes, nor name a token it
+    // doesn't hold. Those routes check the bearer is a real credential, so
+    // a page elsewhere moves files only with the viewer token it was
+    // given, and calls nothing else. A token counts only where one is
+    // checked: anywhere else a made-up one would pass for a credential.
+    let path = request.uri().path();
+    let token = takes_viewer_token(path) && offered_token(headers).is_some();
     let credentialed = headers.contains_key(header::AUTHORIZATION) || token;
-    if cross_origin && !credentialed {
+    let preflight = request.method() == Method::OPTIONS && is_file_route(path);
+    if cross_origin(headers) && !credentialed && !preflight {
         return ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -699,10 +837,12 @@ async fn replay(State(state): State<AppState>, SeatPath(id): SeatPath) -> ApiRes
 }
 
 /// `PUT /v1/seats/:id/files/*path`: writes the body to the file, in any
-/// mode.
+/// mode; with `If-None-Match: *`, only if no file is there yet (RFC 9110,
+/// 13.1.2), answering `412` otherwise.
 async fn put_file(
     State(state): State<AppState>,
     SeatFile { id, path }: SeatFile,
+    headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
     let body = body.map_err(|rejection| {
@@ -720,17 +860,25 @@ async fn put_file(
             )
         }
     })?;
-    let bytes = state.manager.put_file(&id, &path, body.to_vec()).await?;
+    let no_replace = headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|value| value.as_bytes().trim_ascii() == b"*");
+    let bytes = state
+        .manager
+        .put_file(&id, &path, body.to_vec(), no_replace)
+        .await?;
     Ok(Json(json!({ "path": path, "bytes": bytes })).into_response())
 }
 
-/// `GET /v1/seats/:id/files/*path`: the file's bytes, in any mode.
+/// `GET /v1/seats/:id/files/*path[?download=1]`: the file's bytes, in any
+/// mode; with `download=1`, as an attachment named after the file.
 async fn get_file(
     State(state): State<AppState>,
     SeatFile { id, path }: SeatFile,
+    uri: axum::http::Uri,
 ) -> ApiResult<Response> {
     let data = state.manager.get_file(&id, &path).await?;
-    Ok((
+    let mut response = (
         [
             (
                 header::CONTENT_TYPE,
@@ -743,7 +891,32 @@ async fn get_file(
         ],
         data,
     )
-        .into_response())
+        .into_response();
+    let download = uri
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "download=1"));
+    if download && let Some(disposition) = attachment(&path) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    Ok(response)
+}
+
+/// `attachment; filename="<name>"` for the last segment of `path`, every
+/// byte that can't stand in a quoted header value as `_`.
+fn attachment(path: &str) -> Option<HeaderValue> {
+    let name: String = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            let quotable = c == ' ' || (c.is_ascii_graphic() && !matches!(c, '"' | '\\'));
+            if quotable { c } else { '_' }
+        })
+        .collect();
+    HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")).ok()
 }
 
 async fn viewer(SeatPath(_id): SeatPath, headers: HeaderMap) -> Response {
@@ -993,6 +1166,7 @@ async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerCl
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
+                Ok(frame) if !reaches_viewer(&frame, claims.mode) => {}
                 Ok(frame) => {
                     if !viewer.send(Message::Binary(frame), conn.closed()).await {
                         return;
@@ -1024,10 +1198,27 @@ async fn stream_session(viewer: &mut Viewer, conn: &GuestConn, claims: &ViewerCl
     }
 }
 
+/// Whether a frame from the guest goes to a viewer of `scope`: a download
+/// goes only to the person driving, never to someone watching, and only for
+/// a valid relative file path.
+fn reaches_viewer(frame: &[u8], scope: ViewerScope) -> bool {
+    if frame.first() != Some(&(FrameTag::FileDownload as u8)) {
+        return true;
+    }
+    if scope != ViewerScope::Human {
+        return false;
+    }
+    matches!(
+        StreamFrame::decode(frame),
+        Ok((StreamFrame::FileDownload { path }, used))
+            if used == frame.len() && hotseat_proto::file_path_segments(&path).is_ok()
+    )
+}
+
 /// The frame a viewer sent, if its token lets it reach the guest. An
-/// `observe` viewer only watches: its input, resizes, clipboard and mode
-/// requests are dropped, so it can never take over. A `human` viewer's
-/// mode requests carry its token's actor, not one it names.
+/// `observe` viewer only watches: its input, resizes, clipboard, drops and
+/// mode requests are dropped, so it can never take over. A `human`
+/// viewer's mode requests carry its token's actor, not one it names.
 fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamFrame> {
     if scope != ViewerScope::Human {
         return None;
@@ -1037,9 +1228,10 @@ fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamF
         return None;
     }
     match frame {
-        StreamFrame::Input(_) | StreamFrame::Resize(_) | StreamFrame::Clipboard { .. } => {
-            Some(frame)
-        }
+        StreamFrame::Input(_)
+        | StreamFrame::Resize(_)
+        | StreamFrame::Clipboard { .. }
+        | StreamFrame::FileDrop { .. } => Some(frame),
         StreamFrame::Mode { mode, reason, .. } => Some(StreamFrame::Mode {
             mode,
             actor_id: actor.to_owned(),
@@ -1049,7 +1241,8 @@ fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamF
         | StreamFrame::Tile { .. }
         | StreamFrame::Video { .. }
         | StreamFrame::Cursor { .. }
-        | StreamFrame::Audio { .. } => None,
+        | StreamFrame::Audio { .. }
+        | StreamFrame::FileDownload { .. } => None,
     }
 }
 
@@ -1378,12 +1571,60 @@ mod tests {
                 actor_id: String::new(),
                 reason: None,
             },
+            StreamFrame::FileDrop {
+                x: 1,
+                y: 2,
+                paths: vec!["a.txt".to_owned()],
+            },
         ];
         for frame in frames {
             let data = Bytes::from(frame.encode().expect("encodes"));
             assert_eq!(viewer_frame(&data, ViewerScope::Observe, "viewer_x"), None);
             assert!(viewer_frame(&data, ViewerScope::Human, "viewer_x").is_some());
         }
+    }
+
+    #[test]
+    fn downloads_reach_only_the_driver_and_never_come_from_a_viewer() {
+        let download = StreamFrame::FileDownload {
+            path: "q1.pdf".to_owned(),
+        }
+        .encode()
+        .expect("encodes");
+        assert!(reaches_viewer(&download, ViewerScope::Human));
+        assert!(!reaches_viewer(&download, ViewerScope::Observe));
+        let traversal = StreamFrame::FileDownload {
+            path: "../../other/files/secret.txt".to_owned(),
+        }
+        .encode()
+        .expect("encodes");
+        assert!(!reaches_viewer(&traversal, ViewerScope::Human));
+        let cursor = StreamFrame::Cursor {
+            hot_x: 0,
+            hot_y: 0,
+            image: hotseat_proto::CursorImage::Css("text".to_owned()),
+        }
+        .encode()
+        .expect("encodes");
+        assert!(reaches_viewer(&cursor, ViewerScope::Observe));
+        let data = Bytes::from(download);
+        assert_eq!(viewer_frame(&data, ViewerScope::Human, "viewer_x"), None);
+    }
+
+    #[test]
+    fn an_attachment_is_named_after_its_files_last_segment() {
+        assert_eq!(
+            attachment("reports/q1 final.pdf")
+                .as_ref()
+                .map(HeaderValue::as_bytes),
+            Some(&b"attachment; filename=\"q1 final.pdf\""[..])
+        );
+        assert_eq!(
+            attachment("a\"b;\u{e9}.txt")
+                .as_ref()
+                .map(HeaderValue::as_bytes),
+            Some(&b"attachment; filename=\"a_b;_.txt\""[..])
+        );
     }
 
     #[test]

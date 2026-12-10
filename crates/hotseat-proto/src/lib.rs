@@ -23,7 +23,9 @@ pub use budget::{
 pub use files::{
     InvalidFilePath, MAX_FILE_BYTES, MAX_FILE_PATH_LEN, MAX_FILE_SEGMENT_LEN, file_path_segments,
 };
-pub use frame::{CursorImage, FrameTag, InputEvent, MAX_PAYLOAD_LEN, ProtocolError, StreamFrame};
+pub use frame::{
+    CursorImage, FrameTag, InputEvent, MAX_DROP_PATHS, MAX_PAYLOAD_LEN, ProtocolError, StreamFrame,
+};
 pub use rpc::{
     ActionData, ActionOutcome, FileOutcome, GuestMessage, HostMessage, MAX_CDP_MESSAGE_BYTES,
     MAX_CDP_QUEUED_BYTES, MAX_CDP_SESSIONS, MAX_MESSAGE_LEN, RpcError, decode_guest_message,

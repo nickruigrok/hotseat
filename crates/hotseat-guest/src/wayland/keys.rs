@@ -15,10 +15,37 @@ pub(super) const KEYMAP: &str = "xkb_keymap {\n\
 
 /// Modifier bits of the keymap's real modifiers.
 pub(crate) const SHIFT: u32 = 1 << 0;
-pub(super) const CAPS_LOCK: u32 = 1 << 1;
-pub(super) const CONTROL: u32 = 1 << 2;
-pub(super) const ALT: u32 = 1 << 3;
+pub(crate) const CAPS_LOCK: u32 = 1 << 1;
+pub(crate) const CONTROL: u32 = 1 << 2;
+pub(crate) const ALT: u32 = 1 << 3;
 pub(super) const LOGO: u32 = 1 << 6;
+
+/// Evdev key codes the built-in apps handle (`linux/input-event-codes.h`).
+pub(crate) const KEY_ESC: u32 = 1;
+pub(crate) const KEY_BACKSPACE: u32 = 14;
+pub(crate) const KEY_TAB: u32 = 15;
+pub(crate) const KEY_R: u32 = 19;
+pub(crate) const KEY_ENTER: u32 = 28;
+pub(crate) const KEY_A: u32 = 30;
+pub(crate) const KEY_F: u32 = 33;
+pub(crate) const KEY_H: u32 = 35;
+pub(crate) const KEY_X: u32 = 45;
+pub(crate) const KEY_C: u32 = 46;
+pub(crate) const KEY_V: u32 = 47;
+pub(crate) const KEY_N: u32 = 49;
+pub(crate) const KEY_SPACE: u32 = 57;
+pub(crate) const KEY_F2: u32 = 60;
+pub(crate) const KEY_F5: u32 = 63;
+pub(crate) const KEY_KPENTER: u32 = 96;
+pub(crate) const KEY_HOME: u32 = 102;
+pub(crate) const KEY_UP: u32 = 103;
+pub(crate) const KEY_PAGEUP: u32 = 104;
+pub(crate) const KEY_LEFT: u32 = 105;
+pub(crate) const KEY_RIGHT: u32 = 106;
+pub(crate) const KEY_END: u32 = 107;
+pub(crate) const KEY_DOWN: u32 = 108;
+pub(crate) const KEY_PAGEDOWN: u32 = 109;
+pub(crate) const KEY_DELETE: u32 = 111;
 
 /// DOM codes and their evdev key codes (`linux/input-event-codes.h`).
 const CODES: &[(&str, u32)] = &[
@@ -291,6 +318,14 @@ pub(crate) fn key_char(code: &str, shift: bool) -> Option<char> {
             .map(|offset| (b'0' + offset) as char);
     }
     None
+}
+
+/// The printable character evdev `key` types with `shift` on the US
+/// keyboard every app is given.
+#[must_use]
+pub(crate) fn evdev_char(key: u32, shift: bool) -> Option<char> {
+    let &(code, _) = CODES.iter().find(|&&(_, code)| code == key)?;
+    key_char(code, shift)
 }
 
 /// The key that types `c` on a US keyboard, and whether it needs Shift.

@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import vectors from "../../../crates/hotseat-proto/testdata/frames.json" with { type: "json" };
-import { decodeFrame, encodeFrame, MAX_PAYLOAD_LENGTH } from "../src/frames.ts";
+import {
+  decodeFrame,
+  encodeFrame,
+  MAX_DROP_PATHS,
+  MAX_PAYLOAD_LENGTH,
+} from "../src/frames.ts";
 import { ProtocolError } from "../src/protocol-error.ts";
 import type { ProtocolErrorCode } from "../src/protocol-error.ts";
 import type { StreamFrame } from "../src/types.ts";
@@ -45,6 +50,13 @@ const frames: Record<string, StreamFrame> = {
       width: 2,
     },
     type: "cursor",
+  },
+  file_download: { path: "reports/q1.pdf", type: "file_download" },
+  file_drop: {
+    paths: ["a.txt", "dir/b é.png"],
+    type: "file_drop",
+    x: 300,
+    y: 2,
   },
   input_key_down: {
     event: { code: "KeyA", keysym: 0x61, kind: "key_down" },
@@ -214,6 +226,13 @@ describe(decodeFrame, () => {
     },
     { code: "invalid_value", payload: bytes(0x7f), tag: 0x10 },
     { code: "invalid_value", payload: bytes(0x02, 0, 0, 0, 0, 3), tag: 0x10 },
+    { code: "invalid_value", payload: bytes(0, 0, 0, 0, 0, 0), tag: 0x12 },
+    { code: "invalid_value", payload: bytes(0, 0, 0, 0, 0, 65), tag: 0x12 },
+    {
+      code: "truncated",
+      payload: bytes(0, 0, 0, 0, 0, 2, 0, 1, 0x61),
+      tag: 0x12,
+    },
   ] as const)(
     "refuses malformed payload $payload of tag $tag",
     ({ tag, payload, code }) => {
@@ -280,6 +299,21 @@ describe(encodeFrame, () => {
         })
       )
     ).toBe("payload_too_large");
+  });
+
+  it("refuses drops of no or too many paths", () => {
+    for (const count of [0, MAX_DROP_PATHS + 1]) {
+      expect(
+        codeOf(() =>
+          encodeFrame({
+            paths: Array.from({ length: count }, () => "a"),
+            type: "file_drop",
+            x: 0,
+            y: 0,
+          })
+        )
+      ).toBe("invalid_value");
+    }
   });
 
   it("refuses RGBA cursor pixels that don't match its size", () => {

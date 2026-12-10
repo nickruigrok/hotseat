@@ -445,6 +445,11 @@ impl LabelCache {
         self.cache.get(text)?.get(&style)
     }
 
+    /// The horizontal pen position of byte offset `bytes` in `text`.
+    pub fn cursor_x(&mut self, text: &str, bytes: usize, style: TextStyle) -> i32 {
+        self.text.cursor_x(text, bytes, style)
+    }
+
     /// Forgets every label.
     pub fn clear(&mut self) {
         self.cache.clear();

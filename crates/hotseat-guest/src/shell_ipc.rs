@@ -6,9 +6,14 @@
 //! - `{"type":"set_theme","theme":…}` adds what a person chose in `theme`
 //!   to their earlier choices, switches the desktop live, saves the choices
 //!   for the next boot, and answers the new [`ShellInfo`].
+//! - `{"type":"download","path":…}` has the viewer of the person driving
+//!   the Seat save the file at `path` in the files directory, if the host
+//!   could get it, and answers the [`ShellInfo`].
+//! - `{"type":"open","path":…}` opens the file at the absolute `path` in
+//!   the Seat's browser, and answers the [`ShellInfo`].
 //!
-//! It changes only how the desktop looks: never egress, who drives, files
-//! or secrets. The socket is the apps' user's alone, and a connection that
+//! It changes only how the desktop looks, hands the person a file and
+//! opens one: never egress, who drives, other files or secrets. The socket is the apps' user's alone, and a connection that
 //! sits idle is closed; [`ShellClient`] connects again.
 //!
 //! # Precedence
@@ -89,6 +94,16 @@ pub enum ShellRequest {
     SetTheme {
         /// What the person chose; the host's own fields are ignored.
         theme: Theme,
+    },
+    /// Has the person's viewer save a file from the files directory.
+    Download {
+        /// Its path in the files directory.
+        path: String,
+    },
+    /// Opens a file in the Seat's browser.
+    Open {
+        /// Its absolute path.
+        path: PathBuf,
     },
 }
 
@@ -335,7 +350,7 @@ fn settings_dir(home: &Path, user: Option<SeatUser>, create: bool) -> io::Result
 
 /// Asks the compositor's thread to answer a request: `None` once it has
 /// stopped.
-pub type Ask = Arc<dyn Fn(ShellRequest) -> Option<oneshot::Receiver<ShellInfo>> + Send + Sync>;
+pub type Ask = Arc<dyn Fn(ShellRequest) -> Option<oneshot::Receiver<ShellResponse>> + Send + Sync>;
 
 /// Serves the built-in apps on `listener` until the runtime stops. Each
 /// request goes to the compositor through `ask`.
@@ -414,10 +429,10 @@ async fn serve_client(stream: tokio::net::UnixStream, ask: &Ask) -> io::Result<(
                     return Ok(());
                 };
                 // A compositor that never answers gives the place back.
-                let Ok(Ok(info)) = tokio::time::timeout(ANSWER_TIMEOUT, answer).await else {
+                let Ok(Ok(response)) = tokio::time::timeout(ANSWER_TIMEOUT, answer).await else {
                     return Ok(());
                 };
-                ShellResponse::Info(info)
+                response
             }
             Err(error) => ShellResponse::Error(error.to_string()),
         };
@@ -454,7 +469,9 @@ impl ShellClient {
 
     /// Sends `request` and waits for the desktop's state, on a new
     /// connection once if the desktop closed the last (as it does one that
-    /// sat idle). Requests are safe to send twice.
+    /// sat idle). Requests are safe to send twice: a download or an open
+    /// repeats only when the desktop drops the connection mid-answer, and
+    /// at worst asks to save or shows the file twice.
     ///
     /// # Errors
     ///
@@ -821,7 +838,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&path).expect("binds");
         let ask: Ask = Arc::new(|_| {
             let (reply, answer) = oneshot::channel();
-            reply.send(info()).ok()?;
+            reply.send(ShellResponse::Info(info())).ok()?;
             Some(answer)
         });
         tokio::spawn(serve(listener, ask));
@@ -862,7 +879,7 @@ mod tests {
         let wedged = Arc::new(std::sync::Mutex::new(Vec::new()));
         let held = Arc::clone(&wedged);
         let ask: Ask = Arc::new(move |_| {
-            let (reply, answer) = oneshot::channel::<ShellInfo>();
+            let (reply, answer) = oneshot::channel::<ShellResponse>();
             held.lock().ok()?.push(reply);
             Some(answer)
         });

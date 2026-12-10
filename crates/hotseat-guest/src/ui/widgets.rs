@@ -9,6 +9,8 @@ use super::draw::{
     pixmap_width, rgb, with_alpha,
 };
 use super::icons::{self, Glyph};
+#[cfg(unix)]
+use super::text_field::TextField;
 use super::tokens::{
     CARD_INSET, CARD_RADIUS, CONTROL_RADIUS, PILL_RADIUS, ROW_HEIGHT, SEGMENT_INSET,
     SEGMENT_THUMB_RADIUS, TALL_ROW_HEIGHT,
@@ -38,6 +40,57 @@ const SEGMENT_GLYPH: i32 = 14;
 const SEGMENT_GLYPH_GAP: i32 = 6;
 const SEGMENT_START: i32 = 10;
 const SEGMENT_PADDING: i32 = 12;
+
+/// A menu's padding around its rows, a caption's and a divider's height,
+/// and the inset of a row's label without a check mark and with one.
+const MENU_PADDING: i32 = 4;
+const MENU_CAPTION: i32 = 28;
+const MENU_DIVIDER: i32 = 9;
+const MENU_LEAD: i32 = 10;
+const MENU_CHECK_LEAD: i32 = 28;
+/// A menu's narrowest and widest, and its least gap to the window's edge.
+const MENU_WIDTH: (i32, i32) = (180, 320);
+const MENU_MARGIN: i32 = 8;
+/// A text field's selection band and caret.
+const SELECTION_HEIGHT: i32 = 18;
+const CARET: (i32, i32) = (2, 16);
+
+/// A popup menu's line.
+#[derive(Debug, Clone, Copy)]
+pub enum MenuEntry<'a, A> {
+    /// Something to choose.
+    Item(MenuItem<'a, A>),
+    /// A muted line of text, such as a question.
+    Caption(&'a str),
+    /// A hairline between groups.
+    Divider,
+}
+
+/// A menu's item.
+#[derive(Debug, Clone, Copy)]
+pub struct MenuItem<'a, A> {
+    /// What it does.
+    pub label: &'a str,
+    /// Its key, shown muted on the right.
+    pub shortcut: Option<&'a str>,
+    /// Whether a check mark shows it on; `None` when it isn't a setting.
+    pub checked: Option<bool>,
+    /// Whether it destroys something: drawn in the close button's red.
+    pub danger: bool,
+    /// What clicking it does.
+    pub action: A,
+}
+
+impl<A> MenuEntry<'_, A> {
+    /// The line's height.
+    const fn height(&self) -> i32 {
+        match self {
+            Self::Item(_) => NAV_ITEM_HEIGHT,
+            Self::Caption(_) => MENU_CAPTION,
+            Self::Divider => MENU_DIVIDER,
+        }
+    }
+}
 
 /// A faint shadow line under raised controls, and a toggle's knob shadow.
 const RAISED_EDGE: ColorU8 = ColorU8::from_rgba(0, 0, 0, 31);
@@ -598,6 +651,287 @@ impl<'a, A: Copy> Ui<'a, A> {
         width
     }
 
+    /// A flat square button showing `glyph`: lit when hovered, tinted in
+    /// the accent when `on`. Without an action it is disabled: faint, and
+    /// never hit.
+    pub fn tool_button(&mut self, rect: Rect, glyph: Glyph, on: bool, action: Option<A>) {
+        let palette = self.palette;
+        let hovered = match action {
+            Some(action) => self.hit(rect, action),
+            None => false,
+        };
+        let radius = to_f32(CONTROL_RADIUS);
+        if on {
+            self.fill(rect, radius, with_alpha(palette.accent, 34));
+        }
+        if hovered {
+            self.fill(rect, radius, palette.hover);
+        }
+        let color = match (action.is_some(), on) {
+            (false, _) => with_alpha(palette.text_muted, 96),
+            (true, true) => palette.accent,
+            (true, false) => with_alpha(palette.text, 200),
+        };
+        let center = (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2);
+        icons::glyph(self.pixmap, glyph, center, color);
+    }
+
+    /// A text field's frame: a quiet well at rest, and when `focused` a
+    /// card with a 2 pixel accent ring inside its edge.
+    pub fn field(&mut self, rect: Rect, radius: i32, focused: bool) {
+        let palette = self.palette;
+        let radius = to_f32(radius);
+        if focused {
+            self.fill(rect, radius, palette.card);
+            draw::stroke_rounded(
+                self.pixmap,
+                rect,
+                [radius; 4],
+                2.0,
+                palette.accent,
+                Transform::identity(),
+            );
+        } else {
+            self.fill(rect, radius, palette.hover);
+        }
+    }
+
+    /// `field`'s line in `inner`, clipped to it: its selection and caret
+    /// when `focused`, scrolled to keep the caret in view, or `placeholder`
+    /// muted while it is empty. A click waiting in the field is placed on
+    /// the nearest character boundary first: only drawing measures text.
+    #[cfg(unix)]
+    pub fn field_text(
+        &mut self,
+        inner: Rect,
+        field: &mut TextField,
+        focused: bool,
+        placeholder: &str,
+    ) {
+        let palette = self.palette;
+        if let Some(window_x) = field.take_click() {
+            let offset = self.field_offset(field, inner.width());
+            let x = window_x - inner.x() - self.origin.0 + offset;
+            let caret = self.nearest_boundary(field.text(), x);
+            field.select(caret..caret);
+        }
+        let (Ok(width), Ok(height)) = (u32::try_from(inner.width()), u32::try_from(inner.height()))
+        else {
+            return;
+        };
+        let Some(mut layer) = Pixmap::new(width, height) else {
+            return;
+        };
+        let offset = self.field_offset(field, inner.width());
+        let center_y = inner.height() / 2;
+        let text = field.text();
+        let selection = field.selection();
+        if focused && !selection.is_empty() {
+            let start = self.prefix_width(text, selection.start) - offset;
+            let end = self.prefix_width(text, selection.end) - offset;
+            let band = Rect::new_clamped(
+                start,
+                center_y - SELECTION_HEIGHT / 2,
+                end - start,
+                SELECTION_HEIGHT,
+            );
+            let color = with_alpha(palette.accent, 64);
+            draw::fill_rounded(&mut layer, band, [2.0; 4], color, Transform::identity());
+        }
+        let (shown, color) = if text.is_empty() {
+            (placeholder, palette.text_muted)
+        } else {
+            (text, palette.text)
+        };
+        let x = if text.is_empty() { 0 } else { -offset };
+        if let Some(label) = self.labels.get(shown, BODY, color, i32::MAX) {
+            // Optically center mixed-case input text (x-height sits slightly
+            // below cap center inside the label's line box).
+            let y = (inner.height() - pixmap_height(label)) / 2 - 1;
+            draw::blit(&mut layer, label, x, y);
+        }
+        if focused && selection.is_empty() {
+            let caret_x =
+                (self.prefix_width(text, field.caret()) - offset).min(inner.width() - CARET.0);
+            let caret = Rect::new_clamped(caret_x, center_y - CARET.1 / 2, CARET.0, CARET.1);
+            draw::fill_rect(&mut layer, caret, palette.accent, Transform::identity());
+        }
+        draw::blit(self.pixmap, &layer, inner.x(), inner.y());
+    }
+
+    /// How far a field's line is scrolled left to keep its caret inside a
+    /// field `width` wide.
+    #[cfg(unix)]
+    fn field_offset(&mut self, field: &TextField, width: i32) -> i32 {
+        (self.prefix_width(field.text(), field.caret()) - width + CARET.0).max(0)
+    }
+
+    /// The width of `text`'s first `bytes`, shaped as part of `text`.
+    #[cfg(unix)]
+    fn prefix_width(&mut self, text: &str, bytes: usize) -> i32 {
+        self.labels.cursor_x(text, bytes, BODY)
+    }
+
+    /// The character boundary of `text` nearest `x` pixels from its start,
+    /// found by halving the boundaries.
+    #[cfg(unix)]
+    fn nearest_boundary(&mut self, text: &str, x: i32) -> usize {
+        let boundaries: Vec<usize> = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain([text.len()])
+            .collect();
+        let (mut low, mut high) = (0, boundaries.len() - 1);
+        while low < high {
+            let middle = usize::midpoint(low, high);
+            if self.prefix_width(text, boundaries[middle]) < x {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        // `low` is the first boundary at or past `x`: the one before it
+        // may be nearer.
+        if low > 0 {
+            let before = self.prefix_width(text, boundaries[low - 1]);
+            let after = self.prefix_width(text, boundaries[low]);
+            if x - before < after - x {
+                return boundaries[low - 1];
+            }
+        }
+        boundaries[low]
+    }
+
+    /// A tinted notice of what went wrong, with a button that runs
+    /// `dismiss` to close it when there is one.
+    pub fn notice(&mut self, rect: Rect, text: &str, dismiss: Option<A>) {
+        let palette = self.palette;
+        self.fill(rect, to_f32(PILL_RADIUS), with_alpha(palette.close, 30));
+        let mut room = rect.inset(12);
+        if let Some(dismiss) = dismiss {
+            let side = rect.height() - 4;
+            let button = Rect::new_clamped(rect.right() - 2 - side, rect.y() + 2, side, side);
+            self.tool_button(button, Glyph::Close, false, Some(dismiss));
+            room = Rect::new_clamped(room.x(), room.y(), room.width() - side, room.height());
+        }
+        self.label_in(text, room, CAPTION, palette.close, false);
+    }
+
+    /// A popup menu of `entries` with its top-left corner at `at`, flipped
+    /// left or up when it would cross the window's edge, then kept inside
+    /// it; the `highlight`ed entry is lit. Returns the menu's card.
+    pub fn menu(
+        &mut self,
+        at: (i32, i32),
+        entries: &[MenuEntry<'_, A>],
+        highlight: Option<usize>,
+    ) -> Rect {
+        let palette = self.palette;
+        let lead = if entries.iter().any(|entry| {
+            matches!(
+                entry,
+                MenuEntry::Item(MenuItem {
+                    checked: Some(_),
+                    ..
+                })
+            )
+        }) {
+            MENU_CHECK_LEAD
+        } else {
+            MENU_LEAD
+        };
+        let widest = entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(item) => {
+                    let shortcut = item
+                        .shortcut
+                        .map_or(0, |shortcut| 24 + self.text_width(shortcut, CAPTION));
+                    lead + self.text_width(item.label, BODY) + shortcut + MENU_LEAD
+                }
+                MenuEntry::Caption(text) => 2 * MENU_LEAD + self.text_width(text, CAPTION),
+                MenuEntry::Divider => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        let width = (widest + 2 * MENU_PADDING).clamp(MENU_WIDTH.0, MENU_WIDTH.1);
+        let height = 2 * MENU_PADDING + entries.iter().map(MenuEntry::height).sum::<i32>();
+        let card = Rect::new_clamped(
+            place(at.0, width, (self.clip.x(), self.clip.right())),
+            place(at.1, height, (self.clip.y(), self.clip.bottom())),
+            width,
+            height,
+        );
+        self.menu_card(card);
+        let mut y = card.y() + MENU_PADDING;
+        for (index, entry) in entries.iter().enumerate() {
+            let row = Rect::new_clamped(
+                card.x() + MENU_PADDING,
+                y,
+                width - 2 * MENU_PADDING,
+                entry.height(),
+            );
+            let center_y = row.y() + row.height() / 2;
+            match entry {
+                MenuEntry::Item(item) => {
+                    self.hit(row, item.action);
+                    if highlight == Some(index) {
+                        let fill = if item.danger {
+                            with_alpha(palette.close, 30)
+                        } else {
+                            palette.hover
+                        };
+                        self.fill(row, to_f32(CONTROL_RADIUS), fill);
+                    }
+                    let shortcut = item.shortcut.map_or(0, |shortcut| {
+                        let width = self.text_width(shortcut, CAPTION);
+                        let at = (row.right() - MENU_LEAD - width, center_y);
+                        self.label_centered(shortcut, at, CAPTION, palette.text_muted, width);
+                        24 + width
+                    });
+                    let color = if item.danger {
+                        palette.close
+                    } else {
+                        palette.text
+                    };
+                    let room = row.width() - lead - MENU_LEAD - shortcut;
+                    self.label_centered(item.label, (row.x() + lead, center_y), BODY, color, room);
+                    if item.checked == Some(true) {
+                        let check = (to_f32(row.x() + 15), to_f32(center_y));
+                        self.check(check, 11.0, palette.accent);
+                    }
+                }
+                MenuEntry::Caption(text) => {
+                    let room = row.width() - 2 * MENU_LEAD;
+                    let at = (row.x() + MENU_LEAD, center_y);
+                    self.label_centered(text, at, CAPTION, palette.text_muted, room);
+                }
+                MenuEntry::Divider => self.divider(row.x() + 6, row.y() + 4, row.width() - 12),
+            }
+            y += entry.height();
+        }
+        card
+    }
+
+    /// A menu's raised card: a soft shadow under it, concentric with it,
+    /// and a hairline edge.
+    fn menu_card(&mut self, card: Rect) {
+        let palette = self.palette;
+        let (layer, contact) = if palette.dark { (12, 40) } else { (5, 18) };
+        for offset in [12, 10, 8, 6, 4, 2] {
+            let shadow = card.outset(offset).translate(0, offset / 2);
+            let radius = to_f32(CARD_RADIUS + offset);
+            self.fill(shadow, radius, ColorU8::from_rgba(0, 0, 0, layer));
+        }
+        let radius = to_f32(CARD_RADIUS);
+        self.fill(
+            card.translate(0, 1),
+            radius,
+            ColorU8::from_rgba(0, 0, 0, contact),
+        );
+        self.card(card);
+    }
+
     /// A thin scrollbar along `area`'s right edge, when `content` is
     /// taller than `area` and scrolled down by `scroll`.
     pub fn scrollbar(&mut self, area: Rect, scroll: i32, content: i32) {
@@ -615,6 +949,18 @@ impl<'a, A: Copy> Ui<'a, A> {
         let color = with_alpha(self.palette.text, 64);
         self.fill(bar, 1.5, color);
     }
+}
+
+/// Where a popup `size` long starts along an axis from `at`, within
+/// `bounds` less a margin: flipped to end at `at` when it would cross the
+/// far edge, then kept inside, the near edge winning.
+fn place(at: i32, size: i32, (low, high): (i32, i32)) -> i32 {
+    let start = if at + size > high - MENU_MARGIN {
+        at - size
+    } else {
+        at
+    };
+    start.min(high - MENU_MARGIN - size).max(low + MENU_MARGIN)
 }
 
 #[cfg(test)]

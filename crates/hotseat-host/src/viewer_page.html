@@ -163,6 +163,7 @@
         display: none;
       }
       main {
+        position: relative;
         flex: 1;
         min-height: 0;
         box-sizing: border-box;
@@ -184,6 +185,34 @@
           0 0 0 1px rgba(255, 255, 255, 0.08),
           0 12px 40px rgba(0, 0, 0, 0.45);
       }
+      /* Files dragged over the screen while you drive: an accent ring and
+         a pill that says what dropping does. */
+      canvas[data-drop-active="true"] {
+        box-shadow:
+          0 0 0 2px #3b82f6,
+          0 0 0 6px rgba(59, 130, 246, 0.25),
+          0 12px 40px rgba(0, 0, 0, 0.45);
+      }
+      #drop-hint {
+        position: absolute;
+        top: 28px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 6px 12px;
+        border: 1px solid rgba(59, 130, 246, 0.5);
+        border-radius: 999px;
+        background: rgba(13, 17, 23, 0.82);
+        color: #e2e8f0;
+        font-size: 12px;
+        font-weight: 500;
+        white-space: nowrap;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 120ms ease;
+      }
+      canvas[data-drop-active="true"] + #drop-hint {
+        opacity: 1;
+      }
       :root:fullscreen main {
         padding: 0;
       }
@@ -192,7 +221,8 @@
         box-shadow: none;
       }
       @media (prefers-reduced-motion: reduce) {
-        button {
+        button,
+        #drop-hint {
           transition: none;
         }
       }
@@ -210,7 +240,7 @@
         </span>
       </div>
       <div class="actions">
-        <button id="drive" type="button" hidden>Take over</button>
+        <button id="drive" type="button" hidden>Take seat</button>
         <button
           id="fullscreen"
           type="button"
@@ -252,11 +282,23 @@
         </button>
       </div>
     </header>
-    <main><canvas id="screen" tabindex="0"></canvas></main>
+    <main>
+      <canvas id="screen" tabindex="0"></canvas>
+      <div id="drop-hint" aria-hidden="true">Drop files to upload</div>
+    </main>
     <script>
       "use strict";
       (() => {
         const MODES = ["agent", "human", "observe"];
+        // The largest file a Seat takes, as the host checks it.
+        const MAX_FILE_BYTES = 8 * 1024 * 1024;
+        // The most files one drop carries.
+        const MAX_DROP_PATHS = 64;
+        const PNG = "image/png";
+        const TEXT_MIME = "text/plain;charset=utf-8";
+        // The most text a clipboard frame carries: its payload limit, less
+        // room for its type.
+        const MAX_CLIPBOARD_BYTES = 16 * 1024 * 1024 - 256;
         // The Seat's buttons by DOM `button`: each one's `buttons` bit.
         const BUTTON_BITS = [1, 4, 2];
         const CURSORS = new Set([
@@ -392,7 +434,7 @@
           pill.dataset.state = connected ? mode : "off";
           status.textContent = connected ? who : "Disconnected";
           drive.hidden = !(connected && canDrive);
-          drive.textContent = mode === "human" ? "Hand back" : "Take over";
+          drive.textContent = mode === "human" ? "Hand back" : "Take seat";
           drive.classList.toggle("secondary", mode === "human");
         };
 
@@ -483,6 +525,12 @@
                 pixels: r.rest(),
               };
             }
+            case 0x05: {
+              const mime = r.str();
+              return { type: "clipboard", mime, data: r.rest() };
+            }
+            case 0x07:
+              return { type: "download", path: r.str() };
             case 0x20:
               return { type: "mode", mode: MODES[r.u8()] };
             default:
@@ -492,36 +540,53 @@
 
         // ---- Writing frames ----
         const frame = (tag, fill) => {
-          const body = [];
+          const chunks = [];
+          let total = 0;
+          const push = (chunk) => {
+            chunks.push(chunk);
+            total += chunk.length;
+          };
           const w = {
-            u8: (v) => body.push(v & 0xff),
-            u16: (v) => body.push((v >> 8) & 0xff, v & 0xff),
+            u8: (v) => push(Uint8Array.of(v & 0xff)),
+            u16: (v) => push(Uint8Array.of((v >> 8) & 0xff, v & 0xff)),
             u32: (v) =>
-              body.push(
-                (v >>> 24) & 0xff,
-                (v >>> 16) & 0xff,
-                (v >>> 8) & 0xff,
-                v & 0xff
+              push(
+                Uint8Array.of(
+                  (v >>> 24) & 0xff,
+                  (v >>> 16) & 0xff,
+                  (v >>> 8) & 0xff,
+                  v & 0xff
+                )
               ),
             str: (s) => {
               const bytes = new TextEncoder().encode(s);
               w.u16(bytes.length);
-              body.push(...bytes);
+              w.bytes(bytes);
             },
+            bytes: (bytes) => push(bytes),
           };
           fill(w);
-          const out = new Uint8Array(5 + body.length);
+          const out = new Uint8Array(5 + total);
           const view = new DataView(out.buffer);
           view.setUint8(0, tag);
-          view.setUint32(1, body.length);
-          out.set(body, 5);
+          view.setUint32(1, total);
+          let at = 5;
+          for (const chunk of chunks) {
+            out.set(chunk, at);
+            at += chunk.length;
+          }
           return out;
         };
 
-        const socket = new WebSocket(
-          `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/v1/seats/${encodeURIComponent(seatId)}/stream`,
-          ["hotseat.v1", `hotseat.token.${token}`]
-        );
+        const streamUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/v1/seats/${encodeURIComponent(seatId)}/stream`;
+        // Files go to and come from the same Seat, over HTTP.
+        const filesBase = streamUrl
+          .replace(/^ws/, "http")
+          .replace(/\/stream$/, "/files");
+        const socket = new WebSocket(streamUrl, [
+          "hotseat.v1",
+          `hotseat.token.${token}`,
+        ]);
         socket.binaryType = "arraybuffer";
         const send = (bytes) => {
           if (socket.readyState === WebSocket.OPEN) socket.send(bytes);
@@ -619,6 +684,12 @@
                 f.name !== undefined && CURSORS.has(f.name)
                   ? f.name
                   : "default";
+              break;
+            case "clipboard":
+              if (driving() && document.hasFocus()) copyToPage(f.mime, f.data);
+              break;
+            case "download":
+              if (driving()) saveFile(f.path).catch(() => {});
               break;
             default:
               break;
@@ -776,7 +847,8 @@
         const held = new Map();
         canvas.addEventListener("keydown", (event) => {
           const sym = event.isComposing ? null : keysym(event);
-          if (sym === null || !driving()) return;
+          // A paste is the page's to read first: it presses Control+V itself.
+          if (sym === null || !driving() || pasteKey(event) !== null) return;
           event.preventDefault();
           if (event.repeat) return;
           held.set(event.code, sym);
@@ -803,6 +875,262 @@
         window.addEventListener("blur", releaseAll);
         document.addEventListener("visibilitychange", () => {
           if (document.hidden) releaseAll();
+        });
+        // ---- Files and the clipboard, while this person drives ----
+        const bearer = { authorization: `Bearer ${token}` };
+        const urlPath = (path) =>
+          path.split("/").map(encodeURIComponent).join("/");
+        // A file's name as one segment of a path on the Seat: separators
+        // and control characters as `_`, at most 255 bytes, never `.`/`..`.
+        const utf8 = new TextEncoder();
+        const truncateUtf8 = (text, maxBytes) => {
+          let out = "";
+          let bytes = 0;
+          for (const { segment } of new Intl.Segmenter().segment(text)) {
+            bytes += utf8.encode(segment).length;
+            if (bytes > maxBytes) break;
+            out += segment;
+          }
+          return out;
+        };
+        const safeName = (name) => {
+          const safe = truncateUtf8(
+            name.replace(/[/\\\u0000-\u001f\u007f]/g, "_"),
+            255
+          );
+          return safe === "" || safe === "." || safe === ".." ? "file" : safe;
+        };
+        const isValidSeatPath = (path) => {
+          const totalBytes = utf8.encode(path).length;
+          if (totalBytes === 0 || totalBytes > 4096) return false;
+          return path.split("/").every((segment) => {
+            const len = utf8.encode(segment).length;
+            return (
+              len > 0 &&
+              len <= 255 &&
+              segment !== "." &&
+              segment !== ".." &&
+              !/[\\\u0000-\u001f\u007f]/.test(segment)
+            );
+          });
+        };
+        // `name` numbered `n`: ` (2)`, ` (3)`… before its extension,
+        // trimming the stem so the suffix is never cut off.
+        const numbered = (name, n) => {
+          if (n < 2) return name;
+          const [, stem = name, extension = ""] =
+            /^(.+?)(\.[^.]*)?$/s.exec(name) ?? [];
+          const suffix = ` (${n})`;
+          const suffixBytes = utf8.encode(suffix).length;
+          const extBytes = utf8.encode(extension).length;
+          const keptExt = extBytes + suffixBytes < 255 ? extension : "";
+          const keptStem = truncateUtf8(
+            stem,
+            Math.max(0, 255 - suffixBytes - (keptExt ? extBytes : 0))
+          );
+          return `${keptStem}${suffix}${keptExt}`;
+        };
+        // Uploads `file` as `name` numbered from `n`, never over a file
+        // already there: a taken name (412) moves on to the next number.
+        const uploadFile = async (file, name, n) => {
+          for (const end = n + 64; n < end; n += 1) {
+            const candidate = numbered(name, n);
+            const response = await fetch(`${filesBase}/${urlPath(candidate)}`, {
+              method: "PUT",
+              headers: { ...bearer, "if-none-match": "*" },
+              body: file,
+            });
+            if (response.status !== 412) return response.ok ? [candidate] : [];
+          }
+          return [];
+        };
+        // Uploads `files`, each unique among them, and returns the names
+        // the host took.
+        const upload = async (files) => {
+          const fitting = files
+            .filter((file) => file.size <= MAX_FILE_BYTES)
+            .slice(0, MAX_DROP_PATHS);
+          const taken = new Set();
+          const done = await Promise.all(
+            fitting.map((file) => {
+              const name = safeName(file.name);
+              let n = 1;
+              while (taken.has(numbered(name, n))) n += 1;
+              taken.add(numbered(name, n));
+              return uploadFile(file, name, n).catch(() => []);
+            })
+          );
+          return done.flat();
+        };
+        // Uploads `files` and drops them on the Seat's screen at `p`.
+        const dropFiles = async (p, files) => {
+          const paths = await upload(files);
+          if (paths.length === 0 || !driving()) return;
+          send(
+            frame(0x12, (w) => {
+              w.u16(p.x);
+              w.u16(p.y);
+              w.u16(paths.length);
+              for (const path of paths) w.str(path);
+            })
+          );
+        };
+        // Saves a Seat file to this computer. The token goes as the
+        // request's bearer, never in a URL.
+        const saveFile = async (path) => {
+          if (!isValidSeatPath(path)) throw new Error("invalid path");
+          const response = await fetch(
+            `${filesBase}/${urlPath(path)}?download=1`,
+            {
+              headers: bearer,
+            }
+          );
+          if (!response.ok) throw new Error(String(response.status));
+          const href = URL.createObjectURL(await response.blob());
+          const link = document.createElement("a");
+          link.href = href;
+          link.download = path.split("/").pop();
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(href), 60_000);
+        };
+        // The Seat's clipboard on this page's: text as text, a PNG as an
+        // image. A browser that refuses keeps its own.
+        const copyToPage = (mime, data) => {
+          const clipboard = navigator.clipboard;
+          let written;
+          if (mime.toLowerCase().startsWith("text/")) {
+            written = clipboard?.writeText?.(new TextDecoder().decode(data));
+          } else if (mime === PNG && typeof ClipboardItem !== "undefined") {
+            const image = new Blob([data], { type: PNG });
+            written = clipboard?.write?.([new ClipboardItem({ [PNG]: image })]);
+          }
+          written?.catch(() => {});
+        };
+        const sendClipboard = (mime, data) =>
+          send(frame(0x05, (w) => (w.str(mime), w.bytes(data))));
+        const key = (kind, code, sym) =>
+          input(kind, (w) => (w.u32(sym), w.str(code)));
+        // Puts a clipboard on the Seat's, then presses Control+V there. A
+        // Control the person holds stays down: only one pressed here is
+        // released.
+        const paste = (clip) => {
+          if (!driving()) return;
+          if (clip && clip.data.length <= MAX_CLIPBOARD_BYTES) {
+            sendClipboard(clip.mime, clip.data);
+          }
+          const pressControl =
+            !held.has("ControlLeft") && !held.has("ControlRight");
+          if (pressControl) key(0x10, "ControlLeft", 0xffe3);
+          key(0x10, "KeyV", 0x76);
+          key(0x11, "KeyV", 0x76);
+          if (pressControl) key(0x11, "ControlLeft", 0xffe3);
+        };
+        const textClip = (text) => ({
+          mime: TEXT_MIME,
+          data: new TextEncoder().encode(text),
+        });
+        const bytesOf = async (blob) =>
+          new Uint8Array(await blob.arrayBuffer());
+        // An image as PNG bytes: as it is when it already is one.
+        const pngOf = async (image) => {
+          if (image.type === PNG) return bytesOf(image);
+          try {
+            const bitmap = await createImageBitmap(image);
+            const offscreen = new OffscreenCanvas(bitmap.width, bitmap.height);
+            offscreen.getContext("2d").drawImage(bitmap, 0, 0);
+            bitmap.close();
+            return await bytesOf(await offscreen.convertToBlob({ type: PNG }));
+          } catch {
+            return null;
+          }
+        };
+        // The page's clipboard, through the Clipboard API if it lets us.
+        const readClipboard = async () => {
+          try {
+            const [item] = (await navigator.clipboard?.read?.()) ?? [];
+            if (item?.types.includes(PNG)) {
+              return {
+                mime: PNG,
+                data: await bytesOf(await item.getType(PNG)),
+              };
+            }
+            if (item?.types.includes("text/plain")) {
+              return textClip(await (await item.getType("text/plain")).text());
+            }
+          } catch {
+            // No permission: the text alone may still be readable.
+          }
+          try {
+            const text = (await navigator.clipboard?.readText?.()) ?? "";
+            return text === "" ? null : textClip(text);
+          } catch {
+            return null;
+          }
+        };
+        const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+        // `native` lets the browser paste, which fires `paste` on the
+        // canvas; `read` reads the clipboard first, for Control+V on a Mac
+        // and any paste in full screen, where the keyboard is the Seat's.
+        const pasteKey = (event) => {
+          if (event.altKey || event.key.toLowerCase() !== "v") return null;
+          const shortcut = mac ? event.metaKey : event.ctrlKey;
+          if (shortcut && document.fullscreenElement === null) return "native";
+          return shortcut || event.ctrlKey ? "read" : null;
+        };
+        canvas.addEventListener("keydown", (event) => {
+          if (!driving() || event.repeat || pasteKey(event) !== "read") return;
+          event.preventDefault();
+          readClipboard().then(paste, () => paste(null));
+        });
+        // Where the pointer last was on the Seat, where pasted files drop.
+        let last = { x: 0, y: 0 };
+        canvas.addEventListener("pointermove", (event) => {
+          last = point(event) ?? last;
+        });
+        canvas.addEventListener("paste", (event) => {
+          if (!driving()) return;
+          event.preventDefault();
+          const data = event.clipboardData;
+          const files = [...(data?.files ?? [])];
+          const image = files.find((file) => file.type.startsWith("image/"));
+          const text = data?.getData("text/plain") ?? "";
+          if (files.some((file) => !file.type.startsWith("image/"))) {
+            dropFiles(last, files);
+          } else if (image) {
+            pngOf(image).then((png) =>
+              paste(
+                png && png.length <= MAX_FILE_BYTES
+                  ? { mime: PNG, data: png }
+                  : null
+              )
+            );
+          } else if (text !== "") {
+            paste(textClip(text));
+          }
+        });
+        const hasFiles = (event) =>
+          event.dataTransfer?.types.includes("Files") ?? false;
+        for (const type of ["dragenter", "dragover"]) {
+          canvas.addEventListener(type, (event) => {
+            if (!hasFiles(event)) return;
+            event.preventDefault();
+            if (driving()) {
+              event.dataTransfer.dropEffect = "copy";
+              canvas.dataset.dropActive = "true";
+            } else {
+              event.dataTransfer.dropEffect = "none";
+            }
+          });
+        }
+        canvas.addEventListener("dragleave", () => {
+          delete canvas.dataset.dropActive;
+        });
+        canvas.addEventListener("drop", (event) => {
+          delete canvas.dataset.dropActive;
+          const files = [...(event.dataTransfer?.files ?? [])];
+          if (hasFiles(event) || files.length > 0) event.preventDefault();
+          if (!driving() || files.length === 0) return;
+          dropFiles(point(event) ?? last, files);
         });
         // Handing the Seat back: it releases what the person held itself.
         const setMode = (next) => {

@@ -16,6 +16,9 @@ use crate::seat::{MouseButton, SeatMode, Viewport};
 /// The largest payload a frame may carry: 16 MiB.
 pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
+/// The most paths one [`StreamFrame::FileDrop`] carries.
+pub const MAX_DROP_PATHS: usize = 64;
+
 const HEADER_LEN: usize = 5;
 
 /// Why a frame could not be encoded or decoded.
@@ -66,10 +69,14 @@ pub enum FrameTag {
     Clipboard = 0x05,
     /// Server to client: a 20 ms Opus packet.
     Audio = 0x06,
+    /// Server to client: a file the viewer should save to its computer.
+    FileDownload = 0x07,
     /// Client to server: pointer or keyboard input.
     Input = 0x10,
     /// Client to server: the viewer's size changed.
     Resize = 0x11,
+    /// Client to server: uploaded files dropped onto the screen.
+    FileDrop = 0x12,
     /// Both ways: a mode request or confirmation.
     Mode = 0x20,
 }
@@ -85,8 +92,10 @@ impl TryFrom<u8> for FrameTag {
             0x04 => Self::Cursor,
             0x05 => Self::Clipboard,
             0x06 => Self::Audio,
+            0x07 => Self::FileDownload,
             0x10 => Self::Input,
             0x11 => Self::Resize,
+            0x12 => Self::FileDrop,
             0x20 => Self::Mode,
             other => return Err(ProtocolError::UnknownTag(other)),
         })
@@ -229,10 +238,27 @@ pub enum StreamFrame {
         /// The Opus packet.
         opus: Vec<u8>,
     },
+    /// A file under the Seat's files directory for the viewer to save.
+    FileDownload {
+        /// Its path under the files directory, as
+        /// [`crate::file_path_segments`] checks it.
+        path: String,
+    },
     /// Viewer input.
     Input(InputEvent),
     /// The viewer's new size.
     Resize(Viewport),
+    /// Files the viewer uploaded to the files directory, dropped at a point
+    /// on the screen: `[u16 x][u16 y][u16 count][string path]...`, 1 to
+    /// [`MAX_DROP_PATHS`] paths.
+    FileDrop {
+        /// From the left edge.
+        x: u16,
+        /// From the top edge.
+        y: u16,
+        /// Paths under the files directory.
+        paths: Vec<String>,
+    },
     /// A mode request (client to server) or confirmation (server to client).
     Mode {
         /// The mode.
@@ -255,8 +281,10 @@ impl StreamFrame {
             Self::Cursor { .. } => FrameTag::Cursor,
             Self::Clipboard { .. } => FrameTag::Clipboard,
             Self::Audio { .. } => FrameTag::Audio,
+            Self::FileDownload { .. } => FrameTag::FileDownload,
             Self::Input(_) => FrameTag::Input,
             Self::Resize(_) => FrameTag::Resize,
+            Self::FileDrop { .. } => FrameTag::FileDrop,
             Self::Mode { .. } => FrameTag::Mode,
         }
     }
@@ -267,8 +295,9 @@ impl StreamFrame {
     ///
     /// [`ProtocolError::FieldTooLong`] for a string over 65535 bytes,
     /// [`ProtocolError::InvalidValue`] for RGBA pixels that don't match the
-    /// cursor's size, and [`ProtocolError::PayloadTooLarge`] for a payload
-    /// over [`MAX_PAYLOAD_LEN`].
+    /// cursor's size or a drop of no or over [`MAX_DROP_PATHS`] paths, and
+    /// [`ProtocolError::PayloadTooLarge`] for a payload over
+    /// [`MAX_PAYLOAD_LEN`].
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
         let mut payload = Writer::default();
         self.encode_payload(&mut payload)?;
@@ -383,8 +412,18 @@ impl StreamFrame {
                 w.u64(*ts_us);
                 w.bytes(opus);
             }
+            Self::FileDownload { path } => w.str(path, "path")?,
             Self::Input(event) => encode_input(event, w)?,
             Self::Resize(viewport) => w.viewport(*viewport)?,
+            Self::FileDrop { x, y, paths } => {
+                let count = drop_count(paths.len())?;
+                w.u16(*x);
+                w.u16(*y);
+                w.u16(count);
+                for path in paths {
+                    w.str(path, "path")?;
+                }
+            }
             Self::Mode {
                 mode,
                 actor_id,
@@ -459,8 +498,20 @@ impl StreamFrame {
                 ts_us: r.u64()?,
                 opus: r.rest(),
             },
+            FrameTag::FileDownload => Self::FileDownload {
+                path: r.str("path")?,
+            },
             FrameTag::Input => Self::Input(decode_input(r)?),
             FrameTag::Resize => Self::Resize(r.viewport()?),
+            FrameTag::FileDrop => {
+                let x = r.u16()?;
+                let y = r.u16()?;
+                let count = drop_count(usize::from(r.u16()?))?;
+                let paths = (0..count)
+                    .map(|_| r.str("path"))
+                    .collect::<Result<_, _>>()?;
+                Self::FileDrop { x, y, paths }
+            }
             FrameTag::Mode => Self::Mode {
                 mode: mode_from_byte(r.u8()?)?,
                 actor_id: r.str("actor_id")?,
@@ -550,6 +601,15 @@ fn decode_input(r: &mut Reader<'_>) -> Result<InputEvent, ProtocolError> {
         }
         _ => return Err(ProtocolError::InvalidValue("input kind")),
     })
+}
+
+/// A drop's path count, 1 to [`MAX_DROP_PATHS`]; the bound keeps a decoder
+/// from allocating for paths the payload can't hold.
+fn drop_count(len: usize) -> Result<u16, ProtocolError> {
+    match u16::try_from(len) {
+        Ok(count) if (1..=MAX_DROP_PATHS).contains(&len) => Ok(count),
+        _ => Err(ProtocolError::InvalidValue("path count")),
+    }
 }
 
 fn rgba_len(width: u16, height: u16) -> usize {
@@ -770,7 +830,7 @@ mod tests {
 
     #[test]
     fn decode_refuses_unknown_tags() {
-        for tag in [0x00, 0x07, 0x12, 0x21, 0xff] {
+        for tag in [0x00, 0x08, 0x13, 0x21, 0xff] {
             assert_eq!(
                 StreamFrame::decode(&header(tag, 0)),
                 Err(ProtocolError::UnknownTag(tag))
@@ -814,6 +874,21 @@ mod tests {
     }
 
     #[test]
+    fn encode_refuses_drops_of_no_or_too_many_paths() {
+        for count in [0, MAX_DROP_PATHS + 1] {
+            let drop = StreamFrame::FileDrop {
+                x: 0,
+                y: 0,
+                paths: vec!["a".to_owned(); count],
+            };
+            assert_eq!(
+                drop.encode(),
+                Err(ProtocolError::InvalidValue("path count"))
+            );
+        }
+    }
+
+    #[test]
     fn rgba_cursor_pixels_must_match_its_size() {
         let cursor = StreamFrame::Cursor {
             hot_x: 0,
@@ -837,7 +912,7 @@ mod tests {
 
     #[test]
     fn decode_refuses_malformed_payloads() {
-        let cases: [(FrameTag, &[u8], ProtocolError); 12] = [
+        let cases: [(FrameTag, &[u8], ProtocolError); 15] = [
             (
                 FrameTag::Resize,
                 &[0, 1, 0, 1, 0],
@@ -897,6 +972,21 @@ mod tests {
                 FrameTag::Input,
                 &[INPUT_POINTER_DOWN, 0, 0, 0, 0, 3],
                 ProtocolError::InvalidValue("button"),
+            ),
+            (
+                FrameTag::FileDrop,
+                &[0, 0, 0, 0, 0, 0],
+                ProtocolError::InvalidValue("path count"),
+            ),
+            (
+                FrameTag::FileDrop,
+                &[0, 0, 0, 0, 0, 65],
+                ProtocolError::InvalidValue("path count"),
+            ),
+            (
+                FrameTag::FileDrop,
+                &[0, 0, 0, 0, 0, 2, 0, 1, b'a'],
+                ProtocolError::Truncated(FrameTag::FileDrop),
             ),
         ];
         for (tag, payload, error) in cases {

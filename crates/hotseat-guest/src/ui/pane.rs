@@ -2,7 +2,8 @@
 //! glass shows through it as it does through the titlebar above, with an
 //! optional sidebar on it, and a content sheet whose column of cards
 //! scrolls. An app begins a frame with [`begin`], draws its page into
-//! [`Pane::column`] with [`Ui`], and finishes it with [`Pane::end`].
+//! [`Pane::column`] with [`Ui`], and finishes it with [`Pane::end`] (or
+//! [`Pane::end_in`] when only part of the sheet scrolls).
 
 use tiny_skia::{Color, Pixmap, Transform};
 
@@ -32,14 +33,10 @@ pub struct Pane {
 /// they are one piece with the titlebar. Drawn on its own, an app lays it
 /// over [`Palette::surface`].
 pub fn begin(pixmap: &mut Pixmap, palette: &Palette, size: (i32, i32), sidebar: bool) -> Pane {
-    let (width, height) = size;
+    let height = size.1;
     pixmap.fill(Color::TRANSPARENT);
-    let sidebar_width = if sidebar {
-        SIDEBAR_WIDTH.min(width / 2)
-    } else {
-        0
-    };
-    let sheet = Rect::new_clamped(sidebar_width, 0, width - sidebar_width, height);
+    let sheet = sheet(size, sidebar);
+    let sidebar_width = sheet.x();
     draw::fill_rounded(
         pixmap,
         sheet,
@@ -60,12 +57,30 @@ pub fn begin(pixmap: &mut Pixmap, palette: &Palette, size: (i32, i32), sidebar: 
     }
 }
 
+/// Where the content sheet of a window of `size` lies: beside a sidebar of
+/// [`SIDEBAR_WIDTH`], at most half the window, when `sidebar` is set.
+#[must_use]
+pub fn sheet((width, height): (i32, i32), sidebar: bool) -> Rect {
+    let sidebar_width = if sidebar {
+        SIDEBAR_WIDTH.min(width / 2)
+    } else {
+        0
+    };
+    Rect::new_clamped(sidebar_width, 0, width - sidebar_width, height)
+}
+
 impl Pane {
     /// Finishes the frame over the page drawn with `ui`, `content` pixels
     /// tall and scrolled down by `scroll`: its scrollbar, and the sheet's
     /// hairline edge over cards scrolled under its top.
     pub fn end<A: Copy>(&self, ui: &mut Ui<'_, A>, scroll: i32, content: i32) {
-        ui.scrollbar(self.sheet, scroll, content);
+        self.end_in(ui, self.sheet, scroll, content);
+    }
+
+    /// [`Pane::end`], over a page whose scrolling part is only `area` of
+    /// the sheet, such as a list under fixed bars.
+    pub fn end_in<A: Copy>(&self, ui: &mut Ui<'_, A>, area: Rect, scroll: i32, content: i32) {
+        ui.scrollbar(area, scroll, content);
         // Only the top edge, and the left one beside a sidebar: the rest
         // lies just outside the window.
         let left = self.sheet.x() - i32::from(self.sidebar.is_none());
