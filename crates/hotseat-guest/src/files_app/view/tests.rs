@@ -1086,3 +1086,41 @@ fn undo_tracks_renamed_file_when_restore_picks_a_numbered_name() {
     );
     assert!(!home.files().join("b 2.txt").exists());
 }
+
+#[test]
+fn undo_updates_earlier_identity_when_cross_fs_move_changes_inode() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "Inbox/placeholder.txt"]);
+    std::fs::write(home.files().join("a.txt"), "original").expect("write");
+    // 1. Rename a.txt -> b.txt.
+    click_row(&mut view, "a.txt", 0);
+    key(&mut view, KEY_F2, 0);
+    type_text(&mut view, "b");
+    key(&mut view, KEY_ENTER, 0);
+    // 2. Move b.txt -> Inbox/b.txt.
+    let inbox = row(&view, "Inbox");
+    drag(&mut view, "b.txt", inbox);
+    // Simulate a cross-filesystem copy that changed the file's inode on the way
+    // into Inbox (different inode than before_id), then restore via Ctrl+Z.
+    let in_inbox = home.files().join("Inbox/b.txt");
+    let copy_path = home.files().join("Inbox/b-copy.txt");
+    std::fs::copy(&in_inbox, &copy_path).expect("copy");
+    std::fs::rename(&copy_path, &in_inbox).expect("replace");
+    let new_inbox_id = file_id(&in_inbox);
+    if let Some(Undo::Move(moves)) = view.undo.last_mut() {
+        moves[0].after_id = new_inbox_id;
+    }
+    // First Ctrl+Z brings b.txt back with the new inode; earlier Rename entry
+    // must be updated to that inode even though the path stayed b.txt.
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert!(home.files().join("b.txt").is_file());
+    // Second Ctrl+Z must still undo Rename b.txt -> a.txt cleanly.
+    key(&mut view, KEY_Z, CONTROL);
+    assert_eq!(view.notice, None);
+    assert_eq!(
+        std::fs::read_to_string(home.files().join("a.txt")).expect("read"),
+        "original"
+    );
+    assert!(!home.files().join("b.txt").exists());
+}

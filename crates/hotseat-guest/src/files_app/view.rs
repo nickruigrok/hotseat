@@ -187,32 +187,46 @@ fn replace_prefix(path: &mut PathBuf, old: &Path, new: &Path) -> bool {
 }
 
 /// Updates earlier undo entries when an undo restores a moved or trashed item
-/// under a numbered name (`new` instead of `old`), so subsequent `Ctrl+Z`
-/// steps act on the restored item rather than an unrelated file at `old`.
-fn retarget_undo(undo: &mut [Undo], id: Option<FileId>, old: &Path, new: &Path) {
+/// under a numbered name (`new` instead of `old`) or with a new on-disk
+/// identity (`new_id` instead of `old_id`, as after a cross-filesystem copy),
+/// so subsequent `Ctrl+Z` steps keep tracking the restored item.
+fn retarget_undo(
+    undo: &mut [Undo],
+    old_id: Option<FileId>,
+    old: &Path,
+    new: &Path,
+    new_id: Option<FileId>,
+) {
+    let copied = old_id.is_some() && new_id != old_id;
     for entry in undo.iter_mut().rev() {
         match entry {
             Undo::Rename(from, to, entry_id) => {
                 if *to == old {
-                    if id.is_none() || *entry_id == id {
+                    if old_id.is_none() || *entry_id == old_id {
                         *to = new.to_path_buf();
+                        *entry_id = new_id;
                         return;
                     }
                 } else {
                     replace_prefix(from, old, new);
-                    replace_prefix(to, old, new);
+                    if replace_prefix(to, old, new) && copied {
+                        *entry_id = file_id(to);
+                    }
                 }
             }
             Undo::Move(moves) => {
-                for (from, to, entry_id) in moves {
-                    if *to == old {
-                        if id.is_none() || *entry_id == id {
-                            *to = new.to_path_buf();
+                for move_entry in moves {
+                    if move_entry.to == old {
+                        if old_id.is_none() || move_entry.after_id == old_id {
+                            move_entry.to = new.to_path_buf();
+                            move_entry.after_id = new_id;
                             return;
                         }
                     } else {
-                        replace_prefix(from, old, new);
-                        replace_prefix(to, old, new);
+                        replace_prefix(&mut move_entry.from, old, new);
+                        if replace_prefix(&mut move_entry.to, old, new) && copied {
+                            move_entry.after_id = file_id(&move_entry.to);
+                        }
                     }
                 }
             }
@@ -221,15 +235,32 @@ fn retarget_undo(undo: &mut [Undo], id: Option<FileId>, old: &Path, new: &Path) 
     }
 }
 
+/// One moved item tracked by `Ctrl+Z`, with its identity before and after the
+/// move so cross-filesystem copies still match earlier undo steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MovedItem {
+    from: PathBuf,
+    to: PathBuf,
+    before_id: Option<FileId>,
+    after_id: Option<FileId>,
+}
+
+/// One trashed item tracked by `Ctrl+Z`, with its original identity and its
+/// identity inside the Trash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrashedItem {
+    name: OsString,
+    original: PathBuf,
+    before_id: Option<FileId>,
+    trash_id: Option<FileId>,
+}
+
 /// A change `Ctrl+Z` takes back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Undo {
-    /// Items moved: `(from, to, identity)`.
-    Move(Vec<(PathBuf, PathBuf, Option<FileId>)>),
-    /// An item renamed: `(from, to, identity)`.
+    Move(Vec<MovedItem>),
     Rename(PathBuf, PathBuf, Option<FileId>),
-    /// Items moved to the Trash: `(trash_name, original_path, identity)`.
-    Trash(Vec<(OsString, PathBuf, Option<FileId>)>),
+    Trash(Vec<TrashedItem>),
 }
 
 /// Where the keys go when no menu, confirmation or rename takes them.
@@ -1150,14 +1181,24 @@ impl FilesView {
         if self.refuse_into_itself(paths, dir) {
             return false;
         }
+        let before_ids: std::collections::HashMap<PathBuf, Option<FileId>> = paths
+            .iter()
+            .map(|path| (path.clone(), file_id(path)))
+            .collect();
         let (moves, failures) = move_all(paths, dir);
         let made = moves.iter().map(|(_, to)| to.clone()).collect();
         if !moves.is_empty() {
             let tracked = moves
                 .into_iter()
                 .map(|(from, to)| {
-                    let id = file_id(&to);
-                    (from, to, id)
+                    let before_id = before_ids.get(&from).copied().flatten();
+                    let after_id = file_id(&to);
+                    MovedItem {
+                        from,
+                        to,
+                        before_id,
+                        after_id,
+                    }
                 })
                 .collect();
             self.push_undo(Undo::Move(tracked));
@@ -1173,10 +1214,16 @@ impl FilesView {
         let files = trash::files_dir(&self.home);
         for name in names {
             let original = self.dir.join(name);
+            let before_id = file_id(&original);
             match trash::move_to_trash(&self.home, &original) {
                 Ok(item) => {
-                    let id = file_id(&files.join(&item.name));
-                    trashed.push((item.name, original, id));
+                    let trash_id = file_id(&files.join(&item.name));
+                    trashed.push(TrashedItem {
+                        name: item.name,
+                        original,
+                        before_id,
+                        trash_id,
+                    });
                 }
                 Err(error) => failures.push((name.to_string_lossy().into_owned(), error)),
             }
@@ -1215,7 +1262,7 @@ impl FilesView {
         let files = trash::files_dir(&self.home);
         for undo in &mut self.undo {
             if let Undo::Trash(items) = undo {
-                items.retain(|(name, _, _)| std::fs::symlink_metadata(files.join(name)).is_ok());
+                items.retain(|item| std::fs::symlink_metadata(files.join(&item.name)).is_ok());
             }
         }
         self.undo
@@ -1234,26 +1281,33 @@ impl FilesView {
         let Some(undo) = self.undo.pop() else {
             return;
         };
-        let mut retargets: Vec<(Option<FileId>, PathBuf, PathBuf)> = Vec::new();
+        let mut retargets: Vec<(Option<FileId>, PathBuf, PathBuf, Option<FileId>)> = Vec::new();
         let outcome = match undo {
-            Undo::Move(moves) => collect(moves.iter().map(|(from, to, id)| {
-                let back = if !same_file(to, *id) {
+            Undo::Move(moves) => collect(moves.iter().map(|item| {
+                let back = if !same_file(&item.to, item.after_id) {
                     Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         "the item changed since it was moved",
                     ))
-                } else if let (Some(dir), Some(name)) = (from.parent(), from.file_name()) {
-                    let restored = move_into_as(to, dir, name);
-                    if let Ok(ref actual) = restored
-                        && actual != from
-                    {
-                        retargets.push((*id, from.clone(), actual.clone()));
+                } else if let (Some(dir), Some(name)) = (item.from.parent(), item.from.file_name())
+                {
+                    let restored = move_into_as(&item.to, dir, name);
+                    if let Ok(ref actual) = restored {
+                        let restored_id = file_id(actual);
+                        if actual != &item.from || restored_id != item.before_id {
+                            retargets.push((
+                                item.before_id,
+                                item.from.clone(),
+                                actual.clone(),
+                                restored_id,
+                            ));
+                        }
                     }
                     restored
                 } else {
                     Err(io::ErrorKind::InvalidInput.into())
                 };
-                (to, back)
+                (&item.to, back)
             })),
             Undo::Rename(from, to, id) => {
                 let back = if same_file(&to, id) {
@@ -1269,10 +1323,10 @@ impl FilesView {
             Undo::Trash(items) => {
                 let mut outcome: Outcome = (Vec::new(), Vec::new());
                 let files = trash::files_dir(&self.home);
-                for (name, original, id) in items {
-                    if !same_file(&files.join(&name), id) {
+                for item in items {
+                    if !same_file(&files.join(&item.name), item.trash_id) {
                         outcome.1.push((
-                            name.to_string_lossy().into_owned(),
+                            item.name.to_string_lossy().into_owned(),
                             io::Error::new(
                                 io::ErrorKind::NotFound,
                                 "the item changed since it was trashed",
@@ -1280,21 +1334,31 @@ impl FilesView {
                         ));
                         continue;
                     }
-                    match trash::restore_from_trash(&self.home, &name) {
+                    match trash::restore_from_trash(&self.home, &item.name) {
                         Ok(path) => {
-                            if path != original {
-                                retargets.push((id, original, path.clone()));
+                            let restored_id = file_id(&path);
+                            if path != item.original || restored_id != item.before_id {
+                                retargets.push((
+                                    item.before_id,
+                                    item.original,
+                                    path.clone(),
+                                    restored_id,
+                                ));
                             }
                             outcome.0.push(path);
                         }
-                        Err(error) => outcome.1.push((name.to_string_lossy().into_owned(), error)),
+                        Err(error) => {
+                            outcome
+                                .1
+                                .push((item.name.to_string_lossy().into_owned(), error));
+                        }
                     }
                 }
                 outcome
             }
         };
-        for (id, old, new) in retargets {
-            retarget_undo(&mut self.undo, id, &old, &new);
+        for (old_id, old, new, new_id) in retargets {
+            retarget_undo(&mut self.undo, old_id, &old, &new, new_id);
         }
         self.finish("undo", outcome);
     }
