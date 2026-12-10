@@ -298,8 +298,9 @@ pub fn empty_trash(home: &Path) -> io::Result<()> {
     else {
         return Ok(());
     };
+    let mut to_remove = claim_abandoned(&trash)?;
     let has_items = !children(&files)?.is_empty() || !children(&info)?.is_empty();
-    let staged = if has_items {
+    if has_items {
         let (staging_name, staging) = make_staging(&trash, owner)?;
         drop((files, info));
         renameat_with(&trash, FILES, &staging, FILES, RenameFlags::NOREPLACE)?;
@@ -311,22 +312,18 @@ pub fn empty_trash(home: &Path) -> io::Result<()> {
         }
         let _ = walk(&trash, &[OsStr::new(FILES)], true, owner)?;
         let _ = walk(&trash, &[OsStr::new(INFO)], true, owner)?;
-        Some((staging_name, staging))
+        to_remove.push((staging_name, staging));
     } else {
         drop((files, info));
-        None
-    };
+    }
     let _ = flock(&trash, FlockOperation::Unlock);
     let mut first_error = None;
-    if let Some((staging_name, _staging_lock)) = staged
-        && let Err(error) = remove_at(&trash, &staging_name, 0)
-    {
-        first_error = Some(error);
-    }
-    if let Err(error) = sweep_abandoned(&trash)
-        && first_error.is_none()
-    {
-        first_error = Some(error);
+    for (staging_name, _staging_lock) in to_remove {
+        if let Err(error) = remove_at(&trash, &staging_name, 0)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
     }
     first_error.map_or(Ok(()), Err)
 }
@@ -427,7 +424,8 @@ const STAGING_PREFIX: &[u8] = b".emptying-";
 
 /// Creates a fresh private staging directory inside `trash` held under an
 /// exclusive `flock` until the returned descriptor is dropped, so active
-/// empties are never touched by [`sweep_abandoned`].
+/// empties are never touched by [`claim_abandoned`]. Must be called while
+/// holding the main exclusive `flock` on `trash`.
 fn make_staging(trash: &OwnedFd, owner: Owner) -> io::Result<(CString, OwnedFd)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -449,11 +447,13 @@ fn make_staging(trash: &OwnedFd, owner: Owner) -> io::Result<(CString, OwnedFd)>
     Err(io::ErrorKind::AlreadyExists.into())
 }
 
-/// Retries deletion of any `.emptying-*` staging directories left behind by
-/// an earlier failed or interrupted delete, skipping any directory still
-/// actively locked by another process.
-fn sweep_abandoned(trash: &OwnedFd) -> io::Result<()> {
-    let mut first_error = None;
+/// Claims any `.emptying-*` staging directories left behind by an earlier
+/// failed or interrupted delete by acquiring an exclusive `flock` on each.
+///
+/// Must be called while holding the main exclusive `flock` on `trash` so it
+/// can never race with [`make_staging`] creating and locking a fresh directory.
+fn claim_abandoned(trash: &OwnedFd) -> io::Result<Vec<(CString, OwnedFd)>> {
+    let mut claimed = Vec::new();
     for child in children(trash)? {
         if !child.as_bytes().starts_with(STAGING_PREFIX) {
             continue;
@@ -464,14 +464,9 @@ fn sweep_abandoned(trash: &OwnedFd) -> io::Result<()> {
         if flock(&fd, FlockOperation::NonBlockingLockExclusive).is_err() {
             continue;
         }
-        if let Err(error) = remove_at(trash, &child, 0)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-        }
-        drop(fd);
+        claimed.push((child, fd));
     }
-    first_error.map_or(Ok(()), Err)
+    Ok(claimed)
 }
 
 fn lock_trash(trash: &OwnedFd, op: FlockOperation) -> io::Result<()> {
