@@ -42,14 +42,19 @@ const SEGMENT_START: i32 = 10;
 const SEGMENT_PADDING: i32 = 12;
 
 /// A menu's padding around its rows, a caption's and a divider's height,
-/// the inset of a row's label without a check mark and with one, and the
-/// gap before an item's shortcut.
+/// the inset of a row's label without a check mark and with one, the gap
+/// before an item's shortcut, and the room a submenu's chevron takes
+/// before the row's end.
 pub const MENU_PADDING: i32 = 4;
 const MENU_CAPTION: i32 = 28;
 const MENU_DIVIDER: i32 = 9;
 const MENU_LEAD: i32 = 10;
 const MENU_CHECK_LEAD: i32 = 28;
 const MENU_SHORTCUT_GAP: i32 = 24;
+const MENU_CHEVRON: i32 = 18;
+/// How far a submenu overlaps its menu's edge, so the pointer never
+/// crosses a gap on its way from the row to it.
+const SUBMENU_OVERLAP: i32 = 2;
 /// A menu's narrowest and widest, and its least gap to the bounds' edge.
 pub const MENU_WIDTH: (i32, i32) = (180, 320);
 pub const MENU_MARGIN: i32 = 8;
@@ -82,6 +87,8 @@ pub struct MenuItem<'a, A> {
     pub checked: Option<bool>,
     /// Whether it destroys something: drawn in the close button's red.
     pub danger: bool,
+    /// Whether it opens a submenu: a chevron on the right says so.
+    pub submenu: bool,
     /// What clicking it does.
     pub action: A,
 }
@@ -121,23 +128,55 @@ impl<A> MenuEntry<'_, A> {
     }
 }
 
-/// The room a menu item's line takes: its label `label` wide, its
-/// shortcut `shortcut` wide when it has one, and room for a check mark
-/// when the menu has `checks`.
+/// Each of a menu's `entries`' heights.
 #[must_use]
-pub const fn menu_item_width(label: i32, shortcut: Option<i32>, checks: bool) -> i32 {
-    let lead = if checks { MENU_CHECK_LEAD } else { MENU_LEAD };
-    let shortcut = match shortcut {
-        Some(width) => MENU_SHORTCUT_GAP + width,
-        None => 0,
-    };
-    lead + label + shortcut + MENU_LEAD
+pub fn menu_heights<A>(entries: &[MenuEntry<'_, A>]) -> Vec<i32> {
+    entries.iter().map(|entry| entry.kind().height()).collect()
 }
 
-/// The room a menu caption `text` wide takes.
+/// The width a menu card of `entries` takes, within [`MENU_WIDTH`], its
+/// texts as wide as `measure` says in their styles: the drawn width, or
+/// an estimate where no text is measured.
+pub fn menu_width_by<A>(
+    entries: &[MenuEntry<'_, A>],
+    mut measure: impl FnMut(&str, TextStyle) -> i32,
+) -> i32 {
+    let lead = if menu_checks(entries) {
+        MENU_CHECK_LEAD
+    } else {
+        MENU_LEAD
+    };
+    let widest = entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item(item) => {
+                let shortcut = item
+                    .shortcut
+                    .map_or(0, |shortcut| MENU_SHORTCUT_GAP + measure(shortcut, CAPTION));
+                let chevron = if item.submenu { MENU_CHEVRON } else { 0 };
+                lead + measure(item.label, BODY) + shortcut + chevron + MENU_LEAD
+            }
+            MenuEntry::Caption(text) => 2 * MENU_LEAD + measure(text, CAPTION),
+            MenuEntry::Divider => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    menu_card_width(widest)
+}
+
+/// The item after or before `current` of a menu's `items`, by their
+/// lines, stopping at the ends; from the first or the last when none is.
 #[must_use]
-pub const fn menu_caption_width(text: i32) -> i32 {
-    2 * MENU_LEAD + text
+pub fn menu_step(items: &[usize], current: Option<usize>, down: bool) -> Option<usize> {
+    let last = items.len().checked_sub(1)?;
+    let at = current.and_then(|current| items.iter().position(|&item| item == current));
+    let next = match (at, down) {
+        (None, true) => 0,
+        (None, false) => last,
+        (Some(at), true) => (at + 1).min(last),
+        (Some(at), false) => at.saturating_sub(1),
+    };
+    items.get(next).copied()
 }
 
 /// A menu card's width around its widest line, within [`MENU_WIDTH`].
@@ -153,12 +192,18 @@ pub const fn menu_card_width(widest: i32) -> i32 {
     }
 }
 
+/// The total height a menu holding lines `heights` tall takes, including padding.
+#[must_use]
+pub fn menu_content_height(heights: &[i32]) -> i32 {
+    2 * MENU_PADDING + heights.iter().sum::<i32>()
+}
+
 /// A menu's card `width` wide holding lines `heights` tall, with its
 /// top-left corner at `at`: flipped left or up to end at `at` when it
 /// would cross `bounds` less [`MENU_MARGIN`], then kept inside them.
 #[must_use]
 pub fn menu_card_rect(at: (i32, i32), bounds: Rect, width: i32, heights: &[i32]) -> Rect {
-    let height = 2 * MENU_PADDING + heights.iter().sum::<i32>();
+    let height = menu_content_height(heights);
     Rect::new_clamped(
         place(at.0, width, (bounds.x(), bounds.right())),
         place(at.1, height, (bounds.y(), bounds.bottom())),
@@ -167,17 +212,76 @@ pub fn menu_card_rect(at: (i32, i32), bounds: Rect, width: i32, heights: &[i32])
     )
 }
 
+/// A submenu's card `width` wide holding lines `heights` tall, opened from
+/// the row `trigger` of the menu card `parent`: beside it on the right,
+/// overlapping its edge a little, its first line level with `trigger`;
+/// on the left instead when it would cross `bounds` less [`MENU_MARGIN`],
+/// then kept inside them. When the lines are taller than `bounds` less
+/// margins, the card caps its height to fit so its content scrolls.
+#[must_use]
+pub fn submenu_card_rect(
+    parent: Rect,
+    trigger: Rect,
+    bounds: Rect,
+    width: i32,
+    heights: &[i32],
+) -> Rect {
+    let max_height = (bounds.height() - 2 * MENU_MARGIN).max(NAV_ITEM_HEIGHT + 2 * MENU_PADDING);
+    let height = menu_content_height(heights).min(max_height);
+    let right = parent.right() - SUBMENU_OVERLAP;
+    let x = if right + width > bounds.right() - MENU_MARGIN {
+        parent.x() - width + SUBMENU_OVERLAP
+    } else {
+        right
+    };
+    let keep = |start: i32, size: i32, (low, high): (i32, i32)| {
+        start.min(high - MENU_MARGIN - size).max(low + MENU_MARGIN)
+    };
+    Rect::new_clamped(
+        keep(x, width, (bounds.x(), bounds.right())),
+        keep(
+            trigger.y() - MENU_PADDING,
+            height,
+            (bounds.y(), bounds.bottom()),
+        ),
+        width,
+        height,
+    )
+}
+
 /// The `index`th line's row in a menu `card` of lines `heights` tall.
 #[must_use]
 pub fn menu_row_rect(card: Rect, heights: &[i32], index: usize) -> Option<Rect> {
+    menu_row_rect_scrolled(card, heights, index, 0)
+}
+
+/// The visible part of the `index`th line's row in a menu `card` scrolled
+/// down by `scroll`, or `None` when scrolled outside the card's inner area.
+#[must_use]
+pub fn menu_row_rect_scrolled(
+    card: Rect,
+    heights: &[i32],
+    index: usize,
+    scroll: i32,
+) -> Option<Rect> {
     let height = *heights.get(index)?;
     let above: i32 = heights.iter().take(index).sum();
-    Some(Rect::new_clamped(
+    let row = Rect::new_clamped(
         card.x() + MENU_PADDING,
-        card.y() + MENU_PADDING + above,
+        card.y() + MENU_PADDING + above - scroll,
         card.width() - 2 * MENU_PADDING,
         height,
-    ))
+    );
+    if scroll == 0 && menu_content_height(heights) <= card.height() {
+        return Some(row);
+    }
+    let viewport = Rect::new_clamped(
+        card.x() + MENU_PADDING,
+        card.y() + MENU_PADDING,
+        card.width() - 2 * MENU_PADDING,
+        card.height() - 2 * MENU_PADDING,
+    );
+    row.intersect(viewport)
 }
 
 /// A faint shadow line under raised controls, and a toggle's knob shadow.
@@ -683,11 +787,35 @@ impl<'a, A: Copy> Ui<'a, A> {
 
     /// A check mark `size` pixels across around `center`.
     pub fn check(&mut self, (x, y): (f32, f32), size: f32, color: ColorU8) {
-        let points = [
-            (x - size * 0.42, y + size * 0.02),
-            (x - size * 0.12, y + size * 0.32),
-            (x + size * 0.42, y - size * 0.3),
-        ];
+        self.mark(
+            [
+                (x - size * 0.42, y + size * 0.02),
+                (x - size * 0.12, y + size * 0.32),
+                (x + size * 0.42, y - size * 0.3),
+            ],
+            size,
+            color,
+        );
+    }
+
+    /// A chevron pointing right, `size` pixels tall around `center`, in
+    /// a check mark's stroke.
+    pub fn chevron(&mut self, (x, y): (f32, f32), size: f32, color: ColorU8) {
+        let half = size / 2.0;
+        self.mark(
+            [
+                (x - half / 2.0, y - half),
+                (x + half / 2.0, y),
+                (x - half / 2.0, y + half),
+            ],
+            size,
+            color,
+        );
+    }
+
+    /// Strokes the line through `points` of a mark `size` pixels across,
+    /// rounded, as wide as a check mark of that size.
+    fn mark(&mut self, points: [(f32, f32); 3], size: f32, color: ColorU8) {
         let [(x0, y0), (x1, y1), (x2, y2)] = points;
         let mut path = PathBuilder::new();
         path.move_to(x0, y0);
@@ -928,51 +1056,132 @@ impl<'a, A: Copy> Ui<'a, A> {
         highlight: Option<usize>,
     ) -> Rect {
         let width = self.menu_width(entries);
-        let heights: Vec<i32> = entries.iter().map(|entry| entry.kind().height()).collect();
-        let bounds = self.clip.translate(-self.origin.0, -self.origin.1);
-        let card = menu_card_rect(at, bounds, width, &heights);
+        let card = menu_card_rect(at, self.bounds(), width, &menu_heights(entries));
         self.menu_in(card, entries, highlight);
         card
     }
 
+    /// A submenu of `entries` opened from the row `trigger` of the menu
+    /// `parent`, beside it ([`submenu_card_rect`]), scrolled down by `scroll`
+    /// when its lines exceed the window; the `highlight`ed entry is lit.
+    /// Returns the submenu's card.
+    pub fn submenu_scrolled(
+        &mut self,
+        parent: Rect,
+        trigger: Rect,
+        entries: &[MenuEntry<'_, A>],
+        highlight: Option<usize>,
+        scroll: i32,
+    ) -> Rect {
+        let width = self.menu_width(entries);
+        let heights = menu_heights(entries);
+        let card = submenu_card_rect(parent, trigger, self.bounds(), width, &heights);
+        self.menu_in_scrolled(card, entries, highlight, scroll);
+        card
+    }
+
+    /// What a popup is kept inside: the visible part of the window, in
+    /// pixmap coordinates.
+    fn bounds(&self) -> Rect {
+        self.clip.translate(-self.origin.0, -self.origin.1)
+    }
+
     /// The width a menu of `entries` takes, within [`MENU_WIDTH`].
     pub fn menu_width(&mut self, entries: &[MenuEntry<'_, A>]) -> i32 {
-        let checks = menu_checks(entries);
-        let widest = entries
-            .iter()
-            .map(|entry| match entry {
-                MenuEntry::Item(item) => {
-                    let label = self.text_width(item.label, BODY);
-                    let shortcut = item
-                        .shortcut
-                        .map(|shortcut| self.text_width(shortcut, CAPTION));
-                    menu_item_width(label, shortcut, checks)
-                }
-                MenuEntry::Caption(text) => menu_caption_width(self.text_width(text, CAPTION)),
-                MenuEntry::Divider => 0,
-            })
-            .max()
-            .unwrap_or(0);
-        menu_card_width(widest)
+        menu_width_by(entries, |text, style| self.text_width(text, style))
     }
 
     /// A popup menu of `entries` in `card`, in pixmap coordinates: a raised
-    /// card, each item's label with its shortcut muted on the right, the
-    /// destructive ones in red, captions muted and hairlines between
-    /// groups; the `highlight`ed entry is lit.
+    /// card, each item's label with its shortcut muted on the right, a
+    /// chevron on an item opening a submenu, the destructive ones in red,
+    /// captions muted and hairlines between groups; the `highlight`ed
+    /// entry is lit.
     pub fn menu_in(&mut self, card: Rect, entries: &[MenuEntry<'_, A>], highlight: Option<usize>) {
+        self.menu_in_scrolled(card, entries, highlight, 0);
+    }
+
+    /// As [`Ui::menu_in`], scrolled down by `scroll` and clipped to `card`'s
+    /// inner area with a thin scrollbar when `entries` are taller than `card`.
+    pub fn menu_in_scrolled(
+        &mut self,
+        card: Rect,
+        entries: &[MenuEntry<'_, A>],
+        highlight: Option<usize>,
+        scroll: i32,
+    ) {
+        let heights = menu_heights(entries);
+        let content = menu_content_height(&heights);
+        let max_scroll = (content - card.height()).max(0);
+        let scroll = scroll.clamp(0, max_scroll);
+        self.menu_card(card);
+        if max_scroll == 0 {
+            self.menu_rows(card, &heights, entries, highlight, 0);
+            return;
+        }
+        let viewport = Rect::new_clamped(
+            card.x() + MENU_PADDING,
+            card.y() + MENU_PADDING,
+            card.width() - 2 * MENU_PADDING,
+            card.height() - 2 * MENU_PADDING,
+        );
+        let (Ok(width), Ok(height)) = (
+            u32::try_from(viewport.width()),
+            u32::try_from(viewport.height()),
+        ) else {
+            return;
+        };
+        let Some(mut layer) = Pixmap::new(width, height) else {
+            return;
+        };
+        let inner_card =
+            Rect::new_clamped(-MENU_PADDING, -MENU_PADDING, card.width(), card.height());
+        let layer_origin = (self.origin.0 + viewport.x(), self.origin.1 + viewport.y());
+        let layer_clip = viewport
+            .translate(self.origin.0, self.origin.1)
+            .intersect(self.clip)
+            .unwrap_or_else(|| Rect::new_clamped(0, 0, 0, 0));
+        {
+            let mut inner = Ui::new(
+                &mut layer,
+                self.labels,
+                self.palette,
+                layer_origin,
+                layer_clip,
+                self.pointer,
+                self.hits,
+            );
+            inner.menu_rows(inner_card, &heights, entries, highlight, scroll);
+        }
+        draw::blit(self.pixmap, &layer, viewport.x(), viewport.y());
+        self.scrollbar(card, scroll, content);
+    }
+
+    fn menu_rows(
+        &mut self,
+        card: Rect,
+        heights: &[i32],
+        entries: &[MenuEntry<'_, A>],
+        highlight: Option<usize>,
+        scroll: i32,
+    ) {
         let palette = self.palette;
         let lead = if menu_checks(entries) {
             MENU_CHECK_LEAD
         } else {
             MENU_LEAD
         };
-        let heights: Vec<i32> = entries.iter().map(|entry| entry.kind().height()).collect();
-        self.menu_card(card);
-        for (index, entry) in entries.iter().enumerate() {
-            let Some(row) = menu_row_rect(card, &heights, index) else {
+        let mut above = 0;
+        for (index, (entry, &height)) in entries.iter().zip(heights).enumerate() {
+            let row = Rect::new_clamped(
+                card.x() + MENU_PADDING,
+                card.y() + MENU_PADDING + above - scroll,
+                card.width() - 2 * MENU_PADDING,
+                height,
+            );
+            above += height;
+            if row.bottom() <= card.y() || row.y() >= card.bottom() {
                 continue;
-            };
+            }
             let center_y = row.y() + row.height() / 2;
             match entry {
                 MenuEntry::Item(item) => {
@@ -985,9 +1194,16 @@ impl<'a, A: Copy> Ui<'a, A> {
                         };
                         self.fill(row, to_f32(CONTROL_RADIUS), fill);
                     }
+                    let chevron = if item.submenu {
+                        let x = row.right() - MENU_LEAD - 3;
+                        self.chevron((to_f32(x), to_f32(center_y)), 10.0, palette.text_muted);
+                        MENU_CHEVRON
+                    } else {
+                        0
+                    };
                     let shortcut = item.shortcut.map_or(0, |shortcut| {
                         let width = self.text_width(shortcut, CAPTION);
-                        let at = (row.right() - MENU_LEAD - width, center_y);
+                        let at = (row.right() - MENU_LEAD - chevron - width, center_y);
                         self.label_centered(shortcut, at, CAPTION, palette.text_muted, width);
                         MENU_SHORTCUT_GAP + width
                     });
@@ -996,7 +1212,7 @@ impl<'a, A: Copy> Ui<'a, A> {
                     } else {
                         palette.text
                     };
-                    let room = row.width() - lead - MENU_LEAD - shortcut;
+                    let room = row.width() - lead - MENU_LEAD - chevron - shortcut;
                     self.label_centered(item.label, (row.x() + lead, center_y), BODY, color, room);
                     if item.checked == Some(true) {
                         let check = (to_f32(row.x() + 15), to_f32(center_y));
@@ -1080,6 +1296,95 @@ fn place(at: i32, size: i32, (low, high): (i32, i32)) -> i32 {
 mod tests {
     use super::*;
     use crate::shell::{ShellStyle, TextRenderer};
+
+    /// A submenu opens beside its menu, overlapping its edge so the pointer
+    /// crosses no gap, its first line level with the row that opened it;
+    /// on the left when the right has no room; and inside the bounds.
+    #[test]
+    fn a_submenu_opens_beside_its_row_and_stays_inside_the_bounds() {
+        let bounds = Rect::new_clamped(0, 0, 800, 600);
+        let heights = [32, 32, MENU_DIVIDER, 32];
+        let height = 2 * MENU_PADDING + heights.iter().sum::<i32>();
+        let parent = Rect::new_clamped(100, 100, 200, 120);
+        let trigger = Rect::new_clamped(104, 136, 192, 32);
+
+        let card = submenu_card_rect(parent, trigger, bounds, 180, &heights);
+        assert_eq!(card.x(), parent.right() - SUBMENU_OVERLAP);
+        assert_eq!(card.y() + MENU_PADDING, trigger.y(), "level with the row");
+        assert_eq!((card.width(), card.height()), (180, height));
+        assert_eq!(
+            menu_row_rect(card, &heights, 0).map(Rect::y),
+            Some(trigger.y())
+        );
+
+        // Near the right edge it opens on the left, overlapping as much.
+        let parent = Rect::new_clamped(560, 100, 200, 120);
+        let trigger = Rect::new_clamped(564, 136, 192, 32);
+        let card = submenu_card_rect(parent, trigger, bounds, 180, &heights);
+        assert_eq!(card.right(), parent.x() + SUBMENU_OVERLAP);
+
+        // Near the bottom it rises to stay inside; too wide for either side,
+        // it is kept inside too.
+        let low = Rect::new_clamped(104, 560, 192, 32);
+        let card = submenu_card_rect(parent, low, bounds, 180, &heights);
+        assert_eq!(card.bottom(), bounds.bottom() - MENU_MARGIN);
+        let wide = submenu_card_rect(parent, trigger, bounds, 700, &heights);
+        assert_eq!(wide.x(), bounds.x() + MENU_MARGIN);
+        assert!(wide.right() <= bounds.right() - MENU_MARGIN);
+
+        // Many rows never spill outside a short window: the card caps its
+        // height so its content can scroll inside it.
+        let short = Rect::new_clamped(0, 0, 800, 160);
+        let many = [32; 12];
+        let capped = submenu_card_rect(parent, trigger, short, 180, &many);
+        assert_eq!(capped.y(), short.y() + MENU_MARGIN);
+        assert_eq!(capped.bottom(), short.bottom() - MENU_MARGIN);
+        assert!(capped.height() < menu_content_height(&many));
+
+        // Drawing a scrolled submenu clips click targets to the card and
+        // reveals the bottom item once scrolled down.
+        let mut pixmap = Pixmap::new(300, 160).expect("pixmap");
+        let mut labels = LabelCache::new(TextRenderer::bitmap());
+        let entries: Vec<MenuEntry<'_, usize>> = (0..12)
+            .map(|index| {
+                MenuEntry::Item(MenuItem {
+                    label: "App",
+                    shortcut: None,
+                    checked: None,
+                    danger: false,
+                    submenu: false,
+                    action: index,
+                })
+            })
+            .collect();
+        let card = Rect::new_clamped(20, 8, 180, 144);
+        let max_scroll = menu_content_height(&many) - card.height();
+        let mut hits = Vec::new();
+        {
+            let mut ui = Ui::new(
+                &mut pixmap,
+                &mut labels,
+                ShellStyle::default().palette,
+                (0, 0),
+                Rect::new_clamped(0, 0, 300, 160),
+                None,
+                &mut hits,
+            );
+            ui.menu_in_scrolled(card, &entries, Some(11), max_scroll);
+        }
+        assert!(
+            hits.iter().any(|&(_, id)| id == 11),
+            "bottom item reachable"
+        );
+        assert!(!hits.iter().any(|&(_, id)| id == 0), "top item clipped out");
+        for &(target, _) in &hits {
+            assert!(
+                target.y() >= card.y() + MENU_PADDING
+                    && target.bottom() <= card.bottom() - MENU_PADDING,
+                "{target:?} escaped {card:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_segmented_control_stays_inside_a_narrow_rect() {

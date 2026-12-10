@@ -19,13 +19,14 @@ use super::{
 };
 use crate::damage::Rect;
 use crate::shell::{ShellStyle, to_f32};
-use crate::shell_ipc::{ShellClient, ShellInfo, ShellRequest};
+use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
 use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, LabelCache, STRONG, with_alpha};
 use crate::ui::icons::{self, Direction, Glyph};
+use crate::ui::open_with::{self, Choice, OpenWith};
 use crate::ui::pane;
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS, PILL_RADIUS};
-use crate::ui::widgets::{MenuEntry, MenuItem, Ui};
+use crate::ui::widgets::{MenuEntry, MenuItem, Ui, menu_heights, menu_row_rect, menu_step};
 use crate::ui::window::{AppView, PointerEvent};
 use crate::wayland::keys::{
     ALT, CONTROL, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC,
@@ -148,12 +149,15 @@ enum Action {
     DismissNotice,
     /// The menu's `i`th line.
     Menu(usize),
+    /// The `Open with` submenu's `i`th line.
+    Submenu(usize),
 }
 
 /// What a menu's item does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
     Open,
+    OpenWith,
     Download,
     Cut,
     Copy,
@@ -172,6 +176,7 @@ impl Item {
     const fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
+            Self::OpenWith => open_with::OPEN_WITH,
             Self::Download => "Download to computer",
             Self::Cut => "Cut",
             Self::Copy => "Copy",
@@ -189,7 +194,7 @@ impl Item {
     const fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::Open | Self::ConfirmDelete => Some("Enter"),
-            Self::Download => None,
+            Self::Download | Self::OpenWith => None,
             Self::Cut => Some("Ctrl+X"),
             Self::Copy => Some("Ctrl+C"),
             Self::Paste => Some("Ctrl+V"),
@@ -225,10 +230,13 @@ struct Menu {
     highlight: Option<usize>,
     /// The row it was opened on.
     target: Option<OsString>,
+    /// The submenu of the apps that open the file it is on, if any.
+    open_with: Option<OpenWith>,
     /// What a confirmation deletes.
     delete: Vec<OsString>,
-    /// Its card, once drawn.
+    /// Its card and its submenu's, once drawn.
     card: Option<Rect>,
+    submenu: Option<Rect>,
 }
 
 impl Menu {
@@ -246,8 +254,10 @@ impl Menu {
             lines,
             highlight: None,
             target,
+            open_with: None,
             delete: Vec::new(),
             card: None,
+            submenu: None,
         }
     }
 
@@ -258,6 +268,57 @@ impl Menu {
             .enumerate()
             .filter(|(_, line)| matches!(line, Line::Item(_)))
             .map(|(index, _)| index)
+    }
+
+    /// Whether line `index` is `Open with`.
+    fn is_open_with(&self, index: usize) -> bool {
+        self.lines.get(index) == Some(&Line::Item(Item::OpenWith))
+    }
+
+    /// Whether `x`, `y` is on its card or its submenu's.
+    fn contains(&self, x: i32, y: i32) -> bool {
+        [self.card, self.submenu]
+            .into_iter()
+            .flatten()
+            .any(|card| card.contains(x, y))
+    }
+
+    /// What the pointer at `x`, `y` is on, `action`, as the menu takes it:
+    /// on the submenu's card only its own items, never a line of the menu
+    /// drawn beneath, so its caption, divider and padding are part of it.
+    fn on(&self, (x, y): (i32, i32), action: Option<Action>) -> Option<Action> {
+        if self.submenu.is_some_and(|submenu| submenu.contains(x, y)) {
+            action.filter(|action| matches!(action, Action::Submenu(_)))
+        } else {
+            action
+        }
+    }
+
+    /// Lights what the pointer is on, `action`: an item of the menu, which
+    /// opens the submenu when it is `Open with` and shuts it otherwise, or
+    /// one of the submenu's; off them, what is lit stays. Returns whether
+    /// that changed anything.
+    fn hover(&mut self, action: Option<Action>) -> bool {
+        match action {
+            Some(Action::Submenu(index)) => self
+                .open_with
+                .as_mut()
+                .is_some_and(|open_with| open_with.hover(index)),
+            Some(Action::Menu(index)) if matches!(self.lines.get(index), Some(Line::Item(_))) => {
+                let on_open_with = self.is_open_with(index);
+                let before = (self.highlight, self.open_with.clone());
+                self.highlight = Some(index);
+                if let Some(open_with) = &mut self.open_with {
+                    if on_open_with {
+                        open_with.open(false);
+                    } else {
+                        open_with.close();
+                    }
+                }
+                before != (self.highlight, self.open_with.clone())
+            }
+            _ => false,
+        }
     }
 }
 
@@ -767,9 +828,15 @@ impl FilesView {
 
     // ---- What the items do ----------------------------------------------------
 
-    /// Opens `name`, or the cursor's item: a folder here, a file in the
-    /// browser.
+    /// Opens `name`, or the cursor's item: a folder here, a file with its
+    /// default app.
     fn open(&mut self, name: Option<OsString>) {
+        self.open_with(name, None);
+    }
+
+    /// Opens `name`, or the cursor's item: a folder here, a file with the
+    /// app `app_id` names or else its default app.
+    fn open_with(&mut self, name: Option<OsString>, app_id: Option<String>) {
         let Some(name) = name.or_else(|| self.cursor.clone()) else {
             return;
         };
@@ -781,8 +848,24 @@ impl FilesView {
             self.go(path, History::Push);
         } else {
             let label = entry.label.clone();
-            self.request("open", &label, &ShellRequest::Open { path });
+            self.request("open", &label, &ShellRequest::Open { path, app_id });
         }
+    }
+
+    /// The apps that open `name`, its default first, when it alone is
+    /// selected and is a regular file; none when the desktop can't say.
+    fn handlers(&mut self, name: &OsStr) -> Vec<FileHandler> {
+        let regular = self
+            .entry(name)
+            .is_some_and(|entry| entry.regular && !entry.is_folder());
+        if self.selected.len() != 1 || !regular {
+            return Vec::new();
+        }
+        let path = self.dir.join(name);
+        self.client
+            .as_mut()
+            .and_then(|client| client.handlers(&path).ok())
+            .unwrap_or_default()
     }
 
     /// The selected item's path in the files folder, joined with `/`, when
@@ -1002,9 +1085,14 @@ impl FilesView {
 
     // ---- Menus ------------------------------------------------------------------
 
-    /// The menu for a right click on the row of `target`.
-    fn item_menu(&self, at: (i32, i32), target: OsString) -> Menu {
+    /// The menu for a right click on the row of `target`, with an `Open
+    /// with` submenu of `handlers`, its default first, when it has any.
+    fn item_menu(&self, at: (i32, i32), target: OsString, handlers: Vec<FileHandler>) -> Menu {
+        let open_with = OpenWith::new(&self.dir.join(&target), handlers);
         let mut open = vec![Line::Item(Item::Open)];
+        if open_with.is_some() {
+            open.push(Line::Item(Item::OpenWith));
+        }
         if self.download_path().is_some() {
             open.push(Line::Item(Item::Download));
         }
@@ -1018,7 +1106,9 @@ impl FilesView {
             change.push(Line::Item(Item::Rename));
         }
         change.push(Line::Item(Item::Delete));
-        Menu::new(at, vec![open, edit, change], Some(target))
+        let mut menu = Menu::new(at, vec![open, edit, change], Some(target));
+        menu.open_with = open_with;
+        menu
     }
 
     /// The menu for a right click on the list around the rows.
@@ -1053,9 +1143,11 @@ impl FilesView {
         self.menu = Some(menu);
     }
 
-    /// Runs the open menu's `index`th line, if it is an item.
-    fn run_menu(&mut self, index: usize) {
-        let Some(menu) = self.menu.take() else {
+    /// Runs the open menu's `index`th line, if it is an item: `Open with`
+    /// opens its submenu, with its first item lit when from the
+    /// `keyboard`.
+    fn run_menu(&mut self, index: usize, keyboard: bool) {
+        let Some(mut menu) = self.menu.take() else {
             return;
         };
         let Some(&Line::Item(item)) = menu.lines.get(index) else {
@@ -1064,6 +1156,13 @@ impl FilesView {
         };
         match item {
             Item::Open => self.open(menu.target),
+            Item::OpenWith => {
+                menu.highlight = Some(index);
+                if let Some(open_with) = &mut menu.open_with {
+                    open_with.open(keyboard);
+                }
+                self.menu = Some(menu);
+            }
             Item::Download => self.download(),
             Item::Cut => self.set_clipboard(true),
             Item::Copy => self.set_clipboard(false),
@@ -1081,6 +1180,42 @@ impl FilesView {
             Item::ConfirmDelete => self.delete(&menu.delete),
             Item::Cancel => {}
         }
+    }
+
+    /// Chooses the `Open with` submenu's `index`th line: the file opens
+    /// with its app, or the app becomes the default for files of its type,
+    /// and the menu closes; `Change default…` turns the submenu into that
+    /// pick.
+    fn choose_open_with(&mut self, index: usize) {
+        let choice = self
+            .menu
+            .as_mut()
+            .and_then(|menu| menu.open_with.as_mut())
+            .and_then(|open_with| open_with.choose(index));
+        let Some(choice) = choice else {
+            return;
+        };
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        match choice {
+            Choice::Open(app_id) => self.open_with(menu.target, Some(app_id)),
+            Choice::SetDefault(app_id) => self.set_default(menu.target, app_id),
+        }
+    }
+
+    /// Makes the app `app_id` names the default for files of the type of
+    /// `name`.
+    fn set_default(&mut self, name: Option<OsString>, app_id: String) {
+        let Some(entry) = name.and_then(|name| self.entry(&name)) else {
+            return;
+        };
+        let (path, label) = (self.dir.join(&entry.name), entry.label.clone());
+        self.request(
+            "change the default app for",
+            &label,
+            &ShellRequest::SetDefaultHandler { path, app_id },
+        );
     }
 
     // ---- Input ------------------------------------------------------------------
@@ -1110,9 +1245,10 @@ impl FilesView {
     fn press(&mut self, (x, y): (i32, i32), modifiers: u32) {
         let hovered = self.hovered();
         if let Some(menu) = &self.menu {
-            match hovered {
-                Some(Action::Menu(index)) => self.run_menu(index),
-                _ if menu.card.is_some_and(|card| card.contains(x, y)) => {}
+            match menu.on((x, y), hovered) {
+                Some(Action::Submenu(index)) => self.choose_open_with(index),
+                Some(Action::Menu(index)) => self.run_menu(index, false),
+                _ if menu.contains(x, y) => {}
                 _ => self.menu = None,
             }
             return;
@@ -1159,7 +1295,7 @@ impl FilesView {
             }
             Action::Background => self.clear_selection(),
             Action::DismissNotice => self.notice = None,
-            Action::RenameField | Action::Menu(_) => {}
+            Action::RenameField | Action::Menu(_) | Action::Submenu(_) => {}
         }
     }
 
@@ -1201,34 +1337,65 @@ impl FilesView {
             if !self.selected.contains(&name) {
                 self.select_only(&name);
             }
-            self.menu = Some(self.item_menu(at, name));
+            let handlers = self.handlers(&name);
+            self.menu = Some(self.item_menu(at, name, handlers));
         } else if matches!(hovered, Some(Action::Background | Action::RenameField)) {
             self.clear_selection();
             self.menu = Some(self.background_menu(at));
         }
     }
 
+    /// A key while a menu is open: the arrows move through its items,
+    /// `Enter` picks one and `Escape` closes it. On `Open with`, the right
+    /// arrow or `Enter` opens its submenu, where the keys go until the
+    /// left arrow shuts it.
     fn menu_key(&mut self, key: u32) -> bool {
         let Some(menu) = &mut self.menu else {
             return false;
         };
+        let down = key == KEY_DOWN;
+        let submenu_height = menu.submenu.map(Rect::height);
+        if let Some(open_with) = menu
+            .open_with
+            .as_mut()
+            .filter(|open_with| open_with.is_focused())
+        {
+            match key {
+                KEY_ESC => self.menu = None,
+                KEY_LEFT => open_with.close(),
+                KEY_DOWN | KEY_UP => {
+                    open_with.step(down);
+                    if let Some(height) = submenu_height {
+                        open_with.keep_hovered_in_view(height);
+                    }
+                }
+                KEY_ENTER | KEY_KPENTER => {
+                    if let Some(index) = open_with.hovered() {
+                        self.choose_open_with(index);
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
         let items: Vec<usize> = menu.items().collect();
-        let at = menu
-            .highlight
-            .and_then(|highlight| items.iter().position(|&item| item == highlight));
+        let on_open_with = menu.highlight.is_some_and(|index| menu.is_open_with(index));
         match key {
             KEY_ESC => self.menu = None,
-            KEY_DOWN => {
-                let next = at.map_or(0, |at| (at + 1).min(items.len().saturating_sub(1)));
-                menu.highlight = items.get(next).copied();
+            KEY_DOWN | KEY_UP => {
+                menu.highlight = menu_step(&items, menu.highlight, down);
+                if let Some(open_with) = &mut menu.open_with {
+                    open_with.close();
+                }
             }
-            KEY_UP => {
-                let next = at.map_or(items.len().saturating_sub(1), |at| at.saturating_sub(1));
-                menu.highlight = items.get(next).copied();
+            KEY_RIGHT if on_open_with => {
+                if let Some(open_with) = &mut menu.open_with {
+                    open_with.open(true);
+                }
             }
             KEY_ENTER | KEY_KPENTER => {
                 if let Some(highlight) = menu.highlight {
-                    self.run_menu(highlight);
+                    self.run_menu(highlight, true);
                 }
             }
             _ => return false,
@@ -1464,14 +1631,11 @@ impl AppView for FilesView {
                 let before = self.hovered();
                 self.pointer = Some((x, y));
                 let hovered = self.hovered();
-                if let (Some(menu), Some(Action::Menu(index))) = (&mut self.menu, hovered)
-                    && menu.highlight != Some(index)
-                    && matches!(menu.lines.get(index), Some(Line::Item(_)))
-                {
-                    menu.highlight = Some(index);
-                    return true;
-                }
-                hovered != before
+                let lit = self.menu.as_mut().is_some_and(|menu| {
+                    let on = menu.on((x, y), hovered);
+                    menu.hover(on)
+                });
+                lit || hovered != before
             }
             PointerEvent::Leave => self.pointer.take().is_some(),
             PointerEvent::Press { x, y, modifiers } => {
@@ -1490,15 +1654,21 @@ impl AppView for FilesView {
         }
     }
 
-    fn on_scroll(&mut self, _x: i32, _y: i32, delta: f32) -> bool {
-        if self.menu.is_some() {
-            return false;
-        }
+    fn on_scroll(&mut self, x: i32, y: i32, delta: f32) -> bool {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "float to int casts saturate, and a wheel step is small"
         )]
         let delta = delta.round() as i32;
+        if let Some(menu) = &mut self.menu {
+            let Some(submenu) = menu.submenu.filter(|submenu| submenu.contains(x, y)) else {
+                return false;
+            };
+            return menu
+                .open_with
+                .as_mut()
+                .is_some_and(|open_with| open_with.scroll(delta, submenu.height()));
+        }
         let before = self.scroll;
         self.scroll = self.scroll.saturating_add(delta);
         self.clamp_scroll();
@@ -1678,7 +1848,8 @@ impl FilesView {
                 self.pointer,
                 &mut hits,
             );
-            menu.card = Some(draw_menu(&mut ui, menu, self.show_hidden));
+            let (card, submenu) = draw_menu(&mut ui, menu, self.show_hidden);
+            (menu.card, menu.submenu) = (Some(card), submenu);
         }
         self.hits = hits;
     }
@@ -2174,8 +2345,9 @@ fn empty_state(
     }
 }
 
-/// Draws `menu`; returns its card.
-fn draw_menu(ui: &mut Ui<'_, Action>, menu: &Menu, show_hidden: bool) -> Rect {
+/// Draws `menu`, and its `Open with` submenu beside it when that is open;
+/// returns their cards.
+fn draw_menu(ui: &mut Ui<'_, Action>, menu: &Menu, show_hidden: bool) -> (Rect, Option<Rect>) {
     let entries: Vec<MenuEntry<'_, Action>> = menu
         .lines
         .iter()
@@ -2186,11 +2358,32 @@ fn draw_menu(ui: &mut Ui<'_, Action>, menu: &Menu, show_hidden: bool) -> Rect {
                 shortcut: item.shortcut(),
                 checked: (*item == Item::ToggleHidden).then_some(show_hidden),
                 danger: item.danger(),
+                submenu: *item == Item::OpenWith,
                 action: Action::Menu(index),
             }),
             Line::Caption(text) => MenuEntry::Caption(text),
             Line::Divider => MenuEntry::Divider,
         })
         .collect();
-    ui.menu(menu.at, &entries, menu.highlight)
+    let card = ui.menu(menu.at, &entries, menu.highlight);
+    let submenu = menu
+        .open_with
+        .as_ref()
+        .filter(|open_with| open_with.is_open())
+        .and_then(|open_with| {
+            let line = menu
+                .lines
+                .iter()
+                .position(|line| *line == Line::Item(Item::OpenWith))?;
+            let trigger = menu_row_rect(card, &menu_heights(&entries), line)?;
+            let entries = open_with.entries(Action::Submenu);
+            Some(ui.submenu_scrolled(
+                card,
+                trigger,
+                &entries,
+                open_with.hovered(),
+                open_with.scroll_offset(),
+            ))
+        });
+    (card, submenu)
 }

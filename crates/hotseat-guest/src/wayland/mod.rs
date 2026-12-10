@@ -67,10 +67,11 @@ use self::mapping::Mapping;
 pub(crate) use self::x11::MAX_X11_WINDOWS;
 pub(crate) use self::x11::{X11Properties, X11Request};
 use crate::a11y::A11yWindow;
-use crate::apps::AppEntry;
+use crate::apps::{AppEntry, AppSources, SourcesStamp};
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
 use crate::file_uri;
+use crate::mime;
 use crate::shell::desktop::Stamp;
 use crate::shell::wm::DesktopDrop;
 use crate::shell::{DesktopDir, ShellAction, ShellRenderer, WindowId, WindowManager};
@@ -81,6 +82,10 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// How often the desktop's folder is looked at for changes made elsewhere:
 /// in a terminal, in Files or by an agent.
 const DESKTOP_POLL: Duration = Duration::from_secs(1);
+/// How often the apps' directories and associations are looked at for
+/// apps installed or removed, as in the app container: a few `stat`
+/// calls, and a fresh read only when one changed.
+const APPS_POLL: Duration = Duration::from_secs(2);
 /// How deep popups and subsurfaces may nest before the rest are ignored.
 const MAX_TREE_DEPTH: usize = 16;
 /// The largest client cursor image sent to viewers.
@@ -213,6 +218,11 @@ pub struct Compositor {
     /// When it changed as last listed, and when it is next looked at.
     desktop_stamp: Option<Stamp>,
     desktop_due: Instant,
+    /// Where the apps are read from, when they are kept up to date; when
+    /// they changed as last read, and when they are next looked at.
+    app_sources: Option<AppSources>,
+    apps_stamp: Option<SourcesStamp>,
+    apps_due: Instant,
 }
 
 impl fmt::Debug for Compositor {
@@ -275,6 +285,9 @@ impl Compositor {
             desktop: None,
             desktop_stamp: None,
             desktop_due: Instant::now(),
+            app_sources: None,
+            apps_stamp: None,
+            apps_due: Instant::now(),
         };
         compositor.tick_clock();
         Ok(compositor)
@@ -291,6 +304,140 @@ impl Compositor {
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.state.wm.set_apps(apps);
         self.state.wm_has_damage = true;
+    }
+
+    /// Reads the apps and what opens which file from `sources`, and reads
+    /// them again whenever they change.
+    pub fn set_app_sources(&mut self, sources: AppSources) {
+        self.app_sources = Some(sources);
+        self.reload_apps();
+    }
+
+    /// Reads the apps and their associations from their sources again.
+    fn reload_apps(&mut self) {
+        let Some(sources) = &self.app_sources else {
+            return;
+        };
+        // Stamped first, so a change while they are read is seen next time.
+        self.apps_stamp = Some(sources.stamp());
+        self.apps_due = Instant::now() + APPS_POLL;
+        let (apps, mime_apps) = sources.load();
+        self.state.wm.set_mime_apps(mime_apps);
+        self.set_apps(apps);
+    }
+
+    /// Reads the apps again if their sources changed since they were last
+    /// read, once [`APPS_POLL`] has passed.
+    fn watch_apps(&mut self, now: Instant) {
+        if now < self.apps_due {
+            return;
+        }
+        self.apps_due = now + APPS_POLL;
+        let stamp = self.app_sources.as_ref().map(AppSources::stamp);
+        if stamp != self.apps_stamp {
+            self.reload_apps();
+        }
+    }
+
+    /// The apps that open the file at `path`, its default first, as the
+    /// XDG MIME specifications order them ([`crate::mime::handlers_for`]).
+    #[must_use]
+    pub fn file_handlers(&self, path: &Path) -> Vec<&AppEntry> {
+        self.state.wm.file_handlers(path)
+    }
+
+    /// Opens the file at `path` with the app `app_id` names among those
+    /// that open it ([`Compositor::file_handlers`]), or else with its
+    /// default app. The browser opens it at its `file:` URI with the
+    /// Seat's flags, as it does when no other app can.
+    ///
+    /// # Errors
+    ///
+    /// When `app_id` names no app that opens the file or one whose command
+    /// can't take it, or when the app can't be started.
+    pub fn open_file(&mut self, path: &Path, app_id: Option<&str>) -> io::Result<()> {
+        let command = {
+            let handlers = self.state.wm.file_handlers(path);
+            let app = match app_id {
+                Some(id) => Some(
+                    handlers
+                        .iter()
+                        .copied()
+                        .find(|app| app.id == id)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("no app \"{id}\" opens this file"),
+                            )
+                        })?,
+                ),
+                None => handlers.first().copied(),
+            };
+            match app.filter(|app| !app.is_browser) {
+                Some(app) => match app.command_for_file(path) {
+                    Some(command) => Some(command),
+                    None if app_id.is_some() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("\"{}\" can't open a file", app.name),
+                        ));
+                    }
+                    None => None,
+                },
+                None => None,
+            }
+        };
+        match &command {
+            Some((program, args)) => (self.launcher)(LaunchRequest::Program { program, args }),
+            None => (self.launcher)(LaunchRequest::Browser(Some(&file_uri::encode(path)))),
+        }
+    }
+
+    /// Makes the app `app_id` names, one of those that open the file at
+    /// `path` in the apps' home, the default for files of its type, in the
+    /// user's `mimeapps.list`, and reads the associations again so the
+    /// desktop's icons and menus show it at once. The file is only named,
+    /// never read: its type comes from its name.
+    ///
+    /// # Errors
+    ///
+    /// When the path isn't a plain one in the apps' home, the file has no
+    /// type, `app_id` names no app that opens it, or the list can't be
+    /// written.
+    pub fn set_default_handler(&mut self, path: &Path, app_id: &str) -> io::Result<()> {
+        let refused = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
+        let home = self
+            .app_sources
+            .as_ref()
+            .map(|sources| sources.home.clone())
+            .ok_or_else(|| refused("the apps aren't known yet"))?;
+        let inside = path.strip_prefix(&home).is_ok_and(|rest| {
+            rest.components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                && rest.file_name().is_some()
+        });
+        if !path.is_absolute() || !inside {
+            return Err(refused(
+                "only a file in the home folder can have its default app changed",
+            ));
+        }
+        let mime = self
+            .state
+            .wm
+            .file_mime_type(path)
+            .ok_or_else(|| refused("this kind of file has no default app to change"))?;
+        if !self
+            .state
+            .wm
+            .file_handlers(path)
+            .iter()
+            .any(|app| app.id == app_id)
+        {
+            return Err(refused(&format!("no app \"{app_id}\" opens this file")));
+        }
+        mime::set_default_application(&home, &mime, app_id)?;
+        self.reload_apps();
+        Ok(())
     }
 
     /// Shows the icons of `desktop` under the windows, kept up to date with
@@ -365,10 +512,18 @@ impl Compositor {
                 }
             }
             ShellAction::OpenDesktopFile(path) => {
-                // As the Files app opens a file: in the browser.
-                let url = file_uri::encode(&path);
-                if let Err(error) = (self.launcher)(LaunchRequest::Browser(Some(&url))) {
+                if let Err(error) = self.open_file(&path, None) {
                     tracing::warn!(%error, "couldn't open a desktop file");
+                }
+            }
+            ShellAction::OpenDesktopFileWith { path, app_id } => {
+                if let Err(error) = self.open_file(&path, Some(&app_id)) {
+                    tracing::warn!(%error, app = app_id, "couldn't open a desktop file");
+                }
+            }
+            ShellAction::SetDesktopFileDefault { path, app_id } => {
+                if let Err(error) = self.set_default_handler(&path, &app_id) {
+                    tracing::warn!(%error, app = app_id, "couldn't change a file's default app");
                 }
             }
             ShellAction::DesktopNewFolder => {
@@ -389,7 +544,11 @@ impl Compositor {
             ShellAction::DesktopDelete(name) => {
                 self.change_desktop(|desktop| desktop.delete(&name));
             }
-            ShellAction::DesktopRefresh => self.refresh_desktop(),
+            ShellAction::DesktopRefresh => {
+                // Apps just installed or edited show too.
+                self.reload_apps();
+                self.refresh_desktop();
+            }
             ShellAction::AddToDesktop(app) => {
                 self.change_desktop(|desktop| desktop.add_app_shortcut(&app));
             }
@@ -499,6 +658,7 @@ impl Compositor {
             .chain(self.state.drop_deadline())
             .chain(self.x11_server.as_ref().and_then(Server::deadline))
             .chain(self.desktop.as_ref().map(|_| self.desktop_due))
+            .chain(self.app_sources.as_ref().map(|_| self.apps_due))
             .chain([self.clock_due])
             .min()
             .map(|at| at.saturating_duration_since(now));
@@ -647,6 +807,9 @@ impl Compositor {
         }
         if self.desktop.is_some() {
             self.watch_desktop(Instant::now());
+        }
+        if self.app_sources.is_some() {
+            self.watch_apps(Instant::now());
         }
         // A rename a press elsewhere committed, as the press settles.
         while let Some(action) = self.state.wm.take_deferred_action() {

@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hotseat_proto::MouseButton;
@@ -13,12 +13,16 @@ use hotseat_proto::MouseButton;
 use super::{DOUBLE_CLICK, Hit, Hover, SHADOW_EXTENT, ShellAction, WindowManager, typed_char};
 use crate::apps::AppEntry;
 use crate::damage::Rect;
+use crate::mime::{self, FileHandler, MimeApps};
 use crate::shell::desktop::{DesktopItem, DesktopKind};
+use crate::ui::icons::AppIcon;
+use crate::ui::open_with::{self, Choice, OpenWith};
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::CARD_INSET;
 use crate::ui::widgets::{
-    MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuLineKind, menu_caption_width, menu_card_rect,
-    menu_card_width, menu_item_width, menu_row_rect,
+    MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind,
+    menu_card_rect, menu_heights, menu_row_rect, menu_row_rect_scrolled, menu_step, menu_width_by,
+    submenu_card_rect,
 };
 use crate::wayland::keys::{
     CONTROL, KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, SHIFT,
@@ -42,11 +46,10 @@ pub const DESKTOP_LINE: i32 = 16;
 /// The box a name is edited in, centered on the label's first line.
 const RENAME_HEIGHT: i32 = 24;
 const RENAME_INSET: i32 = 2;
-/// A generous width per character of a menu's labels and of its
-/// shortcuts and captions: the window manager measures no text, so it
-/// sizes a menu from these, and the renderer draws into the card.
-const LABEL_ADVANCE: i32 = 7;
-const CAPTION_ADVANCE: i32 = 7;
+/// A generous width per character of a menu's text: the window manager
+/// measures no text, so it sizes a menu from this, and the renderer draws
+/// into the card.
+const TEXT_ADVANCE: i32 = 7;
 
 /// The desktop's own state in the window manager.
 #[derive(Debug, Default)]
@@ -68,6 +71,13 @@ pub(super) struct Desktop {
     /// Renames committed by presses elsewhere, which still carry out their
     /// own actions.
     deferred: VecDeque<ShellAction>,
+    /// Every app, `NoDisplay` ones too, and what opens which file: who
+    /// opens a file, and whose icon its page shows.
+    handlers: Vec<AppEntry>,
+    mime_apps: MimeApps,
+    /// The icon each file's page shows, by its index in `items`: its
+    /// default app's, when that isn't the browser.
+    handler_icons: Vec<Option<AppIcon>>,
 }
 
 impl Desktop {
@@ -95,6 +105,8 @@ pub enum MenuCommand {
     Refresh,
     /// Opens the icon.
     Open,
+    /// Shows the apps that open the icon's file in a submenu.
+    OpenWith,
     /// Edits the icon's name in place.
     Rename,
     /// Deletes what the icon is.
@@ -116,6 +128,7 @@ impl MenuCommand {
             Self::OpenInFiles => "Open in Files",
             Self::Refresh => "Refresh",
             Self::Open => "Open",
+            Self::OpenWith => open_with::OPEN_WITH,
             Self::Rename => "Rename",
             Self::Delete | Self::ConfirmDelete => "Delete",
             Self::AddToDesktop => "Add to Desktop",
@@ -133,7 +146,7 @@ impl MenuCommand {
             Self::Rename => Some("F2"),
             Self::Delete => Some("Del"),
             Self::Cancel => Some("Esc"),
-            Self::OpenInFiles | Self::AddToDesktop => None,
+            Self::OpenInFiles | Self::OpenWith | Self::AddToDesktop => None,
         }
     }
 
@@ -166,26 +179,38 @@ impl MenuLine {
         }
     }
 
-    /// The room the line takes, estimated from its text.
-    fn estimated_width(&self) -> i32 {
-        let text = |text: &str, advance: i32| {
-            i32::try_from(text.chars().count())
-                .unwrap_or(i32::MAX)
-                .saturating_mul(advance)
-                .min(MENU_WIDTH.1)
-        };
+    /// Whether it is something to choose.
+    #[must_use]
+    pub const fn is_item(&self) -> bool {
+        matches!(self, Self::Item(_))
+    }
+
+    /// The line as the menu widget draws it, its action `index`.
+    #[must_use]
+    pub fn entry(&self, index: usize) -> MenuEntry<'_, usize> {
         match self {
-            Self::Item(command) => menu_item_width(
-                text(command.label(), LABEL_ADVANCE),
-                command
-                    .shortcut()
-                    .map(|shortcut| text(shortcut, CAPTION_ADVANCE)),
-                false,
-            ),
-            Self::Caption(caption) => menu_caption_width(text(caption, CAPTION_ADVANCE)),
-            Self::Divider => 0,
+            Self::Item(command) => MenuEntry::Item(MenuItem {
+                label: command.label(),
+                shortcut: command.shortcut(),
+                checked: None,
+                danger: command.danger(),
+                submenu: *command == MenuCommand::OpenWith,
+                action: index,
+            }),
+            Self::Caption(text) => MenuEntry::Caption(text),
+            Self::Divider => MenuEntry::Divider,
         }
     }
+}
+
+/// A menu card's width for `entries`, from an estimate of its text.
+fn estimated_width(entries: &[MenuEntry<'_, usize>]) -> i32 {
+    menu_width_by(entries, |text, _| {
+        i32::try_from(text.chars().count())
+            .unwrap_or(i32::MAX)
+            .saturating_mul(TEXT_ADVANCE)
+            .min(MENU_WIDTH.1)
+    })
 }
 
 /// What a context menu was opened on.
@@ -197,7 +222,8 @@ enum MenuTarget {
 }
 
 /// An open context menu, or a delete's confirmation: a card of lines in
-/// groups at the pointer, kept in the work area.
+/// groups at the pointer, kept in the work area, and a file's `Open with`
+/// submenu beside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextMenu {
     /// The card.
@@ -206,12 +232,25 @@ pub struct ContextMenu {
     pub lines: Vec<MenuLine>,
     /// The item the pointer or the arrow keys are on, by its line.
     pub hovered: Option<usize>,
-    /// Where it was opened.
+    /// The submenu of the apps that open the file it is on, if any.
+    pub open_with: Option<OpenWith>,
+    /// Where it was opened, and the work area it is kept in.
     at: (i32, i32),
+    bounds: Rect,
     target: MenuTarget,
 }
 
 impl ContextMenu {
+    /// Its lines as the menu widget draws them, each item's action its
+    /// line.
+    #[must_use]
+    pub fn entries(&self) -> Vec<MenuEntry<'_, usize>> {
+        (0..)
+            .zip(&self.lines)
+            .map(|(index, line)| line.entry(index))
+            .collect()
+    }
+
     /// Each line's height, top to bottom.
     #[must_use]
     pub fn heights(&self) -> Vec<i32> {
@@ -227,9 +266,66 @@ impl ContextMenu {
     /// The `index`th line's row, when it is an item.
     #[must_use]
     pub fn item(&self, index: usize) -> Option<Rect> {
-        matches!(self.lines.get(index), Some(MenuLine::Item(_)))
+        self.lines
+            .get(index)
+            .is_some_and(MenuLine::is_item)
             .then(|| self.row(index))
             .flatten()
+    }
+
+    /// The open `Open with` submenu's card, beside its item's row.
+    #[must_use]
+    pub fn submenu(&self) -> Option<Rect> {
+        let open_with = self
+            .open_with
+            .as_ref()
+            .filter(|open_with| open_with.is_open())?;
+        let line = self.open_with_line()?;
+        let width = estimated_width(&open_with.entries(|index| index)).min(self.bounds.width());
+        Some(submenu_card_rect(
+            self.rect,
+            self.row(line)?,
+            self.bounds,
+            width,
+            &open_with.heights(),
+        ))
+    }
+
+    /// The open submenu's `index`th line's visible row, when it is an item.
+    #[must_use]
+    pub fn submenu_item(&self, index: usize) -> Option<Rect> {
+        let open_with = self.open_with.as_ref()?;
+        let entries = open_with.entries(|index| index);
+        matches!(entries.get(index), Some(MenuEntry::Item(_)))
+            .then(|| {
+                menu_row_rect_scrolled(
+                    self.submenu()?,
+                    &menu_heights(&entries),
+                    index,
+                    open_with.scroll_offset(),
+                )
+            })
+            .flatten()
+    }
+
+    /// Where it draws: its card and its submenu's.
+    #[must_use]
+    pub fn area(&self) -> Rect {
+        self.submenu()
+            .map_or(self.rect, |submenu| self.rect.union(submenu))
+    }
+
+    /// Whether `x`, `y` is on its card or its submenu's.
+    #[must_use]
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        self.rect.contains(x, y) || self.submenu().is_some_and(|submenu| submenu.contains(x, y))
+    }
+
+    /// The line of its `Open with` item.
+    fn open_with_line(&self) -> Option<usize> {
+        self.lines
+            .iter()
+            .position(|line| *line == MenuLine::Item(MenuCommand::OpenWith))
     }
 
     /// The lines that are items, by index.
@@ -237,13 +333,22 @@ impl ContextMenu {
         self.lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| matches!(line, MenuLine::Item(_)))
+            .filter(|(_, line)| line.is_item())
             .map(|(index, _)| index)
     }
 
     fn item_at(&self, x: i32, y: i32) -> Option<usize> {
         self.items()
             .find(|&index| self.row(index).is_some_and(|row| row.contains(x, y)))
+    }
+
+    /// The open submenu's item at `x`, `y`.
+    fn submenu_item_at(&self, x: i32, y: i32) -> Option<usize> {
+        let count = self.open_with.as_ref()?.heights().len();
+        (0..count).find(|&index| {
+            self.submenu_item(index)
+                .is_some_and(|row| row.contains(x, y))
+        })
     }
 }
 
@@ -285,6 +390,7 @@ impl WindowManager {
         self.damage_desktop();
         self.desktop.dir = Some(dir);
         self.desktop.items = items;
+        self.show_handler_icons();
         let listed = |name: &str, items: &[DesktopItem]| items.iter().any(|item| item.name == name);
         let desktop = &mut self.desktop;
         if desktop
@@ -337,6 +443,63 @@ impl WindowManager {
     #[must_use]
     pub fn stored_desktop_items(&self) -> &[DesktopItem] {
         &self.desktop.items
+    }
+
+    /// The icon the `index`th icon's page shows: its file's default app's,
+    /// when that isn't the browser ([`mime::document_app_for`]).
+    #[must_use]
+    pub fn desktop_handler_icon(&self, index: usize) -> Option<&AppIcon> {
+        self.desktop_items().get(index)?;
+        self.desktop.handler_icons.get(index)?.as_ref()
+    }
+
+    /// Sets what opens which file ([`MimeApps`]).
+    pub fn set_mime_apps(&mut self, mime_apps: MimeApps) {
+        self.desktop.mime_apps = mime_apps;
+        self.show_handler_icons();
+    }
+
+    /// Sets the apps that open files, `NoDisplay` ones too.
+    pub(super) fn set_file_handlers(&mut self, apps: Vec<AppEntry>) {
+        self.desktop.handlers = apps;
+        self.show_handler_icons();
+    }
+
+    /// The apps that open the file at `path`, its default first
+    /// ([`mime::handlers_for`]).
+    #[must_use]
+    pub fn file_handlers(&self, path: &Path) -> Vec<&AppEntry> {
+        mime::handlers_for(path, &self.desktop.handlers, &self.desktop.mime_apps)
+    }
+
+    /// The MIME type of the file at `path`, by its name
+    /// ([`MimeApps::mime_type`]).
+    #[must_use]
+    pub fn file_mime_type(&self, path: &Path) -> Option<String> {
+        self.desktop.mime_apps.mime_type(path)
+    }
+
+    /// Puts each file's default app's icon on its page, redrawing the
+    /// icons when one changed.
+    fn show_handler_icons(&mut self) {
+        let desktop = &self.desktop;
+        let icons: Vec<Option<AppIcon>> = desktop
+            .items
+            .iter()
+            .map(|item| {
+                let dir = desktop.dir.as_ref()?;
+                if !matches!(item.kind, DesktopKind::File(_)) {
+                    return None;
+                }
+                let path = dir.join(&item.name);
+                mime::document_app_for(&path, &desktop.handlers, &desktop.mime_apps)
+                    .map(AppIcon::for_app)
+            })
+            .collect();
+        if icons != self.desktop.handler_icons {
+            self.desktop.handler_icons = icons;
+            self.damage_desktop();
+        }
     }
 
     /// The `index`th icon's tile: down the work area's left column first,
@@ -638,7 +801,7 @@ impl WindowManager {
         match button {
             MouseButton::Right => {
                 let item_line = |command| vec![MenuLine::Item(command)];
-                let (groups, target) = match item {
+                let (groups, target, open_with) = match item {
                     Some(item) => {
                         let change = if matches!(item.kind, DesktopKind::Shortcut(_)) {
                             item_line(MenuCommand::Delete)
@@ -648,10 +811,22 @@ impl WindowManager {
                                 MenuLine::Item(MenuCommand::Delete),
                             ]
                         };
-                        (
-                            vec![item_line(MenuCommand::Open), change],
-                            MenuTarget::Item(item.name),
-                        )
+                        let mut open = item_line(MenuCommand::Open);
+                        let mut open_with = None;
+                        if matches!(item.kind, DesktopKind::File(_))
+                            && let Some(dir) = &self.desktop.dir
+                        {
+                            let path = dir.join(&item.name);
+                            let apps = self.file_handlers(&path);
+                            open_with = OpenWith::new(
+                                &path,
+                                apps.into_iter().map(FileHandler::from).collect(),
+                            );
+                        }
+                        if open_with.is_some() {
+                            open.push(MenuLine::Item(MenuCommand::OpenWith));
+                        }
+                        (vec![open, change], MenuTarget::Item(item.name), open_with)
                     }
                     None => (
                         vec![
@@ -662,9 +837,10 @@ impl WindowManager {
                             ],
                         ],
                         MenuTarget::Desktop,
+                        None,
                     ),
                 };
-                self.open_context_menu((x, y), groups, target, false);
+                self.open_context_menu((x, y), groups, target, open_with, false);
                 None
             }
             MouseButton::Left => {
@@ -715,7 +891,7 @@ impl WindowManager {
     }
 
     /// The action opening the `index`th icon: an app starts, a folder
-    /// opens in Files and a file in the browser.
+    /// opens in Files and a file in its default app.
     fn open_desktop_item(&self, index: usize) -> Option<ShellAction> {
         let item = self.desktop_items().get(index)?;
         let path = self.desktop.dir.as_ref()?.join(&item.name);
@@ -884,28 +1060,27 @@ impl WindowManager {
     /// Opens a context menu of `groups` of lines at `at`, a divider
     /// between groups, as wide as its text needs within the menus' widths
     /// and flipped to end at `at` when it would cross the work area's
-    /// edge; its first item lit when `highlight_first`.
+    /// edge, with the file's `open_with` submenu when it has one; its
+    /// first item lit when `highlight_first`.
     fn open_context_menu(
         &mut self,
         at: (i32, i32),
         groups: Vec<Vec<MenuLine>>,
         target: MenuTarget,
+        open_with: Option<OpenWith>,
         highlight_first: bool,
     ) {
         self.close_context_menu();
         let lines = grouped(groups);
         let work = self.work_area();
-        let widest = lines
-            .iter()
-            .map(MenuLine::estimated_width)
-            .max()
-            .unwrap_or(0);
-        let width = menu_card_width(widest).min(work.width());
+        let entries: Vec<MenuEntry<'_, usize>> = (0..)
+            .zip(&lines)
+            .map(|(index, line)| line.entry(index))
+            .collect();
+        let width = estimated_width(&entries).min(work.width());
         let rect = menu_card_rect(at, work, width, &line_heights(&lines));
         let hovered = if highlight_first {
-            lines
-                .iter()
-                .position(|line| matches!(line, MenuLine::Item(_)))
+            lines.iter().position(MenuLine::is_item)
         } else {
             None
         };
@@ -913,7 +1088,9 @@ impl WindowManager {
             rect,
             lines,
             hovered,
+            open_with,
             at,
+            bounds: work,
             target,
         });
         self.damage_context_menu(rect);
@@ -939,6 +1116,7 @@ impl WindowManager {
                 ],
             ],
             MenuTarget::Item(name),
+            None,
             true,
         );
     }
@@ -950,6 +1128,7 @@ impl WindowManager {
                 (x, y),
                 vec![vec![MenuLine::Item(MenuCommand::AddToDesktop)]],
                 MenuTarget::App(app),
+                None,
                 false,
             );
         }
@@ -957,7 +1136,7 @@ impl WindowManager {
 
     pub(super) fn close_context_menu(&mut self) {
         if let Some(menu) = self.desktop.menu.take() {
-            self.damage_context_menu(menu.rect);
+            self.damage_context_menu(menu.area());
         }
     }
 
@@ -972,7 +1151,8 @@ impl WindowManager {
     }
 
     /// A press on the open context menu: an item does what it says with
-    /// the primary button, and the menu closes.
+    /// the primary button, and the menu closes; `Open with` opens its
+    /// submenu, whose items do what they say too.
     pub(super) fn press_context_menu(
         &mut self,
         x: i32,
@@ -982,15 +1162,27 @@ impl WindowManager {
         if button != MouseButton::Left {
             return None;
         }
-        let index = self.desktop.menu.as_ref()?.item_at(x, y)?;
-        self.run_menu_item(index)
+        let menu = self.desktop.menu.as_ref()?;
+        if menu.submenu().is_some_and(|submenu| submenu.contains(x, y)) {
+            let index = menu.submenu_item_at(x, y)?;
+            return self.choose_open_with(index);
+        }
+        let index = menu.item_at(x, y)?;
+        self.run_menu_item(index, false)
     }
 
-    fn run_menu_item(&mut self, index: usize) -> Option<ShellAction> {
+    /// Runs the menu's `index`th line, opening the `Open with` submenu
+    /// with its first item lit when from the `keyboard`.
+    fn run_menu_item(&mut self, index: usize, keyboard: bool) -> Option<ShellAction> {
         let menu = self.desktop.menu.clone()?;
         let Some(&MenuLine::Item(command)) = menu.lines.get(index) else {
             return None;
         };
+        if command == MenuCommand::OpenWith {
+            self.set_menu_hover(Some(index));
+            self.update_open_with(|open_with| open_with.open(keyboard));
+            return None;
+        }
         self.close_context_menu();
         let item = |name: &str| {
             self.desktop_items()
@@ -1024,15 +1216,65 @@ impl WindowManager {
         }
     }
 
+    /// Chooses the `Open with` submenu's `index`th line: the file opens
+    /// with its app, or the app becomes the default for files of its type,
+    /// and the menu closes; `Change default…` turns the submenu into that
+    /// pick.
+    fn choose_open_with(&mut self, index: usize) -> Option<ShellAction> {
+        let choice = self.update_open_with(|open_with| open_with.choose(index))??;
+        let menu = self.desktop.menu.take()?;
+        self.damage_context_menu(menu.area());
+        let MenuTarget::Item(name) = menu.target else {
+            return None;
+        };
+        let path = self.desktop.dir.as_ref()?.join(name);
+        Some(match choice {
+            Choice::Open(app_id) => ShellAction::OpenDesktopFileWith { path, app_id },
+            Choice::SetDefault(app_id) => ShellAction::SetDesktopFileDefault { path, app_id },
+        })
+    }
+
+    /// Changes the open menu's `Open with` submenu with `change`, redrawing
+    /// where it was and is when that changed it.
+    fn update_open_with<R>(&mut self, change: impl FnOnce(&mut OpenWith) -> R) -> Option<R> {
+        let menu = self.desktop.menu.as_mut()?;
+        let before = (menu.open_with.clone(), menu.submenu());
+        let result = change(menu.open_with.as_mut()?);
+        let after = menu.submenu();
+        if before != (menu.open_with.clone(), after) {
+            for card in [before.1, after].into_iter().flatten() {
+                self.damage_context_menu(card);
+            }
+        }
+        Some(result)
+    }
+
     /// Lights the context menu's item under the pointer; off its items,
-    /// the lit one stays, as in Files.
+    /// the lit one stays, as in Files. `Open with` opens its submenu,
+    /// which stays open while the pointer is on either, and any other
+    /// item shuts it.
     pub(super) fn hover_context_menu(&mut self, x: i32, y: i32) {
         let Some(menu) = &self.desktop.menu else {
             return;
         };
-        if let Some(hovered) = menu.item_at(x, y) {
-            self.set_menu_hover(Some(hovered));
+        if menu.submenu().is_some_and(|submenu| submenu.contains(x, y)) {
+            if let Some(index) = menu.submenu_item_at(x, y) {
+                self.update_open_with(|open_with| open_with.hover(index));
+            }
+            return;
         }
+        let Some(hovered) = menu.item_at(x, y) else {
+            return;
+        };
+        let on_open_with = menu.open_with_line() == Some(hovered);
+        self.set_menu_hover(Some(hovered));
+        self.update_open_with(|open_with| {
+            if on_open_with {
+                open_with.open(false);
+            } else {
+                open_with.close();
+            }
+        });
     }
 
     fn set_menu_hover(&mut self, hovered: Option<usize>) {
@@ -1053,30 +1295,66 @@ impl WindowManager {
         }
     }
 
+    /// Scrolls the open `Open with` submenu when `(x, y)` is over it.
+    pub(super) fn scroll_context_menu(&mut self, x: i32, y: i32, delta: i32) {
+        let Some(submenu) = self
+            .desktop
+            .menu
+            .as_ref()
+            .and_then(ContextMenu::submenu)
+            .filter(|submenu| submenu.contains(x, y))
+        else {
+            return;
+        };
+        self.update_open_with(|open_with| open_with.scroll(delta, submenu.height()));
+    }
+
     /// A key while a context menu is open: the arrows move through its
     /// items, past its captions and dividers, `Enter` picks one and
-    /// `Escape` closes it.
+    /// `Escape` closes it. On `Open with`, the right arrow or `Enter`
+    /// opens its submenu, where the keys go until the left arrow shuts it.
     pub(super) fn context_menu_key(&mut self, code: &str) -> Option<ShellAction> {
         let menu = self.desktop.menu.as_ref()?;
+        let enter = matches!(code, "Enter" | "NumpadEnter");
+        let down = code == "ArrowDown";
+        if let Some(open_with) = menu
+            .open_with
+            .as_ref()
+            .filter(|open_with| open_with.is_focused())
+        {
+            let hovered = open_with.hovered();
+            match code {
+                "Escape" => self.close_context_menu(),
+                "ArrowLeft" => {
+                    self.update_open_with(OpenWith::close);
+                }
+                "ArrowDown" | "ArrowUp" => {
+                    let height = menu.submenu().map_or(0, Rect::height);
+                    self.update_open_with(|open_with| {
+                        open_with.step(down);
+                        if height > 0 {
+                            open_with.keep_hovered_in_view(height);
+                        }
+                    });
+                }
+                _ if enter => return self.choose_open_with(hovered?),
+                _ => {}
+            }
+            return None;
+        }
         let items: Vec<usize> = menu.items().collect();
-        let last = items.len().checked_sub(1)?;
-        let at = menu
-            .hovered
-            .and_then(|hovered| items.iter().position(|&item| item == hovered));
+        let hovered = menu.hovered;
+        let on_open_with = hovered.is_some() && hovered == menu.open_with_line();
         match code {
             "Escape" => self.close_context_menu(),
-            "ArrowDown" => {
-                let next = at.map_or(0, |at| (at + 1).min(last));
-                self.set_menu_hover(items.get(next).copied());
+            "ArrowDown" | "ArrowUp" => {
+                self.set_menu_hover(menu_step(&items, hovered, down));
+                self.update_open_with(OpenWith::close);
             }
-            "ArrowUp" => {
-                let next = at.map_or(last, |at| at.saturating_sub(1));
-                self.set_menu_hover(items.get(next).copied());
+            "ArrowRight" if on_open_with => {
+                self.update_open_with(|open_with| open_with.open(true));
             }
-            "Enter" | "NumpadEnter" => {
-                let index = menu.hovered?;
-                return self.run_menu_item(index);
-            }
+            _ if enter => return self.run_menu_item(hovered?, true),
             _ => {}
         }
         None

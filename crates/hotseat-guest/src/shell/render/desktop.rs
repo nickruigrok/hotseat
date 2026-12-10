@@ -8,15 +8,15 @@ use crate::damage::Rect;
 use crate::shell::desktop::DesktopKind;
 use crate::shell::text::TextStyle;
 use crate::shell::wm::{
-    DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL_TOP, DESKTOP_LINE, Hover, MenuLine,
-    SHADOW_EXTENT, WindowManager,
+    DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL_TOP, DESKTOP_LINE, Hover, SHADOW_EXTENT,
+    WindowManager,
 };
 use crate::shell::{to_f32, to_u8};
 use crate::ui::draw::{LabelCache, WHITE, pixmap_height, pixmap_width, rgb, with_alpha};
 use crate::ui::icons::AppIcon;
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS};
-use crate::ui::widgets::{MENU_SHADOW_EXTENT, MenuEntry, MenuItem, Ui};
+use crate::ui::widgets::{MENU_SHADOW_EXTENT, Ui};
 
 /// A label's room in its tile, and its style: semibold so white text stays
 /// smooth and easy to read over any wallpaper.
@@ -87,7 +87,11 @@ pub(super) fn draw_desktop(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: 
             }
             DesktopKind::Folder => canvas.icon(&AppIcon::Files, icon, palette.dark, labels),
             DesktopKind::File(glyph) => {
-                canvas.icon(&AppIcon::File(*glyph), icon, palette.dark, labels);
+                let page = match wm.desktop_handler_icon(index) {
+                    Some(app) => AppIcon::Document(Box::new(app.clone())),
+                    None => AppIcon::File(*glyph),
+                };
+                canvas.icon(&page, icon, palette.dark, labels);
             }
         }
         match rename {
@@ -273,8 +277,9 @@ fn draw_rename(canvas: &mut Canvas<'_>, field: Rect, text: &TextField, labels: &
     ui.field_line(inner, text, LABEL, true, "");
 }
 
-/// The open context menu, drawn over everything by the same widget as
-/// Files' menus, with the item under the pointer or the arrow keys lit.
+/// The open context menu and its `Open with` submenu, drawn over
+/// everything by the same widget as Files' menus, with the items under the
+/// pointer or the arrow keys lit.
 pub(super) fn draw_context_menu(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
@@ -283,25 +288,9 @@ pub(super) fn draw_context_menu(
     let Some(menu) = wm.context_menu() else {
         return;
     };
-    if !canvas.visible(menu.rect.outset(MENU_SHADOW_EXTENT)) {
+    if !canvas.visible(menu.area().outset(MENU_SHADOW_EXTENT)) {
         return;
     }
-    let entries: Vec<MenuEntry<'_, usize>> = menu
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(index, line)| match line {
-            MenuLine::Item(command) => MenuEntry::Item(MenuItem {
-                label: command.label(),
-                shortcut: command.shortcut(),
-                checked: None,
-                danger: command.danger(),
-                action: index,
-            }),
-            MenuLine::Caption(text) => MenuEntry::Caption(text),
-            MenuLine::Divider => MenuEntry::Divider,
-        })
-        .collect();
     let (area, palette) = (canvas.area, canvas.palette);
     let mut hits = Vec::new();
     let mut ui = Ui::new(
@@ -314,13 +303,22 @@ pub(super) fn draw_context_menu(
         &mut hits,
     );
     let card = menu.rect.translate(-area.x(), -area.y());
-    ui.menu_in(card, &entries, menu.hovered);
+    ui.menu_in(card, &menu.entries(), menu.hovered);
+    if let (Some(submenu), Some(open_with)) = (menu.submenu(), &menu.open_with) {
+        let card = submenu.translate(-area.x(), -area.y());
+        ui.menu_in_scrolled(
+            card,
+            &open_with.entries(|index| index),
+            open_with.hovered(),
+            open_with.scroll_offset(),
+        );
+    }
 }
 
-/// Where the open context menu draws, its shadow included.
+/// Where the open context menu draws, its submenu and shadows included.
 pub(super) fn context_menu_area(wm: &WindowManager) -> Option<Rect> {
     wm.context_menu()
-        .map(|menu| menu.rect.outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT)))
+        .map(|menu| menu.area().outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT)))
 }
 
 #[cfg(test)]

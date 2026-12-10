@@ -691,6 +691,10 @@ pub(crate) use pid1::{is_mounted, mount_system_layers};
 /// the system directories' writable layers, so what apps install takes no
 /// memory and lasts as long as the disk, a profile's across restarts.
 pub const DATA_DIR: &str = "/run/hotseat-data";
+/// The data disk's directory of the system directories' writable layers:
+/// each directory's `upper` holds what root in the app container wrote to
+/// it, such as the desktop entries of the apps it installed.
+pub const DATA_LAYERS: &str = "overlay";
 
 /// The Seat's data disk, by the kernel's mount table (`/proc/self/mounts`)
 /// and which of the first two virtio disks exist: the second one under
@@ -899,9 +903,9 @@ mod pid1 {
     use rustix::system::{RebootCommand, reboot};
 
     use super::{
-        DATA_DIR, DISK_HEADER_LEN, SEAT_HOME, ensure_dir_nofollow, ensure_dir_nofollow_in,
-        find_data_disk_from, is_blank_header, open_child_nofollow, open_dir_nofollow,
-        open_nofollow_from_root, overlay_options, reap_exited,
+        DATA_DIR, DATA_LAYERS, DISK_HEADER_LEN, SEAT_HOME, ensure_dir_nofollow,
+        ensure_dir_nofollow_in, find_data_disk_from, is_blank_header, open_child_nofollow,
+        open_dir_nofollow, open_nofollow_from_root, overlay_options, reap_exited,
     };
     use crate::contain::PRIVATE_DIR;
 
@@ -976,9 +980,6 @@ mod pid1 {
 
     /// The data disk's home, bound to [`SEAT_HOME`].
     const DATA_HOME: &str = "home";
-    /// The data disk's directory of the system directories' writable
-    /// layers.
-    const DATA_LAYERS: &str = "overlay";
     /// Where the image installs `mke2fs` (`e2fsprogs`); else it is looked
     /// for on `PATH`.
     const MKE2FS: &str = "/sbin/mke2fs";

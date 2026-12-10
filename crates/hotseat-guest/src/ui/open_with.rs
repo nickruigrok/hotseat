@@ -1,0 +1,399 @@
+//! A file's `Open with` submenu, the same on the desktop and in Files: the
+//! apps that open the file, its default first and marked, and, when there
+//! is a choice, `Change default…`, which turns the submenu in place into a
+//! pick of the file's default app, the current one checked.
+//!
+//! Each place keeps one beside its menu and draws its [`OpenWith::entries`]
+//! with [`super::widgets::Ui::submenu`]; this keeps what it says and what
+//! choosing a line does.
+
+use std::path::Path;
+
+use super::widgets::{
+    MENU_PADDING, MenuEntry, MenuItem, menu_content_height, menu_heights, menu_step,
+};
+use crate::mime::FileHandler;
+
+/// What the menu item that opens the submenu says.
+pub const OPEN_WITH: &str = "Open with";
+/// What marks the default app, and the item that picks another.
+const DEFAULT: &str = "Default";
+const CHANGE_DEFAULT: &str = "Change default…";
+
+/// What choosing one of the submenu's apps does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// Opens the file once with the app, by its desktop file id.
+    Open(String),
+    /// Makes the app the default for files of the file's type.
+    SetDefault(String),
+}
+
+/// A file's `Open with` submenu, shut until its menu's item is pointed at
+/// or chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenWith {
+    /// The apps that open the file, its default first.
+    apps: Vec<FileHandler>,
+    /// What the pick of a new default says above the apps.
+    caption: String,
+    open: bool,
+    /// Whether it picks the file's default rather than opening the file.
+    picking: bool,
+    /// The lit line, by index: while one is, the keyboard is here.
+    hovered: Option<usize>,
+    /// How far down the submenu is scrolled when its lines exceed the window.
+    scroll: i32,
+}
+
+impl OpenWith {
+    /// The submenu for the file at `path`, which `apps` open, its default
+    /// first; none when no app does.
+    #[must_use]
+    pub fn new(path: &Path, apps: Vec<FileHandler>) -> Option<Self> {
+        let caption = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map_or_else(
+                || "Default app".to_owned(),
+                |extension| format!("Default for .{}", extension.to_lowercase()),
+            );
+        (!apps.is_empty()).then_some(Self {
+            apps,
+            caption,
+            open: false,
+            picking: false,
+            hovered: None,
+            scroll: 0,
+        })
+    }
+
+    /// Whether it is shown.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Whether it picks the file's default rather than opening the file.
+    #[must_use]
+    pub const fn is_picking(&self) -> bool {
+        self.picking
+    }
+
+    /// The lit line, by index.
+    #[must_use]
+    pub const fn hovered(&self) -> Option<usize> {
+        self.hovered
+    }
+
+    /// How far down the submenu is scrolled.
+    #[must_use]
+    pub const fn scroll_offset(&self) -> i32 {
+        self.scroll
+    }
+
+    /// Scrolls by `delta` pixels inside a card `card_height` tall; returns
+    /// whether the offset changed.
+    pub fn scroll(&mut self, delta: i32, card_height: i32) -> bool {
+        let max = (menu_content_height(&self.heights()) - card_height).max(0);
+        let next = self.scroll.saturating_add(delta).clamp(0, max);
+        let changed = next != self.scroll;
+        self.scroll = next;
+        changed
+    }
+
+    /// Adjusts `scroll` so the lit line sits inside a card `card_height` tall.
+    pub fn keep_hovered_in_view(&mut self, card_height: i32) {
+        let heights = self.heights();
+        let max = (menu_content_height(&heights) - card_height).max(0);
+        self.scroll = self.scroll.clamp(0, max);
+        let Some(index) = self.hovered else {
+            return;
+        };
+        let Some(&row_height) = heights.get(index) else {
+            return;
+        };
+        let top: i32 = heights.iter().take(index).sum();
+        let bottom = top + row_height;
+        let visible = (card_height - 2 * MENU_PADDING).max(0);
+        if top < self.scroll {
+            self.scroll = top.clamp(0, max);
+        } else if bottom > self.scroll + visible {
+            self.scroll = (bottom - visible).clamp(0, max);
+        }
+    }
+
+    /// Whether the keyboard is in it: it is open with a line lit.
+    #[must_use]
+    pub const fn is_focused(&self) -> bool {
+        self.open && self.hovered.is_some()
+    }
+
+    /// Shows it, still picking if it was; with its first item lit when
+    /// opened from the `keyboard`, so the keys go to it, and else nothing,
+    /// as the pointer is on its menu's item.
+    pub fn open(&mut self, keyboard: bool) {
+        if !self.open || keyboard {
+            self.scroll = 0;
+        }
+        self.open = true;
+        self.hovered = if keyboard {
+            self.items().first().copied()
+        } else {
+            None
+        };
+    }
+
+    /// Shuts it, giving up a pick in progress.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.picking = false;
+        self.hovered = None;
+        self.scroll = 0;
+    }
+
+    /// Lights line `index` when it is an item; off its items the lit one
+    /// stays. Returns whether that changed anything.
+    pub fn hover(&mut self, index: usize) -> bool {
+        if self.hovered == Some(index) || !self.items().contains(&index) {
+            return false;
+        }
+        self.hovered = Some(index);
+        true
+    }
+
+    /// Lights the item after or before the lit one.
+    pub fn step(&mut self, down: bool) {
+        self.hovered = menu_step(&self.items(), self.hovered, down);
+    }
+
+    /// What line `index` does: opens the file with its app, or makes its
+    /// app the default. `Change default…` turns the submenu into the pick
+    /// instead, its current default lit, and chooses nothing.
+    pub fn choose(&mut self, index: usize) -> Option<Choice> {
+        if self.picking {
+            let app = self.apps.get(index.checked_sub(1)?)?;
+            return Some(Choice::SetDefault(app.id.clone()));
+        }
+        if let Some(app) = self.apps.get(index) {
+            return Some(Choice::Open(app.id.clone()));
+        }
+        if self.apps.len() >= 2 && index == self.apps.len() + 1 {
+            self.picking = true;
+            self.scroll = 0;
+            self.hovered = self.items().first().copied();
+        }
+        None
+    }
+
+    /// Its lines, each item's action `action` of its index: the apps, the
+    /// default marked, then `Change default…` under a hairline when there
+    /// is a choice; or, picking, a caption and the apps, the default
+    /// checked.
+    pub fn entries<A>(&self, action: impl Fn(usize) -> A) -> Vec<MenuEntry<'_, A>> {
+        let mut entries = Vec::new();
+        if self.picking {
+            entries.push(MenuEntry::Caption(self.caption.as_str()));
+            for (index, app) in self.apps.iter().enumerate() {
+                entries.push(item(&app.name, None, Some(index == 0), action(index + 1)));
+            }
+        } else {
+            for (index, app) in self.apps.iter().enumerate() {
+                let default = (index == 0).then_some(DEFAULT);
+                entries.push(item(&app.name, default, None, action(index)));
+            }
+            if self.apps.len() >= 2 {
+                entries.push(MenuEntry::Divider);
+                entries.push(item(
+                    CHANGE_DEFAULT,
+                    None,
+                    None,
+                    action(self.apps.len() + 1),
+                ));
+            }
+        }
+        entries
+    }
+
+    /// Each of its lines' heights.
+    #[must_use]
+    pub fn heights(&self) -> Vec<i32> {
+        menu_heights(&self.entries(|index| index))
+    }
+
+    /// Its items, by line.
+    fn items(&self) -> Vec<usize> {
+        self.entries(|index| index)
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item(item) => Some(item.action),
+                MenuEntry::Caption(_) | MenuEntry::Divider => None,
+            })
+            .collect()
+    }
+}
+
+/// A plain item of the submenu.
+const fn item<'a, A>(
+    label: &'a str,
+    shortcut: Option<&'a str>,
+    checked: Option<bool>,
+    action: A,
+) -> MenuEntry<'a, A> {
+    MenuEntry::Item(MenuItem {
+        label,
+        shortcut,
+        checked,
+        danger: false,
+        submenu: false,
+        action,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apps(names: &[&str]) -> Vec<FileHandler> {
+        names
+            .iter()
+            .map(|name| FileHandler {
+                id: name.to_lowercase(),
+                name: (*name).to_owned(),
+            })
+            .collect()
+    }
+
+    /// Each line as text: an item's label, its mark and its check.
+    fn lines(open_with: &OpenWith) -> Vec<String> {
+        open_with
+            .entries(|index| index)
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(item) => {
+                    let mut line = item.label.to_owned();
+                    if let Some(shortcut) = item.shortcut {
+                        line = format!("{line} [{shortcut}]");
+                    }
+                    if let Some(checked) = item.checked {
+                        line = format!("{line} ({checked})");
+                    }
+                    line
+                }
+                MenuEntry::Caption(text) => format!("# {text}"),
+                MenuEntry::Divider => "---".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn it_lists_the_apps_and_picks_a_new_default_in_place() {
+        let path = Path::new("/home/seat/Desktop/Notes.MD");
+        assert_eq!(OpenWith::new(path, Vec::new()), None, "no app, no submenu");
+        let mut open_with =
+            OpenWith::new(path, apps(&["Editor", "Viewer", "Chromium"])).expect("a submenu");
+        assert!(!open_with.is_open());
+        assert_eq!(
+            lines(&open_with),
+            [
+                "Editor [Default]",
+                "Viewer",
+                "Chromium",
+                "---",
+                "Change default…"
+            ]
+        );
+        assert_eq!(open_with.heights().len(), 5);
+        assert_eq!(open_with.choose(1), Some(Choice::Open("viewer".to_owned())));
+        assert_eq!(open_with.choose(3), None, "a divider does nothing");
+
+        open_with.open(true);
+        assert_eq!(
+            open_with.hovered(),
+            Some(0),
+            "the keyboard starts at the top"
+        );
+        open_with.step(false);
+        assert_eq!(open_with.hovered(), Some(0), "and stops there");
+        for _ in 0..4 {
+            open_with.step(true);
+        }
+        assert_eq!(open_with.hovered(), Some(4), "past the divider, to the end");
+        assert!(!open_with.hover(3), "a divider never lights");
+
+        assert_eq!(open_with.choose(4), None, "Change default… picks instead");
+        assert!(open_with.is_picking() && open_with.is_focused());
+        assert_eq!(
+            lines(&open_with),
+            [
+                "# Default for .md",
+                "Editor (true)",
+                "Viewer (false)",
+                "Chromium (false)"
+            ]
+        );
+        assert_eq!(open_with.hovered(), Some(1), "the current default lit");
+        assert_eq!(open_with.choose(0), None, "the caption does nothing");
+        assert_eq!(
+            open_with.choose(2),
+            Some(Choice::SetDefault("viewer".to_owned()))
+        );
+        // Shutting it gives the pick up.
+        open_with.close();
+        assert!(!open_with.is_open() && !open_with.is_picking());
+        open_with.open(false);
+        assert_eq!(open_with.hovered(), None, "the pointer is on its item");
+        assert_eq!(lines(&open_with)[0], "Editor [Default]");
+    }
+
+    #[test]
+    fn one_app_alone_offers_no_other_default() {
+        let mut open_with =
+            OpenWith::new(Path::new("README"), apps(&["Chromium"])).expect("a submenu");
+        assert_eq!(lines(&open_with), ["Chromium [Default]"]);
+        assert_eq!(open_with.choose(2), None);
+        assert!(!open_with.is_picking());
+        open_with.picking = true;
+        assert_eq!(
+            lines(&open_with)[0],
+            "# Default app",
+            "a file without an extension"
+        );
+    }
+
+    #[test]
+    fn a_tall_submenu_scrolls_to_reach_change_default() {
+        let names = [
+            "App1", "App2", "App3", "App4", "App5", "App6", "App7", "App8", "App9", "App10",
+        ];
+        let mut open_with = OpenWith::new(Path::new("notes.md"), apps(&names)).expect("a submenu");
+        let card_height = 140;
+        open_with.open(true);
+        assert_eq!(open_with.scroll_offset(), 0);
+        // Stepping down to the final item (`Change default…`) scrolls it into view.
+        for _ in 0..names.len() {
+            open_with.step(true);
+            open_with.keep_hovered_in_view(card_height);
+        }
+        let change_default = names.len() + 1;
+        assert_eq!(open_with.hovered(), Some(change_default));
+        assert!(open_with.scroll_offset() > 0, "scrolled down to bottom");
+        // Wheel scrolling clamps cleanly to both ends.
+        assert!(open_with.scroll(-10_000, card_height));
+        assert_eq!(open_with.scroll_offset(), 0);
+        assert!(open_with.scroll(10_000, card_height));
+        assert!(open_with.scroll_offset() > 0);
+        // Moving back onto the parent item (`open(false)`) and then focusing
+        // the submenu with the keyboard (`open(true)`) brings item 0 back into view.
+        open_with.open(false);
+        assert!(open_with.scroll_offset() > 0);
+        open_with.open(true);
+        assert_eq!(open_with.hovered(), Some(0));
+        assert_eq!(open_with.scroll_offset(), 0);
+        // Entering default-picker mode resets scroll to the top.
+        assert!(open_with.scroll(10_000, card_height));
+        assert_eq!(open_with.choose(change_default), None);
+        assert!(open_with.is_picking());
+        assert_eq!(open_with.scroll_offset(), 0);
+    }
+}

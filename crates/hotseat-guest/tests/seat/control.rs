@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hotseat_guest::apps::discover_apps;
+use hotseat_guest::apps::{Trust, discover_apps};
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
 use hotseat_guest::egress::Upstream;
 use hotseat_guest::shell::wm::WindowManager;
@@ -1035,7 +1035,12 @@ fn the_start_menu_starts_an_app_or_the_browser_with_its_flags() {
         Theme::default(),
         SeatMode::Agent,
     );
-    desk.set_apps(discover_apps(&[apps], &[], std::ffi::OsStr::new("/bin/sh")));
+    desk.set_apps(discover_apps(
+        &[apps],
+        &[],
+        std::ffi::OsStr::new("/bin/sh"),
+        &Trust::default(),
+    ));
     let launcher = middle(desk.taskbar_layout().expect("taskbar").launcher);
     for event in [
         InputEvent::PointerDown {
@@ -1631,7 +1636,10 @@ fn an_app_opens_a_file_in_the_browser() {
         config.browser_args = vec!["-c".into(), script.into(), "sh".into()];
     });
     let mut app = ShellClient::connect(&socket).expect("connects");
-    let open = |path: &str| ShellRequest::Open { path: path.into() };
+    let open = |path: &str| ShellRequest::Open {
+        path: path.into(),
+        app_id: None,
+    };
 
     let error = app.request(&open("notes.md")).expect_err("a relative path");
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
@@ -1649,6 +1657,221 @@ fn an_app_opens_a_file_in_the_browser() {
         started.lines().last(),
         Some("file:///home/seat/files/Q4%20Summary.pdf")
     );
+}
+
+/// A script at `path` that writes its arguments, one per line, to
+/// `path.out` once it ran.
+fn recorder(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let out = path.with_extension("out");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n",
+        out.display()
+    );
+    std::fs::write(path, script).expect("writes");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// The arguments the [`recorder`] at `path` ran with, once it ran; the
+/// record is taken, so the next run writes a new one.
+fn recorded(path: &std::path::Path) -> Vec<String> {
+    let out = path.with_extension("out");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&out) {
+            std::fs::remove_file(&out).expect("takes the record");
+            return text.lines().map(str::to_owned).collect();
+        }
+        assert!(Instant::now() < deadline, "{} never ran", path.display());
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// In `bin`, a [`recorder`] for a viewer, a reader, an editor and a
+/// browser, and an applications directory whose entries say which files
+/// the first three open and whose `mimeapps.list` makes the viewer PDFs'
+/// default app.
+fn handler_apps(bin: &std::path::Path) -> (PathBuf, [PathBuf; 4]) {
+    let _ = std::fs::remove_dir_all(bin);
+    let apps = bin.join("applications");
+    std::fs::create_dir_all(&apps).expect("apps");
+    let scripts = ["viewer", "reader", "editor", "browser"].map(|name| bin.join(name));
+    for script in &scripts {
+        recorder(script);
+    }
+    for (script, name, args, types) in [
+        (&scripts[0], "Viewer", " --view %f", "application/pdf;"),
+        (
+            &scripts[1],
+            "Reader",
+            " %U",
+            "application/pdf;text/markdown;",
+        ),
+        (&scripts[2], "Editor", "", "text/plain;"),
+    ] {
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nExec=\"{}\"{args}\nMimeType={types}\n",
+            script.display()
+        );
+        let id = name.to_lowercase();
+        std::fs::write(apps.join(format!("{id}.desktop")), text).expect("writes");
+    }
+    std::fs::write(
+        apps.join("mimeapps.list"),
+        "[Default Applications]\napplication/pdf=viewer.desktop\n",
+    )
+    .expect("writes");
+    (apps, scripts)
+}
+
+/// A built-in app opens a file with the app the XDG MIME specifications
+/// pick, by the desktop entries' `MimeType` and `mimeapps.list`, with the
+/// file as one argument; or with one it chose of those that open it; and
+/// the browser opens what nothing else does.
+#[test]
+fn an_app_opens_a_file_with_its_default_app_or_one_it_chose() {
+    let dir = test_dir();
+    let socket = shell_ipc::socket_path(&dir.join("run"));
+    let bin = test_dir();
+    let (apps, [viewer, reader, editor, browser]) = handler_apps(&bin);
+    let browser_program = browser.clone();
+    let _guest = Guest::start_in(dir, Viewport::default(), move |config| {
+        config.browser = browser_program.into();
+        config.apps_dirs = vec![apps];
+    });
+    let mut app = ShellClient::connect(&socket).expect("connects");
+    let pdf = std::path::Path::new("/home/seat/files/Q4 Summary $HOME.pdf");
+
+    let handlers: Vec<(String, String)> = app
+        .handlers(pdf)
+        .expect("lists")
+        .into_iter()
+        .map(|handler| (handler.id, handler.name))
+        .collect();
+    let named = |id: &str, name: &str| (id.to_owned(), name.to_owned());
+    assert_eq!(
+        handlers,
+        [
+            named("viewer", "Viewer"),
+            named("reader", "Reader"),
+            named("hotseat-browser", "Web Browser"),
+        ]
+    );
+    let error = app
+        .handlers(std::path::Path::new("notes.md"))
+        .expect_err("a relative path");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    app.open_with(pdf, None).expect("opens");
+    assert_eq!(
+        recorded(&viewer),
+        ["--view", "/home/seat/files/Q4 Summary $HOME.pdf"]
+    );
+    app.open_with(pdf, Some("reader"))
+        .expect("opens with the reader");
+    assert_eq!(
+        recorded(&reader),
+        ["file:///home/seat/files/Q4%20Summary%20%24HOME.pdf"]
+    );
+    app.open_with(pdf, Some("hotseat-browser"))
+        .expect("opens in the browser");
+    assert_eq!(
+        recorded(&browser).last().map(String::as_str),
+        Some("file:///home/seat/files/Q4%20Summary%20%24HOME.pdf")
+    );
+    let error = app
+        .open_with(pdf, Some("editor"))
+        .expect_err("the editor doesn't open PDFs");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    // Markdown is text: the editor opens it too, the path appended to an
+    // `Exec` without a field code.
+    let notes = std::path::Path::new("/home/seat/files/notes.md");
+    app.open_with(notes, Some("editor")).expect("opens");
+    assert_eq!(recorded(&editor), ["/home/seat/files/notes.md"]);
+    // Nothing but the browser opens an archive.
+    app.open_with(std::path::Path::new("/home/seat/files/a.zip"), None)
+        .expect("opens");
+    assert_eq!(
+        recorded(&browser).last().map(String::as_str),
+        Some("file:///home/seat/files/a.zip")
+    );
+    std::fs::remove_dir_all(&bin).expect("cleans up");
+}
+
+/// An app makes one of the apps that open a file in the home its type's
+/// default: the choice goes to the user's own `mimeapps.list`, over the
+/// system's, and the next file of the type opens with it at once; a path
+/// outside the home, a file of no type and an app that doesn't open it
+/// are refused, writing nothing.
+#[test]
+fn an_app_makes_a_files_default_app_in_the_users_list_at_once() {
+    let dir = test_dir();
+    let socket = shell_ipc::socket_path(&dir.join("run"));
+    let home = test_dir();
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let bin = test_dir();
+    let (apps, [viewer, reader, _, browser]) = handler_apps(&bin);
+    let (browser_program, apps_home) = (browser.clone(), home.clone());
+    let _guest = Guest::start_in(dir, Viewport::default(), move |config| {
+        config.browser = browser_program.into();
+        config.apps_dirs = vec![apps];
+        config.home = apps_home;
+    });
+    let mut app = ShellClient::connect(&socket).expect("connects");
+    let pdf = home.join("files/report.pdf");
+    let mut set_default = |path: PathBuf, app_id: &str| {
+        app.request(&ShellRequest::SetDefaultHandler {
+            path,
+            app_id: app_id.to_owned(),
+        })
+    };
+
+    let outside = home.parent().expect("a parent").join("report.pdf");
+    for (path, app_id) in [
+        (outside, "reader"),
+        (home.join("files/../../report.pdf"), "reader"),
+        (PathBuf::from("files/report.pdf"), "reader"),
+        (home.join("files/README"), "reader"),
+        (pdf.clone(), "no-such-app"),
+        (pdf.clone(), "editor"),
+        (pdf.clone(), "../reader"),
+    ] {
+        let error = set_default(path.clone(), app_id).expect_err("refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{path:?} {app_id}");
+    }
+    let list = home.join(".config/mimeapps.list");
+    assert!(!list.exists(), "nothing was written");
+
+    set_default(pdf.clone(), "reader").expect("chosen");
+    assert_eq!(
+        std::fs::read_to_string(&list).expect("written"),
+        "[Default Applications]\napplication/pdf=reader.desktop;\n"
+    );
+    let handlers: Vec<String> = app
+        .handlers(&pdf)
+        .expect("lists")
+        .into_iter()
+        .map(|handler| handler.id)
+        .collect();
+    assert_eq!(handlers, ["reader", "viewer", "hotseat-browser"]);
+    let other = home.join("files/other.pdf");
+    app.open_with(&other, None).expect("opens");
+    assert_eq!(recorded(&reader), [format!("file://{}", other.display())]);
+    // Choosing again changes it back, as live.
+    app.request(&ShellRequest::SetDefaultHandler {
+        path: other.clone(),
+        app_id: "viewer".to_owned(),
+    })
+    .expect("chosen");
+    app.open_with(&pdf, None).expect("opens");
+    assert_eq!(
+        recorded(&viewer),
+        ["--view".to_owned(), pdf.display().to_string()]
+    );
+    std::fs::remove_dir_all(&bin).expect("cleans up");
+    std::fs::remove_dir_all(&home).expect("cleans up");
 }
 
 fn configured(guest: &mut Guest, spec: SeatSpec) {

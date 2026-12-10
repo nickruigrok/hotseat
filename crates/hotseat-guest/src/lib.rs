@@ -2,6 +2,8 @@
 //! tested on any platform:
 //!
 //! - [`apps`]: the apps the Start menu offers, from desktop entries.
+//! - [`mime`]: which apps open a file, by its MIME type and
+//!   `mimeapps.list`.
 //! - [`arbiter`]: who drives the Seat, enforced atomically.
 //! - [`damage`]: screen geometry and changed regions.
 //! - [`shell`]: the desktop and its software renderer.
@@ -48,6 +50,7 @@ pub mod files;
 pub mod files_app;
 #[cfg(unix)]
 pub mod init;
+pub mod mime;
 #[cfg(target_os = "linux")]
 mod netdev;
 #[cfg(unix)]
