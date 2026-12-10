@@ -59,6 +59,7 @@ CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
 
 # A new generation id on every snapshot restore reseeds the random number
 # generator, so no two clones of one snapshot share randomness.
+CONFIG_VIRT_DRIVERS=y
 CONFIG_VMGENID=y
 
 # virtio over MMIO: the root and home disks, and vsock to the host.
@@ -78,6 +79,7 @@ CONFIG_VSOCKETS=y
 CONFIG_VIRTIO_VSOCKETS=y
 
 # File systems: the read-only squashfs root, the ext4 home, and memory.
+CONFIG_MISC_FILESYSTEMS=y
 CONFIG_SQUASHFS=y
 CONFIG_SQUASHFS_ZSTD=y
 CONFIG_SQUASHFS_XATTR=y
