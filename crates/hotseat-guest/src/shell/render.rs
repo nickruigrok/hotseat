@@ -1186,7 +1186,7 @@ fn draw_scene(
     if wm.switcher().is_some() {
         draw_switcher(canvas, wm, shadows.popup(), labels);
     }
-    desktop::draw_context_menu(canvas, wm, shadows.popup(), labels);
+    desktop::draw_context_menu(canvas, wm, labels);
 }
 
 /// A window on its way in or out: drawn on a layer of what of it lands on

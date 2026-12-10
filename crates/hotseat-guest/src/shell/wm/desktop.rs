@@ -15,30 +15,38 @@ use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::shell::desktop::{DesktopItem, DesktopKind};
 use crate::ui::text_field::TextField;
+use crate::ui::tokens::CARD_INSET;
+use crate::ui::widgets::{
+    MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuLineKind, menu_caption_width, menu_card_rect,
+    menu_card_width, menu_item_width, menu_row_rect,
+};
 use crate::wayland::keys::{
     CONTROL, KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, SHIFT,
 };
 
-/// An icon's tile, the room it takes in the grid.
-pub const DESKTOP_TILE_WIDTH: i32 = 88;
-pub const DESKTOP_TILE_HEIGHT: i32 = 94;
-/// The grid's distance from the work area's edges, and between tiles.
-const DESKTOP_MARGIN: i32 = 12;
+/// An icon's tile, the room it takes in the grid: a square pitch with the
+/// gap, leaving room for a soft label shadow inside the tile's damage.
+pub const DESKTOP_TILE_WIDTH: i32 = 96;
+pub const DESKTOP_TILE_HEIGHT: i32 = 96;
+/// The grid's distance from the work area's edges, a card's inset, and
+/// between tiles.
+const DESKTOP_MARGIN: i32 = CARD_INSET;
 const DESKTOP_GAP: i32 = 8;
 /// The icon, centered near the tile's top.
 pub const DESKTOP_ICON: i32 = 40;
 pub const DESKTOP_ICON_TOP: i32 = 8;
-/// Where the label's first line starts in the tile, and each line's
-/// height.
-pub const DESKTOP_LABEL_TOP: i32 = 54;
+/// Where the label's first line starts in the tile, clear of the icon's
+/// selection plate, and each line's height.
+pub const DESKTOP_LABEL_TOP: i32 = 57;
 pub const DESKTOP_LINE: i32 = 16;
-/// The box a name is edited in, over the label.
-const RENAME_HEIGHT: i32 = 22;
+/// The box a name is edited in, centered on the label's first line.
+const RENAME_HEIGHT: i32 = 24;
 const RENAME_INSET: i32 = 2;
-/// A context menu: its width, its items' height and its padding.
-const CONTEXT_WIDTH: i32 = 184;
-pub const CONTEXT_ITEM_HEIGHT: i32 = 32;
-pub const CONTEXT_PADDING: i32 = 4;
+/// A generous width per character of a menu's labels and of its
+/// shortcuts and captions: the window manager measures no text, so it
+/// sizes a menu from these, and the renderer draws into the card.
+const LABEL_ADVANCE: i32 = 7;
+const CAPTION_ADVANCE: i32 = 7;
 
 /// The desktop's own state in the window manager.
 #[derive(Debug, Default)]
@@ -93,6 +101,10 @@ pub enum MenuCommand {
     Delete,
     /// Puts a shortcut to a Start menu app on the desktop.
     AddToDesktop,
+    /// Deletes what the icon is, once asked.
+    ConfirmDelete,
+    /// Keeps it.
+    Cancel,
 }
 
 impl MenuCommand {
@@ -105,8 +117,73 @@ impl MenuCommand {
             Self::Refresh => "Refresh",
             Self::Open => "Open",
             Self::Rename => "Rename",
-            Self::Delete => "Delete",
+            Self::Delete | Self::ConfirmDelete => "Delete",
             Self::AddToDesktop => "Add to Desktop",
+            Self::Cancel => "Cancel",
+        }
+    }
+
+    /// Its key, shown muted on the right, as Files shows it.
+    #[must_use]
+    pub const fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::NewFolder => Some("Ctrl+Shift+N"),
+            Self::Refresh => Some("F5"),
+            Self::Open | Self::ConfirmDelete => Some("Enter"),
+            Self::Rename => Some("F2"),
+            Self::Delete => Some("Del"),
+            Self::Cancel => Some("Esc"),
+            Self::OpenInFiles | Self::AddToDesktop => None,
+        }
+    }
+
+    /// Whether it destroys something.
+    #[must_use]
+    pub const fn danger(self) -> bool {
+        matches!(self, Self::Delete | Self::ConfirmDelete)
+    }
+}
+
+/// A context menu's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuLine {
+    /// Something to choose.
+    Item(MenuCommand),
+    /// A muted line of text: a confirmation's question.
+    Caption(String),
+    /// A hairline between groups.
+    Divider,
+}
+
+impl MenuLine {
+    /// The line's kind, which sets its height.
+    #[must_use]
+    pub const fn kind(&self) -> MenuLineKind {
+        match self {
+            Self::Item(_) => MenuLineKind::Item,
+            Self::Caption(_) => MenuLineKind::Caption,
+            Self::Divider => MenuLineKind::Divider,
+        }
+    }
+
+    /// The room the line takes, estimated from its text.
+    fn estimated_width(&self) -> i32 {
+        let text = |text: &str, advance: i32| {
+            i32::try_from(text.chars().count())
+                .unwrap_or(i32::MAX)
+                .saturating_mul(advance)
+                .min(MENU_WIDTH.1)
+        };
+        match self {
+            Self::Item(command) => menu_item_width(
+                text(command.label(), LABEL_ADVANCE),
+                command
+                    .shortcut()
+                    .map(|shortcut| text(shortcut, CAPTION_ADVANCE)),
+                false,
+            ),
+            Self::Caption(caption) => menu_caption_width(text(caption, CAPTION_ADVANCE)),
+            Self::Divider => 0,
         }
     }
 }
@@ -119,38 +196,72 @@ enum MenuTarget {
     App(AppEntry),
 }
 
-/// An open context menu: a card of items at the pointer, kept in the work
-/// area.
+/// An open context menu, or a delete's confirmation: a card of lines in
+/// groups at the pointer, kept in the work area.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextMenu {
     /// The card.
     pub rect: Rect,
-    /// Its items, top to bottom.
-    pub commands: Vec<MenuCommand>,
-    /// The item the pointer or the arrow keys are on.
+    /// Its lines, top to bottom.
+    pub lines: Vec<MenuLine>,
+    /// The item the pointer or the arrow keys are on, by its line.
     pub hovered: Option<usize>,
+    /// Where it was opened.
+    at: (i32, i32),
     target: MenuTarget,
 }
 
 impl ContextMenu {
-    /// The `index`th item's row.
+    /// Each line's height, top to bottom.
+    #[must_use]
+    pub fn heights(&self) -> Vec<i32> {
+        line_heights(&self.lines)
+    }
+
+    /// The `index`th line's row, whatever it is.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<Rect> {
+        menu_row_rect(self.rect, &self.heights(), index)
+    }
+
+    /// The `index`th line's row, when it is an item.
     #[must_use]
     pub fn item(&self, index: usize) -> Option<Rect> {
-        (index < self.commands.len()).then(|| {
-            let index = i32::try_from(index).unwrap_or(0);
-            Rect::new_clamped(
-                self.rect.x() + CONTEXT_PADDING,
-                self.rect.y() + CONTEXT_PADDING + index * CONTEXT_ITEM_HEIGHT,
-                self.rect.width() - 2 * CONTEXT_PADDING,
-                CONTEXT_ITEM_HEIGHT,
-            )
-        })
+        matches!(self.lines.get(index), Some(MenuLine::Item(_)))
+            .then(|| self.row(index))
+            .flatten()
+    }
+
+    /// The lines that are items, by index.
+    fn items(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line, MenuLine::Item(_)))
+            .map(|(index, _)| index)
     }
 
     fn item_at(&self, x: i32, y: i32) -> Option<usize> {
-        (0..self.commands.len())
-            .find(|&index| self.item(index).is_some_and(|row| row.contains(x, y)))
+        self.items()
+            .find(|&index| self.row(index).is_some_and(|row| row.contains(x, y)))
     }
+}
+
+/// Each of `lines`' heights.
+fn line_heights(lines: &[MenuLine]) -> Vec<i32> {
+    lines.iter().map(|line| line.kind().height()).collect()
+}
+
+/// `groups`' lines, a divider between each two that have any.
+fn grouped(groups: Vec<Vec<MenuLine>>) -> Vec<MenuLine> {
+    let mut lines = Vec::new();
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        if !lines.is_empty() {
+            lines.push(MenuLine::Divider);
+        }
+        lines.extend(group);
+    }
+    lines
 }
 
 /// Where files dropped on the desktop go.
@@ -371,6 +482,12 @@ impl WindowManager {
         self.desktop.menu.as_ref()
     }
 
+    /// Whether the desktop has the keyboard rather than a window.
+    #[must_use]
+    pub fn desktop_focused(&self) -> bool {
+        self.desktop_active() && self.focused().is_none()
+    }
+
     /// Where files dropped at `x`, `y` go: onto the desktop, or into the
     /// folder whose icon is there; `None` when something else is there.
     #[must_use]
@@ -475,12 +592,21 @@ impl WindowManager {
             self.damage_frame(rect);
         }
         self.damage_taskbar();
+        // The selection takes the accent.
+        if let Some(index) = self.desktop_selected() {
+            self.damage_desktop_item(index);
+        }
     }
 
     /// A window takes the keyboard: a rename in progress is committed.
     pub(super) fn leave_desktop(&mut self) {
-        if self.desktop.focused {
-            self.desktop.focused = false;
+        let was_focused = self.desktop.focused || self.focused().is_none();
+        self.desktop.focused = false;
+        if was_focused {
+            // The selection turns neutral.
+            if let Some(index) = self.desktop_selected() {
+                self.damage_desktop_item(index);
+            }
             if self.desktop.rename.is_some() {
                 let action = self.commit_rename();
                 self.defer_action(action);
@@ -511,25 +637,34 @@ impl WindowManager {
         self.select_desktop(item.as_ref().map(|item| item.name.clone()));
         match button {
             MouseButton::Right => {
-                let (commands, target) = match item {
+                let item_line = |command| vec![MenuLine::Item(command)];
+                let (groups, target) = match item {
                     Some(item) => {
-                        let commands = if matches!(item.kind, DesktopKind::Shortcut(_)) {
-                            vec![MenuCommand::Open, MenuCommand::Delete]
+                        let change = if matches!(item.kind, DesktopKind::Shortcut(_)) {
+                            item_line(MenuCommand::Delete)
                         } else {
-                            vec![MenuCommand::Open, MenuCommand::Rename, MenuCommand::Delete]
+                            vec![
+                                MenuLine::Item(MenuCommand::Rename),
+                                MenuLine::Item(MenuCommand::Delete),
+                            ]
                         };
-                        (commands, MenuTarget::Item(item.name))
+                        (
+                            vec![item_line(MenuCommand::Open), change],
+                            MenuTarget::Item(item.name),
+                        )
                     }
                     None => (
                         vec![
-                            MenuCommand::NewFolder,
-                            MenuCommand::OpenInFiles,
-                            MenuCommand::Refresh,
+                            item_line(MenuCommand::NewFolder),
+                            vec![
+                                MenuLine::Item(MenuCommand::OpenInFiles),
+                                MenuLine::Item(MenuCommand::Refresh),
+                            ],
                         ],
                         MenuTarget::Desktop,
                     ),
                 };
-                self.open_context_menu((x, y), commands, target);
+                self.open_context_menu((x, y), groups, target, false);
                 None
             }
             MouseButton::Left => {
@@ -593,15 +728,24 @@ impl WindowManager {
 
     /// A key while the desktop has the keyboard: the arrows move the
     /// selection through the grid, `Enter` opens it, `F2` renames it,
-    /// `Delete` deletes it and `Escape` clears it; while a name is edited,
-    /// keys edit it.
+    /// `Delete` asks to delete it and `Escape` clears it; `Ctrl+Shift+N`
+    /// makes a folder and `F5` or `Ctrl+R` lists the folder again, the
+    /// keys its menus show. While a name is edited, keys edit it.
     pub(super) fn desktop_key(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
         if self.desktop.rename.is_some() {
             return self.rename_key(code, keysym);
         }
         let modifiers = self.modifiers;
-        if modifiers.ctrl.held() || modifiers.alt.held() || modifiers.logo.held() {
+        let (ctrl, shift) = (modifiers.ctrl.held(), modifiers.shift.held());
+        if modifiers.alt.held() || modifiers.logo.held() {
             return None;
+        }
+        match code {
+            "KeyN" if ctrl && shift => return Some(ShellAction::DesktopNewFolder),
+            "KeyR" if ctrl && !shift => return Some(ShellAction::DesktopRefresh),
+            _ if ctrl => return None,
+            "F5" => return Some(ShellAction::DesktopRefresh),
+            _ => {}
         }
         match code {
             "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
@@ -619,9 +763,12 @@ impl WindowManager {
             }
             "Delete" => {
                 let index = self.desktop_selected()?;
-                Some(ShellAction::DesktopDelete(
-                    self.desktop.items.get(index)?.name.clone(),
-                ))
+                let name = self.desktop.items.get(index)?.name.clone();
+                self.reveal_desktop_item(index);
+                // Beside the tile, clear of its icon and label.
+                let tile = self.desktop_tile(index)?;
+                self.confirm_desktop_delete((tile.right() + MENU_PADDING, tile.y()), name);
+                None
             }
             "Escape" => {
                 self.select_desktop(None);
@@ -734,32 +881,66 @@ impl WindowManager {
 
     // ---- Context menus -----------------------------------------------------
 
-    /// Opens a context menu of `commands` at `x`, `y`, kept in the work
-    /// area.
+    /// Opens a context menu of `groups` of lines at `at`, a divider
+    /// between groups, as wide as its text needs within the menus' widths
+    /// and flipped to end at `at` when it would cross the work area's
+    /// edge; its first item lit when `highlight_first`.
     fn open_context_menu(
         &mut self,
-        (x, y): (i32, i32),
-        commands: Vec<MenuCommand>,
+        at: (i32, i32),
+        groups: Vec<Vec<MenuLine>>,
         target: MenuTarget,
+        highlight_first: bool,
     ) {
         self.close_context_menu();
-        let count = i32::try_from(commands.len()).unwrap_or(0);
+        let lines = grouped(groups);
         let work = self.work_area();
-        let width = CONTEXT_WIDTH.min(work.width());
-        let height = (2 * CONTEXT_PADDING + count * CONTEXT_ITEM_HEIGHT).min(work.height());
-        let rect = Rect::new_clamped(
-            x.min(work.right() - width).max(work.x()),
-            y.min(work.bottom() - height).max(work.y()),
-            width,
-            height,
-        );
+        let widest = lines
+            .iter()
+            .map(MenuLine::estimated_width)
+            .max()
+            .unwrap_or(0);
+        let width = menu_card_width(widest).min(work.width());
+        let rect = menu_card_rect(at, work, width, &line_heights(&lines));
+        let hovered = if highlight_first {
+            lines
+                .iter()
+                .position(|line| matches!(line, MenuLine::Item(_)))
+        } else {
+            None
+        };
         self.desktop.menu = Some(ContextMenu {
             rect,
-            commands,
-            hovered: None,
+            lines,
+            hovered,
+            at,
             target,
         });
         self.damage_context_menu(rect);
+    }
+
+    /// Asks before deleting the icon called `name` for good, in a menu at
+    /// `at` whose `Delete` is lit, as Files asks.
+    fn confirm_desktop_delete(&mut self, at: (i32, i32), name: String) {
+        let label = self
+            .desktop
+            .items
+            .iter()
+            .find(|item| item.name == name)
+            .map_or(name.as_str(), DesktopItem::label);
+        let question = format!("Permanently delete \"{label}\"?");
+        self.open_context_menu(
+            at,
+            vec![
+                vec![MenuLine::Caption(question)],
+                vec![
+                    MenuLine::Item(MenuCommand::ConfirmDelete),
+                    MenuLine::Item(MenuCommand::Cancel),
+                ],
+            ],
+            MenuTarget::Item(name),
+            true,
+        );
     }
 
     /// Opens the Start menu app's context menu at `x`, `y`.
@@ -767,8 +948,9 @@ impl WindowManager {
         if self.desktop.dir.is_some() {
             self.open_context_menu(
                 (x, y),
-                vec![MenuCommand::AddToDesktop],
+                vec![vec![MenuLine::Item(MenuCommand::AddToDesktop)]],
                 MenuTarget::App(app),
+                false,
             );
         }
     }
@@ -780,7 +962,7 @@ impl WindowManager {
     }
 
     fn damage_context_menu(&mut self, rect: Rect) {
-        let area = rect.outset(SHADOW_EXTENT);
+        let area = rect.outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT));
         self.damage.add(area);
         if let Some(bar) = self.taskbar_bar()
             && area.intersect(bar).is_some()
@@ -806,7 +988,9 @@ impl WindowManager {
 
     fn run_menu_item(&mut self, index: usize) -> Option<ShellAction> {
         let menu = self.desktop.menu.clone()?;
-        let command = *menu.commands.get(index)?;
+        let Some(&MenuLine::Item(command)) = menu.lines.get(index) else {
+            return None;
+        };
         self.close_context_menu();
         let item = |name: &str| {
             self.desktop_items()
@@ -826,7 +1010,13 @@ impl WindowManager {
                 self.begin_desktop_rename(&name);
                 None
             }
-            (MenuCommand::Delete, MenuTarget::Item(name)) => Some(ShellAction::DesktopDelete(name)),
+            (MenuCommand::Delete, MenuTarget::Item(name)) => {
+                self.confirm_desktop_delete(menu.at, name);
+                None
+            }
+            (MenuCommand::ConfirmDelete, MenuTarget::Item(name)) => {
+                Some(ShellAction::DesktopDelete(name))
+            }
             (MenuCommand::AddToDesktop, MenuTarget::App(app)) => {
                 Some(ShellAction::AddToDesktop(app))
             }
@@ -834,13 +1024,15 @@ impl WindowManager {
         }
     }
 
-    /// Lights the context menu's item under the pointer.
+    /// Lights the context menu's item under the pointer; off its items,
+    /// the lit one stays, as in Files.
     pub(super) fn hover_context_menu(&mut self, x: i32, y: i32) {
         let Some(menu) = &self.desktop.menu else {
             return;
         };
-        let hovered = menu.item_at(x, y);
-        self.set_menu_hover(hovered);
+        if let Some(hovered) = menu.item_at(x, y) {
+            self.set_menu_hover(Some(hovered));
+        }
     }
 
     fn set_menu_hover(&mut self, hovered: Option<usize>) {
@@ -854,7 +1046,7 @@ impl WindowManager {
         let rows: Vec<Rect> = [old, hovered]
             .into_iter()
             .flatten()
-            .filter_map(|index| menu.item(index))
+            .filter_map(|index| menu.row(index))
             .collect();
         for row in rows {
             self.damage.add(row);
@@ -862,19 +1054,24 @@ impl WindowManager {
     }
 
     /// A key while a context menu is open: the arrows move through its
-    /// items, `Enter` picks one and `Escape` closes it.
+    /// items, past its captions and dividers, `Enter` picks one and
+    /// `Escape` closes it.
     pub(super) fn context_menu_key(&mut self, code: &str) -> Option<ShellAction> {
         let menu = self.desktop.menu.as_ref()?;
-        let last = menu.commands.len().checked_sub(1)?;
+        let items: Vec<usize> = menu.items().collect();
+        let last = items.len().checked_sub(1)?;
+        let at = menu
+            .hovered
+            .and_then(|hovered| items.iter().position(|&item| item == hovered));
         match code {
             "Escape" => self.close_context_menu(),
             "ArrowDown" => {
-                let next = menu.hovered.map_or(0, |index| (index + 1).min(last));
-                self.set_menu_hover(Some(next));
+                let next = at.map_or(0, |at| (at + 1).min(last));
+                self.set_menu_hover(items.get(next).copied());
             }
             "ArrowUp" => {
-                let next = menu.hovered.map_or(last, |index| index.saturating_sub(1));
-                self.set_menu_hover(Some(next));
+                let next = at.map_or(last, |at| at.saturating_sub(1));
+                self.set_menu_hover(items.get(next).copied());
             }
             "Enter" | "NumpadEnter" => {
                 let index = menu.hovered?;
@@ -900,18 +1097,18 @@ impl WindowManager {
         (room / (DESKTOP_TILE_HEIGHT + DESKTOP_GAP)).max(1)
     }
 
-    /// The `index`th icon's name box.
+    /// The `index`th icon's name box, centered on its label's first line.
     fn rename_rect(&self, index: usize) -> Option<Rect> {
         let tile = self.desktop_tile(index)?;
         Some(Rect::new_clamped(
             tile.x() + RENAME_INSET,
-            tile.y() + DESKTOP_LABEL_TOP - 3,
+            tile.y() + DESKTOP_LABEL_TOP + DESKTOP_LINE / 2 - RENAME_HEIGHT / 2,
             tile.width() - 2 * RENAME_INSET,
             RENAME_HEIGHT,
         ))
     }
 
-    fn damage_desktop_item(&mut self, index: usize) {
+    pub(super) fn damage_desktop_item(&mut self, index: usize) {
         if let Some(tile) = self.desktop_tile(index) {
             self.damage.add(tile);
         }

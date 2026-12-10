@@ -19,9 +19,8 @@ use hotseat_proto::{
 use tiny_skia::Pixmap;
 
 pub use self::desktop::{
-    CONTEXT_ITEM_HEIGHT, CONTEXT_PADDING, ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP,
-    DESKTOP_LABEL_TOP, DESKTOP_LINE, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, DesktopDrop,
-    MenuCommand,
+    ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL_TOP, DESKTOP_LINE,
+    DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, DesktopDrop, MenuCommand, MenuLine,
 };
 use super::text::clip_label;
 use super::theme::ShellStyle;
@@ -3275,6 +3274,10 @@ impl WindowManager {
         if let Some(focused) = self.focused().and_then(|id| self.window(id)) {
             let rect = focused.rect;
             self.damage_frame(rect);
+        } else if self.desktop_focused()
+            && let Some(index) = self.desktop_selected()
+        {
+            self.damage_desktop_item(index);
         }
         self.damage_taskbar();
     }

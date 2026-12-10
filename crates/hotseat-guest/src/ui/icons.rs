@@ -69,8 +69,33 @@ const TERMINAL: (ColorU8, ColorU8) = (rgb(0x23, 0x28, 0x33), rgb(0x13, 0x16, 0x1
 const TERMINAL_PROMPT: ColorU8 = rgb(0x34, 0xD3, 0x99);
 const TERMINAL_CURSOR: ColorU8 = rgb(0xF1, 0xF5, 0xF9);
 
+/// A file: its page's inset from the grid's sides and top, corners and
+/// folded corner, in grid units.
+const PAGE_INSET: (f32, f32) = (6.0, 2.0);
+const PAGE_RADIUS: f32 = 5.0;
+const PAGE_FOLD: f32 = 9.0;
+/// How far below the page's middle its kind's glyph sits, in grid units.
+const PAGE_GLYPH_DROP: f32 = 3.0;
+/// The page from top to bottom, its hairline, its folded corner and the
+/// glyph of a kind without its own color, light and dark: crisp white
+/// paper on light, and an elevated slate page on dark.
+const PAPER: [(ColorU8, ColorU8); 2] = [
+    (rgb(0xFF, 0xFF, 0xFF), rgb(0xF1, 0xF5, 0xF9)),
+    (rgb(0x36, 0x3E, 0x4C), rgb(0x28, 0x2F, 0x3A)),
+];
+const PAGE_EDGE: [ColorU8; 2] = [with_alpha(BLACK, 38), with_alpha(WHITE, 52)];
+const PAGE_FOLD_FILL: [ColorU8; 2] = [rgb(0xE2, 0xE8, 0xF0), rgb(0x4A, 0x54, 0x65)];
+const PAGE_MUTED: [ColorU8; 2] = [rgb(0x64, 0x74, 0x8B), rgb(0x94, 0xA3, 0xB8)];
+/// Each kind of file's glyph color: rich 600-level tints on light paper,
+/// luminous 400-level ones on the dark page, each above 6:1 there.
+const IMAGE_TINT: [ColorU8; 2] = [rgb(0x0D, 0x94, 0x88), rgb(0x2D, 0xD4, 0xBF)];
+const PDF_TINT: [ColorU8; 2] = [rgb(0xE1, 0x1D, 0x48), rgb(0xFB, 0x71, 0x85)];
+const TEXT_TINT: [ColorU8; 2] = [rgb(0x25, 0x63, 0xEB), rgb(0x60, 0xA5, 0xFA)];
+const CODE_TINT: [ColorU8; 2] = [rgb(0x7C, 0x3A, 0xED), rgb(0xA7, 0x8B, 0xFA)];
+const ARCHIVE_TINT: [ColorU8; 2] = [rgb(0xD9, 0x77, 0x06), rgb(0xFB, 0xBF, 0x24)];
+
 /// An app's icon: one of Hotseat's own apps', the app's own image, or
-/// its initial on a tile.
+/// its initial on a tile; or a file's page.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppIcon {
     /// The app's own icon, fitted to the square.
@@ -81,6 +106,8 @@ pub enum AppIcon {
     Settings,
     /// A prompt on a dark tile.
     Terminal,
+    /// A file: a page with its corner folded and its kind's glyph on it.
+    File(Glyph),
     /// `initial` on a tile in [`HUES`]`[hue]`.
     Other {
         /// The name's first letter, in capitals.
@@ -227,6 +254,7 @@ impl AppIcon {
                 let cursor = round_rect(21.0, 24.5, 9.0, 3.0, 1.5);
                 icon.fill(cursor, TERMINAL_CURSOR);
             }
+            Self::File(kind) => icon.page(*kind, scheme),
             Self::Other { initial, hue } => {
                 let hue = HUES.get(usize::from(*hue)).copied().unwrap_or(HUES[0]);
                 icon.tile((mix(hue, WHITE, SHEEN.0), mix(hue, BLACK, SHEEN.1)));
@@ -370,6 +398,54 @@ impl Icon<'_> {
         if let (Some(path), Some(light)) = (edge, light) {
             draw::paint_path(self.pixmap, &path, light, Some(self.pixel), self.grid);
         }
+    }
+
+    /// A file's page, lifted off what is under it by a soft shadow, lit
+    /// along its top and edged with a hairline, its top-right corner
+    /// folded, and `kind`'s glyph in its color in the `scheme`.
+    fn page(&mut self, kind: Glyph, scheme: usize) {
+        let (left, top) = PAGE_INSET;
+        let (right, bottom) = (GRID - PAGE_INSET.0, GRID - PAGE_INSET.1);
+        let page = |inset: f32, drop: f32| {
+            draw::rounded_path(
+                (left + inset, top + inset + drop),
+                (right - inset, bottom - inset + drop),
+                [PAGE_RADIUS - inset; 4],
+            )
+        };
+        let pixel = self.pixel;
+        self.fill(page(-pixel / 2.0, 1.5 * pixel), with_alpha(BLACK, 22));
+        self.fill(page(0.0, pixel), with_alpha(BLACK, 48));
+        self.gradient(page(0.0, 0.0), PAPER[scheme], (top, bottom));
+        if let Some(edge) = page(pixel / 2.0, 0.0) {
+            draw::stroke_path(self.pixmap, &edge, pixel, PAGE_EDGE[scheme], self.grid);
+        }
+        let rim = (with_alpha(WHITE, 72), with_alpha(WHITE, 0));
+        self.stroke_lit(page(pixel / 2.0, 0.0), rim, (top, top + 4.0 * pixel));
+        let mut corner = PathBuilder::new();
+        corner.move_to(right - PAGE_FOLD, top);
+        corner.line_to(right - PAGE_FOLD, top + PAGE_FOLD - 2.0);
+        corner.quad_to(
+            right - PAGE_FOLD,
+            top + PAGE_FOLD,
+            right - PAGE_FOLD + 2.0,
+            top + PAGE_FOLD,
+        );
+        corner.line_to(right, top + PAGE_FOLD);
+        corner.close();
+        self.fill(corner.finish(), PAGE_FOLD_FILL[scheme]);
+        let tint = match kind {
+            Glyph::Image => IMAGE_TINT[scheme],
+            Glyph::Pdf => PDF_TINT[scheme],
+            Glyph::Text => TEXT_TINT[scheme],
+            Glyph::Code => CODE_TINT[scheme],
+            Glyph::Archive => ARCHIVE_TINT[scheme],
+            _ => PAGE_MUTED[scheme],
+        };
+        let side = pixmap_width(self.pixmap);
+        let center_y = f32::midpoint(top, bottom) + PAGE_GLYPH_DROP;
+        let center = (side / 2, to_i32((center_y / pixel).round()));
+        glyph(self.pixmap, kind, center, tint);
     }
 
     /// Strokes `path` `width` grid units wide, with round caps and joins.

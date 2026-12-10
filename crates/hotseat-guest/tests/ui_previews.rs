@@ -14,6 +14,7 @@ use hotseat_guest::apps::AppEntry;
 use hotseat_guest::damage::Rect;
 use hotseat_guest::files_app::{self, FilesView};
 use hotseat_guest::settings::{Section, SettingsView, WINDOW_SIZE};
+use hotseat_guest::shell::wm::{MenuCommand, MenuLine};
 use hotseat_guest::shell::{
     DesktopItem, DesktopKind, ShellRenderer, ShellStyle, TextRenderer, WindowManager,
 };
@@ -392,8 +393,8 @@ fn desktop_files(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
 }
 
 /// The desktop, 1280 by 800, with folders, app shortcuts and files of
-/// each kind on it, one icon right-clicked for its menu, and a browser
-/// open on the right half.
+/// each kind on it, one icon right-clicked for its menu with the pointer
+/// on Delete, and a browser open on the right half.
 fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
@@ -445,7 +446,20 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     let button = MouseButton::Right;
     wm.handle_input(&InputEvent::PointerDown { x, y, button }, Instant::now());
     wm.handle_input(&InputEvent::PointerUp { x, y, button }, Instant::now());
-    assert!(wm.context_menu().is_some(), "the icon's menu is open");
+    // The pointer rests on Delete, lit in the close button's red.
+    let delete = wm
+        .context_menu()
+        .and_then(|menu| {
+            let index = menu
+                .lines
+                .iter()
+                .position(|line| *line == MenuLine::Item(MenuCommand::Delete))?;
+            menu.item(index)
+        })
+        .expect("the icon's menu is open, with Delete");
+    let x = u16::try_from(delete.x() + delete.width() / 2).expect("x");
+    let y = u16::try_from(delete.y() + delete.height() / 2).expect("y");
+    wm.handle_input(&InputEvent::PointerMove { x, y }, Instant::now());
     let mut renderer = ShellRenderer::with_text(&wm, text()).expect("renderer");
     renderer.render(&wm, &[Rect::new_clamped(0, 0, width.into(), height.into())]);
     renderer.frame().clone()

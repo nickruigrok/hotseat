@@ -42,15 +42,20 @@ const SEGMENT_START: i32 = 10;
 const SEGMENT_PADDING: i32 = 12;
 
 /// A menu's padding around its rows, a caption's and a divider's height,
-/// and the inset of a row's label without a check mark and with one.
-const MENU_PADDING: i32 = 4;
+/// the inset of a row's label without a check mark and with one, and the
+/// gap before an item's shortcut.
+pub const MENU_PADDING: i32 = 4;
 const MENU_CAPTION: i32 = 28;
 const MENU_DIVIDER: i32 = 9;
 const MENU_LEAD: i32 = 10;
 const MENU_CHECK_LEAD: i32 = 28;
-/// A menu's narrowest and widest, and its least gap to the window's edge.
-const MENU_WIDTH: (i32, i32) = (180, 320);
-const MENU_MARGIN: i32 = 8;
+const MENU_SHORTCUT_GAP: i32 = 24;
+/// A menu's narrowest and widest, and its least gap to the bounds' edge.
+pub const MENU_WIDTH: (i32, i32) = (180, 320);
+pub const MENU_MARGIN: i32 = 8;
+/// How far a menu card's soft shadow reaches past it: its outermost
+/// layer's outset plus that layer's drop.
+pub const MENU_SHADOW_EXTENT: i32 = 12 + 6;
 /// A text field's selection band and caret.
 const SELECTION_HEIGHT: i32 = 18;
 const CARET: (i32, i32) = (2, 16);
@@ -81,15 +86,98 @@ pub struct MenuItem<'a, A> {
     pub action: A,
 }
 
-impl<A> MenuEntry<'_, A> {
+/// What kind of line a menu's line is, which sets its height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuLineKind {
+    /// Something to choose.
+    Item,
+    /// A muted line of text.
+    Caption,
+    /// A hairline between groups.
+    Divider,
+}
+
+impl MenuLineKind {
     /// The line's height.
-    const fn height(&self) -> i32 {
+    #[must_use]
+    pub const fn height(self) -> i32 {
         match self {
-            Self::Item(_) => NAV_ITEM_HEIGHT,
-            Self::Caption(_) => MENU_CAPTION,
+            Self::Item => NAV_ITEM_HEIGHT,
+            Self::Caption => MENU_CAPTION,
             Self::Divider => MENU_DIVIDER,
         }
     }
+}
+
+impl<A> MenuEntry<'_, A> {
+    /// The line's kind.
+    #[must_use]
+    pub const fn kind(&self) -> MenuLineKind {
+        match self {
+            Self::Item(_) => MenuLineKind::Item,
+            Self::Caption(_) => MenuLineKind::Caption,
+            Self::Divider => MenuLineKind::Divider,
+        }
+    }
+}
+
+/// The room a menu item's line takes: its label `label` wide, its
+/// shortcut `shortcut` wide when it has one, and room for a check mark
+/// when the menu has `checks`.
+#[must_use]
+pub const fn menu_item_width(label: i32, shortcut: Option<i32>, checks: bool) -> i32 {
+    let lead = if checks { MENU_CHECK_LEAD } else { MENU_LEAD };
+    let shortcut = match shortcut {
+        Some(width) => MENU_SHORTCUT_GAP + width,
+        None => 0,
+    };
+    lead + label + shortcut + MENU_LEAD
+}
+
+/// The room a menu caption `text` wide takes.
+#[must_use]
+pub const fn menu_caption_width(text: i32) -> i32 {
+    2 * MENU_LEAD + text
+}
+
+/// A menu card's width around its widest line, within [`MENU_WIDTH`].
+#[must_use]
+pub const fn menu_card_width(widest: i32) -> i32 {
+    let width = widest + 2 * MENU_PADDING;
+    if width < MENU_WIDTH.0 {
+        MENU_WIDTH.0
+    } else if width > MENU_WIDTH.1 {
+        MENU_WIDTH.1
+    } else {
+        width
+    }
+}
+
+/// A menu's card `width` wide holding lines `heights` tall, with its
+/// top-left corner at `at`: flipped left or up to end at `at` when it
+/// would cross `bounds` less [`MENU_MARGIN`], then kept inside them.
+#[must_use]
+pub fn menu_card_rect(at: (i32, i32), bounds: Rect, width: i32, heights: &[i32]) -> Rect {
+    let height = 2 * MENU_PADDING + heights.iter().sum::<i32>();
+    Rect::new_clamped(
+        place(at.0, width, (bounds.x(), bounds.right())),
+        place(at.1, height, (bounds.y(), bounds.bottom())),
+        width,
+        height,
+    )
+}
+
+/// The `index`th line's row in a menu `card` of lines `heights` tall.
+#[must_use]
+pub fn menu_row_rect(card: Rect, heights: &[i32], index: usize) -> Option<Rect> {
+    let height = *heights.get(index)?;
+    let above: i32 = heights.iter().take(index).sum();
+    Some(Rect::new_clamped(
+        card.x() + MENU_PADDING,
+        card.y() + MENU_PADDING + above,
+        card.width() - 2 * MENU_PADDING,
+        height,
+    ))
 }
 
 /// A faint shadow line under raised controls, and a toggle's knob shadow.
@@ -708,13 +796,28 @@ impl<'a, A: Copy> Ui<'a, A> {
         focused: bool,
         placeholder: &str,
     ) {
-        let palette = self.palette;
         if let Some(window_x) = field.take_click() {
-            let offset = self.field_offset(field, inner.width());
+            let offset = self.field_offset(field, BODY, inner.width());
             let x = window_x - inner.x() - self.origin.0 + offset;
             let caret = self.nearest_boundary(field.text(), x);
             field.select(caret..caret);
         }
+        self.field_line(inner, field, BODY, focused, placeholder);
+    }
+
+    /// `field`'s line in `style`, in `inner` and clipped to it, as
+    /// [`Ui::field_text`] draws it, for a field whose clicks are placed
+    /// elsewhere.
+    #[cfg(unix)]
+    pub fn field_line(
+        &mut self,
+        inner: Rect,
+        field: &TextField,
+        style: TextStyle,
+        focused: bool,
+        placeholder: &str,
+    ) {
+        let palette = self.palette;
         let (Ok(width), Ok(height)) = (u32::try_from(inner.width()), u32::try_from(inner.height()))
         else {
             return;
@@ -722,19 +825,16 @@ impl<'a, A: Copy> Ui<'a, A> {
         let Some(mut layer) = Pixmap::new(width, height) else {
             return;
         };
-        let offset = self.field_offset(field, inner.width());
+        let offset = self.field_offset(field, style, inner.width());
         let center_y = inner.height() / 2;
         let text = field.text();
         let selection = field.selection();
         if focused && !selection.is_empty() {
-            let start = self.prefix_width(text, selection.start) - offset;
-            let end = self.prefix_width(text, selection.end) - offset;
-            let band = Rect::new_clamped(
-                start,
-                center_y - SELECTION_HEIGHT / 2,
-                end - start,
-                SELECTION_HEIGHT,
-            );
+            let start = self.labels.cursor_x(text, selection.start, style) - offset;
+            let end = self.labels.cursor_x(text, selection.end, style) - offset;
+            let band_height = SELECTION_HEIGHT.min(inner.height());
+            let band =
+                Rect::new_clamped(start, center_y - band_height / 2, end - start, band_height);
             let color = with_alpha(palette.accent, 64);
             draw::fill_rounded(&mut layer, band, [2.0; 4], color, Transform::identity());
         }
@@ -744,25 +844,27 @@ impl<'a, A: Copy> Ui<'a, A> {
             (text, palette.text)
         };
         let x = if text.is_empty() { 0 } else { -offset };
-        if let Some(label) = self.labels.get(shown, BODY, color, i32::MAX) {
+        if let Some(label) = self.labels.get(shown, style, color, i32::MAX) {
             // The label already centers its cap height in its line box.
             let y = (inner.height() - pixmap_height(label)) / 2;
             draw::blit(&mut layer, label, x, y);
         }
         if focused && selection.is_empty() {
-            let caret_x =
-                (self.prefix_width(text, field.caret()) - offset).min(inner.width() - CARET.0);
-            let caret = Rect::new_clamped(caret_x, center_y - CARET.1 / 2, CARET.0, CARET.1);
+            let caret_x = (self.labels.cursor_x(text, field.caret(), style) - offset)
+                .min(inner.width() - CARET.0);
+            let caret_height = CARET.1.min(inner.height());
+            let caret =
+                Rect::new_clamped(caret_x, center_y - caret_height / 2, CARET.0, caret_height);
             draw::fill_rect(&mut layer, caret, palette.accent, Transform::identity());
         }
         draw::blit(self.pixmap, &layer, inner.x(), inner.y());
     }
 
-    /// How far a field's line is scrolled left to keep its caret inside a
-    /// field `width` wide.
+    /// How far a field's line in `style` is scrolled left to keep its
+    /// caret inside a field `width` wide.
     #[cfg(unix)]
-    fn field_offset(&mut self, field: &TextField, width: i32) -> i32 {
-        (self.prefix_width(field.text(), field.caret()) - width + CARET.0).max(0)
+    fn field_offset(&mut self, field: &TextField, style: TextStyle, width: i32) -> i32 {
+        (self.labels.cursor_x(field.text(), field.caret(), style) - width + CARET.0).max(0)
     }
 
     /// The width of `text`'s first `bytes`, shaped as part of `text`.
@@ -825,51 +927,52 @@ impl<'a, A: Copy> Ui<'a, A> {
         entries: &[MenuEntry<'_, A>],
         highlight: Option<usize>,
     ) -> Rect {
-        let palette = self.palette;
-        let lead = if entries.iter().any(|entry| {
-            matches!(
-                entry,
-                MenuEntry::Item(MenuItem {
-                    checked: Some(_),
-                    ..
-                })
-            )
-        }) {
-            MENU_CHECK_LEAD
-        } else {
-            MENU_LEAD
-        };
+        let width = self.menu_width(entries);
+        let heights: Vec<i32> = entries.iter().map(|entry| entry.kind().height()).collect();
+        let bounds = self.clip.translate(-self.origin.0, -self.origin.1);
+        let card = menu_card_rect(at, bounds, width, &heights);
+        self.menu_in(card, entries, highlight);
+        card
+    }
+
+    /// The width a menu of `entries` takes, within [`MENU_WIDTH`].
+    pub fn menu_width(&mut self, entries: &[MenuEntry<'_, A>]) -> i32 {
+        let checks = menu_checks(entries);
         let widest = entries
             .iter()
             .map(|entry| match entry {
                 MenuEntry::Item(item) => {
+                    let label = self.text_width(item.label, BODY);
                     let shortcut = item
                         .shortcut
-                        .map_or(0, |shortcut| 24 + self.text_width(shortcut, CAPTION));
-                    lead + self.text_width(item.label, BODY) + shortcut + MENU_LEAD
+                        .map(|shortcut| self.text_width(shortcut, CAPTION));
+                    menu_item_width(label, shortcut, checks)
                 }
-                MenuEntry::Caption(text) => 2 * MENU_LEAD + self.text_width(text, CAPTION),
+                MenuEntry::Caption(text) => menu_caption_width(self.text_width(text, CAPTION)),
                 MenuEntry::Divider => 0,
             })
             .max()
             .unwrap_or(0);
-        let width = (widest + 2 * MENU_PADDING).clamp(MENU_WIDTH.0, MENU_WIDTH.1);
-        let height = 2 * MENU_PADDING + entries.iter().map(MenuEntry::height).sum::<i32>();
-        let card = Rect::new_clamped(
-            place(at.0, width, (self.clip.x(), self.clip.right())),
-            place(at.1, height, (self.clip.y(), self.clip.bottom())),
-            width,
-            height,
-        );
+        menu_card_width(widest)
+    }
+
+    /// A popup menu of `entries` in `card`, in pixmap coordinates: a raised
+    /// card, each item's label with its shortcut muted on the right, the
+    /// destructive ones in red, captions muted and hairlines between
+    /// groups; the `highlight`ed entry is lit.
+    pub fn menu_in(&mut self, card: Rect, entries: &[MenuEntry<'_, A>], highlight: Option<usize>) {
+        let palette = self.palette;
+        let lead = if menu_checks(entries) {
+            MENU_CHECK_LEAD
+        } else {
+            MENU_LEAD
+        };
+        let heights: Vec<i32> = entries.iter().map(|entry| entry.kind().height()).collect();
         self.menu_card(card);
-        let mut y = card.y() + MENU_PADDING;
         for (index, entry) in entries.iter().enumerate() {
-            let row = Rect::new_clamped(
-                card.x() + MENU_PADDING,
-                y,
-                width - 2 * MENU_PADDING,
-                entry.height(),
-            );
+            let Some(row) = menu_row_rect(card, &heights, index) else {
+                continue;
+            };
             let center_y = row.y() + row.height() / 2;
             match entry {
                 MenuEntry::Item(item) => {
@@ -886,7 +989,7 @@ impl<'a, A: Copy> Ui<'a, A> {
                         let width = self.text_width(shortcut, CAPTION);
                         let at = (row.right() - MENU_LEAD - width, center_y);
                         self.label_centered(shortcut, at, CAPTION, palette.text_muted, width);
-                        24 + width
+                        MENU_SHORTCUT_GAP + width
                     });
                     let color = if item.danger {
                         palette.close
@@ -907,9 +1010,7 @@ impl<'a, A: Copy> Ui<'a, A> {
                 }
                 MenuEntry::Divider => self.divider(row.x() + 6, row.y() + 4, row.width() - 12),
             }
-            y += entry.height();
         }
-        card
     }
 
     /// A menu's raised card: a soft shadow under it, concentric with it,
@@ -948,6 +1049,19 @@ impl<'a, A: Copy> Ui<'a, A> {
         let color = with_alpha(self.palette.text, 64);
         self.fill(bar, 1.5, color);
     }
+}
+
+/// Whether any of a menu's `entries` is a setting, shown with a check mark.
+fn menu_checks<A>(entries: &[MenuEntry<'_, A>]) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            entry,
+            MenuEntry::Item(MenuItem {
+                checked: Some(_),
+                ..
+            })
+        )
+    })
 }
 
 /// Where a popup `size` long starts along an axis from `at`, within
