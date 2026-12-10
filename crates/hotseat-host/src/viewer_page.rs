@@ -21,6 +21,8 @@ const SCRIPT: &str = include_str!("viewer_page.js");
 const _: () = assert!(occurrences(SCRIPT.as_bytes(), b"</script") == 0);
 const _: () = assert!(occurrences(SCRIPT.as_bytes(), b"<!--") == 0);
 const _: () = assert!(occurrences(TEMPLATE.as_bytes(), b"<script") == 1);
+const _: () = assert!(occurrences(TEMPLATE.as_bytes(), b"<script>") == 1);
+const _: () = assert!(occurrences(TEMPLATE.as_bytes(), b"</script>") == 1);
 const _: () = assert!(occurrences(TEMPLATE.as_bytes(), b"/*__viewer_script__*/") == 1);
 
 /// How many times `needle`, lowercase, is in `text`, ASCII case aside.

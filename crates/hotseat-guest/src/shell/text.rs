@@ -760,7 +760,7 @@ mod tests {
     fn a_2x_label_has_twice_the_pixels_of_a_1x_one() {
         for mut text in [TextRenderer::bitmap(), TextRenderer::new(None)] {
             let once = text.rasterize("Inbox", BODY, INK, 400, 1).expect("1x");
-            let twice = text.rasterize("Inbox", BODY, INK, 800, 2).expect("2x");
+            let twice = text.rasterize("Inbox", BODY, INK, 400, 2).expect("2x");
             assert!(
                 twice.width().abs_diff(2 * once.width()) <= 2,
                 "{} vs {}",

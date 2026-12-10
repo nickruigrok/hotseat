@@ -446,13 +446,13 @@ impl Label {
     /// Its width in screen pixels.
     #[must_use]
     pub fn width(&self) -> i32 {
-        pixmap_width(&self.pixmap) / self.scale
+        pixmap_width(&self.pixmap).saturating_add(self.scale - 1) / self.scale
     }
 
     /// Its height in screen pixels.
     #[must_use]
     pub fn height(&self) -> i32 {
-        pixmap_height(&self.pixmap) / self.scale
+        pixmap_height(&self.pixmap).saturating_add(self.scale - 1) / self.scale
     }
 
     /// Draws it over `pixmap`, whose pixels are at the label's scale, with

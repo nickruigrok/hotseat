@@ -165,6 +165,7 @@ impl Dispatch<WlCompositor, ()> for State {
                     return;
                 }
                 let xwayland = state.is_xwayland(&surface);
+                send_preferred_scale(&surface, state.scale());
                 state.surfaces.insert(
                     surface.id(),
                     Surface {

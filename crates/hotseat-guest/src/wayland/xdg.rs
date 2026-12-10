@@ -139,6 +139,11 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
                     .resource
                     .configure(rect.x(), rect.y(), rect.width(), rect.height());
                 xdg.resource.configure(serial);
+                for output in &state.outputs {
+                    if output.id().same_client_as(&surface.id()) {
+                        surface.enter(output);
+                    }
+                }
             }
             if detached {
                 xdg.initial_commit = false;

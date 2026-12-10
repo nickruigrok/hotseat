@@ -119,6 +119,8 @@ const ACCENT_FADE: Duration = Duration::from_millis(180);
 pub struct ShellRenderer {
     /// The buffer pixels drawn to each screen pixel.
     scale: i32,
+    /// The scale `frame` was last drawn at.
+    frame_scale: i32,
     frame: Arc<Pixmap>,
     /// Earlier frames, oldest first, drawn into next while the encoder
     /// still holds `frame`; each with what it lacks of `frame`, what was
@@ -295,6 +297,7 @@ impl ShellRenderer {
         let (width, height) = wm.size();
         Some(Self {
             scale: 1,
+            frame_scale: 1,
             frame: Arc::new(Pixmap::new(
                 u32::try_from(width).ok()?,
                 u32::try_from(height).ok()?,
@@ -323,6 +326,8 @@ impl ShellRenderer {
             self.scale = scale;
             self.labels.set_scale(scale);
             self.desktop_labels.clear();
+            self.spares.clear();
+            self.prev_wallpaper = None;
         }
     }
 
@@ -358,7 +363,9 @@ impl ShellRenderer {
         self.now = now;
         let (frame_width, frame_height) = self.frame_size(wm);
         let key = wallpaper_key(frame_width, frame_height, wm.style(), self.scale);
-        let same_size = |cached: &CachedWallpaper| cached.key.0 == key.0 && cached.key.1 == key.1;
+        let same_size = |cached: &CachedWallpaper| {
+            cached.key.0 == key.0 && cached.key.1 == key.1 && cached.key.6 == key.6
+        };
         self.prev_wallpaper = self
             .prev_wallpaper
             .take()
@@ -423,12 +430,14 @@ impl ShellRenderer {
         let (width, height) = wm.size();
         let screen = Rect::new_clamped(0, 0, width, height);
         let size = self.frame_size(wm);
-        let resized = (self.frame.width(), self.frame.height()) != size;
+        let resized =
+            (self.frame.width(), self.frame.height()) != size || self.frame_scale != self.scale;
         if resized {
             let Some(frame) = Pixmap::new(size.0, size.1) else {
                 return Vec::new();
             };
             self.frame = Arc::new(frame);
+            self.frame_scale = self.scale;
             self.spares.clear();
         }
         if self.themed && self.font != wm.style().font {
@@ -3252,5 +3261,30 @@ mod tests {
             assert!(wm.desktop_rename().is_some(), "renaming");
             assert_matches_full_redraw(&wm, &incremental);
         }
+    }
+
+    /// Switching scale while keeping identical physical frame dimensions
+    /// (e.g. 800x600@2x -> 1600x1200@1x) still redraws the whole frame and
+    /// drops stale wallpaper fades and spares.
+    #[test]
+    fn rescaling_at_equal_physical_size_redraws_everything() {
+        let mut wm = WindowManager::new(800, 600, Theme::Mode(ColorScheme::Light), SeatMode::Human);
+        let mut renderer = ShellRenderer::with_text(&wm, TextRenderer::bitmap()).expect("renderer");
+        renderer.set_scale(2);
+        let start = Instant::now();
+        renderer.tick(&wm, start);
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, 800, 600)]);
+        assert_eq!(
+            (renderer.frame().width(), renderer.frame().height()),
+            (1600, 1200)
+        );
+
+        // Transition to 1600x1200@1x (same 1600x1200 physical buffer).
+        wm.resize_viewport(1600, 1200);
+        renderer.set_scale(1);
+        renderer.tick(&wm, start + Duration::from_millis(16));
+        let drawn = renderer.render(&wm, &[]);
+        assert_eq!(drawn, vec![Rect::new_clamped(0, 0, 1600, 1200)]);
+        assert_matches_full_redraw(&wm, &renderer);
     }
 }

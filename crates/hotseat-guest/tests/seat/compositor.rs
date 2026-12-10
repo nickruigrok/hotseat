@@ -1361,6 +1361,12 @@ fn a_2x_screen_takes_2x_buffers_and_streams_every_pixel_of_them() {
 
     let qh = client.queue.handle();
     let surface = client.compositor.create_surface(&qh, ());
+    client.roundtrip();
+    assert_eq!(
+        client.app.preferred_scale,
+        Some(2),
+        "every surface hears preferred_buffer_scale on creation"
+    );
     let xdg = client.wm_base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg.get_toplevel(&qh, ());
     surface.commit();
@@ -1426,6 +1432,9 @@ fn a_resized_screen_changes_its_scale_with_its_size() {
     assert_eq!(client.app.output_scale, Some(1));
     assert_eq!(client.app.preferred_scale, Some(1));
     for (viewport, mode, scale) in [
+        (size(1280, 800, 2.0), (2560, 1600), 2),
+        // Equal physical pixels across a 2x -> 1x transition still rescales cleanly.
+        (size(2560, 1600, 1.0), (2560, 1600), 1),
         (size(1280, 800, 2.0), (2560, 1600), 2),
         (size(1280, 800, 1.0), (1280, 800), 1),
     ] {

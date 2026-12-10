@@ -1166,6 +1166,9 @@ impl Compositor {
             .wm
             .resize_viewport(viewport.width, viewport.height);
         self.state.wm_has_damage = true;
+        // StreamFrame::Config resets the viewer's VideoDecoder even when
+        // physical frame dimensions stay identical across a scale switch.
+        self.restart_stream = true;
         self.state.send_output_modes();
         if rescaled {
             // Every window's pixels are drawn again at the new scale until
