@@ -5,11 +5,14 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use hotseat_guest::a11y::{A11yBackend, A11yError, Accessible, RawA11yNode};
 use hotseat_guest::apps::{Trust, discover_apps};
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
+use hotseat_guest::damage::Rect;
 use hotseat_guest::egress::Upstream;
 use hotseat_guest::shell::wm::WindowManager;
 use hotseat_guest::shell_ipc::{self, ShellClient, ShellRequest};
@@ -84,6 +87,7 @@ impl Guest {
             apps_dirs: Vec::new(),
             icon_dirs: Vec::new(),
             dbus_daemon: None,
+            a11y: None,
         };
         configure(&mut config);
         let thread = thread::spawn(move || control::run(&config));
@@ -150,9 +154,20 @@ impl Guest {
 
     /// Runs an agent action and returns its outcome.
     fn act(&mut self, action: ControlAction) -> ActionOutcome {
+        let id = self.start_action(action);
+        self.result(id)
+    }
+
+    /// Sends an agent action, not waiting for it: returns its id.
+    fn start_action(&mut self, action: ControlAction) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.send(&HostMessage::Action { id, action });
+        id
+    }
+
+    /// The outcome of action `id`.
+    fn result(&mut self, id: u64) -> ActionOutcome {
         self.until(|message| match message {
             GuestMessage::ActionResult { id: done, result } if done == id => Some(result),
             _ => None,
@@ -871,9 +886,7 @@ fn apps_reach_the_hosts_egress_proxy_through_the_seats_loopback() {
     // Seat's home, as Chromium 136 and later need for remote debugging.
     let profile = format!(
         "--user-data-dir={}",
-        hotseat_guest::init::seat_home(None)
-            .join(".config/hotseat-chromium")
-            .display()
+        guest.dir.join("home/.config/hotseat-chromium").display()
     );
     assert_eq!(
         lines.get(1..7),
@@ -985,7 +998,7 @@ fn written(path: &std::path::Path) -> String {
 }
 
 /// The middle of `rect`, as a point to click.
-fn middle(rect: hotseat_guest::damage::Rect) -> Point {
+fn middle(rect: Rect) -> Point {
     Point {
         x: u16::try_from(rect.x() + rect.width() / 2).expect("x"),
         y: u16::try_from(rect.y() + rect.height() / 2).expect("y"),
@@ -1251,6 +1264,252 @@ fn a_ref_whose_window_moved_or_resized_is_stale() {
     let by_ref = ControlAction::Click(ClickAction::left(ClickTarget::Ref("e1".to_owned())));
     assert_eq!(refused(guest.act(by_ref)), "stale_ref");
     assert_eq!(presses(&pointer(&mut app)), before);
+}
+
+/// An app exposing one button far below its window's client area. Asked
+/// to scroll it into view, it tells `entered` and waits on `release` for
+/// where the button comes to rest in the window, or `None` to refuse.
+#[derive(Debug)]
+struct Scroller {
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<Option<Rect>>>,
+    extents: Mutex<Option<Rect>>,
+}
+
+impl A11yBackend for Scroller {
+    fn snapshot(&self, _: &str, _: u8) -> Result<Vec<RawA11yNode>, A11yError> {
+        Ok(vec![RawA11yNode {
+            role: "push button".to_owned(),
+            name: "Send".to_owned(),
+            bounds: *self.extents.lock().expect("lock"),
+            object: Some((":1.7".to_owned(), "/send".to_owned())),
+            children: Vec::new(),
+        }])
+    }
+
+    fn scroll_to(&self, _: &Accessible) -> Result<(), A11yError> {
+        self.entered.lock().expect("lock").send(()).expect("told");
+        let rest = self.release.lock().expect("lock").recv().ok().flatten();
+        let Some(rest) = rest else {
+            return Err(A11yError("can't scroll".to_owned()));
+        };
+        *self.extents.lock().expect("lock") = Some(rest);
+        Ok(())
+    }
+
+    fn extents(&self, _: &Accessible) -> Result<Option<Rect>, A11yError> {
+        Ok(*self.extents.lock().expect("lock"))
+    }
+}
+
+/// A guest whose one window's button, `e2`, must scroll into view, and
+/// the test's ends of its [`Scroller`].
+struct Unscrolled {
+    guest: Guest,
+    app: Client,
+    toplevel: wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel,
+    window: WindowInfo,
+    entered: mpsc::Receiver<()>,
+    release: mpsc::Sender<Option<Rect>>,
+}
+
+impl Unscrolled {
+    fn start() -> Self {
+        let (told, entered) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let scroller = Arc::new(Scroller {
+            entered: Mutex::new(told),
+            release: Mutex::new(released),
+            extents: Mutex::new(Rect::new(10, 5000, 40, 20)),
+        });
+        let mut guest = Guest::start_in(test_dir(), Viewport::default(), |config| {
+            config.a11y = Some(scroller);
+        });
+        let mut app = Client::connect(&guest.wayland);
+        let (_surface, _xdg, toplevel) = open_red_toplevel(&mut app);
+        let window = guest.windows().remove(0);
+        let ActionData::A11yTree { tree } = guest.ok(a11y_tree(None)) else {
+            panic!("not a tree");
+        };
+        let button = &tree.nodes[0].children[0];
+        assert_eq!((button.element_ref.as_str(), button.bounds), ("e2", None));
+        Self {
+            guest,
+            app,
+            toplevel,
+            window,
+            entered,
+            release,
+        }
+    }
+
+    /// Clicks `e2`, guarded by its window's focus when `guarded`, and
+    /// waits for the app to be asked to scroll it: returns the click's id.
+    fn click(&mut self, guarded: bool) -> u64 {
+        let id = self.guest.start_action(ControlAction::Click(ClickAction {
+            target: ClickTarget::Ref("e2".to_owned()),
+            button: MouseButton::Left,
+            clicks: ClickCount::Single,
+            expected_window_id: guarded.then(|| self.window.id.clone()),
+        }));
+        self.entered.recv_timeout(TIMEOUT).expect("asked to scroll");
+        id
+    }
+
+    /// Lets the app scroll the button to `rest`, or refuse, then answers
+    /// the click `id`.
+    fn release(&mut self, id: u64, rest: Option<Rect>) -> ActionOutcome {
+        self.release.send(rest).expect("released");
+        self.guest.result(id)
+    }
+
+    fn presses(&mut self) -> usize {
+        presses(&pointer(&mut self.app))
+    }
+}
+
+#[test]
+fn a_ref_below_the_fold_is_scrolled_into_view_and_clicked_where_it_rests() {
+    let mut seat = Unscrolled::start();
+    let id = seat.click(true);
+    let clicked = seat.release(id, Rect::new(10, 20, 40, 20));
+    assert_eq!(
+        clicked,
+        ActionOutcome::Ok {
+            data: ActionData::Empty
+        }
+    );
+    // The button's middle, in the app's own coordinates.
+    let events = pointer(&mut seat.app);
+    assert!(
+        events.contains(&PointerEvent::Motion(30.0, 30.0)),
+        "{events:?}"
+    );
+    assert_eq!(presses(&events), 1);
+    let reported = seat.guest.until(|message| match message {
+        GuestMessage::Event {
+            event: SeatEvent::ActionPerformed { action, .. },
+        } => Some(action),
+        _ => None,
+    });
+    assert!(matches!(reported, ControlAction::Click(_)), "{reported:?}");
+}
+
+#[test]
+fn a_ref_that_stays_below_the_fold_or_wont_scroll_clicks_nothing() {
+    let mut seat = Unscrolled::start();
+    let id = seat.click(false);
+    let still = seat.release(id, Rect::new(10, 4000, 40, 20));
+    assert_eq!(refused(still), "element_offscreen");
+    let id = seat.click(false);
+    assert_eq!(refused(seat.release(id, None)), "element_offscreen");
+    assert_eq!(seat.presses(), 0);
+}
+
+#[test]
+fn a_person_taking_over_while_it_scrolls_gets_no_click() {
+    let mut seat = Unscrolled::start();
+    let id = seat.click(false);
+    seat.guest.set_mode(SeatMode::Human, "person");
+    let refused_click = seat.release(id, Rect::new(10, 20, 40, 20));
+    assert_eq!(refused(refused_click), "seat_in_human_mode");
+    assert_eq!(seat.presses(), 0);
+}
+
+#[test]
+fn a_window_that_moves_or_loses_focus_while_it_scrolls_gets_no_click() {
+    // Maximized: moved and resized under the button.
+    let mut seat = Unscrolled::start();
+    let id = seat.click(false);
+    seat.toplevel.set_maximized();
+    seat.app.roundtrip();
+    let deadline = Instant::now() + TIMEOUT;
+    while seat.guest.windows()[0].width == seat.window.width {
+        assert!(Instant::now() < deadline, "the window never maximized");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        refused(seat.release(id, Rect::new(10, 20, 40, 20))),
+        "stale_ref"
+    );
+    assert_eq!(seat.presses(), 0);
+
+    // Minimized.
+    let mut seat = Unscrolled::start();
+    let id = seat.click(false);
+    seat.toplevel.set_minimized();
+    seat.app.roundtrip();
+    let deadline = Instant::now() + TIMEOUT;
+    while !seat.guest.windows()[0].minimized {
+        assert!(Instant::now() < deadline, "the window never minimized");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        refused(seat.release(id, Rect::new(10, 20, 40, 20))),
+        "stale_ref"
+    );
+    assert_eq!(seat.presses(), 0);
+
+    // Another window takes the focus a guarded click names.
+    let mut seat = Unscrolled::start();
+    let id = seat.click(true);
+    let mut other = Client::connect(&seat.guest.wayland);
+    open_red_window(&mut other);
+    let deadline = Instant::now() + TIMEOUT;
+    while seat
+        .guest
+        .windows()
+        .iter()
+        .any(|window| window.id == seat.window.id && window.focused)
+    {
+        assert!(Instant::now() < deadline, "the focus never moved");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let refused_click = seat.release(id, Rect::new(10, 20, 40, 20));
+    assert_eq!(refused(refused_click), "window_focus_mismatch");
+    assert_eq!(seat.presses(), 0);
+
+    // Closed.
+    let mut seat = Unscrolled::start();
+    let id = seat.click(false);
+    seat.toplevel.destroy();
+    seat.app.roundtrip();
+    let deadline = Instant::now() + TIMEOUT;
+    while !seat.guest.windows().is_empty() {
+        assert!(Instant::now() < deadline, "the window never closed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        refused(seat.release(id, Rect::new(10, 20, 40, 20))),
+        "stale_ref"
+    );
+}
+
+#[test]
+fn a_click_scrolled_for_a_host_that_left_is_dropped() {
+    let mut seat = Unscrolled::start();
+    let id = seat.click(false);
+    seat.guest
+        .host
+        .shutdown(std::net::Shutdown::Both)
+        .expect("hung up");
+    seat.guest.reconnect();
+    assert!(matches!(seat.guest.recv(), GuestMessage::Ready { .. }));
+    seat.release
+        .send(Rect::new(10, 20, 40, 20))
+        .expect("released");
+    // Long past the scroll settling: then nothing of it reaches the new
+    // host, and the app got no click.
+    thread::sleep(Duration::from_millis(750));
+    let windows = seat.guest.start_action(ControlAction::Windows);
+    seat.guest.until(|message| match message {
+        GuestMessage::ActionResult { id: stale, .. } if stale == id => {
+            panic!("the old host's click was answered to the new one")
+        }
+        GuestMessage::ActionResult { id: done, .. } => (done == windows).then_some(()),
+        _ => None,
+    });
+    assert_eq!(seat.presses(), 0);
 }
 
 #[test]

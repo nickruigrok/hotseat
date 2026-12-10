@@ -15,7 +15,9 @@
 //! mode. `cdp` and `a11y_tree` actions are the arbiter's like any other:
 //! the [`Session`] admits them, then hands them back to the I/O thread as
 //! an [`IoJob`], to run against the browser or the accessibility bus
-//! without holding up the desktop.
+//! without holding up the desktop. So does a ref click whose element must
+//! be scrolled into view first: the I/O thread scrolls it, then hands the
+//! click back as [`Command::Scrolled`], which the arbiter admits again.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -53,15 +55,19 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::a11y::atspi::AtSpi;
-use crate::a11y::{self, A11yBackend, A11yRequest, RefMap, WindowsOnly};
+use crate::a11y::{
+    self, A11yBackend, A11yError, A11yRequest, Aim, Hidden, RefError, RefMap, WindowsOnly,
+};
 use crate::apps::AppSources;
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
 use crate::cdp::{self, Browser, DefaultTarget};
+use crate::damage::Rect;
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::files::FilesRoot;
-use crate::init::{self, AppLauncher, SeatUser, seat_home};
+use crate::init::{self, AppLauncher, SeatUser};
 use crate::mime;
+use crate::profile;
 use crate::shell::DesktopDir;
 use crate::shell_ipc::{self, FileHandler, ShellInfo, ShellRequest, ShellResponse};
 use crate::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
@@ -94,8 +100,6 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const CDP_QUEUE: usize = 256;
 /// The browser's flag naming its profile directory.
 const USER_DATA_DIR: &str = "--user-data-dir";
-/// The browser's profile, in the Seat's home.
-const BROWSER_PROFILE: &str = ".config/hotseat-chromium";
 
 /// The most desktop file drops waiting to be copied onto the desktop; past
 /// this the copy worker is saturated and newer drops are refused rather than
@@ -113,6 +117,41 @@ pub enum Command {
     Shell(ShellRequest, oneshot::Sender<ShellResponse>),
     /// Re-scan the desktop folder after off-thread file copies finish.
     DesktopRefresh,
+    /// A ref click's element, scrolled into view: click it.
+    Scrolled(Scrolled),
+}
+
+/// A ref click whose element the I/O thread scrolled into view, or
+/// failed to.
+#[derive(Debug)]
+pub struct Scrolled {
+    /// The host connection it came on.
+    epoch: u64,
+    /// The action's id.
+    id: u64,
+    unseen: Box<Unseen>,
+    /// Where the click lands now.
+    at: Result<Point, A11yError>,
+}
+
+/// A ref click on an element outside its window's visible client area.
+#[derive(Debug, Clone)]
+struct Unseen {
+    click: ClickAction,
+    element_ref: String,
+    /// The element's window, and its frame and client area when the tree
+    /// was read.
+    window_id: String,
+    rects: Option<(Rect, Rect)>,
+    hidden: Hidden,
+}
+
+/// Where a click lands.
+enum Landing {
+    /// Here.
+    At(Point),
+    /// Nowhere until its element is scrolled into view.
+    Unseen(Box<Unseen>),
 }
 
 /// An action the [`Session`] admitted, for the I/O thread to run.
@@ -149,6 +188,11 @@ enum Work {
         request: A11yRequest,
         backend: Arc<dyn A11yBackend>,
         refs: Arc<Mutex<RefMap>>,
+    },
+    /// A ref click: its element scrolled into view through `backend`.
+    Scroll {
+        unseen: Box<Unseen>,
+        backend: Arc<dyn A11yBackend>,
     },
 }
 
@@ -371,6 +415,7 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
         desktop_drops,
         shell,
     } = link;
+    let wake = Arc::new(wake);
     serve_shell(shell, &commands, &wake)?;
     serve_desktop_drops(desktop_drops, &commands, &wake)?;
     spawn_egress(egress, &shutdown);
@@ -423,7 +468,7 @@ async fn serve_async(endpoint: BoundEndpoint, link: Link) -> io::Result<()> {
             tasks: &tasks,
         };
         let reading = read_host(&connection, &commands, &wake, &in_flight, serving);
-        let jobs = run_jobs(&mut jobs, epoch, serving);
+        let jobs = run_jobs(&mut jobs, epoch, serving, (&commands, &wake));
         let writing = write_guest(
             &connection,
             &mut messages,
@@ -528,15 +573,22 @@ fn serve_desktop_drops(
 }
 
 /// Runs the actions the session admitted for this connection, each on its
-/// own task; those for an earlier connection are dropped. Never returns:
-/// the jobs end with the connection.
-async fn run_jobs(jobs: &mut UnboundedReceiver<IoJob>, epoch: u64, serving: Serving<'_>) {
+/// own task; those for an earlier connection are dropped. A scrolled ref
+/// click goes back to the compositor's thread through `commands`, woken by
+/// `wake`. Never returns: the jobs end with the connection.
+async fn run_jobs(
+    jobs: &mut UnboundedReceiver<IoJob>,
+    epoch: u64,
+    serving: Serving<'_>,
+    (commands, wake): (&Sender<Command>, &Arc<UnixStream>),
+) {
     while let Some(job) = jobs.recv().await {
         if job.epoch != epoch {
             continue;
         }
         let browser = serving.browser;
         let replies = serving.replies.clone();
+        let (commands, wake) = (commands.clone(), Arc::clone(wake));
         let _ = serving.tasks.spawn(async move {
             let IoJob {
                 id, action, work, ..
@@ -548,6 +600,21 @@ async fn run_jobs(jobs: &mut UnboundedReceiver<IoJob>, epoch: u64, serving: Serv
                     backend,
                     refs,
                 } => read_a11y(request, backend, &refs).await,
+                Work::Scroll { unseen, backend } => {
+                    let hidden = unseen.hidden.clone();
+                    let scroll = move || a11y::scroll_into_view(backend.as_ref(), &hidden);
+                    let at = tokio::task::spawn_blocking(scroll)
+                        .await
+                        .unwrap_or_else(|failure| Err(A11yError(failure.to_string())));
+                    let scrolled = Scrolled {
+                        epoch,
+                        id,
+                        unseen,
+                        at,
+                    };
+                    let _ = send(&commands, &wake, Command::Scrolled(scrolled));
+                    return;
+                }
             };
             let ran = matches!(result, ActionOutcome::Ok { .. });
             let answered = replies
@@ -1301,6 +1368,13 @@ impl Session {
                 compositor.refresh_desktop();
                 return ControlFlow::Continue(());
             }
+            Command::Scrolled(scrolled) => {
+                // A later connection never hears of an earlier one's click.
+                if scrolled.epoch == self.epoch {
+                    self.click_scrolled(compositor, scrolled);
+                }
+                return ControlFlow::Continue(());
+            }
         };
         match message {
             HostMessage::Stream(frame) => self.viewer_frame(compositor, frame),
@@ -1344,16 +1418,8 @@ impl Session {
                 action: action @ (ControlAction::Cdp { .. } | ControlAction::A11yTree { .. }),
             } => self.io_action(compositor, id, &action),
             HostMessage::Action { id, action } => {
-                let result = self.action(compositor, &action);
-                let ran = matches!(result, ActionOutcome::Ok { .. });
-                compositor.emit(GuestMessage::ActionResult { id, result });
-                if ran {
-                    compositor.emit(GuestMessage::Event {
-                        event: SeatEvent::ActionPerformed {
-                            actor_id: AGENT_ACTOR.to_owned(),
-                            action: action.redacted(),
-                        },
-                    });
+                if let Some(result) = self.action(compositor, id, &action) {
+                    answer(compositor, id, action, result);
                 }
             }
             HostMessage::Refresh => compositor.refresh(),
@@ -1578,14 +1644,95 @@ impl Session {
     }
 
     /// Runs an agent action if the arbiter lets the agent, atomically with
-    /// respect to mode changes.
-    fn action(&self, compositor: &mut Compositor, action: &ControlAction) -> ActionOutcome {
+    /// respect to mode changes: its outcome, or `None` once a ref click
+    /// went to the I/O thread to scroll its element into view first.
+    fn action(
+        &self,
+        compositor: &mut Compositor,
+        id: u64,
+        action: &ControlAction,
+    ) -> Option<ActionOutcome> {
         let arbiter = &self.arbiter;
-        let run = || run_action(arbiter, compositor, &lock(&self.refs), action);
+        let run = || match run_action(arbiter, compositor, &lock(&self.refs), action) {
+            Ok(outcome) => Some(outcome),
+            Err(unseen) => self.scroll_first(id, action, unseen),
+        };
         match arbiter.dispatch_agent_action(action, run) {
             Ok(outcome) => outcome,
-            Err(refused) => refusal(refused),
+            Err(refused) => Some(refusal(refused)),
         }
+    }
+
+    /// Hands `unseen` to the I/O thread to scroll into view: `None` once it
+    /// has, else the refusal.
+    fn scroll_first(
+        &self,
+        id: u64,
+        action: &ControlAction,
+        unseen: Box<Unseen>,
+    ) -> Option<ActionOutcome> {
+        let element_ref = unseen.element_ref.clone();
+        let job = IoJob {
+            epoch: self.epoch,
+            id,
+            action: action.clone(),
+            work: Work::Scroll {
+                unseen,
+                backend: Arc::clone(&self.a11y),
+            },
+        };
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        (!sent).then(|| offscreen(&element_ref, "the Seat can't scroll it into view"))
+    }
+
+    /// Clicks where a ref's element came to rest once scrolled into view,
+    /// if the arbiter still lets the agent, its window still has focus when
+    /// the click names one, and the element's window hasn't moved.
+    fn click_scrolled(&self, compositor: &mut Compositor, scrolled: Scrolled) {
+        let Scrolled { id, unseen, at, .. } = scrolled;
+        let action = ControlAction::Click(unseen.click.clone());
+        let run = || {
+            if let Some(refused) = unfocused(compositor, &action) {
+                return refused;
+            }
+            let element_ref = &unseen.element_ref;
+            if let Err(refused) = unmoved(compositor, element_ref, &unseen.window_id, unseen.rects)
+            {
+                return refused;
+            }
+            // The screen may have shrunk while it scrolled.
+            let screen = compositor.viewport();
+            match at {
+                Ok(at) if at.x < screen.width && at.y < screen.height => {
+                    play(compositor, &click_events(at, &unseen.click))
+                }
+                Ok(_) => offscreen(element_ref, "the screen shrank while it scrolled"),
+                Err(failure) => offscreen(element_ref, &failure.to_string()),
+            }
+        };
+        let result = match self.arbiter.dispatch_agent_action(&action, run) {
+            Ok(outcome) => outcome,
+            Err(refused) => refusal(refused),
+        };
+        answer(compositor, id, action, result);
+    }
+}
+
+/// Answers action `id` with `result` and, when it ran, tells the host the
+/// agent performed it.
+fn answer(compositor: &mut Compositor, id: u64, action: ControlAction, result: ActionOutcome) {
+    let ran = matches!(result, ActionOutcome::Ok { .. });
+    compositor.emit(GuestMessage::ActionResult { id, result });
+    if ran {
+        compositor.emit(GuestMessage::Event {
+            event: SeatEvent::ActionPerformed {
+                actor_id: AGENT_ACTOR.to_owned(),
+                action: action.redacted(),
+            },
+        });
     }
 }
 
@@ -1675,25 +1822,59 @@ fn play(compositor: &mut Compositor, events: &[InputEvent]) -> ActionOutcome {
     ok(ActionData::Empty)
 }
 
+/// Refuses a click on `element_ref` that would land outside its window.
+fn offscreen(element_ref: &str, why: &str) -> ActionOutcome {
+    error(
+        "element_offscreen",
+        format!(
+            "{element_ref:?} is outside its window's visible area: {why}; scroll it into view, \
+             or read the accessibility tree again"
+        ),
+    )
+}
+
 /// Where `click` lands: its point, or where its ref's element is in the
-/// last accessibility tree, if its window is still open.
+/// last accessibility tree, if its window is still where it was.
 fn click_point(
     compositor: &Compositor,
     refs: &RefMap,
     click: &ClickAction,
-) -> Result<Point, ActionOutcome> {
+) -> Result<Landing, ActionOutcome> {
     let element_ref = match &click.target {
-        ClickTarget::Point(point) => return Ok(*point),
+        ClickTarget::Point(point) => return Ok(Landing::At(*point)),
         ClickTarget::Ref(element_ref) => element_ref,
     };
-    let (window_id, point) = refs.resolve(element_ref).map_err(|failure| {
-        error(
+    let (window_id, aim) = refs.resolve(element_ref).map_err(|failure| match failure {
+        RefError::NotFound => error(
             "element_not_found",
             format!("{element_ref:?}: {failure}; read the accessibility tree again"),
-        )
+        ),
+        RefError::Offscreen => offscreen(element_ref, "it can't be scrolled there"),
     })?;
-    // A minimized, moved or resized window isn't under its element any more:
-    // clicking there would land on another control or whatever lies beneath.
+    let rects = refs.window_rects();
+    unmoved(compositor, element_ref, window_id, rects)?;
+    Ok(match aim {
+        Aim::At(point) => Landing::At(point),
+        Aim::Hidden(hidden) => Landing::Unseen(Box::new(Unseen {
+            click: click.clone(),
+            element_ref: element_ref.clone(),
+            window_id: window_id.to_owned(),
+            rects,
+            hidden,
+        })),
+    })
+}
+
+/// Refuses a click on `element_ref` once its window has closed, or been
+/// minimized, moved or resized since its frame and client area were
+/// `rects`: it isn't under its element any more, and the click would land
+/// on another control or whatever lies beneath.
+fn unmoved(
+    compositor: &Compositor,
+    element_ref: &str,
+    window_id: &str,
+    rects: Option<(Rect, Rect)>,
+) -> Result<(), ActionOutcome> {
     let gone = match compositor
         .windows()
         .iter()
@@ -1705,8 +1886,8 @@ fn click_point(
             let current = compositor
                 .a11y_window(Some(window_id))
                 .map(|window| (window.frame, window.client));
-            if current.is_some() && current == refs.window_rects() {
-                return Ok(point);
+            if current.is_some() && current == rects {
+                return Ok(());
             }
             "moved or resized"
         }
@@ -1715,6 +1896,14 @@ fn click_point(
         "stale_ref",
         format!("{element_ref:?}'s window {gone}; read the accessibility tree again"),
     ))
+}
+
+/// Refuses `action` when the window it names doesn't have focus, before
+/// any input: a guarded action sends none to the wrong window.
+fn unfocused(compositor: &Compositor, action: &ControlAction) -> Option<ActionOutcome> {
+    let expected = action.expected_window_id()?;
+    let focused = compositor.focused_window_id();
+    (focused.as_deref() != Some(expected)).then(|| focus_mismatch(expected, focused.as_deref()))
 }
 
 /// A click's events: to the point, then the button pressed once or twice.
@@ -1762,22 +1951,21 @@ fn focus_mismatch(expected: &str, focused: Option<&str>) -> ActionOutcome {
     )
 }
 
+/// Runs `action`: its outcome, or the ref click whose element must be
+/// scrolled into view first.
 fn run_action(
     arbiter: &Arbiter,
     compositor: &mut Compositor,
     refs: &RefMap,
     action: &ControlAction,
-) -> ActionOutcome {
-    // Before any input: a guarded action sends none to the wrong window.
-    if let Some(expected) = action.expected_window_id() {
-        let focused = compositor.focused_window_id();
-        if focused.as_deref() != Some(expected) {
-            return focus_mismatch(expected, focused.as_deref());
-        }
+) -> Result<ActionOutcome, Box<Unseen>> {
+    if let Some(refused) = unfocused(compositor, action) {
+        return Ok(refused);
     }
-    match action {
+    Ok(match action {
         ControlAction::Click(click) => match click_point(compositor, refs, click) {
-            Ok(at) => play(compositor, &click_events(at, click)),
+            Ok(Landing::At(at)) => play(compositor, &click_events(at, click)),
+            Ok(Landing::Unseen(unseen)) => return Err(unseen),
             Err(refused) => refused,
         },
         &ControlAction::Move { x, y } => play(compositor, &[InputEvent::PointerMove { x, y }]),
@@ -1862,7 +2050,7 @@ fn run_action(
                     show_transition(compositor, transition, Some(reason.clone()));
                 }
                 Ok(None) => {}
-                Err(refused) => return refusal(refused),
+                Err(refused) => return Ok(refusal(refused)),
             }
             compositor.emit(GuestMessage::Event {
                 event: SeatEvent::HumanRequested {
@@ -1871,7 +2059,7 @@ fn run_action(
             });
             ok(ActionData::Empty)
         }
-    }
+    })
 }
 
 // ---- Wiring -----------------------------------------------------------------
@@ -1935,6 +2123,9 @@ pub struct GuestConfig {
     /// their accessibility trees too; without one, a tree holds only the
     /// window itself.
     pub dbus_daemon: Option<OsString>,
+    /// What reads the apps' accessibility trees: AT-SPI2 on their session
+    /// bus unless given.
+    pub a11y: Option<Arc<dyn A11yBackend>>,
 }
 
 impl GuestConfig {
@@ -2035,6 +2226,11 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         x11.as_ref().map(|(socket, _)| socket.display()),
         bus.as_ref(),
     );
+    let fresh = FreshBrowser {
+        home: (!names_profile(&config.browser_args)).then(|| config.home.clone()),
+        user: config.user,
+        cdp_port: config.cdp_port,
+    };
     let mut compositor = Compositor::new(
         &socket,
         Desktop {
@@ -2044,7 +2240,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         },
         Arc::clone(&encoder),
         Box::new(message_sink(messages_out, dropped_reply)),
-        Box::new(move |request| start_app(&launcher, request)),
+        Box::new(move |request| start_app(&launcher, &fresh, request)),
     )?;
     show_apps(&mut compositor, config);
     if let Some(user) = config.user {
@@ -2059,7 +2255,10 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         ));
     }
 
-    let a11y = Arc::new(AtSpi::new(config.runtime_dir.join(init::SESSION_BUS)));
+    let a11y = config
+        .a11y
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtSpi::new(config.runtime_dir.join(init::SESSION_BUS))));
     let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config))
         .with_jobs(jobs_out)
         .with_desktop_drops(drops_out)
@@ -2196,20 +2395,24 @@ fn browser_args(config: &GuestConfig, proxy: Option<&str>) -> Vec<OsString> {
     args.push(format!("--remote-debugging-port={}", config.cdp_port).into());
     // Chromium 136 and later refuse remote debugging on their default
     // profile: the Seat's lives in its home, so it persists with it.
-    let named = config.browser_args.iter().any(|arg| {
+    if !names_profile(&config.browser_args) {
+        let mut flag = OsString::from(format!("{USER_DATA_DIR}="));
+        flag.push(profile::user_data_dir(&config.home));
+        args.push(flag);
+    }
+    args
+}
+
+/// Whether the browser's configured `args` name its profile.
+fn names_profile(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
         arg.to_str().is_some_and(|arg| {
             arg == USER_DATA_DIR
                 || arg
                     .strip_prefix(USER_DATA_DIR)
                     .is_some_and(|rest| rest.starts_with('='))
         })
-    });
-    if !named {
-        let mut flag = OsString::from(format!("{USER_DATA_DIR}="));
-        flag.push(seat_home(config.user).join(BROWSER_PROFILE));
-        args.push(flag);
-    }
-    args
+    })
 }
 
 /// What starts apps: the browser, at the Wayland `socket`, the X11
@@ -2267,12 +2470,49 @@ fn app_container(config: &GuestConfig) -> Option<Arc<crate::contain::AppContaine
         .map(Arc::new)
 }
 
-/// Starts what `request` asks for with `launcher`.
-fn start_app(launcher: &AppLauncher, request: LaunchRequest<'_>) -> io::Result<()> {
+/// How the browser starts afresh at a page with only that page.
+#[derive(Debug)]
+struct FreshBrowser {
+    /// The apps' home, which holds the Seat's profile, unless the
+    /// browser's arguments name another.
+    home: Option<PathBuf>,
+    /// Whose it is.
+    user: Option<SeatUser>,
+    /// Where its `DevTools` answer while it runs.
+    cdp_port: u16,
+}
+
+/// How long the browser's `DevTools` have to answer on the loopback.
+const BROWSER_PROBE: Duration = Duration::from_millis(200);
+
+/// Starts what `request` asks for with `launcher`. A browser not yet
+/// running, asked for a page, forgets its last session first, so it opens
+/// only that page.
+fn start_app(
+    launcher: &AppLauncher,
+    fresh: &FreshBrowser,
+    request: LaunchRequest<'_>,
+) -> io::Result<()> {
     match request {
-        LaunchRequest::Browser(url) => launcher.launch(url),
+        LaunchRequest::Browser(url) => {
+            if url.is_some()
+                && let Some(home) = &fresh.home
+                && !browser_running(fresh.cdp_port)
+                && let Err(error) = profile::forget_last_session(home, fresh.user)
+            {
+                tracing::warn!(%error, "the browser's last session stays; it may reopen its tabs");
+            }
+            launcher.launch(url)
+        }
         LaunchRequest::Program { program, args } => launcher.launch_command(program, args),
     }
+}
+
+/// Whether the browser runs, by its `DevTools` answering on the loopback:
+/// in the app container its processes are out of the guest's sight.
+fn browser_running(cdp_port: u16) -> bool {
+    let devtools = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, cdp_port));
+    std::net::TcpStream::connect_timeout(&devtools, BROWSER_PROBE).is_ok()
 }
 
 /// The X11 display's socket and the X server to start for it; `None`, with
@@ -2516,6 +2756,7 @@ mod tests {
             apps_dirs: Vec::new(),
             icon_dirs: Vec::new(),
             dbus_daemon: None,
+            a11y: None,
         };
         let profiles = |config: &GuestConfig| -> Vec<OsString> {
             browser_args(config, None)
@@ -2524,7 +2765,7 @@ mod tests {
                 .collect()
         };
         let mut seat = OsString::from("--user-data-dir=");
-        seat.push(seat_home(None).join(".config/hotseat-chromium"));
+        seat.push("/nonexistent/.config/hotseat-chromium");
         assert_eq!(profiles(&config), [seat.clone()]);
         for named in [
             vec!["--user-data-dir=/profile".into()],

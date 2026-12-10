@@ -174,7 +174,9 @@ export class Seat {
   /**
    * Clicks an accessibility element `{ ref }` from the last `a11yTree()`, or
    * screen coordinates `{ x, y }`. A ref no tree named fails with
-   * `element_not_found`; one whose window has closed, with `stale_ref`.
+   * `element_not_found`; one whose window has closed, with `stale_ref`. An
+   * element outside its window's visible area is scrolled into view first,
+   * or fails with `element_offscreen`.
    */
   async click(options: ClickOptions): Promise<void> {
     await this.act({ ...options, type: "click" });

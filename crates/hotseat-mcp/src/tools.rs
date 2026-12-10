@@ -1,11 +1,14 @@
 //! The MCP tools: each runs one `ControlAction` on a Seat, or moves a
-//! file in or out of it. Input tools are refused while a person drives.
+//! file in or out of it; `seat_list` lists the Seats. A call that names no
+//! Seat acts on the server's, or else on the only one running. Input tools
+//! are refused while a person drives.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use hotseat_proto::{ControlAction, MAX_FILE_BYTES, SeatId, file_path_segments};
+use hotseat_proto::{ControlAction, MAX_FILE_BYTES, SeatId, SeatStatus, file_path_segments};
 use hyper::Method;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::client::{Answer, Body, HostClient};
@@ -19,6 +22,8 @@ enum Kind {
     FilePut,
     /// Reads a file.
     FileGet,
+    /// Lists the Seats.
+    List,
 }
 
 /// One MCP tool.
@@ -40,7 +45,7 @@ fn arguments(mut properties: Map<String, Value>, required: &[&str]) -> Value {
         "seatId".to_owned(),
         json!({
             "type": "string",
-            "description": "The Seat to act on; the one the server was started with by default."
+            "description": "The Seat to act on, as seat_list lists it; by default the one the server was started with, or else the only one running."
         }),
     );
     json!({
@@ -93,6 +98,12 @@ fn guarded(properties: Value) -> Map<String, Value> {
 
 /// Every tool, in the order clients list them.
 pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "seat_list",
+        description: "List the host's Seats, each with its id, status and mode.",
+        input_schema: || json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false }),
+        kind: Kind::List,
+    },
     Tool {
         name: "seat_screenshot",
         description: "Capture the Seat's screen as an image.",
@@ -346,23 +357,23 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 
 /// A tool call, checked and ready to send.
 #[derive(Debug)]
-pub(crate) enum Call {
-    Action {
-        seat: SeatId,
-        action: ControlAction,
-    },
-    FilePut {
-        seat: SeatId,
-        path: String,
-        data: Bytes,
-    },
-    FileGet {
-        seat: SeatId,
-        path: String,
-    },
+pub(crate) struct Call {
+    /// The Seat it acts on, or `None` for the only one running.
+    seat: Option<SeatId>,
+    request: Request,
 }
 
-/// Checks `arguments` for `tool`, on its `seatId` or else `default_seat`.
+/// What a call asks of the host.
+#[derive(Debug)]
+enum Request {
+    Action(ControlAction),
+    FilePut { path: String, data: Bytes },
+    FileGet { path: String },
+    List,
+}
+
+/// Checks `arguments` for `tool`, on its `seatId`, else `default_seat`,
+/// else the only Seat running when it runs.
 ///
 /// The message of a refused secret never repeats what was given.
 pub(crate) fn prepare(
@@ -370,16 +381,18 @@ pub(crate) fn prepare(
     mut arguments: Map<String, Value>,
     default_seat: Option<&SeatId>,
 ) -> Result<Call, String> {
-    let seat = match arguments.remove("seatId") {
-        Some(Value::String(id)) => id
-            .parse::<SeatId>()
-            .map_err(|error| format!("seatId: {error}"))?,
-        Some(_) => return Err("seatId must be a string".to_owned()),
-        None => default_seat.cloned().ok_or_else(|| {
-            "name the Seat with seatId: the server was started without --seat".to_owned()
-        })?,
+    // seat_list acts on no Seat, and takes no seatId.
+    let seat = match (tool.kind, arguments.remove("seatId")) {
+        (Kind::List, None) => None,
+        (Kind::List, Some(_)) => return Err("unknown argument seatId".to_owned()),
+        (_, Some(Value::String(id))) => Some(
+            id.parse::<SeatId>()
+                .map_err(|error| format!("seatId: {error}"))?,
+        ),
+        (_, Some(_)) => return Err("seatId must be a string".to_owned()),
+        (_, None) => default_seat.cloned(),
     };
-    match tool.kind {
+    let request = match tool.kind {
         Kind::Action(kind) => {
             arguments.insert("type".to_owned(), Value::from(kind));
             let action = serde_json::from_value::<ControlAction>(Value::Object(arguments))
@@ -394,7 +407,7 @@ pub(crate) fn prepare(
                         format!("{}: {error}", tool.name)
                     }
                 })?;
-            Ok(Call::Action { seat, action })
+            Request::Action(action)
         }
         Kind::FilePut => {
             let path = file_path(&mut arguments)?;
@@ -408,18 +421,22 @@ pub(crate) fn prepare(
                 return Err(format!("a file is at most {MAX_FILE_BYTES} bytes"));
             }
             no_more(&arguments)?;
-            Ok(Call::FilePut {
-                seat,
+            Request::FilePut {
                 path,
                 data: Bytes::from(data),
-            })
+            }
         }
         Kind::FileGet => {
             let path = file_path(&mut arguments)?;
             no_more(&arguments)?;
-            Ok(Call::FileGet { seat, path })
+            Request::FileGet { path }
         }
-    }
+        Kind::List => {
+            no_more(&arguments)?;
+            Request::List
+        }
+    };
+    Ok(Call { seat, request })
 }
 
 /// The `path` argument: a relative file path, each segment escaped for a
@@ -460,49 +477,88 @@ fn percent_encode(segment: &str) -> String {
 }
 
 /// Runs `call` on the host: an MCP tool result, `isError` for the host's
-/// error answers and for a host that doesn't answer.
+/// error answers, for a host that doesn't answer, and for a call that
+/// names no Seat when not exactly one runs.
 pub(crate) async fn run(client: &HostClient, call: Call) -> Value {
-    let (answer, is_file) = match call {
-        Call::Action { seat, action } => {
-            let body = match serde_json::to_value(&action) {
-                Ok(body) => body,
-                Err(error) => return error_result(&error.to_string()),
-            };
-            let answer = client
-                .send(
-                    Method::POST,
-                    &format!("/v1/seats/{seat}/actions"),
-                    Body::Json(body),
-                )
-                .await;
-            (answer, false)
-        }
-        Call::FilePut { seat, path, data } => {
-            let answer = client
-                .send(
-                    Method::PUT,
-                    &format!("/v1/seats/{seat}/files/{path}"),
-                    Body::Bytes(data),
-                )
-                .await;
-            (answer, false)
-        }
-        Call::FileGet { seat, path } => {
-            let answer = client
-                .send(
-                    Method::GET,
-                    &format!("/v1/seats/{seat}/files/{path}"),
-                    Body::Empty,
-                )
-                .await;
-            (answer, true)
-        }
+    let Call { seat, request } = call;
+    let seats = match (&request, seat) {
+        (Request::List, _) => "/v1/seats".to_owned(),
+        (_, Some(seat)) => format!("/v1/seats/{seat}"),
+        (_, None) => match sole_running(client).await {
+            Ok(seat) => format!("/v1/seats/{seat}"),
+            Err(message) => return error_result(&message),
+        },
     };
+    let (method, path, body, is_file) = match request {
+        Request::List => (Method::GET, seats, Body::Empty, false),
+        Request::Action(action) => match serde_json::to_value(&action) {
+            Ok(body) => (
+                Method::POST,
+                format!("{seats}/actions"),
+                Body::Json(body),
+                false,
+            ),
+            Err(error) => return error_result(&error.to_string()),
+        },
+        Request::FilePut { path, data } => (
+            Method::PUT,
+            format!("{seats}/files/{path}"),
+            Body::Bytes(data),
+            false,
+        ),
+        Request::FileGet { path } => (
+            Method::GET,
+            format!("{seats}/files/{path}"),
+            Body::Empty,
+            true,
+        ),
+    };
+    let answer = client.send(method, &path, body).await;
     match answer {
         Ok(answer) if answer.status.is_success() && is_file => file_result(&answer),
         Ok(answer) if answer.status.is_success() => success_result(&answer),
         Ok(answer) => error_result(&api_error(&answer)),
         Err(error) => error_result(&error.to_string()),
+    }
+}
+
+/// What a call that names no Seat reads of each Seat the host lists.
+#[derive(Deserialize)]
+struct ListedSeat {
+    id: SeatId,
+    status: SeatStatus,
+}
+
+/// The only running Seat, for a call that names none: starting, paused
+/// and stopped Seats don't count.
+async fn sole_running(client: &HostClient) -> Result<SeatId, String> {
+    let answer = client
+        .send(Method::GET, "/v1/seats", Body::Empty)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !answer.status.is_success() {
+        return Err(api_error(&answer));
+    }
+    let seats: Vec<ListedSeat> = serde_json::from_slice(&answer.body)
+        .map_err(|error| format!("the host's list of Seats isn't one: {error}"))?;
+    let running: Vec<SeatId> = seats
+        .into_iter()
+        .filter(|seat| seat.status == SeatStatus::Running)
+        .map(|seat| seat.id)
+        .collect();
+    match running.as_slice() {
+        [seat] => Ok(seat.clone()),
+        [] => Err(
+            "no Seat is running: start one with `hotseat up`, or name one with seatId".to_owned(),
+        ),
+        many => {
+            let ids: Vec<String> = many.iter().map(ToString::to_string).collect();
+            Err(format!(
+                "{} Seats are running ({}): name one with seatId",
+                many.len(),
+                ids.join(", ")
+            ))
+        }
     }
 }
 
@@ -573,7 +629,7 @@ mod tests {
             );
             assert!(tool.description.ends_with('.'), "{}", tool.name);
         }
-        assert_eq!(TOOLS.len(), 19);
+        assert_eq!(TOOLS.len(), 20);
     }
 
     #[test]
@@ -582,7 +638,8 @@ mod tests {
             let schema = (tool.input_schema)();
             assert_eq!(schema["type"], "object", "{}", tool.name);
             assert_eq!(schema["additionalProperties"], false, "{}", tool.name);
-            assert!(schema["properties"]["seatId"].is_object(), "{}", tool.name);
+            let names_seat = schema["properties"]["seatId"].is_object();
+            assert_eq!(names_seat, tool.kind != Kind::List, "{}", tool.name);
             for required in schema["required"].as_array().expect("required") {
                 let name = required.as_str().expect("name");
                 assert!(
@@ -595,24 +652,32 @@ mod tests {
     }
 
     #[test]
-    fn a_call_runs_on_its_seat_or_the_default() {
+    fn a_call_runs_on_its_seat_the_default_or_the_only_one_running() {
         let tool = find("seat_windows").expect("tool");
         let other: SeatId = "seat_2".parse().expect("id");
-        let Ok(Call::Action {
+        let Ok(Call {
             seat: chosen,
-            action,
+            request: Request::Action(action),
         }) = prepare(tool, args(json!({ "seatId": "seat_2" })), Some(&seat()))
         else {
             panic!("prepared");
         };
-        assert_eq!((chosen, action), (other, ControlAction::Windows));
-        assert!(matches!(
-            prepare(tool, Map::new(), Some(&seat())),
-            Ok(Call::Action { seat: chosen, .. }) if chosen == seat()
-        ));
-        let refused = prepare(tool, Map::new(), None).expect_err("no seat");
-        assert!(refused.contains("--seat"), "{refused}");
+        assert_eq!((chosen, action), (Some(other), ControlAction::Windows));
+        let chosen = prepare(tool, Map::new(), Some(&seat())).expect("prepared");
+        assert_eq!(chosen.seat, Some(seat()));
+        // Neither: the Seat running when it runs.
+        let chosen = prepare(tool, Map::new(), None).expect("prepared");
+        assert_eq!(chosen.seat, None);
         assert!(prepare(tool, args(json!({ "seatId": "../x" })), None).is_err());
+    }
+
+    #[test]
+    fn seat_list_takes_no_arguments() {
+        let list = find("seat_list").expect("tool");
+        let listed = prepare(list, Map::new(), Some(&seat())).expect("prepared");
+        assert!(matches!(listed.request, Request::List));
+        assert_eq!(listed.seat, None);
+        assert!(prepare(list, args(json!({ "seatId": "seat_1" })), None).is_err());
     }
 
     #[test]
@@ -658,11 +723,15 @@ mod tests {
     #[test]
     fn file_paths_are_checked_and_escaped_per_segment() {
         let get = find("seat_file_get").expect("tool");
-        let Ok(Call::FileGet { path, .. }) = prepare(
+        let Ok(Call {
+            request: Request::FileGet { path },
+            ..
+        }) = prepare(
             get,
             args(json!({ "path": "reports/q1 #2.csv" })),
             Some(&seat()),
-        ) else {
+        )
+        else {
             panic!("prepared");
         };
         assert_eq!(path, "reports/q1%20%232.csv");

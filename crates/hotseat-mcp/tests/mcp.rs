@@ -36,6 +36,8 @@ struct Asked {
     uris: Vec<String>,
     authorization: Vec<String>,
     files: HashMap<String, Vec<u8>>,
+    /// The Seats it lists.
+    seats: Vec<Value>,
 }
 
 type Shared = Arc<Mutex<Asked>>;
@@ -114,10 +116,22 @@ async fn get_file(
     }
 }
 
+async fn list_seats(State(asked): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
+    record(&asked, &uri, &headers);
+    let seats = asked.lock().expect("lock").seats.clone();
+    axum::Json(seats).into_response()
+}
+
+/// A Seat as the host lists it.
+fn listed(id: &str, status: &str) -> Value {
+    json!({ "id": id, "status": status, "mode": "agent", "spec": {} })
+}
+
 /// A stand-in Hotseat host, on a free port.
 async fn fake_host() -> (SocketAddr, Shared) {
     let asked = Shared::default();
     let router = axum::Router::new()
+        .route("/v1/seats", get(list_seats))
         .route("/v1/seats/{id}/actions", post(act))
         .route("/v1/seats/{id}/files/{*path}", get(get_file).put(put_file))
         .with_state(Arc::clone(&asked));
@@ -227,6 +241,7 @@ async fn a_client_initializes_lists_the_tools_and_pings() {
     assert_eq!(
         names,
         [
+            "seat_list",
             "seat_screenshot",
             "seat_click",
             "seat_move",
@@ -405,17 +420,101 @@ async fn actions_run_on_the_default_seat_or_the_one_named() {
 }
 
 #[tokio::test]
-async fn without_a_default_seat_each_call_names_one() {
+async fn seat_list_lists_the_hosts_seats() {
     let (addr, asked) = fake_host().await;
+    let seats = vec![listed("seat_1", "running"), listed("seat_2", "paused")];
+    asked.lock().expect("lock").seats.clone_from(&seats);
+    let mut session = Session::start(addr, Some("seat_1"));
+
+    let list = session.call(1, "seat_list", json!({})).await;
+    let text = list["result"]["content"][0]["text"].as_str().expect("text");
+    assert_eq!(
+        serde_json::from_str::<Value>(text).expect("JSON"),
+        json!(seats)
+    );
+    let named = session
+        .call(2, "seat_list", json!({ "seatId": "seat_1" }))
+        .await;
+    assert_eq!(named["error"]["code"], -32_602);
+    assert_eq!(asked.lock().expect("lock").uris, ["/v1/seats"]);
+}
+
+#[tokio::test]
+async fn without_a_seat_named_a_call_acts_on_the_only_one_running() {
+    let (addr, asked) = fake_host().await;
+    asked.lock().expect("lock").seats = vec![
+        listed("seat_0", "starting"),
+        listed("seat_7", "running"),
+        listed("seat_8", "paused"),
+        listed("seat_9", "stopped"),
+    ];
     let mut session = Session::start(addr, None);
 
-    let unnamed = session.call(1, "seat_windows", json!({})).await;
-    assert_eq!(unnamed["error"]["code"], -32_602);
+    let windows = session.call(1, "seat_windows", json!({})).await;
+    assert_eq!(windows["result"]["content"][0]["text"], r#"{"windows":[]}"#);
     let named = session
         .call(2, "seat_windows", json!({ "seatId": "seat_9" }))
         .await;
     assert!(named["result"].is_object(), "{named}");
-    assert_eq!(asked.lock().expect("lock").actions[0].0, "seat_9");
+    let asked = asked.lock().expect("lock");
+    assert_eq!(
+        asked.actions,
+        [
+            ("seat_7".to_owned(), json!({ "type": "windows" })),
+            ("seat_9".to_owned(), json!({ "type": "windows" })),
+        ]
+    );
+    // A Seat named needs no list.
+    assert_eq!(
+        asked.uris,
+        [
+            "/v1/seats",
+            "/v1/seats/seat_7/actions",
+            "/v1/seats/seat_9/actions"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn without_a_seat_named_none_or_many_running_is_an_error_to_act_on() {
+    let (addr, asked) = fake_host().await;
+    asked.lock().expect("lock").seats = vec![listed("seat_1", "paused")];
+    let mut session = Session::start(addr, None);
+
+    let none = session.call(1, "seat_windows", json!({})).await;
+    assert_eq!(none["result"]["isError"], true);
+    assert_eq!(
+        none["result"]["content"][0]["text"],
+        "no Seat is running: start one with `hotseat up`, or name one with seatId"
+    );
+
+    asked.lock().expect("lock").seats = vec![
+        listed("seat_1", "running"),
+        listed("seat_2", "paused"),
+        listed("seat_3", "running"),
+    ];
+    let many = session
+        .call(2, "seat_file_get", json!({ "path": "a.txt" }))
+        .await;
+    assert_eq!(many["result"]["isError"], true);
+    assert_eq!(
+        many["result"]["content"][0]["text"],
+        "2 Seats are running (seat_1, seat_3): name one with seatId"
+    );
+    let asked = asked.lock().expect("lock");
+    assert_eq!(asked.actions, Vec::new());
+    assert_eq!(asked.uris, ["/v1/seats", "/v1/seats"]);
+}
+
+#[tokio::test]
+async fn the_servers_seat_comes_before_the_only_one_running() {
+    let (addr, asked) = fake_host().await;
+    asked.lock().expect("lock").seats = vec![listed("seat_7", "running")];
+    let mut session = Session::start(addr, Some("seat_1"));
+
+    session.call(1, "seat_windows", json!({})).await;
+    let asked = asked.lock().expect("lock");
+    assert_eq!(asked.uris, ["/v1/seats/seat_1/actions"]);
 }
 
 #[tokio::test]

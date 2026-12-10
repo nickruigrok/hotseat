@@ -217,7 +217,8 @@ enum Command {
     Mcp {
         #[command(flatten)]
         host: HostArgs,
-        /// The Seat the tools act on when a call names none.
+        /// The Seat the tools act on when a call names none; the only one
+        /// running without it.
         #[arg(long, env = "HOTSEAT_SEAT")]
         seat: Option<SeatId>,
     },

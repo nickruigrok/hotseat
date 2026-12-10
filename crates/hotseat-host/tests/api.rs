@@ -165,6 +165,7 @@ impl ThreadDriver {
                 apps_dirs: Vec::new(),
                 icon_dirs: Vec::new(),
                 dbus_daemon: None,
+                a11y: None,
             };
             std::thread::spawn(move || control::run(&config))
         };

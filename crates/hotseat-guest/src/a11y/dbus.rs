@@ -413,6 +413,19 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// A `b`: a `u` of 0 or 1.
+    ///
+    /// # Errors
+    ///
+    /// When the buffer ends first, or the value is neither.
+    pub fn bool(&mut self) -> Result<bool> {
+        match self.u32()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(DbusError::Protocol("boolean isn't 0 or 1")),
+        }
+    }
+
     /// An `i`.
     ///
     /// # Errors
@@ -730,6 +743,18 @@ mod tests {
         assert_eq!(decoded.serial, 2);
         assert_eq!(decoded.member.as_deref(), Some("M"));
         assert!(decoded.big_endian);
+    }
+
+    #[test]
+    fn a_boolean_is_0_or_1_and_nothing_else() {
+        let mut body = Writer::default();
+        for value in [0, 1, 2] {
+            body.u32(value);
+        }
+        let mut reader = Reader::new(&body.buf, false);
+        assert!(!reader.bool().expect("false"));
+        assert!(reader.bool().expect("true"));
+        assert!(matches!(reader.bool(), Err(DbusError::Protocol(_))));
     }
 
     #[test]

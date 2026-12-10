@@ -38,13 +38,14 @@ const ANSWER_QUEUE: usize = 64;
 pub const MAX_IN_FLIGHT_CALLS: usize = 64;
 
 /// What the server tells clients about its tools.
-const INSTRUCTIONS: &str = "Each tool drives one Seat, a desktop a person can take over. Read \
+const INSTRUCTIONS: &str = "Each tool drives one Seat, a desktop a person can take over: the \
+    one seatId names, else the server's, else the only one running; seat_list lists them. Read \
     seat_a11y_tree and click its refs where you can, and seat_screenshot where you can't. Input \
     tools fail with seat_in_human_mode while a person drives; ask for one with \
     seat_request_human.";
 
 /// The MCP server for one host, acting on `seat` unless a call names
-/// another.
+/// another, and on the only Seat running when neither names one.
 #[derive(Debug)]
 pub struct Server {
     client: HostClient,
