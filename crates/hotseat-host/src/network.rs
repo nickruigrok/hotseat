@@ -7,12 +7,12 @@
 //! proxy dials anything, the Seat's [`EgressGuard`] checks the target
 //! against the Seat's policy, resolves a name on the host only when the
 //! policy could allow it, and checks every address it resolves to against
-//! the addresses no Seat ever reaches
-//! ([`is_blocked`]): loopback, private, link-local and cloud metadata
-//! ranges, whatever the allowlist says. The proxy then dials the address it
-//! checked, never the name again, so DNS can't rebind it in between. A
-//! refusal tells the Seat only that its policy blocked it, never what a
-//! name resolved to.
+//! the addresses no Seat ever reaches ([`is_blocked`]): loopback, private,
+//! carrier-grade NAT, link-local and cloud metadata ranges, whatever the
+//! policy says, [`EgressPolicy::Allow`] included. The proxy then dials the
+//! address it checked, never the name again, so DNS can't rebind it in
+//! between. A refusal tells the Seat only that its policy blocked it, never
+//! what a name resolved to.
 //!
 //! The policy changes live: new connections follow it at once, and open
 //! tunnels it no longer allows are cut.
@@ -345,15 +345,28 @@ impl Target {
 /// A Seat's egress policy, checked and ready to apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressRules {
-    /// The allowlist; `None` denies everything.
-    allowed: Option<Vec<Rule>>,
+    allowed: Allowed,
+}
+
+/// What [`EgressRules`] lets through, besides the addresses no Seat ever
+/// reaches ([`is_blocked`]), which nothing lets through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Allowed {
+    /// Nothing.
+    Nothing,
+    /// Every public host and address.
+    Public,
+    /// What these rules match; nothing when there are none.
+    Listed(Vec<Rule>),
 }
 
 impl EgressRules {
     /// Rules that deny everything.
     #[must_use]
     pub const fn deny() -> Self {
-        Self { allowed: None }
+        Self {
+            allowed: Allowed::Nothing,
+        }
     }
 
     /// Checks `policy` and readies it.
@@ -366,40 +379,49 @@ impl EgressRules {
     /// past its prefix or covers every address, or is no host name, IP
     /// address or CIDR range at all.
     pub fn compile(policy: &EgressPolicy) -> Result<Self> {
-        match policy {
-            EgressPolicy::Deny => Ok(Self::deny()),
-            EgressPolicy::Allowlist { hosts } => Ok(Self {
-                allowed: Some(
-                    hosts
-                        .iter()
-                        .map(|entry| Rule::parse(entry))
-                        .collect::<Result<_>>()?,
-                ),
-            }),
-        }
+        let allowed = match policy {
+            EgressPolicy::Deny => Allowed::Nothing,
+            EgressPolicy::Allow => Allowed::Public,
+            EgressPolicy::Allowlist { hosts } => Allowed::Listed(
+                hosts
+                    .iter()
+                    .map(|entry| Rule::parse(entry))
+                    .collect::<Result<_>>()?,
+            ),
+        };
+        Ok(Self { allowed })
     }
 
     fn denies_everything(&self) -> bool {
-        self.allowed.as_ref().is_none_or(Vec::is_empty)
+        match &self.allowed {
+            Allowed::Nothing => true,
+            Allowed::Public => false,
+            Allowed::Listed(rules) => rules.is_empty(),
+        }
     }
 
     /// Whether a Seat could reach the host `name` at all, before it is
     /// resolved: only then may the host's resolver hear of it.
     fn may_allow_name(&self, name: &str) -> bool {
-        self.allowed
-            .as_ref()
-            .is_some_and(|rules| rules.iter().any(|rule| rule.may_match_name(name)))
+        match &self.allowed {
+            Allowed::Nothing => false,
+            Allowed::Public => true,
+            Allowed::Listed(rules) => rules.iter().any(|rule| rule.may_match_name(name)),
+        }
     }
 
     /// Whether a Seat may reach `target` at `ip`, an address `target`
-    /// resolved to.
+    /// resolved to. A blocked address is refused whatever the policy.
     fn allows(&self, target: &Target, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        !is_blocked(ip)
-            && self
-                .allowed
-                .as_ref()
-                .is_some_and(|rules| rules.iter().any(|rule| rule.matches(target, ip)))
+        if is_blocked(ip) {
+            return false;
+        }
+        match &self.allowed {
+            Allowed::Nothing => false,
+            Allowed::Public => true,
+            Allowed::Listed(rules) => rules.iter().any(|rule| rule.matches(target, ip)),
+        }
     }
 }
 
@@ -900,6 +922,40 @@ mod tests {
     }
 
     #[test]
+    fn allow_lets_any_public_host_or_address_through_but_no_blocked_one() {
+        let open = EgressRules::compile(&EgressPolicy::Allow).expect("valid");
+        assert!(!open.denies_everything());
+        assert!(open.may_allow_name("anything.example"));
+        let open = EgressGuard::new(open);
+        for (host, address) in [
+            ("example.com", PUBLIC),
+            (PUBLIC, PUBLIC),
+            ("[2606:4700::1111]", "2606:4700::1111"),
+        ] {
+            assert!(open.allows(host, ip(address)), "{host}");
+        }
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "::1",
+            "fd00:ec2::254",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!open.allows("example.com", ip(address)), "{address}");
+            let literal = if address.contains(':') {
+                format!("[{address}]")
+            } else {
+                address.to_owned()
+            };
+            assert!(!open.allows(&literal, ip(address)), "{address}");
+        }
+    }
+
+    #[test]
     fn hosts_match_exactly_without_case_or_a_trailing_dot() {
         let guard = guard(&["App.Example.com."]);
         for host in ["app.example.com", "APP.example.COM", "app.example.com."] {
@@ -1145,6 +1201,10 @@ mod tests {
 
     impl Harness {
         async fn start(hosts: &[&str]) -> Self {
+            Self::with_policy(&allowlist(hosts)).await
+        }
+
+        async fn with_policy(policy: &EgressPolicy) -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "hs-egress-{}-{}",
@@ -1152,13 +1212,20 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).expect("mkdir");
-            let guard = Arc::new(guard(hosts));
+            let guard = Arc::new(EgressGuard::new(
+                EgressRules::compile(policy).expect("valid"),
+            ));
             let internet = Arc::new(FakeInternet {
                 names: HashMap::from([
                     ("allowed.example", vec![ip(PUBLIC)]),
                     ("other.example", vec![ip("203.0.113.11")]),
                     ("rebind.example", vec![ip(PUBLIC), ip("127.0.0.1")]),
                     ("metadata.example", vec![ip("169.254.169.254")]),
+                    ("private.example", vec![ip("10.0.0.5")]),
+                    ("lan.example", vec![ip("192.168.1.20")]),
+                    ("loopback6.example", vec![ip("::1")]),
+                    ("ula.example", vec![ip("fd00::1")]),
+                    ("mapped.example", vec![ip("::ffff:127.0.0.1")]),
                 ]),
                 server: upstream_server().await,
                 resolved: Mutex::new(Vec::new()),
@@ -1533,6 +1600,116 @@ mod tests {
         assert!(matches!(closed, Ok(Ok(0))), "{closed:?}");
         assert!(echoes(&mut kept).await);
         let (head, _) = harness.connect("allowed.example:443").await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn allow_reaches_public_names_and_addresses() {
+        let harness = Harness::with_policy(&EgressPolicy::Allow).await;
+        for target in [
+            "allowed.example:443",
+            "other.example:443",
+            "203.0.113.20:443",
+        ] {
+            let (head, mut tunnel) = harness.connect(target).await;
+            assert!(head.starts_with("HTTP/1.1 200"), "{target}: {head}");
+            assert!(echoes(&mut tunnel).await, "{target}");
+        }
+        let (head, _) = harness
+            .send("GET http://other.example/a HTTP/1.1\r\nHost: other.example\r\n\r\n")
+            .await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(
+            harness.resolved(),
+            ["allowed.example", "other.example", "other.example"]
+        );
+        assert_eq!(
+            harness.dialed(),
+            vec![
+                SocketAddr::new(ip(PUBLIC), 443),
+                SocketAddr::new(ip("203.0.113.11"), 443),
+                SocketAddr::new(ip("203.0.113.20"), 443),
+                SocketAddr::new(ip("203.0.113.11"), 80),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_still_refuses_blocked_addresses_asked_for_or_resolved() {
+        let harness = Harness::with_policy(&EgressPolicy::Allow).await;
+        for target in [
+            "127.0.0.1:80",
+            "10.0.0.5:443",
+            "172.16.0.1:443",
+            "192.168.1.20:443",
+            "100.64.0.1:443",
+            "169.254.169.254:80",
+            "[::1]:80",
+            "[fd00::1]:443",
+            "[fd00:ec2::254]:80",
+            "[::ffff:169.254.169.254]:80",
+            "rebind.example:443",
+            "metadata.example:80",
+            "private.example:443",
+            "lan.example:443",
+            "loopback6.example:443",
+            "ula.example:443",
+            "mapped.example:443",
+        ] {
+            let (head, _) = harness.connect(target).await;
+            assert!(head.starts_with("HTTP/1.1 403"), "{target}: {head}");
+        }
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.example/",
+        ] {
+            let (head, body) = harness
+                .send(&format!("GET {url} HTTP/1.1\r\nHost: x\r\n\r\n"))
+                .await;
+            assert!(head.starts_with("HTTP/1.1 403"), "{url}: {head}");
+            assert_eq!(body, "blocked by Seat egress policy\n");
+        }
+        assert_eq!(harness.dialed(), Vec::<SocketAddr>::new());
+    }
+
+    #[tokio::test]
+    async fn switching_to_and_from_allow_applies_at_once_and_cuts_open_tunnels() {
+        let harness = Harness::with_policy(&EgressPolicy::Deny).await;
+        let (head, _) = harness.connect("other.example:443").await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+
+        // Deny -> Allow.
+        harness
+            .guard
+            .set(EgressRules::compile(&EgressPolicy::Allow).expect("valid"));
+        let (head, mut cut_by_deny) = harness.connect("other.example:443").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(echoes(&mut cut_by_deny).await);
+
+        // Allow -> Deny.
+        harness.guard.set(EgressRules::deny());
+        let mut rest = Vec::new();
+        let closed =
+            tokio::time::timeout(Duration::from_secs(5), cut_by_deny.read_to_end(&mut rest)).await;
+        assert!(matches!(closed, Ok(Ok(0))), "{closed:?}");
+        let (head, _) = harness.connect("other.example:443").await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+
+        // Allow -> Allowlist: what the list names stays open, the rest is cut.
+        harness
+            .guard
+            .set(EgressRules::compile(&EgressPolicy::Allow).expect("valid"));
+        let (head, mut kept) = harness.connect("allowed.example:443").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let (head, mut cut) = harness.connect("other.example:443").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        harness
+            .guard
+            .set(EgressRules::compile(&allowlist(&["allowed.example"])).expect("valid"));
+        let closed = tokio::time::timeout(Duration::from_secs(5), cut.read_to_end(&mut rest)).await;
+        assert!(matches!(closed, Ok(Ok(0))), "{closed:?}");
+        assert!(echoes(&mut kept).await);
+        let (head, _) = harness.connect("other.example:443").await;
         assert!(head.starts_with("HTTP/1.1 403"), "{head}");
     }
 

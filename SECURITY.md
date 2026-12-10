@@ -30,7 +30,7 @@ These are the guarantees Hotseat is built to keep. A way around any of them is a
 
 1. **Every Seat is isolated by hardware or a sandbox kernel.** Each Seat runs in its own Firecracker microVM (KVM), libkrun microVM (Hypervisor.framework) or gVisor sandbox, never as a bare host process.
 2. **Snapshot clones never share randomness.** Firecracker snapshots are restored only with VMGenID, so each clone reseeds its kernel's random number generator.
-3. **Egress is enforced on the host.** Network rules live outside the guest. Seats are default-deny or follow an explicit allowlist, and cloud metadata addresses (`169.254.169.254`) and the host's loopback are blocked.
+3. **Egress is enforced on the host.** Network rules live outside the guest. Seats are default-deny, follow an explicit allowlist, or reach any public host, and loopback, private networks, link-local and cloud metadata addresses (`169.254.169.254`) stay blocked under every policy.
 4. **Viewer tokens are scoped and short-lived.** A token is signed, bound to one Seat and one mode (`observe` or `human`), and expires.
 5. **Takeover is atomic.** While a person drives a Seat, agent input is refused; viewer input reaches a Seat only in `human` mode.
 6. **The guest runs apps with least privilege.** Apps run as an unprivileged user, and host secrets never reach the guest through its environment.

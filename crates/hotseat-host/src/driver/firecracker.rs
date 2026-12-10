@@ -42,8 +42,8 @@ use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
 use crate::driver::{
-    DriverConfig, DriverKind, GUEST_PATH, GUEST_VSOCK_PORT, GuestTransport, RunningSeat, SeatDir,
-    SeatDriver, clone_path, remove_all_blocking, stop_child, utf8,
+    DriverConfig, DriverKind, EGRESS_VSOCK_PORT, GUEST_PATH, GUEST_VSOCK_PORT, GuestTransport,
+    RunningSeat, SeatDir, SeatDriver, clone_path, remove_all_blocking, stop_child, utf8,
 };
 use crate::network::{EgressGuard, EgressProxy, SystemUpstream};
 use crate::profiles::{ProfileLease, Profiles, SEAT_UID};
@@ -51,9 +51,6 @@ use crate::{HostError, Result};
 
 /// The `firecracker` binary, found on `PATH`, unless configured.
 pub const DEFAULT_BIN: &str = "firecracker";
-/// The host port the guest's egress connections go to over vsock;
-/// Firecracker sends them to `<vsock socket>_<port>`.
-pub const EGRESS_VSOCK_PORT: u32 = 1080;
 /// The oldest Firecracker with a `VMGenID` device on every architecture.
 const MIN_VERSION: (u64, u64) = (1, 10);
 /// Firecracker's API socket, in the Seat's directory.
@@ -283,7 +280,7 @@ impl FirecrackerDriver {
     }
 
     /// The Seat's egress proxy, where Firecracker sends the guest's
-    /// connections to [`EGRESS_VSOCK_PORT`].
+    /// connections to [`EGRESS_VSOCK_PORT`], at `<vsock socket>_<port>`.
     fn proxy(dir: &SeatDir, egress: &Arc<EgressGuard>) -> Result<EgressProxy> {
         EgressProxy::start(
             &dir.path()

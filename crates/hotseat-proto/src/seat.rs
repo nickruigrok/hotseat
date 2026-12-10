@@ -572,20 +572,55 @@ impl Default for Resources {
 }
 
 /// Outbound network access, enforced on the host, never inside the guest.
-/// Cloud metadata addresses and the host's loopback stay blocked either way.
+/// Loopback, private networks, link-local, carrier-grade NAT and cloud
+/// metadata addresses stay blocked whatever the policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "policy", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(from = "RawEgressPolicy", into = "RawEgressPolicy")]
 pub enum EgressPolicy {
-    /// No outbound traffic.
+    /// No outbound traffic: `{"policy":"deny"}`.
     #[default]
     Deny,
-    /// Only these hosts (`app.example.com`, `*.internal.local`) or CIDRs. An
-    /// address or CIDR matches only an address the Seat asks for as such,
-    /// never a name that resolves into it.
+    /// Any public host or address: `{"policy":"allow"}`.
+    Allow,
+    /// Only these hosts (`app.example.com`, `*.internal.local`) or CIDRs:
+    /// `{"policy":"allowlist","hosts":[...]}`. An address or CIDR matches
+    /// only an address the Seat asks for as such, never a name that
+    /// resolves into it.
     Allowlist {
         /// Allowed host names, wildcards or CIDRs.
         hosts: Vec<String>,
     },
+}
+
+/// [`EgressPolicy`] on the wire. Every variant is a struct, as serde
+/// refuses unknown fields beside the tag only in those: a unit variant
+/// would take `{"policy":"allow","hosts":[]}`.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "lowercase", deny_unknown_fields)]
+enum RawEgressPolicy {
+    Deny {},
+    Allow {},
+    Allowlist { hosts: Vec<String> },
+}
+
+impl From<RawEgressPolicy> for EgressPolicy {
+    fn from(raw: RawEgressPolicy) -> Self {
+        match raw {
+            RawEgressPolicy::Deny {} => Self::Deny,
+            RawEgressPolicy::Allow {} => Self::Allow,
+            RawEgressPolicy::Allowlist { hosts } => Self::Allowlist { hosts },
+        }
+    }
+}
+
+impl From<EgressPolicy> for RawEgressPolicy {
+    fn from(policy: EgressPolicy) -> Self {
+        match policy {
+            EgressPolicy::Deny => Self::Deny {},
+            EgressPolicy::Allow => Self::Allow {},
+            EgressPolicy::Allowlist { hosts } => Self::Allowlist { hosts },
+        }
+    }
 }
 
 /// The longest [`Launch::Program`] program or argument, in bytes.
@@ -1656,6 +1691,40 @@ mod tests {
         .expect("custom theme config remains intact");
         assert_eq!(config.radius, Some(CornerRadius::try_from(10).expect("ok")));
         assert!(config.dark.is_some());
+    }
+
+    #[test]
+    fn egress_policies_are_tagged_by_policy() {
+        let cases = [
+            (EgressPolicy::Deny, json!({ "policy": "deny" })),
+            (EgressPolicy::Allow, json!({ "policy": "allow" })),
+            (
+                EgressPolicy::Allowlist {
+                    hosts: vec!["github.com".to_owned(), "*.openai.com".to_owned()],
+                },
+                json!({ "policy": "allowlist", "hosts": ["github.com", "*.openai.com"] }),
+            ),
+        ];
+        for (policy, wire) in cases {
+            assert_eq!(to_json(&policy), wire);
+            assert_eq!(
+                serde_json::from_value::<EgressPolicy>(wire).expect("parses"),
+                policy
+            );
+        }
+        for bad in [
+            json!({ "policy": "allow", "hosts": [] }),
+            json!({ "policy": "deny", "hosts": [] }),
+            json!({ "policy": "Allow" }),
+            json!({ "policy": "allowlist" }),
+            json!({ "policy": "allowlist", "hosts": [], "extra": 1 }),
+            json!({}),
+        ] {
+            assert!(
+                serde_json::from_value::<EgressPolicy>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

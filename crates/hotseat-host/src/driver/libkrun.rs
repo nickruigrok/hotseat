@@ -13,7 +13,9 @@
 //!
 //! The guest listens on vsock; libkrun bridges that port to a Unix socket in
 //! the Seat's directory, which the host dials. The VM gets no network
-//! device and no socket impersonation: a Seat on this driver has no egress.
+//! device and no socket impersonation: its only way out is the host vsock
+//! port [`EGRESS_VSOCK_PORT`], which libkrun joins to the Seat's egress
+//! proxy on another Unix socket in its directory.
 //!
 //! `libkrun` is loaded with `dlopen`, so `hotseat` builds, and its other
 //! drivers run, where it isn't installed. It loads `libkrunfw` by bare name
@@ -40,10 +42,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::driver::{
-    DriverKind, GUEST_PATH, GUEST_VSOCK_PORT, GuestTransport, RunningSeat, SeatDir, SeatDriver,
-    clone_path, default_data_dir, remove_all_blocking, stop_child,
+    DriverKind, EGRESS_VSOCK_PORT, GUEST_PATH, GUEST_VSOCK_PORT, GuestTransport, RunningSeat,
+    SeatDir, SeatDriver, clone_path, default_data_dir, remove_all_blocking, stop_child,
 };
-use crate::network::EgressGuard;
+use crate::network::{EgressGuard, EgressProxy, SystemUpstream};
 use crate::profiles::ProfileLease;
 use crate::{HostError, Result};
 
@@ -53,6 +55,9 @@ pub const LIBRARY_ENV: &str = "HOTSEAT_LIBKRUN_PATH";
 pub const VM_SUBCOMMAND: &str = "_krun-vm";
 /// The socket libkrun bridges the guest's port to, in the Seat's directory.
 const SOCKET_NAME: &str = "guest.sock";
+/// The egress proxy's socket, in the Seat's directory, which libkrun dials
+/// for each guest connection to [`EGRESS_VSOCK_PORT`].
+const EGRESS_SOCKET_NAME: &str = "egress.sock";
 /// The Seat's own root file system, in its directory.
 const ROOTFS_NAME: &str = "rootfs";
 /// The longest line of the VM process's output logged as one event; a
@@ -261,21 +266,25 @@ impl SeatDriver for LibkrunDriver {
         false
     }
 
-    /// The VM has no network device.
+    /// The VM has no network device; its apps reach the Seat's egress
+    /// proxy over vsock.
     fn supports_egress(&self) -> bool {
-        false
+        true
     }
 
     async fn create(
         &self,
         spec: &SeatSpec,
-        _egress: &Arc<EgressGuard>,
+        egress: &Arc<EgressGuard>,
     ) -> Result<Box<dyn RunningSeat>> {
         // Deleted with everything in it if the Seat doesn't start.
         let dir = SeatDir::create()?;
         let root = dir.path().join(ROOTFS_NAME);
         clone_path(&self.rootfs, &root).await?;
         let socket = dir.path().join(SOCKET_NAME);
+        let egress_socket = dir.path().join(EGRESS_SOCKET_NAME);
+        let proxy =
+            EgressProxy::start(&egress_socket, Arc::clone(egress), Arc::new(SystemUpstream))?;
         let mut command = Command::new(&self.helper);
         command
             .arg(VM_SUBCOMMAND)
@@ -283,6 +292,8 @@ impl SeatDriver for LibkrunDriver {
             .arg(&root)
             .arg("--socket")
             .arg(&socket)
+            .arg("--egress-socket")
+            .arg(&egress_socket)
             .arg("--vcpus")
             .arg(spec.resources.vcpus.to_string())
             .arg("--memory-mb")
@@ -311,6 +322,7 @@ impl SeatDriver for LibkrunDriver {
         Ok(Box::new(KrunSeat {
             child: Mutex::new(child),
             transport: GuestTransport::Unix(socket),
+            proxy: Some(proxy),
             dir,
         }))
     }
@@ -357,15 +369,18 @@ async fn read_bounded_line(
 struct KrunSeat {
     child: Mutex<Child>,
     transport: GuestTransport,
+    /// The Seat's egress proxy, until it is destroyed.
+    proxy: Option<EgressProxy>,
     dir: SeatDir,
 }
 
 /// A Seat dropped without being destroyed, such as one whose start was
-/// cancelled, still goes: its VM is killed, then its directory deleted.
+/// cancelled, still goes: its VM is killed, then its proxy stopped and its
+/// directory deleted, as the fields drop.
 impl Drop for KrunSeat {
     fn drop(&mut self) {
         // Its result needs no check: a VM already stopped has nothing to
-        // kill. `dir` is deleted after this, as it drops.
+        // kill.
         let _ = self.child.get_mut().start_kill();
     }
 }
@@ -383,6 +398,8 @@ impl RunningSeat for KrunSeat {
     async fn destroy(mut self: Box<Self>) -> Result<()> {
         // A VM that already stopped has nothing left to kill.
         let stopped = stop_child(self.child.get_mut()).await;
+        // Stopped before its directory goes, closing every open tunnel.
+        drop(self.proxy.take());
         // Deleted off the async worker even when the VM couldn't be stopped.
         let removed = remove_all_blocking(self.dir.path().to_path_buf()).await;
         stopped?;
@@ -398,6 +415,9 @@ pub struct KrunVm {
     pub root: PathBuf,
     /// The Unix socket the guest's vsock port is bridged to.
     pub socket: PathBuf,
+    /// The egress proxy's Unix socket, which the guest's connections to
+    /// the host's [`EGRESS_VSOCK_PORT`] are bridged to.
+    pub egress_socket: PathBuf,
     /// Virtual CPUs.
     pub vcpus: u8,
     /// Memory in MiB.
@@ -420,10 +440,13 @@ pub fn enter_vm(vm: &KrunVm) -> Result<Infallible> {
         })?;
     let root = c_path(&vm.root)?;
     let socket = c_path(&vm.socket)?;
+    let egress_socket = c_path(&vm.egress_socket)?;
     let exec = c_string(GUEST_PATH)?;
     let args = [
         c_string("--vsock-port")?,
         c_string(&GUEST_VSOCK_PORT.to_string())?,
+        c_string("--egress-vsock-port")?,
+        c_string(&EGRESS_VSOCK_PORT.to_string())?,
     ];
     let env = [
         c_string("PATH=/usr/sbin:/usr/bin:/sbin:/bin")?,
@@ -436,6 +459,8 @@ pub fn enter_vm(vm: &KrunVm) -> Result<Infallible> {
         root: &root,
         socket: &socket,
         port: GUEST_VSOCK_PORT,
+        egress_socket: &egress_socket,
+        egress_port: EGRESS_VSOCK_PORT,
         exec: &exec,
         args: &args,
         env: &env,
@@ -488,7 +513,8 @@ mod ffi {
         unsafe extern "C" fn(u32, *const c_char, *const *const c_char, *const *const c_char) -> i32;
     type StartEnter = unsafe extern "C" fn(u32) -> i32;
 
-    /// No transparent socket impersonation: the VM gets no network.
+    /// No transparent socket impersonation: the VM gets no network, and
+    /// reaches out only through the egress proxy's vsock port.
     const NO_TSI_FEATURES: u32 = 0;
 
     /// What [`Krun::enter`] boots.
@@ -498,6 +524,8 @@ mod ffi {
         pub(super) root: &'a CStr,
         pub(super) socket: &'a CStr,
         pub(super) port: u32,
+        pub(super) egress_socket: &'a CStr,
+        pub(super) egress_port: u32,
         pub(super) exec: &'a CStr,
         pub(super) args: &'a [CString],
         pub(super) env: &'a [CString],
@@ -565,10 +593,19 @@ mod ffi {
                 // SAFETY: a context id and a flags integer.
                 unsafe { f(ctx, NO_TSI_FEATURES) }
             })?;
+            // The host dials the guest's port; libkrun listens for it on
+            // `vm.socket`.
             self.call::<AddVsockPort2>("krun_add_vsock_port2", |f| {
                 // SAFETY: `vm.socket` is a NUL-terminated string that
                 // outlives the call.
                 unsafe { f(ctx, vm.port, vm.socket.as_ptr(), true) }
+            })?;
+            // The guest dials the host's egress port; libkrun connects each
+            // such connection to the proxy listening on `vm.egress_socket`.
+            self.call::<AddVsockPort2>("krun_add_vsock_port2", |f| {
+                // SAFETY: `vm.egress_socket` is a NUL-terminated string that
+                // outlives the call.
+                unsafe { f(ctx, vm.egress_port, vm.egress_socket.as_ptr(), false) }
             })?;
             let argv = c_array(vm.args);
             let envp = c_array(vm.env);
@@ -591,20 +628,50 @@ mod ffi {
 mod tests {
     use std::fs;
 
-    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixStream;
 
-    /// A Seat on `dir` whose VM is a process that waits.
+    use super::*;
+    use crate::network::EgressRules;
+
+    /// A Seat on `dir` whose VM is a process that waits, with its egress
+    /// proxy running.
     fn seat(dir: SeatDir) -> KrunSeat {
         let child = Command::new("sleep")
             .arg("60")
             .kill_on_drop(true)
             .spawn()
             .expect("spawns");
+        let proxy = EgressProxy::start(
+            &dir.path().join(EGRESS_SOCKET_NAME),
+            Arc::new(EgressGuard::new(EgressRules::deny())),
+            Arc::new(SystemUpstream),
+        )
+        .expect("starts");
         KrunSeat {
             child: Mutex::new(child),
             transport: GuestTransport::Unix(dir.path().join(SOCKET_NAME)),
+            proxy: Some(proxy),
             dir,
         }
+    }
+
+    /// Whether the proxy at `path` answers a request: it refuses it, as
+    /// the Seat's policy denies everything.
+    async fn proxy_answers(path: &Path) -> bool {
+        let Ok(mut client) = UnixStream::connect(path).await else {
+            return false;
+        };
+        if client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let mut answer = Vec::new();
+        let _ = client.read_to_end(&mut answer).await;
+        answer.starts_with(b"HTTP/1.1 403")
     }
 
     /// A Seat directory holding its own copy of a small root file system.
@@ -732,7 +799,11 @@ mod tests {
         }
 
         let dir = one.path().to_owned();
-        Box::new(seat(one)).destroy().await.expect("destroys");
+        let seat = seat(one);
+        let egress = dir.join(EGRESS_SOCKET_NAME);
+        assert!(proxy_answers(&egress).await, "the egress proxy serves");
+        Box::new(seat).destroy().await.expect("destroys");
+        assert!(!egress.exists(), "the egress proxy stops");
         assert!(!dir.exists());
         assert!(template.path().join("etc/hostname").is_file());
     }
@@ -742,7 +813,9 @@ mod tests {
         let template = template();
         let (dir, _root) = seat_dir_with_root(template.path()).await;
         let path = dir.path().to_owned();
-        drop(seat(dir));
+        let seat = seat(dir);
+        assert!(proxy_answers(&path.join(EGRESS_SOCKET_NAME)).await);
+        drop(seat);
         assert!(!path.exists());
 
         // A copy that fails leaves nothing behind either.

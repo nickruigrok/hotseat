@@ -38,6 +38,9 @@ use crate::{HostError, Result};
 pub const GUEST_PATH: &str = "/sbin/hotseat-guest";
 /// The vsock port the guest listens on in a microVM.
 pub const GUEST_VSOCK_PORT: u32 = 1024;
+/// The host vsock port a microVM's guest sends its apps' traffic to, which
+/// the driver joins to the Seat's egress proxy.
+pub const EGRESS_VSOCK_PORT: u32 = 1080;
 
 /// How `cp` copies a root file system or disk, tried in order: cloned file
 /// by file with `clonefile` on APFS, else copied.
@@ -110,8 +113,9 @@ pub trait SeatDriver: Send + Sync {
     /// Whether [`SeatDriver::restore`] and [`RunningSeat::pause`] work.
     fn supports_snapshots(&self) -> bool;
 
-    /// Whether Seats get a network behind an [`EgressPolicy::Allowlist`];
-    /// without it every Seat must [`EgressPolicy::Deny`].
+    /// Whether Seats get a network behind [`EgressPolicy::Allow`] or an
+    /// [`EgressPolicy::Allowlist`]; without it every Seat must
+    /// [`EgressPolicy::Deny`].
     fn supports_egress(&self) -> bool;
 
     /// Cold-boots a Seat. A driver with egress gives it a proxy that
@@ -184,7 +188,8 @@ pub trait RunningSeat: Send + Sync {
 ///
 /// # Errors
 ///
-/// [`HostError::InvalidSpec`] for an allowlist on a driver without egress.
+/// [`HostError::InvalidSpec`] for any policy but [`EgressPolicy::Deny`] on a
+/// driver without egress.
 pub(crate) fn check_egress(driver: &dyn SeatDriver, egress: &EgressPolicy) -> Result<()> {
     if *egress != EgressPolicy::Deny && !driver.supports_egress() {
         return Err(HostError::InvalidSpec(format!(

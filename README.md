@@ -63,6 +63,8 @@ hotseat doctor       # Check this machine can run Seats
 hotseat up           # Boot a Seat and open it in your browser
 ```
 
+A Seat has no network unless you give it one: `hotseat up --egress allow` opens it to any public host, and `--egress github.com,*.openai.com` to just those. Private networks, loopback and cloud metadata stay blocked either way.
+
 The installer puts `hotseat` in `~/.local/bin`, checked against the release's SHA-256; on macOS it bundles libkrun, so there is nothing else to install. The first `hotseat up` downloads the Seat image for your machine and verifies it the same way. On Linux, Seats run in Firecracker when `/dev/kvm` is available and in gVisor otherwise; `hotseat doctor` names what is missing.
 
 ### Build from source

@@ -105,11 +105,14 @@ export interface Resources {
 }
 
 /**
- * Outbound network access, enforced on the host. Cloud metadata addresses
- * and the host's loopback stay blocked either way.
+ * Outbound network access, enforced on the host: none, any public host or
+ * address, or only the listed hosts, wildcards and CIDRs. Loopback, private
+ * networks, link-local, carrier-grade NAT and cloud metadata addresses stay
+ * blocked whatever the policy.
  */
 export type EgressPolicy =
   | { policy: "deny" }
+  | { policy: "allow" }
   | { policy: "allowlist"; hosts: string[] };
 
 /** A Seat's machine and desktop settings. Every field has a default. */
