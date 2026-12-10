@@ -141,8 +141,10 @@ jobs:
           install_name_tool -id @rpath/libkrunfw.5.dylib stage/lib/libkrunfw.5.dylib
           codesign --force --sign - stage/lib/libkrunfw.5.dylib
           codesign --verify --strict --verbose=2 stage/lib/libkrunfw.5.dylib
-      # libkrun at its pinned tag and commit; its guest init builds with
-      # clang, linked by lld, from a sysroot unpacked with xz.
+      # libkrun at its pinned tag and commit; prepare the Debian sysroot via
+      # its Makefile, then build only the `libkrun` package directly (skipping
+      # unused workspace members like krun-input and keeping DYLD_LIBRARY_PATH
+      # intact past SIP-protected /usr/bin/make).
       - name: Build libkrun
         run: |
           brew install lld xz
@@ -152,7 +154,13 @@ jobs:
           actual=$(git -C "$RUNNER_TEMP/libkrun" rev-parse HEAD)
           [ "$actual" = "$LIBKRUN_COMMIT" ] ||
             { echo "::error::libkrun $LIBKRUN_TAG is $actual, not $LIBKRUN_COMMIT"; exit 1; }
-          LIBRARY_PATH="$GITHUB_WORKSPACE/stage/lib" make -C "$RUNNER_TEMP/libkrun"
+          make -C "$RUNNER_TEMP/libkrun" linux-sysroot/.sysroot_ready
+          sysroot="$RUNNER_TEMP/libkrun/linux-sysroot"
+          gcc_lib="$sysroot/usr/lib/gcc/aarch64-linux-gnu/12"
+          export CC_LINUX="/usr/bin/clang -target aarch64-linux-gnu -fuse-ld=lld -Wl,-strip-debug --sysroot $sysroot -B$gcc_lib -L$gcc_lib -Wno-c23-extensions"
+          export LIBRARY_PATH="$GITHUB_WORKSPACE/stage/lib"
+          export DYLD_LIBRARY_PATH="/Library/Developer/CommandLineTools/usr/lib:$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          cargo build --manifest-path "$RUNNER_TEMP/libkrun/Cargo.toml" --release --locked -p libkrun
           cp "$RUNNER_TEMP/libkrun/target/release/libkrun.dylib" stage/lib/libkrun.dylib
           install_name_tool -id @rpath/libkrun.dylib stage/lib/libkrun.dylib
           install_name_tool -add_rpath @loader_path stage/lib/libkrun.dylib
