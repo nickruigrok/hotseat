@@ -20,16 +20,17 @@ use crate::ui::icons::Glyph;
 use crate::ui::widgets::MENU_MARGIN;
 
 /// The popover's card.
-pub const VOLUME_SIZE: (i32, i32) = (232, 52);
+pub const VOLUME_SIZE: (i32, i32) = (242, 52);
 /// The card's padding at its ends.
 const PADDING: i32 = 12;
 /// The mute button's square.
 pub const VOLUME_BUTTON: i32 = 28;
 /// The gap either side of the slider.
 const GAP: i32 = 12;
-/// The room the percentage takes, for `100%`, so the slider never moves
-/// as the number changes.
-const PERCENT_WIDTH: i32 = 38;
+/// The room the percentage takes: `100%` whole in any font the shell
+/// draws with, the bitmap one's four 12 pixel cells the widest, so the
+/// slider never moves as the number changes.
+const PERCENT_WIDTH: i32 = 48;
 /// The slider's thumb and its track's thickness.
 pub const VOLUME_THUMB: i32 = 14;
 pub const VOLUME_TRACK: i32 = 4;

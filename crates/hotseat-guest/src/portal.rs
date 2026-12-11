@@ -7,7 +7,8 @@
 //! `org.freedesktop.appearance` `color-scheme`, and as GNOME's
 //! `org.gnome.desktop.interface` `color-scheme` and `gtk-theme`, which GTK 3
 //! (and so Chromium) reads through the portal instead when
-//! `GTK_USE_PORTAL=1`.
+//! `GTK_USE_PORTAL=1`. Beside it, GNOME's font settings, which never
+//! change: GTK 3 reads them through the portal too.
 //!
 //! It serves on a thread of its own, asleep in `poll` until a call comes
 //! from the bus or the compositor sets another scheme.
@@ -36,6 +37,9 @@ const APPEARANCE: &str = "org.freedesktop.appearance";
 const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
 const COLOR_SCHEME: &str = "color-scheme";
 const GTK_THEME: &str = "gtk-theme";
+const FONT_ANTIALIASING: &str = "font-antialiasing";
+const FONT_HINTING: &str = "font-hinting";
+const FONT_RGBA_ORDER: &str = "font-rgba-order";
 /// The version of the settings interface served: `ReadOne` came in 2.
 const VERSION: u32 = 2;
 const NOT_FOUND: &str = "org.freedesktop.portal.Error.NotFound";
@@ -69,8 +73,8 @@ impl Value {
 /// One setting: its namespace, key and value.
 type Setting = (&'static str, &'static str, Value);
 
-/// Every setting served while the scheme is `dark`, grouped by namespace.
-const fn settings(dark: bool) -> [Setting; 3] {
+/// The settings that follow the scheme, while it is `dark`.
+const fn scheme_settings(dark: bool) -> [Setting; 3] {
     [
         // 1 prefers dark, 2 prefers light.
         (
@@ -88,6 +92,31 @@ const fn settings(dark: bool) -> [Setting; 3] {
             GTK_THEME,
             Value::Str(if dark { "Adwaita-dark" } else { "Adwaita" }),
         ),
+    ]
+}
+
+/// How text is drawn, whatever the scheme: grayscale antialiasing and
+/// slight hinting, as the system's fontconfig sets. GTK 3 on Wayland takes
+/// these from GNOME's namespace through the portal, and hints `medium`
+/// where they are missing, over fontconfig's `slight`, which leaves thin
+/// strokes jagged at 1x.
+const FONT_SETTINGS: [Setting; 3] = [
+    (GNOME_INTERFACE, FONT_ANTIALIASING, Value::Str("grayscale")),
+    (GNOME_INTERFACE, FONT_HINTING, Value::Str("slight")),
+    (GNOME_INTERFACE, FONT_RGBA_ORDER, Value::Str("none")),
+];
+
+/// Every setting served while the scheme is `dark`, grouped by namespace.
+const fn settings(dark: bool) -> [Setting; 6] {
+    let [appearance, gnome_scheme, gtk_theme] = scheme_settings(dark);
+    let [antialiasing, hinting, rgba_order] = FONT_SETTINGS;
+    [
+        appearance,
+        gnome_scheme,
+        gtk_theme,
+        antialiasing,
+        hinting,
+        rgba_order,
     ]
 }
 
@@ -273,15 +302,16 @@ fn body(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
     out.buf
 }
 
-/// A `SettingChanged` for each setting, all of which follow the scheme.
+/// A `SettingChanged` for each setting that follows the scheme; the font
+/// settings never change, so they are never signalled.
 ///
-/// `gtk-theme` is emitted twice: on GTK 3's Wayland backend, Chromium's
-/// `notify::gtk-theme-name` handler samples the style context before the new
-/// theme's CSS has settled, leaving live toggles one step behind. A second
-/// notification right behind it lets Chromium re-read the freshly loaded
-/// theme on the first click with no timer or extra thread.
+/// `gtk-theme` is signalled twice. GTK 3 notifies `gtk-theme-name` before
+/// it has loaded the new theme's CSS, so an app that reads its style
+/// context in its `notify::gtk-theme-name` handler still sees the old
+/// theme. The second notification comes once the first's reload is done,
+/// and the app reads the new theme on the first change, with no timer.
 fn changed(dark: bool) -> [Message; 4] {
-    let [appearance, gnome_scheme, gtk_theme] = settings(dark);
+    let [appearance, gnome_scheme, gtk_theme] = scheme_settings(dark);
     [appearance, gnome_scheme, gtk_theme, gtk_theme].map(|(namespace, key, value)| {
         Message::signal(
             PORTAL_PATH,
@@ -493,13 +523,19 @@ mod tests {
 
     /// The `(namespace, key, value)`s of a `ReadAll` answer.
     fn read_settings(answer: &Message) -> Vec<(String, String, String)> {
+        use std::collections::HashSet;
         assert_eq!(answer.signature, "a{sa{sv}}");
         let mut reader = answer.reader();
         let mut found = Vec::new();
+        let mut seen = HashSet::new();
         let end = reader.array(8).expect("a");
         while reader.position() < end {
             reader.pad(8).expect("{");
             let namespace = reader.string().expect("s");
+            assert!(
+                seen.insert(namespace.clone()),
+                "duplicate namespace {namespace} in ReadAll"
+            );
             let inner = reader.array(8).expect("a");
             while reader.position() < inner {
                 reader.pad(8).expect("{");
@@ -510,9 +546,9 @@ mod tests {
         found
     }
 
-    /// Every setting while the scheme is `dark`, as `read_settings` says
-    /// them.
-    fn every(dark: bool) -> Vec<(String, String, String)> {
+    /// The settings that follow the scheme while it is `dark`, as
+    /// `read_settings` says them.
+    fn scheme(dark: bool) -> Vec<(String, String, String)> {
         let (scheme, gnome, theme) = if dark {
             ("u 1", "s prefer-dark", "s Adwaita-dark")
         } else {
@@ -525,6 +561,20 @@ mod tests {
         ]
         .map(|(namespace, key, value)| (namespace.to_owned(), key.to_owned(), value.to_owned()))
         .to_vec()
+    }
+
+    /// Every setting while the scheme is `dark`: those that follow it,
+    /// then the fonts', the same in either.
+    fn every(dark: bool) -> Vec<(String, String, String)> {
+        let fonts = [
+            (FONT_ANTIALIASING, "s grayscale"),
+            (FONT_HINTING, "s slight"),
+            (FONT_RGBA_ORDER, "s none"),
+        ]
+        .map(|(key, value)| (GNOME_INTERFACE.to_owned(), key.to_owned(), value.to_owned()));
+        let mut every = scheme(dark);
+        every.extend(fonts);
+        every
     }
 
     #[test]
@@ -720,8 +770,9 @@ mod tests {
         assert_eq!((first.kind, first.serial), (Kind::Return, 5));
         assert_eq!(value(&mut first.reader()), "u 2", "light");
 
-        // Every setting follows the scheme, with `gtk-theme` emitted twice so
-        // GTK 3 / Chromium re-samples the newly loaded theme on the first flip.
+        // Each setting that follows the scheme, with `gtk-theme` twice so an
+        // app reads the newly loaded theme on the first change; the fonts'
+        // never change, so are never signalled.
         for dark in [true, false] {
             handle.set_scheme(if dark {
                 ColorScheme::Dark
@@ -731,7 +782,7 @@ mod tests {
             let signals: Vec<_> = (0..4)
                 .map(|_| setting_changed(&next(&mut bus, &mut received)))
                 .collect();
-            let mut expected = every(dark);
+            let mut expected = scheme(dark);
             expected.push(expected[2].clone());
             assert_eq!(signals, expected);
         }

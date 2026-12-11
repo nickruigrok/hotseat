@@ -30,6 +30,7 @@ PACKAGES=(
   pulseaudio-utils
   ca-certificates
   curl
+  gnupg
   git
   unzip
   xz-utils
