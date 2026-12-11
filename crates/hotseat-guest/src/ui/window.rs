@@ -165,10 +165,11 @@ pub trait AppView {
     fn render(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache, width: u32, height: u32);
     /// The pointer moved, pressed or left.
     fn on_pointer(&mut self, event: PointerEvent) -> bool;
-    /// The wheel turned by `delta` pixels (down is positive) at `x`, `y`:
-    /// to glide there when `smooth`, as a wheel's notches do, else to move
-    /// there at once, as a touchpad's already smooth scroll does.
-    fn on_scroll(&mut self, x: i32, y: i32, delta: f32, smooth: bool) -> bool;
+    /// The wheel or touchpad scrolled by `delta` pixels, across and down
+    /// (right and down are positive), at `x`, `y`: to glide there when
+    /// `smooth`, as a wheel's notches do, else to move there at once, as a
+    /// touchpad's already smooth scroll does.
+    fn on_scroll(&mut self, x: i32, y: i32, delta: (f32, f32), smooth: bool) -> bool;
     /// A key, by its Linux input code, went down or up with `modifiers`
     /// held (`wl_keyboard`'s depressed modifier mask, and Caps Lock while
     /// it is locked). Returns whether the view took it; Ctrl+V left over
@@ -510,9 +511,59 @@ struct Pointer {
     entered: Option<u32>,
     /// The cursor last set since it entered.
     cursor: Option<&'static str>,
-    /// Whether this frame scrolled by wheel notches, which set how far it
-    /// scrolls in place of its axis event.
-    notched: bool,
+    /// Scroll accumulated in this pointer frame, dispatched once on `Frame`.
+    scroll: ScrollFrame,
+}
+
+/// Scroll events collected in one Wayland pointer frame before `Frame`.
+/// `axis_value120` replaces `axis` independently on each axis, so a notched
+/// wheel along one axis never suppresses a continuous scroll along the other.
+#[derive(Default)]
+struct ScrollFrame {
+    axis: (f32, f32),
+    notched: (f32, f32),
+    has_notched: (bool, bool),
+}
+
+impl ScrollFrame {
+    fn add_notched(&mut self, axis: wl_pointer::Axis, pixels: f32) {
+        match axis {
+            wl_pointer::Axis::HorizontalScroll => {
+                self.has_notched.0 = true;
+                self.notched.0 += pixels;
+            }
+            wl_pointer::Axis::VerticalScroll => {
+                self.has_notched.1 = true;
+                self.notched.1 += pixels;
+            }
+            _ => {}
+        }
+    }
+
+    fn add_axis(&mut self, axis: wl_pointer::Axis, pixels: f32) {
+        match axis {
+            wl_pointer::Axis::HorizontalScroll => self.axis.0 += pixels,
+            wl_pointer::Axis::VerticalScroll => self.axis.1 += pixels,
+            _ => {}
+        }
+    }
+
+    /// Combines the frame's horizontal and vertical deltas, preferring
+    /// `axis_value120` per axis, and reports whether either axis was notched.
+    fn finish(self) -> Option<((f32, f32), bool)> {
+        let dx = if self.has_notched.0 {
+            self.notched.0
+        } else {
+            self.axis.0
+        };
+        let dy = if self.has_notched.1 {
+            self.notched.1
+        } else {
+            self.axis.1
+        };
+        let smooth = self.has_notched.0 || self.has_notched.1;
+        (dx != 0.0 || dy != 0.0).then_some(((dx, dy), smooth))
+    }
 }
 
 struct State<V> {
@@ -1182,30 +1233,33 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
                 event.is_some_and(|event| state.view.on_pointer(event))
             }
             wl_pointer::Event::AxisValue120 {
-                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                axis: WEnum::Value(axis),
                 value120,
             } => {
-                state.pointer.notched = true;
                 #[expect(clippy::cast_precision_loss, reason = "a wheel turn is a few notches")]
                 let notches = value120 as f32 / 120.0;
-                state.view.on_scroll(x, y, notches * WHEEL_NOTCH, true)
+                state
+                    .pointer
+                    .scroll
+                    .add_notched(axis, notches * WHEEL_NOTCH);
+                false
             }
             wl_pointer::Event::Axis {
-                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                axis: WEnum::Value(axis),
                 value,
                 ..
-            } if !state.pointer.notched => {
+            } => {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "a wheel step is a few pixels"
                 )]
                 let delta = value as f32 * AXIS_PIXELS_PER_UNIT;
-                state.view.on_scroll(x, y, delta, false)
-            }
-            wl_pointer::Event::Frame => {
-                state.pointer.notched = false;
+                state.pointer.scroll.add_axis(axis, delta);
                 false
             }
+            wl_pointer::Event::Frame => std::mem::take(&mut state.pointer.scroll)
+                .finish()
+                .is_some_and(|(delta, smooth)| state.view.on_scroll(x, y, delta, smooth)),
             _ => false,
         };
         state.dirty |= redraw;
@@ -1433,5 +1487,21 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(writer);
+    }
+
+    #[test]
+    fn a_scroll_frame_combines_axes_and_keeps_notches_per_axis() {
+        let mut frame = ScrollFrame::default();
+        frame.add_notched(wl_pointer::Axis::VerticalScroll, 48.0);
+        frame.add_axis(wl_pointer::Axis::VerticalScroll, 10.0);
+        frame.add_axis(wl_pointer::Axis::HorizontalScroll, -12.0);
+        assert_eq!(frame.finish(), Some(((-12.0, 48.0), true)));
+
+        let mut diagonal = ScrollFrame::default();
+        diagonal.add_axis(wl_pointer::Axis::HorizontalScroll, 15.0);
+        diagonal.add_axis(wl_pointer::Axis::VerticalScroll, -20.0);
+        assert_eq!(diagonal.finish(), Some(((15.0, -20.0), false)));
+
+        assert_eq!(ScrollFrame::default().finish(), None);
     }
 }

@@ -25,6 +25,8 @@ allow = [
   "Apache-2.0",
   "BSD-2-Clause",
   "BSD-3-Clause",
+  # libbzip2's own BSD-style license, which the GPL accepts.
+  "bzip2-1.0.6",
   "ISC",
   "MIT",
   "Unicode-3.0",

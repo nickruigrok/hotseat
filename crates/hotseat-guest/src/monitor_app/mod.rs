@@ -672,7 +672,7 @@ impl<S: SystemSource> AppView for ActivityMonitor<S> {
         }
     }
 
-    fn on_scroll(&mut self, _x: i32, _y: i32, delta: f32, _smooth: bool) -> bool {
+    fn on_scroll(&mut self, _x: i32, _y: i32, (_, delta): (f32, f32), _smooth: bool) -> bool {
         self.scrolled += delta;
         let rows = (self.scrolled / to_f32(ROW)).trunc();
         if rows == 0.0 {

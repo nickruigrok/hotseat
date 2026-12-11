@@ -615,7 +615,7 @@ fn the_title_bar_close_button_asks_the_app_to_close() {
 }
 
 #[test]
-fn a_press_off_quick_look_asks_it_to_close() {
+fn quick_look_stays_open_through_a_press_off_it_until_show_desktop() {
     let seat = Seat::start(Viewport::default());
     let mut client = Client::connect(&seat.socket);
     let (surface, _xdg, toplevel) = open_red_toplevel(&mut client);
@@ -638,6 +638,9 @@ fn a_press_off_quick_look_asks_it_to_close() {
         y: 2,
         button: MouseButton::Left,
     });
+    client.roundtrip();
+    assert!(!client.app.closed, "a press off it leaves it open");
+    chord(&seat, "MetaLeft", "KeyD");
     client.roundtrip();
     assert!(client.app.closed);
 }

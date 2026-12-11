@@ -348,7 +348,7 @@ impl AppView for Extractor {
         }
     }
 
-    fn on_scroll(&mut self, _x: i32, _y: i32, _delta: f32, _smooth: bool) -> bool {
+    fn on_scroll(&mut self, _x: i32, _y: i32, _delta: (f32, f32), _smooth: bool) -> bool {
         false
     }
 

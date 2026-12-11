@@ -1432,17 +1432,17 @@ fn the_wheel_glides_the_list_to_rest() {
     let names: Vec<String> = (0..40).map(|index| format!("{index:02}.txt")).collect();
     let made: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut view = home.view(&made);
-    assert!(view.on_scroll(0, 200, 120.0, true));
+    assert!(view.on_scroll(0, 200, (0.0, 120.0), true));
     assert!(view.animating(), "it glides");
     assert_eq!(view.scroll.offset(), 0, "from where it was");
     view.scroll.advance(Instant::now() + Duration::from_secs(1));
     assert_eq!(view.scroll.offset(), 120);
     assert!(!view.animating(), "and rests");
     // A touchpad's scroll, already smooth, moves the list at once.
-    assert!(view.on_scroll(0, 200, 30.0, false));
+    assert!(view.on_scroll(0, 200, (0.0, 30.0), false));
     assert!(!view.animating());
     assert_eq!(view.scroll.offset(), 150);
-    assert!(view.on_scroll(0, 200, -10_000.0, true));
+    assert!(view.on_scroll(0, 200, (0.0, -10_000.0), true));
     view.scroll.advance(Instant::now() + Duration::from_secs(2));
     assert_eq!(view.scroll.offset(), 0, "no further than the top");
 }

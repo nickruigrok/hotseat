@@ -401,8 +401,11 @@ enum Layer {
     Window,
     /// The Quick Look panel: it floats over the windows, centered in the
     /// work area and frameless, with no taskbar button and no place in
-    /// `Alt+Tab`; a press anywhere off it closes it.
-    Panel,
+    /// `Alt+Tab`. It stays until it is closed, or `Show desktop` closes
+    /// it, while the windows under it may take the focus: it is `focused`
+    /// as it opens or is pressed, and not once a window opened, pressed or
+    /// switched to under it is.
+    Panel { focused: bool },
 }
 
 /// How a window is drawn while it opens, minimizes or is restored: scaled
@@ -472,7 +475,7 @@ impl Window {
     /// Whether it is the Quick Look panel, floating over the windows.
     #[must_use]
     pub const fn is_panel(&self) -> bool {
-        matches!(self.layer, Layer::Panel)
+        matches!(self.layer, Layer::Panel { .. })
     }
 
     /// How tall the shell's titlebar on it is: none when the app draws
@@ -1331,13 +1334,27 @@ impl WindowManager {
     }
 
     /// The windows on screen, bottom to top: all but the minimized ones,
-    /// or only the focused one in borderless chrome.
+    /// or only the focused one (and the topmost app under any Quick Look
+    /// panel, plus the panel itself) in borderless chrome.
     pub fn visible_windows(&self) -> impl Iterator<Item = &Window> {
         let focused = self.focused();
         let borderless = self.is_borderless();
-        self.windows
-            .iter()
-            .filter(move |window| !window.minimized && (!borderless || Some(window.id) == focused))
+        let behind = borderless
+            .then(|| {
+                self.windows
+                    .iter()
+                    .rev()
+                    .find(|window| !window.minimized && !window.is_panel())
+                    .map(Window::id)
+            })
+            .flatten();
+        self.windows.iter().filter(move |window| {
+            !window.minimized
+                && (!borderless
+                    || Some(window.id) == focused
+                    || Some(window.id) == behind
+                    || window.is_panel())
+        })
     }
 
     /// The windows to draw, bottom to top: the visible ones, then over
@@ -1405,17 +1422,21 @@ impl WindowManager {
     }
 
     /// The window with keyboard focus: the topmost one not minimized,
+    /// passing the Quick Look panel by while it doesn't have the focus,
     /// unless the desktop took the keyboard.
     #[must_use]
     pub fn focused(&self) -> Option<WindowId> {
         if self.desktop.focused && !self.is_borderless() {
             return None;
         }
-        self.windows
-            .iter()
-            .rev()
-            .find(|window| !window.minimized)
-            .map(|window| window.id)
+        let mut shown = self.windows.iter().rev().filter(|window| !window.minimized);
+        let top = shown.next()?;
+        let focused = if top.layer == (Layer::Panel { focused: false }) {
+            shown.find(|window| !window.is_panel()).unwrap_or(top)
+        } else {
+            top
+        };
+        Some(focused.id)
     }
 
     /// Whether the desktop is one full-bleed app with no chrome.
@@ -2325,6 +2346,7 @@ impl WindowManager {
     pub fn add_window(&mut self, title: impl Into<String>) -> WindowId {
         self.leave_desktop();
         self.shown_desktop = None;
+        self.focus_panel(None);
         let id = self.next_id();
         let work = self.work_area();
         let slot = i32::try_from(self.windows.len()).unwrap_or(0) % CASCADE_SLOTS;
@@ -3164,9 +3186,6 @@ impl WindowManager {
             None => {}
         }
         let hit = self.hit_test(x, y);
-        if !matches!(hit, Hit::Window(id, _) if self.window(id).is_some_and(Window::is_panel)) {
-            self.dismiss_panel();
-        }
         if let Hit::Switcher(tile) = hit {
             self.press_switcher(tile, button);
             return None;
@@ -4666,6 +4685,7 @@ impl WindowManager {
         self.shown_desktop = None;
         let was_focused = self.focused();
         self.leave_desktop();
+        self.focus_panel(Some(id));
         if was_focused == Some(id) && index + 1 == self.windows.len() {
             return;
         }
@@ -4708,14 +4728,22 @@ impl WindowManager {
             }
             self.close_control_center();
             self.close_volume_popover();
-            // Quick Look floats over every window: it closes, so the
-            // window switched to takes the focus.
-            self.dismiss_panel();
             // Opening already takes the first step away from the focused
-            // window; one still fading out gives way.
+            // window; one still fading out gives way. From Quick Look,
+            // which has no tile, the first step on is to the window under
+            // it.
+            let from_panel = self
+                .focused()
+                .and_then(|id| self.window(id))
+                .is_some_and(Window::is_panel);
+            let selected = if from_panel && !backwards {
+                order.len() - 1
+            } else {
+                0
+            };
             self.damage_switcher();
             self.closing_switcher = None;
-            self.switcher = Some(Switcher { order, selected: 0 });
+            self.switcher = Some(Switcher { order, selected });
         }
         self.step_switcher(backwards);
     }
@@ -4815,8 +4843,8 @@ impl WindowManager {
     }
 
     /// Makes a window the Quick Look panel: frameless, centered over the
-    /// windows, its button gone from the taskbar. Only one is ever open:
-    /// one already open is closed.
+    /// windows, its button gone from the taskbar, with the focus. Only one
+    /// is ever open: one already open is closed.
     fn make_panel(&mut self, id: WindowId) {
         let open: Vec<WindowId> = self
             .windows
@@ -4830,10 +4858,11 @@ impl WindowManager {
         let Some(index) = self.index(id) else {
             return;
         };
+        self.leave_desktop();
         let mut window = self.windows.remove(index);
         let old = window.rect;
         let rect = self.panel_rect();
-        window.layer = Layer::Panel;
+        window.layer = Layer::Panel { focused: true };
         window.placement = Placement::Normal;
         window.rect = rect;
         window.normal = rect;
@@ -4853,8 +4882,18 @@ impl WindowManager {
         self.damage_focus_and_taskbar();
     }
 
-    /// Closes the Quick Look panel, as a press off it does, once the press
-    /// settles: every one, as one replacing another may still be open
+    /// Gives the focus to the Quick Look panel `id` names, or lets the
+    /// window under it have it.
+    fn focus_panel(&mut self, id: Option<WindowId>) {
+        for window in &mut self.windows {
+            if let Layer::Panel { focused } = &mut window.layer {
+                *focused = Some(window.id) == id;
+            }
+        }
+    }
+
+    /// Closes the Quick Look panel, as `Show desktop` does, once what
+    /// asked settles: every one, as one replacing another may still be open
     /// while the other closes.
     pub(super) fn dismiss_panel(&mut self) {
         let panels: Vec<WindowId> = self
@@ -9143,12 +9182,15 @@ mod tests {
             .collect();
         assert_eq!(pills, [doc], "no taskbar button");
 
-        // A window opened or raised later stays under it.
+        // It takes the focus, for Space and Escape; a window opened or
+        // raised later takes it, under it.
+        assert_eq!(desk.wm.focused(), Some(look), "it takes Space and Escape");
         let later = desk.wm.add_window("Later");
         assert_eq!(desk.wm.windows().last().map(Window::id), Some(look));
-        assert_eq!(desk.wm.focused(), Some(look), "it takes Space and Escape");
+        assert_eq!(desk.wm.focused(), Some(later));
         desk.click(titlebar(desk.rect(doc)).0 - 200, titlebar(desk.rect(doc)).1);
         assert_eq!(desk.wm.windows().last().map(Window::id), Some(look));
+        assert_eq!(desk.wm.focused(), Some(doc));
 
         // Alt+Tab passes it by; the logo arrows don't move it.
         desk.key("AltLeft", true);
@@ -9168,7 +9210,7 @@ mod tests {
     }
 
     #[test]
-    fn a_press_off_quick_look_closes_it_and_a_new_one_replaces_it() {
+    fn a_press_off_quick_look_focuses_what_it_hits_and_leaves_it_on_top() {
         let mut desk = Desk::new(Theme::default());
         let doc = desk.wm.add_window("Doc");
         let look = quick_look(&mut desk, "a.png");
@@ -9180,15 +9222,27 @@ mod tests {
         desk.up(x, y);
         assert_eq!(desk.wm.take_deferred_action(), None);
 
-        // A press off it closes it, and does what it does.
+        // A press off it focuses the window it hits, which takes its
+        // presses; Quick Look stays open over it.
         let doc_rect = desk.rect(doc);
-        let (x, y) = (doc_rect.x() + 20, doc_rect.y() + TITLEBAR_HEIGHT / 2);
+        let (x, y) = (doc_rect.x() + 20, doc_rect.bottom() - 20);
         assert!(!desk.rect(look).contains(x, y));
+        assert_eq!(desk.down(x, y), Some(desk.to_app(doc, x, y)));
+        desk.up(x, y);
+        assert_eq!(desk.wm.take_deferred_action(), None);
+        assert_eq!(desk.wm.focused(), Some(doc));
+        assert_eq!(desk.wm.windows().last().map(Window::id), Some(look));
+
+        // A press on it takes the focus back.
+        let (x, y) = middle(desk.rect(look));
         desk.click(x, y);
-        assert_eq!(
-            desk.wm.take_deferred_action(),
-            Some(ShellAction::Close(look))
-        );
+        assert_eq!(desk.wm.focused(), Some(look));
+
+        // A press on the desktop or the taskbar leaves it open too.
+        let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
+        desk.click(bar.x() + 600, bar.y() + bar.height() / 2);
+        let work = desk.wm.work_area();
+        desk.click(work.right() - 10, work.bottom() - 10);
         assert_eq!(desk.wm.take_deferred_action(), None);
 
         // Another Quick Look closes the one open.
@@ -9199,45 +9253,62 @@ mod tests {
         );
         assert!(desk.wm.remove_window(look));
         assert_eq!(desk.wm.focused(), Some(next));
-
-        // A press on the taskbar closes it too, as does Show desktop.
-        let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
-        desk.click(bar.x() + 600, bar.y() + bar.height() / 2);
-        assert_eq!(
-            desk.wm.take_deferred_action(),
-            Some(ShellAction::Close(next))
-        );
-        desk.logo("KeyD");
-        assert_eq!(
-            desk.wm.take_deferred_action(),
-            Some(ShellAction::Close(next))
-        );
-        assert!(!desk.wm.window(next).expect("still open").is_minimized());
     }
 
     #[test]
-    fn alt_tab_closes_quick_look_so_the_window_switched_to_takes_the_focus() {
+    fn alt_tab_from_quick_look_focuses_the_window_under_it_and_leaves_it_on_top() {
         let mut desk = Desk::new(Theme::default());
         let doc = desk.wm.add_window("Doc");
-        desk.wm.add_window("Later");
+        let later = desk.wm.add_window("Later");
         let look = quick_look(&mut desk, "a.png");
         assert_eq!(desk.wm.take_deferred_action(), None);
 
         desk.key("AltLeft", true);
         desk.tap("Tab");
-        assert_eq!(
-            desk.wm.take_deferred_action(),
-            Some(ShellAction::Close(look))
-        );
         desk.key("AltLeft", false);
-        assert!(desk.wm.remove_window(look));
+        assert_eq!(desk.wm.take_deferred_action(), None);
+        assert_eq!(desk.wm.focused(), Some(later));
+        assert_eq!(desk.wm.windows().last().map(Window::id), Some(look));
+
+        // On from there, as without it.
+        desk.key("AltLeft", true);
+        desk.tap("Tab");
+        desk.key("AltLeft", false);
         assert_eq!(desk.wm.focused(), Some(doc));
+        assert_eq!(desk.wm.windows().last().map(Window::id), Some(look));
     }
 
     #[test]
-    fn a_press_off_quick_look_closes_one_still_closing_as_another_replaced_it() {
-        let mut desk = Desk::new(Theme::default());
+    fn quick_look_stays_visible_over_focused_window_in_borderless_chrome() {
+        let theme = Theme::Config(Box::new(ThemeConfig {
+            chrome: Some(WindowChrome::Borderless),
+            ..ThemeConfig::default()
+        }));
+        let mut desk = Desk::new(theme);
         let doc = desk.wm.add_window("Doc");
+        let look = quick_look(&mut desk, "a.png");
+        assert_eq!(desk.wm.focused(), Some(look));
+        let visible: Vec<WindowId> = desk.wm.visible_windows().map(Window::id).collect();
+        assert_eq!(visible, vec![doc, look]);
+
+        // Clicking outside Quick Look focuses the borderless window behind it
+        // while keeping Quick Look visible and clickable on top.
+        desk.down(5, 5);
+        desk.up(5, 5);
+        assert_eq!(desk.wm.focused(), Some(doc));
+        let visible: Vec<WindowId> = desk.wm.visible_windows().map(Window::id).collect();
+        assert_eq!(visible, vec![doc, look]);
+
+        let rect = desk.wm.window(look).expect("quick look").rect();
+        desk.down(rect.x() + 10, rect.y() + 10);
+        desk.up(rect.x() + 10, rect.y() + 10);
+        assert_eq!(desk.wm.focused(), Some(look));
+    }
+
+    #[test]
+    fn show_desktop_closes_quick_look_and_one_still_closing_as_another_replaced_it() {
+        let mut desk = Desk::new(Theme::default());
+        desk.wm.add_window("Doc");
         let look = quick_look(&mut desk, "a.png");
         let next = quick_look(&mut desk, "b.png");
         assert_eq!(
@@ -9245,14 +9316,13 @@ mod tests {
             Some(ShellAction::Close(look))
         );
 
-        // The first hasn't gone yet when the press comes: both close.
-        let doc_rect = desk.rect(doc);
-        let (x, y) = (doc_rect.x() + 20, doc_rect.y() + TITLEBAR_HEIGHT / 2);
-        assert!(!desk.rect(next).contains(x, y));
-        desk.click(x, y);
+        // The first hasn't gone yet when Show desktop comes: both close,
+        // neither minimized.
+        desk.logo("KeyD");
         let closed: Vec<ShellAction> =
             std::iter::from_fn(|| desk.wm.take_deferred_action()).collect();
         assert_eq!(closed, [ShellAction::Close(look), ShellAction::Close(next)]);
+        assert!(!desk.wm.window(next).expect("still open").is_minimized());
     }
 
     #[test]

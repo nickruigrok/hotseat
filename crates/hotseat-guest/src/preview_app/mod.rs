@@ -306,7 +306,7 @@ impl AppView for QuickLook {
         moved || lit
     }
 
-    fn on_scroll(&mut self, x: i32, y: i32, delta: f32, smooth: bool) -> bool {
+    fn on_scroll(&mut self, x: i32, y: i32, delta: (f32, f32), smooth: bool) -> bool {
         match &mut self.body {
             Body::Image(image) => image.on_scroll(x, y, delta, self.modifiers & CONTROL != 0),
             Body::Text(view) => view.on_scroll(x, y, delta, smooth),

@@ -160,9 +160,11 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("gz", "application/gzip"),
     ("tgz", "application/x-compressed-tar"),
     ("xz", "application/x-xz"),
+    ("txz", "application/x-xz-compressed-tar"),
     ("zst", "application/zstd"),
     ("tzst", "application/x-zstd-compressed-tar"),
     ("bz2", "application/x-bzip2"),
+    ("tbz2", "application/x-bzip-compressed-tar"),
     ("7z", "application/x-7z-compressed"),
     ("rar", "application/vnd.rar"),
     // Packages.
@@ -178,6 +180,8 @@ const EXTENSIONS: &[(&str, &str)] = &[
 const COMPRESSED_TARS: &[(&str, &str)] = &[
     (".tar.gz", "application/x-compressed-tar"),
     (".tar.zst", "application/x-zstd-compressed-tar"),
+    (".tar.xz", "application/x-xz-compressed-tar"),
+    (".tar.bz2", "application/x-bzip-compressed-tar"),
 ];
 /// The types outside `text/` that are text, which `shared-mime-info`
 /// subclasses from `text/plain`; `+xml` and `+json` types are too.
@@ -845,6 +849,19 @@ mod tests {
             mime("code.tar.zst").as_deref(),
             Some("application/x-zstd-compressed-tar")
         );
+        for (name, expected) in [
+            (
+                "zen.linux-aarch64.tar.xz",
+                "application/x-xz-compressed-tar",
+            ),
+            ("x.TXZ", "application/x-xz-compressed-tar"),
+            ("x.Tar.Bz2", "application/x-bzip-compressed-tar"),
+            ("x.tbz2", "application/x-bzip-compressed-tar"),
+            ("notes.txt.xz", "application/x-xz"),
+            ("notes.txt.bz2", "application/x-bzip2"),
+        ] {
+            assert_eq!(mime(name).as_deref(), Some(expected), "{name}");
+        }
         assert_eq!(mime("notes.txt.gz").as_deref(), Some("application/gzip"));
         assert_eq!(mime(".tar.gz").as_deref(), Some("application/gzip"));
         assert_eq!(mime("photo.JPEG").as_deref(), Some("image/jpeg"));

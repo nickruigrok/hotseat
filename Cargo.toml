@@ -23,6 +23,9 @@ axum = { version = "0.8.9", default-features = false, features = [
   "tokio",
 ] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+# `hotseat-guest extract`'s `.bz2`: libbzip2 ported to Rust, with its
+# multi-stream reader.
+bzip2 = "0.6.1"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 crossbeam-channel = "0.5.17"
@@ -56,6 +59,12 @@ image-webp = "0.2.5"
 resvg = { version = "0.51.0", default-features = false }
 libc = "0.2.191"
 libloading = "0.9.1"
+# `hotseat-guest extract`'s `.xz`: the decoder alone, without the
+# `optimization` feature, so all of it is safe Rust.
+lzma-rust2 = { version = "0.26.1", default-features = false, features = [
+  "std",
+  "xz",
+] }
 mousiki = "0.2.1"
 openh264 = "0.9.10"
 rustix = { version = "1.1.6", features = ["event", "fs"] }

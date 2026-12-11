@@ -141,19 +141,20 @@ pub fn load(path: &Path) -> Result<Picture, ImageError> {
     if svg {
         decode_svg(&read.bytes)
     } else {
-        decode(&read.bytes, ImageFormat::from_path(path).ok())
+        decode(read.bytes, ImageFormat::from_path(path).ok())
     }
 }
 
 /// Decodes a raster picture from `bytes`, by its contents or else as
-/// `fallback`, the format its name says (TGA has no signature).
+/// `fallback`, the format its name says (TGA has no signature). The bytes
+/// are let go of once decoded, before the pixels are converted.
 ///
 /// # Errors
 ///
 /// When it is over the limits, of a format not decoded, or damaged.
-pub fn decode(bytes: &[u8], fallback: Option<ImageFormat>) -> Result<Picture, ImageError> {
+pub fn decode(bytes: Vec<u8>, fallback: Option<ImageFormat>) -> Result<Picture, ImageError> {
     let reader = || -> Result<ImageReader<Cursor<&[u8]>>, ImageError> {
-        let mut reader = ImageReader::new(Cursor::new(bytes))
+        let mut reader = ImageReader::new(Cursor::new(bytes.as_slice()))
             .with_guessed_format()
             .map_err(|_| ImageError::Corrupt)?;
         if reader.format().is_none()
@@ -176,7 +177,9 @@ pub fn decode(bytes: &[u8], fallback: Option<ImageFormat>) -> Result<Picture, Im
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(ImageError::TooLarge);
     }
-    let rgba = reader()?.decode()?.into_rgba8();
+    let decoded = reader()?.decode()?;
+    drop(bytes);
+    let rgba = decoded.into_rgba8();
     let (width, height) = rgba.dimensions();
     let mut data = rgba.into_raw();
     let mut opaque = true;
@@ -463,24 +466,29 @@ impl ImageView {
         }
     }
 
-    /// A scroll of `delta` pixels at `x`, `y`: with `Ctrl` held it zooms
-    /// about the pointer, else it pans a picture larger than its viewport.
-    /// Returns whether it must be drawn again.
-    pub fn on_scroll(&mut self, x: i32, y: i32, delta: f32, ctrl: bool) -> bool {
+    /// A scroll of `delta` pixels, across and down, at `x`, `y`: with
+    /// `Ctrl` held, down zooms about the pointer, else it pans a picture
+    /// larger than its viewport either way. Returns whether it must be
+    /// drawn again.
+    pub fn on_scroll(&mut self, x: i32, y: i32, (dx, dy): (f32, f32), ctrl: bool) -> bool {
         if !self.viewport.contains(x, y) || self.picture.is_err() {
             return false;
         }
         if ctrl {
-            let factor = (-delta * SCROLL_ZOOM_PER_PIXEL).exp();
+            if dy == 0.0 {
+                return false;
+            }
+            let factor = (-dy * SCROLL_ZOOM_PER_PIXEL).exp();
             self.zoom_to(self.scale() * factor, Some((x, y)));
             return true;
         }
         if !self.pans() {
             return false;
         }
-        self.pan.1 -= delta;
+        let before = self.pan;
+        self.pan = (self.pan.0 - dx, self.pan.1 - dy);
         self.clamp_pan();
-        true
+        self.pan != before
     }
 
     /// The cursor over the viewport: a hand to grab a picture that pans.

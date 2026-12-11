@@ -90,7 +90,7 @@ fn solid(width: u32, height: u32) -> Picture {
         height,
         Rgba([200, 30, 30, 255]),
     ));
-    decode(&encoded(&image, ImageFormat::Png), None).expect("decodes")
+    decode(encoded(&image, ImageFormat::Png), None).expect("decodes")
 }
 
 #[test]
@@ -121,8 +121,7 @@ fn every_format_decodes_to_its_size_and_name() {
     for (format, source, name) in cases {
         let bytes = encoded(&source, format);
         // TGA has no signature: its name says what it is.
-        let picture =
-            decode(&bytes, Some(format)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let picture = decode(bytes, Some(format)).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(picture.size(), (6, 4), "{name}");
         assert_eq!(picture.format(), name);
         assert_eq!(
@@ -130,13 +129,13 @@ fn every_format_decodes_to_its_size_and_name() {
             (6, 4)
         );
     }
-    let png = decode(&encoded(&image, ImageFormat::Png), None).expect("decodes");
+    let png = decode(encoded(&image, ImageFormat::Png), None).expect("decodes");
     assert!(!png.opaque, "see-through pixels are kept");
     let pixel = png.pixmap().pixel(4, 0).expect("a pixel");
     assert_eq!(pixel.alpha(), 128);
     assert!(pixel.red() <= pixel.alpha(), "premultiplied");
     assert!(
-        decode(&encoded(&rgb, ImageFormat::Png), None)
+        decode(encoded(&rgb, ImageFormat::Png), None)
             .expect("decodes")
             .opaque
     );
@@ -236,17 +235,17 @@ fn a_picture_over_the_limits_is_refused_before_it_is_decoded() {
     let header = |width: u32, height: u32| format!("P5\n{width} {height}\n255\n").into_bytes();
     let too_many = header(16_000, 5_000);
     assert_eq!(
-        decode(&too_many, None),
+        decode(too_many, None),
         Err(ImageError::TooLarge),
         "80M pixels"
     );
     let too_wide = header(MAX_SIDE + 1, 2);
-    assert_eq!(decode(&too_wide, None), Err(ImageError::TooLarge), "a side");
+    assert_eq!(decode(too_wide, None), Err(ImageError::TooLarge), "a side");
     let huge = header(1 << 20, 1 << 20);
-    assert_eq!(decode(&huge, None), Err(ImageError::TooLarge));
+    assert_eq!(decode(huge, None), Err(ImageError::TooLarge));
     let mut fits = header(4, 2);
     fits.extend([0_u8; 8]);
-    assert_eq!(decode(&fits, None).expect("decodes").size(), (4, 2));
+    assert_eq!(decode(fits, None).expect("decodes").size(), (4, 2));
 
     let dir = Dir::new("limits");
     let big = dir.0.join("big.png");
@@ -303,7 +302,7 @@ fn zoom_steps_stay_within_bounds_and_keep_the_point_under_the_pointer() {
     let pointer = (150, 100);
     let before = view.pan;
     assert!(
-        view.on_scroll(pointer.0, pointer.1, -48.0, true),
+        view.on_scroll(pointer.0, pointer.1, (0.0, -48.0), true),
         "Ctrl+scroll zooms"
     );
     let ratio = view.scale();
@@ -312,9 +311,15 @@ fn zoom_steps_stay_within_bounds_and_keep_the_point_under_the_pointer() {
     let at = |pan: f32, scale: f32| (to_f32(pointer.0) - 100.0 - pan) / scale;
     assert!((at(before.0, 1.0) - at(view.pan.0, ratio)).abs() < 0.01);
     assert!(
-        !view.on_scroll(500, 500, -48.0, true),
+        !view.on_scroll(500, 500, (0.0, -48.0), true),
         "outside the viewport"
     );
+
+    // Ctrl + pure horizontal scroll does not break Zoom::Fit or trigger a redraw.
+    let mut fit_view = shown(Ok(solid(400, 200)), (200, 200));
+    assert_eq!(fit_view.zoom(), Zoom::Fit);
+    assert!(!fit_view.on_scroll(100, 100, (24.0, 0.0), true));
+    assert_eq!(fit_view.zoom(), Zoom::Fit);
 }
 
 #[test]
@@ -348,15 +353,34 @@ fn a_picture_larger_than_its_viewport_pans_by_drag_and_scroll_within_its_edges()
 
     let mut tall = shown(Ok(solid(100, 400)), (200, 200));
     tall.actual_size();
-    assert!(tall.on_scroll(100, 100, 50.0, false));
+    assert!(tall.on_scroll(100, 100, (0.0, 50.0), false));
     assert_eq!(tall.pan, (0.0, -50.0), "scrolling down shows what is below");
-    assert!(!shown(Ok(solid(10, 10)), (200, 200)).on_scroll(100, 100, 50.0, false));
+    assert!(!shown(Ok(solid(10, 10)), (200, 200)).on_scroll(100, 100, (0.0, 50.0), false));
+
+    // Two fingers pan across and down at once, within its edges.
+    let mut large = shown(Ok(solid(400, 400)), (200, 200));
+    large.actual_size();
+    assert!(large.on_scroll(100, 100, (30.0, 40.0), false));
+    assert_eq!(
+        large.pan,
+        (-30.0, -40.0),
+        "scrolling right shows what is right"
+    );
+    assert!(large.on_scroll(100, 100, (1_000.0, 0.0), false));
+    assert_eq!(large.pan, (-100.0, -40.0));
+    assert!(
+        !large.on_scroll(100, 100, (10.0, 0.0), false),
+        "at its edge"
+    );
+    // With Ctrl held, a scroll down zooms rather than pans.
+    assert!(large.on_scroll(100, 100, (0.0, -48.0), true));
+    assert!(large.scale() > 1.0);
 }
 
 #[test]
 fn a_see_through_picture_shows_the_checkerboard_and_an_error_says_why() {
     let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 0])));
-    let mut view = ImageView::new(decode(&encoded(&image, ImageFormat::Png), None));
+    let mut view = ImageView::new(decode(encoded(&image, ImageFormat::Png), None));
     let pixmap = draw(&mut view, (100, 100));
     let colors: std::collections::HashSet<_> = pixmap
         .pixels()

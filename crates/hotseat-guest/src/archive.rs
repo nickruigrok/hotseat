@@ -1,7 +1,8 @@
 //! `hotseat-guest extract`, which opens an archive as a desktop does: the
-//! `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`, `.tar` or `.zip` beside it
-//! becomes its one folder, or a folder named after it; a `.gz` or `.zst`
-//! becomes the file it holds. [`crate::extract_app`] shows it as it goes.
+//! `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`, `.tar.xz`, `.txz`, `.tar.bz2`,
+//! `.tbz2`, `.tar` or `.zip` beside it becomes its one folder, or a folder
+//! named after it; a `.gz`, `.zst`, `.xz` or `.bz2` becomes the file it
+//! holds. [`crate::extract_app`] shows it as it goes.
 //!
 //! # Threat model
 //!
@@ -27,7 +28,8 @@
 //!   off as it streams; names and headers are read within small bounds,
 //!   and what a tar archive holds but isn't written (its headers' data,
 //!   macOS's metadata) counts against the bytes too, in at most
-//!   [`RECORDS_PER_ENTRY`] records an item.
+//!   [`RECORDS_PER_ENTRY`] records an item. An `.xz` whose dictionary needs
+//!   more than [`MAX_XZ_MEMORY_KIB`] is refused before it is allocated.
 //! - **Replacing something**: it extracts into a hidden staging folder
 //!   beside the archive, which then takes a free name by a rename that
 //!   never replaces; a failure, or cancelling, removes the staging folder.
@@ -43,8 +45,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use bzip2::read::MultiBzDecoder;
 use flate2::CrcReader;
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
+use lzma_rust2::XzReader;
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, mkdirat, openat,
     renameat_with, statat, symlinkat, unlinkat,
@@ -98,6 +102,9 @@ const ZIP_UNIX: u16 = 3;
 /// of the archive is read, and no sooner than this after it last told.
 const TELL_BYTES: u64 = 64 * 1024;
 const TELL_EVERY: Duration = Duration::from_millis(50);
+/// The most memory, in KiB, an `.xz` may need to decode: 128 MiB, past
+/// the 65 MiB of `xz -9`, as zstd's decoder allows a window of 128 MiB.
+const MAX_XZ_MEMORY_KIB: u32 = 128 * 1024;
 
 /// Why an archive didn't extract, as a person reads it after "Couldn't
 /// extract …:".
@@ -130,7 +137,8 @@ pub enum ExtractError {
     /// A zip entry that is encrypted.
     #[error("it's encrypted")]
     Encrypted,
-    /// A zip entry compressed other than stored or deflated.
+    /// A zip entry compressed other than stored or deflated, or an `.xz`
+    /// that needs more than [`MAX_XZ_MEMORY_KIB`] to decode.
     #[error("it uses a compression method that isn't supported")]
     Method,
     /// It doesn't read as its format, or a check sum doesn't match.
@@ -156,38 +164,71 @@ impl From<Errno> for ExtractError {
 type Result<T, E = ExtractError> = std::result::Result<T, E>;
 
 /// A failure to read the archive: what doesn't read as its format is
-/// damaged.
+/// damaged; an `.xz` that needs too much memory to decode isn't supported.
 fn damaged(error: io::Error) -> ExtractError {
     match error.kind() {
         io::ErrorKind::InvalidData
         | io::ErrorKind::InvalidInput
         | io::ErrorKind::UnexpectedEof
         | io::ErrorKind::Other => ExtractError::Damaged,
+        io::ErrorKind::OutOfMemory | io::ErrorKind::Unsupported => ExtractError::Method,
         _ => ExtractError::Io(error),
     }
 }
 
-/// The formats, by the name's ending.
+/// The formats, by the name's ending: a tar archive, a zip archive, or a
+/// single compressed file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
-    TarGz,
-    TarZst,
-    Tar,
+    Tar(Codec),
     Zip,
+    Single(Codec),
+}
+
+/// How a tar archive or a single file is compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    Plain,
     Gz,
     Zst,
+    Xz,
+    Bz2,
+}
+
+impl Codec {
+    /// `input` decompressed. Each reads every stream of a file of several
+    /// concatenated, as its own tool does.
+    fn decoder<'r>(self, input: impl Read + 'r) -> Result<Box<dyn Read + 'r>> {
+        Ok(match self {
+            Self::Plain => Box::new(input),
+            Self::Gz => Box::new(MultiGzDecoder::new(input)),
+            Self::Zst => Box::new(zstd::stream::read::Decoder::new(input).map_err(damaged)?),
+            Self::Xz => Box::new(XzReader::new_mem_limit(
+                BufReader::new(input),
+                true,
+                MAX_XZ_MEMORY_KIB,
+            )),
+            Self::Bz2 => Box::new(MultiBzDecoder::new(input)),
+        })
+    }
 }
 
 /// The endings, longest first where one ends another.
 const SUFFIXES: &[(&str, Format)] = &[
-    (".tar.gz", Format::TarGz),
-    (".tgz", Format::TarGz),
-    (".tar.zst", Format::TarZst),
-    (".tzst", Format::TarZst),
-    (".tar", Format::Tar),
+    (".tar.gz", Format::Tar(Codec::Gz)),
+    (".tgz", Format::Tar(Codec::Gz)),
+    (".tar.zst", Format::Tar(Codec::Zst)),
+    (".tzst", Format::Tar(Codec::Zst)),
+    (".tar.xz", Format::Tar(Codec::Xz)),
+    (".txz", Format::Tar(Codec::Xz)),
+    (".tar.bz2", Format::Tar(Codec::Bz2)),
+    (".tbz2", Format::Tar(Codec::Bz2)),
+    (".tar", Format::Tar(Codec::Plain)),
     (".zip", Format::Zip),
-    (".gz", Format::Gz),
-    (".zst", Format::Zst),
+    (".gz", Format::Single(Codec::Gz)),
+    (".zst", Format::Single(Codec::Zst)),
+    (".xz", Format::Single(Codec::Xz)),
+    (".bz2", Format::Single(Codec::Bz2)),
 ];
 
 /// The archive's format and its name without the ending, by its name in
@@ -207,7 +248,7 @@ fn format_of(name: &OsStr) -> Option<(Format, OsString)> {
 
 /// Extracts the archive at `archive` beside it: a tar or zip archive of
 /// one folder as that folder, else as a folder named after the archive;
-/// a `.gz` or `.zst` as the file it holds. A name that is taken is
+/// a `.gz`, `.zst`, `.xz` or `.bz2` as the file it holds. A name that is taken is
 /// numbered: `name 2`, `name 3`…. Returns where it went.
 ///
 /// # Errors
@@ -684,24 +725,13 @@ impl<'a> Staging<'a> {
         meter: &mut Meter<'_>,
     ) -> Result<()> {
         match format {
-            Format::TarGz => self.tar(MultiGzDecoder::new(meter.reader(file)))?,
-            Format::TarZst => {
-                let input = zstd::stream::read::Decoder::new(meter.reader(file));
-                self.tar(input.map_err(damaged)?)?;
-            }
-            Format::Tar => self.tar(meter.reader(file))?,
+            Format::Tar(codec) => self.tar(codec.decoder(meter.reader(file))?)?,
             Format::Zip => self.zip(&file, meter)?,
-            Format::Gz => self.file(
+            Format::Single(codec) => self.file(
                 &[stem.to_owned()],
                 0o644,
                 None,
-                &mut MultiGzDecoder::new(meter.reader(file)),
-            )?,
-            Format::Zst => self.file(
-                &[stem.to_owned()],
-                0o644,
-                None,
-                &mut zstd::stream::read::Decoder::new(meter.reader(file)).map_err(damaged)?,
+                &mut codec.decoder(meter.reader(file))?,
             )?,
         }
         if self.entries == 0 {
@@ -715,7 +745,7 @@ impl<'a> Staging<'a> {
     fn one_folder(&self, format: Format) -> Option<&OsString> {
         let root = &self.tree.root;
         self.top.as_ref().filter(|top| {
-            if matches!(format, Format::Gz | Format::Zst) || self.several {
+            if matches!(format, Format::Single(_)) || self.several {
                 return false;
             }
             match statat(root, *top, AtFlags::SYMLINK_NOFOLLOW) {
@@ -737,7 +767,7 @@ impl<'a> Staging<'a> {
         format: Format,
     ) -> Result<OsString> {
         let root = &self.tree.root;
-        let single = matches!(format, Format::Gz | Format::Zst);
+        let single = matches!(format, Format::Single(_));
         let (from, name, folder) = match (single, self.one_folder(format)) {
             (true, _) => (root, stem, false),
             (false, Some(top)) => (root, top.as_os_str(), true),
