@@ -44,7 +44,7 @@ use crate::ui::window::{AppView, Copied, DropAction, PointerEvent, Request};
 use crate::wayland::keys::{
     ALT, CONTROL, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC,
     KEY_F, KEY_F2, KEY_F5, KEY_H, KEY_HOME, KEY_KPENTER, KEY_L, KEY_LEFT, KEY_N, KEY_PAGEDOWN,
-    KEY_PAGEUP, KEY_R, KEY_RIGHT, KEY_TAB, KEY_UP, KEY_V, KEY_X, KEY_Z, SHIFT,
+    KEY_PAGEUP, KEY_R, KEY_RIGHT, KEY_SPACE, KEY_TAB, KEY_UP, KEY_V, KEY_X, KEY_Z, SHIFT,
 };
 
 /// The toolbar's height, its hairline on the last row, and its buttons'
@@ -1247,6 +1247,20 @@ impl FilesView {
             let label = entry.label.clone();
             self.request("open", &label, &ShellRequest::Open { path, app_id });
         }
+    }
+
+    /// Shows the one item selected in Quick Look, when it isn't a folder.
+    fn preview(&mut self) {
+        let targets = self.targets();
+        let [name] = targets.as_slice() else {
+            return;
+        };
+        let Some(entry) = self.entry(name).filter(|entry| !entry.is_folder()) else {
+            return;
+        };
+        let label = entry.label.clone();
+        let path = self.dir.join(name);
+        self.request("preview", &label, &ShellRequest::Preview { path });
     }
 
     /// The apps that open `name`, its default first, when it alone is
@@ -2523,6 +2537,7 @@ impl FilesView {
             }
             KEY_ENTER | KEY_KPENTER if alt && !ctrl && !shift => self.show_properties(None),
             KEY_ENTER | KEY_KPENTER => self.open(None),
+            KEY_SPACE if !trash && !ctrl && !alt && self.focus == Focus::List => self.preview(),
             KEY_BACKSPACE => self.go_up(),
             KEY_F2 if !trash => {
                 if let [name] = self.targets().as_slice() {

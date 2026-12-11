@@ -594,6 +594,41 @@ impl Compositor {
         })
     }
 
+    /// Shows the file at `path` in the apps' home in Quick Look, run as
+    /// the apps' user: any file but a folder, reached through no link on
+    /// the way.
+    ///
+    /// # Errors
+    ///
+    /// When the path isn't a file in the apps' home, or Quick Look can't
+    /// be started.
+    pub fn preview(&mut self, path: &Path) -> io::Result<()> {
+        let desktop = self.desktop.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "the home folder isn't known yet")
+        })?;
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        };
+        let folder = desktop.home_folder(parent)?;
+        let stat = rustix::fs::statat(&folder, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a folder has no preview",
+            ));
+        }
+        let leaf = parent.join(name);
+        self.open_guest_app("preview", &[leaf.into()])
+    }
+
+    /// Shows the file at `path` on the desktop in Quick Look; what fails
+    /// says so in a toast.
+    fn preview_from_desktop(&mut self, path: &Path) {
+        if let Err(error) = self.preview(path) {
+            self.report_failure(&error, format!("Couldn't preview {}", quoted_file(path)));
+        }
+    }
+
     /// Makes the app `app_id` names, one of those that open the file at
     /// `path` in the apps' home, the default for files of its type, in the
     /// user's `mimeapps.list`, and reads the associations again so the
@@ -861,6 +896,7 @@ impl Compositor {
                     self.report_failure(&error, format!("Couldn't open {}", quoted_file(&path)));
                 }
             }
+            ShellAction::Preview(path) => self.preview_from_desktop(&path),
             ShellAction::OpenDesktopFileWith { path, app_id } => {
                 if let Err(error) = self.open_file(&path, Some(&app_id)) {
                     let app = self.app_name(&app_id);

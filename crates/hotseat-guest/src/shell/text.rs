@@ -31,6 +31,16 @@ const SYSTEM_FONTS: &[&str] = &[
     "/System/Library/Fonts/Helvetica.ttc",
 ];
 
+/// Monospaced fonts tried in order for text and code: Debian's
+/// `fonts-noto-mono`, which the Seat image ships, then those of the
+/// machines tests and previews run on.
+const MONOSPACE_FONTS: &[&str] = &[
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/System/Library/Fonts/SFNSMono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+];
+
 /// The faces of a static family looked for beside its `-Regular` file, by
 /// the suffix that replaces `Regular` in its name, with their weights.
 const STATIC_WEIGHTS: &[(&str, u16)] = &[
@@ -188,6 +198,16 @@ impl TextRenderer {
             .find_map(|path| load_family(&path))
             .unwrap_or_default();
         Self::with_faces(faces)
+    }
+
+    /// A renderer using the first monospaced system font found, else
+    /// [`TextRenderer::new`]'s default font.
+    #[must_use]
+    pub fn monospace() -> Self {
+        MONOSPACE_FONTS
+            .iter()
+            .find_map(|path| load_family(Path::new(path)))
+            .map_or_else(|| Self::new(None), Self::with_faces)
     }
 
     /// A renderer using only the built-in bitmap font.

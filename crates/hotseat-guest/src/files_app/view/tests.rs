@@ -155,7 +155,7 @@ impl Board {
                     view.on_clipboard(false, false);
                 }
                 Request::Drag(paths) => drags.push(paths),
-                Request::Redraw => {}
+                Request::Redraw | Request::Close => {}
             }
         }
         draw(view);
@@ -1988,4 +1988,32 @@ fn a_marquee_selects_the_rows_it_crosses_and_ctrl_adds_to_the_selection() {
         view.rename.as_ref().map(|rename| rename.name.clone()),
         Some(OsString::from("d.txt"))
     );
+}
+
+#[test]
+fn space_shows_the_one_file_selected_in_quick_look() {
+    let home = Home::new();
+    let (client, asked, _desktop) = desktop(&home, &[]);
+    let mut view = home
+        .view(&["notes.txt", "photo.png", "album/"])
+        .with_client(client);
+    click_row(&mut view, "notes.txt", 0);
+    key(&mut view, KEY_SPACE, 0);
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::Preview {
+            path: home.files().join("notes.txt")
+        })
+    );
+    // Not a folder, not two files at once, and not while searching.
+    click_row(&mut view, "album", 0);
+    key(&mut view, KEY_SPACE, 0);
+    click_row(&mut view, "photo.png", CONTROL);
+    click_row(&mut view, "notes.txt", CONTROL);
+    key(&mut view, KEY_SPACE, 0);
+    click_row(&mut view, "photo.png", 0);
+    key(&mut view, KEY_F, CONTROL);
+    key(&mut view, KEY_SPACE, 0);
+    assert_eq!(view.search.text(), " ", "Space types in the search");
+    assert!(asked.try_recv().is_err());
 }

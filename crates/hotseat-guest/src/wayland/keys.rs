@@ -22,11 +22,18 @@ pub(super) const LOGO: u32 = 1 << 6;
 
 /// Evdev key codes the built-in apps handle (`linux/input-event-codes.h`).
 pub(crate) const KEY_ESC: u32 = 1;
+pub(crate) const KEY_1: u32 = 2;
+pub(crate) const KEY_0: u32 = 11;
+pub(crate) const KEY_MINUS: u32 = 12;
+pub(crate) const KEY_EQUAL: u32 = 13;
 pub(crate) const KEY_BACKSPACE: u32 = 14;
 pub(crate) const KEY_TAB: u32 = 15;
+pub(crate) const KEY_W: u32 = 17;
 pub(crate) const KEY_R: u32 = 19;
+pub(crate) const KEY_Y: u32 = 21;
 pub(crate) const KEY_ENTER: u32 = 28;
 pub(crate) const KEY_A: u32 = 30;
+pub(crate) const KEY_S: u32 = 31;
 pub(crate) const KEY_F: u32 = 33;
 pub(crate) const KEY_H: u32 = 35;
 pub(crate) const KEY_L: u32 = 38;
@@ -38,6 +45,8 @@ pub(crate) const KEY_N: u32 = 49;
 pub(crate) const KEY_SPACE: u32 = 57;
 pub(crate) const KEY_F2: u32 = 60;
 pub(crate) const KEY_F5: u32 = 63;
+pub(crate) const KEY_KPMINUS: u32 = 74;
+pub(crate) const KEY_KPPLUS: u32 = 78;
 pub(crate) const KEY_KPENTER: u32 = 96;
 pub(crate) const KEY_HOME: u32 = 102;
 pub(crate) const KEY_UP: u32 = 103;

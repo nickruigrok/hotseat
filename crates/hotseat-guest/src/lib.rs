@@ -23,6 +23,10 @@
 //! - [`open`]: `hotseat-guest open`, the apps' `xdg-open`.
 //! - [`settings`]: the built-in Settings app.
 //! - [`files_app`]: the built-in Files app.
+//! - [`image_app`]: the built-in Image Viewer.
+//! - [`editor_app`]: the built-in Text Editor.
+//! - [`preview_app`]: Quick Look, a file's preview on `Space`.
+//! - [`monitor_app`]: the built-in Activity Monitor.
 //! - [`trash`]: the apps' user's Trash, kept as the Trash specification
 //!   says.
 //! - [`cdp`]: the browser's `DevTools` protocol, on the Seat's loopback.
@@ -47,6 +51,8 @@ pub mod contain;
 pub mod control;
 pub mod damage;
 #[cfg(unix)]
+pub mod editor_app;
+#[cfg(unix)]
 pub mod egress;
 pub mod encoder;
 #[cfg(unix)]
@@ -56,12 +62,18 @@ pub mod files;
 #[cfg(unix)]
 pub mod files_app;
 #[cfg(unix)]
+pub mod image_app;
+#[cfg(unix)]
 pub mod init;
 pub mod mime;
+#[cfg(unix)]
+pub mod monitor_app;
 #[cfg(target_os = "linux")]
 mod netdev;
 #[cfg(unix)]
 pub mod open;
+#[cfg(unix)]
+pub mod preview_app;
 #[cfg(unix)]
 pub mod profile;
 #[cfg(unix)]

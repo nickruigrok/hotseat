@@ -25,13 +25,13 @@ use thiserror::Error;
 
 pub use view::FilesView;
 
-use crate::apps;
 use crate::calendar::civil_from_days;
 use crate::files::open_dir;
 use crate::shell_ipc::{self, ShellClient, ShellRequest};
 use crate::trash;
 use crate::ui::icons::{AppIcon, Glyph};
 use crate::ui::window::{self, WindowError};
+use crate::{apps, mime};
 
 /// The window's size when it opens.
 pub const WINDOW_SIZE: (u32, u32) = (920, 600);
@@ -45,10 +45,8 @@ const MAX_COUNTED: usize = 10_000;
 /// What a size no one knows shows as: a folder's in the list, or one that
 /// can't be listed.
 const UNKNOWN_SIZE: &str = "\u{2014}";
-/// Extensions, lowercased, by the kind of file they name.
-const IMAGES: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "heic", "ico", "tif", "tiff",
-];
+/// Extensions, lowercased, by the kind of file they name; images are
+/// known by their MIME type.
 const TEXTS: &[&str] = &[
     "txt", "md", "markdown", "rtf", "csv", "tsv", "log", "doc", "docx", "odt",
 ];
@@ -119,7 +117,9 @@ impl Kind {
             return Self::File;
         };
         let is = |list: &[&str]| list.contains(&extension.as_str());
-        if is(IMAGES) {
+        let image =
+            mime::mime_type_for(Path::new(name)).is_some_and(|mime| mime.starts_with("image/"));
+        if image {
             Self::Image
         } else if extension == "pdf" {
             Self::Pdf
@@ -460,7 +460,7 @@ fn digits(chars: &mut Peekable<Chars<'_>>) -> String {
 
 /// A file size as people read it, in decimal units: "0 bytes", "1.2 KB",
 /// "48 KB", "4.8 MB", with one decimal below 10.
-fn size_label(bytes: u64) -> String {
+pub(crate) fn size_label(bytes: u64) -> String {
     match bytes {
         1 => return "1 byte".to_owned(),
         0..1000 => return format!("{bytes} bytes"),
@@ -517,7 +517,7 @@ fn date_label(seconds: i64) -> String {
 
 /// The date and time `seconds` after 1970 began, in UTC as the taskbar
 /// clock shows it: "12 Mar 2026, 14:05".
-fn date_time_label(seconds: i64) -> String {
+pub(crate) fn date_time_label(seconds: i64) -> String {
     let minutes = seconds.rem_euclid(86_400) / 60;
     format!(
         "{}, {:02}:{:02}",
@@ -591,7 +591,7 @@ fn new_folder(dir: &Path) -> io::Result<PathBuf> {
 
 /// Makes a new empty text file in `dir`, numbered if "Untitled.txt" is
 /// taken: never over anything, a link included.
-fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
+pub(crate) fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
     claim(dir, OsStr::new(UNTITLED), false, |path| {
         rustix::fs::open(
             path,
