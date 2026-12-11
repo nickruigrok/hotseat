@@ -2414,6 +2414,7 @@ impl WindowManager {
 
     fn pointer_move(&mut self, x: i32, y: i32, now: Instant) -> Option<ShellAction> {
         let pressed = (self.pressed_pill(), self.pressed_tile());
+        let old_ghost = self.drag_ghost().map(|ghost| ghost.rect);
         self.pointer = (x, y);
         // A taskbar button or Start menu app held looks let go while the
         // pointer is off it, and pressed again back on it.
@@ -2441,7 +2442,7 @@ impl WindowManager {
                 | Drag::Marquee { .. }
                 | Drag::DesktopItems { .. },
             ) => {
-                self.drag_desktop(x, y);
+                self.drag_desktop(x, y, old_ghost);
                 None
             }
             Some(Drag::Pill { .. }) => {

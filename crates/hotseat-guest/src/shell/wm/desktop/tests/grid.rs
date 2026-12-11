@@ -651,3 +651,80 @@ fn a_drag_whose_icon_goes_ends() {
     assert!(desk.redraws(ghost), "the ghost is drawn away");
     assert_eq!(desk.release(desk.cell(4, 1)), None);
 }
+
+#[test]
+fn moving_a_dragged_ghost_damages_both_old_and_new_positions() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(2));
+    desk.drag_to(desk.icon(2), desk.cell(3, 1));
+    let before = desk.wm.drag_ghost().expect("ghost before move").rect;
+    desk.wm.take_damage();
+    let (nx, ny) = desk.cell(5, 2);
+    desk.input(&InputEvent::PointerMove {
+        x: u16::try_from(nx).expect("x"),
+        y: u16::try_from(ny).expect("y"),
+    });
+    let after = desk.wm.drag_ghost().expect("ghost after move").rect;
+    assert_ne!(before, after);
+    let damage = desk.wm.take_damage();
+    assert!(
+        damage.iter().any(|area| area.intersect(before).is_some()),
+        "old ghost {before:?} must be damaged in {damage:?}"
+    );
+    assert!(
+        damage.iter().any(|area| area.intersect(after).is_some()),
+        "new ghost {after:?} must be damaged in {damage:?}"
+    );
+}
+
+#[test]
+fn dragging_one_icon_on_a_short_screen_preserves_other_saved_slots() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(2));
+    desk.drag_to(desk.icon(2), desk.cell(0, 5));
+    desk.release(desk.cell(0, 5));
+    let saved = desk.wm.desktop_tile(2).expect("placed at row 5");
+
+    // Shrink screen so row 5 temporarily reflows, drag an unrelated icon,
+    // then restore full height: the unmoved icon must return to row 5.
+    desk.wm.resize_viewport(1280, 320);
+    assert_ne!(desk.wm.desktop_tile(2), Some(saved));
+    desk.click(desk.icon(3));
+    desk.drag_to(desk.icon(3), desk.cell(4, 0));
+    desk.release(desk.cell(4, 0));
+
+    desk.wm.resize_viewport(1280, 800);
+    assert_eq!(desk.wm.desktop_tile(2), Some(saved));
+}
+
+#[test]
+fn renaming_a_placed_icon_keeps_it_in_its_cell_after_refresh() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(2));
+    desk.drag_to(desk.icon(2), desk.cell(4, 2));
+    desk.release(desk.cell(4, 2));
+    let placed = desk.wm.desktop_tile(2).expect("placed tile");
+
+    let mut renamed = items();
+    renamed[2].name = "renamed.md".to_owned();
+    desk.wm.set_desktop(super::DIR.into(), renamed);
+    desk.wm.rename_desktop_slot("notes.md", "renamed.md");
+    assert_eq!(desk.wm.desktop_tile(2), Some(placed));
+}
+
+#[test]
+fn a_marquee_selection_supports_enter_and_f2() {
+    let mut desk = Desk::new(Theme::default(), items());
+    let tile = desk.wm.desktop_tile(2).expect("notes tile");
+    let start = (tile.right() + 20, tile.y() + tile.height() / 2);
+    let end = (tile.x() + 10, tile.y() + tile.height() / 2);
+    desk.drag_to(start, end);
+    desk.release(end);
+    assert_eq!(desk.wm.desktop_selected(), Some(2));
+    assert_eq!(
+        desk.key("Enter"),
+        Some(ShellAction::OpenDesktopFile(super::path("notes.md")))
+    );
+    desk.key("F2");
+    assert!(desk.wm.desktop_rename().is_some());
+}

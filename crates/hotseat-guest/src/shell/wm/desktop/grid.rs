@@ -249,6 +249,7 @@ impl WindowManager {
         if let Some(cell) = self.desktop.slots.remove(from) {
             self.desktop.slots.insert(to.to_owned(), cell);
             self.desktop.arranged = true;
+            self.layout_desktop();
         }
     }
 
@@ -260,14 +261,11 @@ impl WindowManager {
     }
 
     /// Gives `names` the first free cells from `target` on, in order, the
-    /// cells they show in counted free, after every icon's slot became the
-    /// cell it shows in.
+    /// cells they show in counted free, leaving unmoved icons' saved slots
+    /// intact across temporary viewport reflows.
     fn arrange_into(&mut self, names: &[String], target: Cell) {
         let rows = self.desktop_rows();
         let desktop = &mut self.desktop;
-        for (item, &cell) in desktop.items.iter().zip(&desktop.cells) {
-            desktop.slots.insert(item.name.clone(), cell);
-        }
         let mut taken: HashSet<Cell> = desktop
             .items
             .iter()
@@ -601,8 +599,7 @@ impl WindowManager {
     /// The pointer moved to `x`, `y` during a drag on the desktop or of a
     /// Start menu app: the marquee follows it, as do the icons or the app
     /// carried, marking where they would drop.
-    pub(in crate::shell::wm) fn drag_desktop(&mut self, x: i32, y: i32) {
-        let ghost = self.drag_ghost();
+    pub(in crate::shell::wm) fn drag_desktop(&mut self, x: i32, y: i32, old_ghost: Option<Rect>) {
         let marquee = self.desktop_marquee();
         match &mut self.drag {
             Some(Drag::Marquee { start, current, .. }) => {
@@ -637,12 +634,9 @@ impl WindowManager {
         if let Some(cursor) = cursor {
             self.cursor = cursor;
         }
-        for area in [
-            ghost.map(|ghost| ghost.rect),
-            self.drag_ghost().map(|ghost| ghost.rect),
-        ]
-        .into_iter()
-        .flatten()
+        for area in [old_ghost, self.drag_ghost().map(|ghost| ghost.rect)]
+            .into_iter()
+            .flatten()
         {
             self.damage.add(area.outset(GHOST_EXTENT));
         }
@@ -745,6 +739,18 @@ impl WindowManager {
             }
         }
         self.set_desktop_selection(selected);
+        if self
+            .desktop
+            .anchor
+            .as_ref()
+            .is_none_or(|name| !self.desktop.selected.contains(name))
+        {
+            self.desktop.anchor = self
+                .desktop_selection()
+                .into_iter()
+                .next()
+                .map(str::to_owned);
+        }
     }
 
     /// Whether `x`, `y` is on the desktop, around or on its icons.
