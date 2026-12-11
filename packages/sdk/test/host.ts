@@ -18,7 +18,7 @@ export const seat: SeatInfo = {
     egress: { policy: "deny" },
     image: "hotseat/default",
     record: false,
-    resources: { memoryMb: 1024, vcpus: 2 },
+    resources: { diskMb: 16_384, memoryMb: 1024, vcpus: 2 },
     theme: "light",
     viewport: { dpr: 1, height: 900, width: 1440 },
   },

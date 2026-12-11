@@ -98,10 +98,16 @@ export interface Viewport {
   dpr?: number;
 }
 
-/** CPU and memory for a Seat. */
+/** CPU, memory and disk for a Seat. */
 export interface Resources {
   vcpus: number;
   memoryMb: number;
+  /**
+   * Size of a microVM Seat's sparse data disk, in MiB; 16384 (16 GiB) when
+   * left out. Applied when the disk is made: an existing profile keeps its
+   * size.
+   */
+  diskMb?: number;
 }
 
 /**
@@ -123,7 +129,7 @@ export interface SeatSpec {
   viewport: Viewport;
   /** Desktop theme, light/dark palettes, and chrome layout; `light`. */
   theme: Theme;
-  /** 2 vCPUs and 2048 MiB. */
+  /** 4 vCPUs, 2048 MiB memory, and 16384 MiB disk. */
   resources: Resources;
   /** `deny`. */
   egress: EgressPolicy;

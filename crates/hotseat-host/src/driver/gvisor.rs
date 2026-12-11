@@ -468,7 +468,7 @@ mod tests {
         let spec = SeatSpec {
             resources: Resources {
                 vcpus: 3,
-                memory_mb: 2048,
+                ..Resources::default()
             },
             ..SeatSpec::default()
         };

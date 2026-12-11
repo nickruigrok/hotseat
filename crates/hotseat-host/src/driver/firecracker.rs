@@ -179,7 +179,7 @@ impl FirecrackerDriver {
             };
             restore_profile_backup(&disk)?;
             if !ensure_regular_file_if_exists(&disk)? {
-                self.format(&disk).await?;
+                self.format(&disk, spec.resources.disk_bytes()).await?;
             }
             if snapshot.is_some() {
                 stage_profile_backup(&disk).await?;
@@ -193,7 +193,7 @@ impl FirecrackerDriver {
         let scratch = dir.path().join(SCRATCH_DISK);
         match snapshot {
             Some(snapshot) => clone_path(&snapshot.join(SCRATCH_DISK), &scratch).await?,
-            None => self.format(&scratch).await?,
+            None => self.format(&scratch, spec.resources.disk_bytes()).await?,
         }
         Ok(Home {
             drive: PathBuf::from(SCRATCH_DISK),
@@ -202,14 +202,22 @@ impl FirecrackerDriver {
         })
     }
 
-    /// Makes a new, empty ext4 data disk at `disk`, readable only by this
-    /// user, whose root is root's: the guest keeps the Seat's home and the
-    /// system directories' writable layers in it. Formatted beside it and
-    /// moved in place, so a disk that is there is always whole.
-    async fn format(&self, disk: &Path) -> Result<()> {
-        let partial = new_sparse_disk(disk)?;
+    /// Makes a new, empty ext4 data disk of `size_bytes` at `disk`,
+    /// readable only by this user, whose root is root's: the guest keeps the
+    /// Seat's home and the system directories' writable layers in it.
+    /// Formatted beside it and moved in place, so a disk that is there is
+    /// always whole.
+    async fn format(&self, disk: &Path, size_bytes: u64) -> Result<()> {
+        let partial = new_sparse_disk(disk, size_bytes)?;
         let formatted = Command::new(&self.config.mkfs_bin)
-            .args(["-q", "-F", "-E", "root_owner=0:0"])
+            .args([
+                "-q",
+                "-F",
+                "-m",
+                "0",
+                "-E",
+                "root_owner=0:0,lazy_itable_init=1,lazy_journal_init=1",
+            ])
             .arg(&partial)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

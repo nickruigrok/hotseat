@@ -553,7 +553,14 @@ impl Default for Viewport {
     }
 }
 
-/// The CPU and memory a Seat may use.
+/// The data disk size, in MiB, of a Seat that names none: 16 GiB.
+pub const DEFAULT_DISK_MB: u32 = 16_384;
+
+const fn default_disk_mb() -> u32 {
+    DEFAULT_DISK_MB
+}
+
+/// The CPU, memory and disk a Seat may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Resources {
@@ -561,6 +568,22 @@ pub struct Resources {
     pub vcpus: u8,
     /// Memory in MiB.
     pub memory_mb: u32,
+    /// Size in MiB of a microVM Seat's data disk, which holds its
+    /// `/home/seat` and the writable layers of the system directories
+    /// installing packages writes to. Sparse: it takes only what is
+    /// written. It sizes a disk only when one is made, a Seat's own or a
+    /// new profile's `home.ext4`; an existing profile keeps the size it was
+    /// made with. [`DEFAULT_DISK_MB`] when left out.
+    #[serde(default = "default_disk_mb")]
+    pub disk_mb: u32,
+}
+
+impl Resources {
+    /// [`Resources::disk_mb`] in bytes.
+    #[must_use]
+    pub fn disk_bytes(self) -> u64 {
+        u64::from(self.disk_mb) << 20
+    }
 }
 
 impl Default for Resources {
@@ -571,6 +594,7 @@ impl Default for Resources {
         Self {
             vcpus: 4,
             memory_mb: 2048,
+            disk_mb: DEFAULT_DISK_MB,
         }
     }
 }
@@ -1680,6 +1704,9 @@ mod tests {
         .expect("parses");
 
         assert_eq!(spec.theme.mode(), ColorScheme::Light);
+        // A spec that names no disk size gets the default, and says it.
+        assert_eq!(spec.resources.disk_mb, DEFAULT_DISK_MB);
+        assert_eq!(to_json(&spec)["resources"]["diskMb"], DEFAULT_DISK_MB);
         assert_eq!(
             serde_json::from_value::<SeatSpec>(to_json(&spec)).expect("round-trips"),
             spec

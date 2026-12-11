@@ -6,6 +6,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::init::SEAT_HOME;
+
 /// The most processes read in one sample.
 const MAX_PROCESSES: usize = 4096;
 
@@ -52,7 +54,7 @@ pub struct Sample {
     pub cpu: CpuTimes,
     /// The memory.
     pub memory: Usage,
-    /// The disk the system runs from.
+    /// The Seat's writable disk: the one holding its home.
     pub disk: Usage,
     /// Its processes, kernel threads left out.
     pub processes: Vec<Process>,
@@ -169,7 +171,9 @@ pub fn parse_status(status: &str) -> Option<(String, u32, u64)> {
     Some((name, uid, memory))
 }
 
-/// The system as Linux's `/proc` shows it, and the disk at `/`.
+/// The system as Linux's `/proc` shows it, and the disk holding the
+/// Seat's home: in a microVM, its data disk, where `/` is the host's
+/// shared folder (libkrun) or a read-only image (Firecracker).
 #[derive(Debug)]
 pub struct ProcSource {
     proc: PathBuf,
@@ -178,12 +182,13 @@ pub struct ProcSource {
 
 impl Default for ProcSource {
     fn default() -> Self {
-        Self::new("/proc", "/")
+        Self::new("/proc", SEAT_HOME)
     }
 }
 
 impl ProcSource {
-    /// Reads processes from `proc` and the disk holding `disk`.
+    /// Reads processes from `proc` and the disk holding `disk`, or the one
+    /// holding `/` when `disk` can't be read.
     #[must_use]
     pub fn new(proc: impl Into<PathBuf>, disk: impl Into<PathBuf>) -> Self {
         Self {
@@ -212,19 +217,26 @@ impl ProcSource {
     }
 
     fn disk(&self) -> Usage {
-        rustix::fs::statvfs(&self.disk).map_or_else(
-            |_| Usage::default(),
-            |stat| {
-                let block = stat.f_frsize;
-                let total = stat.f_blocks.saturating_mul(block);
-                let available = stat.f_bavail.saturating_mul(block);
-                Usage {
-                    used: total.saturating_sub(available),
-                    total,
-                }
-            },
-        )
+        stat_usage(&self.disk)
+            .filter(|usage| usage.total > 0)
+            .or_else(|| stat_usage("/"))
+            .unwrap_or_default()
     }
+}
+
+fn stat_usage(path: impl AsRef<Path>) -> Option<Usage> {
+    let stat = rustix::fs::statvfs(path.as_ref()).ok()?;
+    let block = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let total = stat.f_blocks.saturating_mul(block);
+    let available = stat.f_bavail.saturating_mul(block);
+    Some(Usage {
+        used: total.saturating_sub(available),
+        total,
+    })
 }
 
 impl SystemSource for ProcSource {

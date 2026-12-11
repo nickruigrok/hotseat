@@ -47,6 +47,11 @@ const MAX_SCREEN_SIDE: u16 = 4096;
 const MAX_DPR: f32 = 4.0;
 /// The least memory a Seat boots with.
 const MIN_MEMORY_MB: u32 = 256;
+/// The smallest data disk, room for ext4's journal and inodes, the Seat's
+/// home and the system directories' writable layers.
+const MIN_DISK_MB: u32 = 256;
+/// The largest data disk: 1 TiB.
+const MAX_DISK_MB: u32 = 1 << 20;
 /// The longest image name.
 const MAX_IMAGE_LEN: usize = 256;
 /// Random bytes in a Seat's id.
@@ -831,6 +836,11 @@ fn validate_spec(spec: &SeatSpec) -> Result<()> {
             "a Seat needs at least {MIN_MEMORY_MB} MiB of memory"
         )));
     }
+    if !(MIN_DISK_MB..=MAX_DISK_MB).contains(&spec.resources.disk_mb) {
+        return Err(HostError::InvalidSpec(format!(
+            "a Seat's disk must be between {MIN_DISK_MB} and {MAX_DISK_MB} MiB"
+        )));
+    }
     if spec.image.is_empty() || spec.image.len() > MAX_IMAGE_LEN {
         return Err(HostError::InvalidSpec(format!(
             "the image name must be 1 to {MAX_IMAGE_LEN} bytes"
@@ -844,7 +854,7 @@ fn validate_spec(spec: &SeatSpec) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use hotseat_proto::Viewport;
+    use hotseat_proto::{Resources, Viewport};
 
     use super::*;
 
@@ -860,6 +870,16 @@ mod tests {
     #[test]
     fn specs_no_seat_can_run_are_refused() {
         assert!(validate_spec(&SeatSpec::default()).is_ok());
+        for disk_mb in [MIN_DISK_MB, MAX_DISK_MB] {
+            let spec = SeatSpec {
+                resources: Resources {
+                    disk_mb,
+                    ..Resources::default()
+                },
+                ..SeatSpec::default()
+            };
+            assert!(validate_spec(&spec).is_ok(), "{disk_mb} MiB");
+        }
         let bad = [
             SeatSpec {
                 viewport: Viewport {
@@ -887,6 +907,20 @@ mod tests {
             },
             SeatSpec {
                 image: String::new(),
+                ..SeatSpec::default()
+            },
+            SeatSpec {
+                resources: Resources {
+                    disk_mb: MIN_DISK_MB - 1,
+                    ..Resources::default()
+                },
+                ..SeatSpec::default()
+            },
+            SeatSpec {
+                resources: Resources {
+                    disk_mb: MAX_DISK_MB + 1,
+                    ..Resources::default()
+                },
                 ..SeatSpec::default()
             },
             SeatSpec {
