@@ -72,6 +72,8 @@ export interface ForwardedInput {
   forget: () => void;
   /** Whether the person holds Control down on the Seat. */
   controlHeld: () => boolean;
+  /** Whether the person holds Shift down on the Seat. */
+  shiftHeld: () => boolean;
   /** Sends the move or scroll queued for the next frame now. */
   flush: () => void;
 }
@@ -113,12 +115,14 @@ interface Press {
 
 /**
  * Forwards the canvas's pointer, wheel and keyboard events to the Seat while
- * a person drives it, and leaves them to the page otherwise. Pointer moves
- * and scrolls go at most once an animation frame, the latest move or the
- * sum of a frame's scrolls, so a fast pointer or a touchpad's momentum
- * can't flood the Seat; anything else sends what is queued first, keeping
- * the order. Forgetting the keys and buttons held
- * is for when the person stops driving: the Seat releases them itself then.
+ * a person drives it, and leaves them to the page otherwise. The first
+ * pointer move or scroll goes at once; those that follow within the same
+ * animation frame wait for its end, as the latest move or the sum of the
+ * frame's scrolls, so a fast pointer or a touchpad's momentum can't flood
+ * the Seat and a gesture starts without a frame's delay. Anything else
+ * sends what is queued first, keeping the order. Forgetting the keys and
+ * buttons held is for when the person stops driving: the Seat releases them
+ * itself then.
  */
 export const forwardInput = (
   canvas: HTMLCanvasElement,
@@ -134,6 +138,7 @@ export const forwardInput = (
 
   const view = canvas.ownerDocument.defaultView;
   let queued: Queued | null = null;
+  /** The frame that ends the current one's quiet time, while one is armed. */
   let frame: number | null = null;
   /** Drops the queued movement and its frame. */
   const drop = (): void => {
@@ -143,13 +148,18 @@ export const forwardInput = (
     }
     queued = null;
   };
-  /** Sends the queued move now. */
-  const flush = (): void => {
+  /** Sends the queued move, if any, keeping the frame armed. */
+  const sendQueued = (): void => {
     const event = queued;
-    drop();
+    queued = null;
     if (event && driving()) {
       send(event);
     }
+  };
+  /** Sends the queued move now, and lets the next one go at once. */
+  const flush = (): void => {
+    sendQueued();
+    drop();
   };
   /** Sends `event` after the move before it. */
   const sendNext = (event: InputEvent): void => {
@@ -157,24 +167,43 @@ export const forwardInput = (
     send(event);
   };
   /**
-   * Queues a move or scroll for the next frame, folded into the one queued
-   * when it can be, else after sending that one.
+   * Ends a frame: what was queued during it goes now and starts another;
+   * with nothing queued, the next move or scroll goes at once.
+   */
+  const tick = (): void => {
+    frame = null;
+    if (!queued) {
+      return;
+    }
+    sendQueued();
+    // Sending may have ended the connection, or the driving.
+    if (view && !signal.aborted && driving()) {
+      frame = view.requestAnimationFrame(tick);
+    }
+  };
+  /**
+   * Sends a move or scroll at once when no frame is armed, then arms one;
+   * within that frame, queues it, folded into the one queued when it can
+   * be, else after sending that one.
    */
   const enqueue = (event: Queued): void => {
+    if (!view) {
+      send(event);
+      return;
+    }
+    if (frame === null) {
+      send(event);
+      frame = view.requestAnimationFrame(tick);
+      return;
+    }
     const folded = queued && fold(queued, event);
     if (!folded) {
-      flush();
+      sendQueued();
     }
     queued = folded ?? event;
     if (queued.kind === "wheel" && queued.dx === 0 && queued.dy === 0) {
       // Scrolls that cancel out move nothing.
-      drop();
-      return;
-    }
-    if (view) {
-      frame ??= view.requestAnimationFrame(flush);
-    } else {
-      flush();
+      queued = null;
     }
   };
   signal.addEventListener("abort", drop, { once: true });
@@ -387,6 +416,7 @@ export const forwardInput = (
   return {
     controlHeld: () => held.has("ControlLeft") || held.has("ControlRight"),
     flush,
+    shiftHeld: () => held.has("ShiftLeft") || held.has("ShiftRight"),
     forget: () => {
       held.clear();
       pressed.clear();

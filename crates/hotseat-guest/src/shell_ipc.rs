@@ -26,6 +26,10 @@
 //!   of the apps that open the file at the absolute `path` in the apps'
 //!   home the default for its type, in the user's `mimeapps.list`, and
 //!   answers the [`ShellInfo`].
+//! - `{"type":"notify","message":…,"refresh":…}` shows `message` on one
+//!   line in a toast at the foot of the screen ([`toast_note`]), lists the
+//!   desktop's folder again when `refresh` is true, and answers the
+//!   [`ShellInfo`]: how an archive's extraction went.
 //!
 //! It changes only how the desktop looks, hands the person a file, opens
 //! one, a web page or a terminal, and remembers which app opens which:
@@ -66,6 +70,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 use crate::init::SeatUser;
 pub use crate::mime::FileHandler;
 use crate::open::WebUrl;
+use crate::shell::text::MAX_LABEL_BYTES;
 
 /// The socket's name in the runtime directory.
 pub const SOCKET_NAME: &str = "hotseat-shell.sock";
@@ -156,6 +161,33 @@ pub enum ShellRequest {
         /// The app's desktop file id.
         app_id: String,
     },
+    /// Shows a short note, such as how an archive's extraction went, and
+    /// lists the desktop's folder again for what it made.
+    Notify {
+        /// The note.
+        message: String,
+        /// Whether to list the desktop's folder again: something there
+        /// changed.
+        refresh: bool,
+    },
+}
+
+/// `message` as a toast shows it: on one line, each control character a
+/// space, trimmed and cut to what a label shows, never holding more;
+/// `None` when nothing is left to show.
+#[must_use]
+pub fn toast_note(message: &str) -> Option<String> {
+    let start = message.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let mut note = String::new();
+    for c in start.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if note.len() + c.len_utf8() > MAX_LABEL_BYTES {
+            break;
+        }
+        note.push(c);
+    }
+    note.truncate(note.trim_end().len());
+    (!note.is_empty()).then_some(note)
 }
 
 /// The desktop's answer: its state, or why the request failed.
@@ -770,6 +802,13 @@ mod tests {
             serde_json::to_value(default_open).expect("json"),
             serde_json::json!({ "type": "open", "path": "/a.pdf" })
         );
+        assert_eq!(
+            open(r#"{"type":"notify","message":"Extracted a","refresh":true}"#),
+            ShellRequest::Notify {
+                message: "Extracted a".to_owned(),
+                refresh: true
+            }
+        );
         let handlers = ShellResponse::Handlers(vec![FileHandler {
             id: "viewer".to_owned(),
             name: "Viewer".to_owned(),
@@ -1176,5 +1215,20 @@ mod tests {
         );
         desktop.join().expect("the desktop ran");
         std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    #[test]
+    fn a_toast_note_is_one_trimmed_line_cut_to_a_label() {
+        assert_eq!(
+            toast_note(" \tExtracted\nnotes\r\u{7}.tgz \n").as_deref(),
+            Some("Extracted notes  .tgz")
+        );
+        for nothing in ["", "   ", "\n\r\t\u{0}"] {
+            assert_eq!(toast_note(nothing), None, "{nothing:?}");
+        }
+        let huge = format!("{}{}", " ".repeat(10_000), "é".repeat(MAX_LABEL_BYTES));
+        let note = toast_note(&huge).expect("a note");
+        assert_eq!(note, "é".repeat(MAX_LABEL_BYTES / 2));
+        assert!(note.capacity() <= 2 * MAX_LABEL_BYTES);
     }
 }

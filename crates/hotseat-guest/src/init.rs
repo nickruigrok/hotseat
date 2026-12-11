@@ -359,12 +359,15 @@ impl AppLauncher {
     }
 
     /// Connects apps to the session bus at `address`, as their
-    /// accessibility bus too ([`start_session_bus`]).
+    /// accessibility bus too ([`start_session_bus`]). GTK 3, Chromium's
+    /// toolkit, reads the desktop's color scheme from the desktop portal
+    /// on it ([`crate::portal`]) only when `GTK_USE_PORTAL` asks it to.
     #[must_use]
     pub fn with_session_bus(mut self, address: &str) -> Self {
         for name in ["DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS"] {
             self.env.push((name, OsString::from(address)));
         }
+        self.env.push(("GTK_USE_PORTAL", OsString::from("1")));
         self
     }
 
@@ -1476,6 +1479,7 @@ mod tests {
                 "ACCESSIBILITY_ENABLED",
                 "AT_SPI_BUS_ADDRESS",
                 "DBUS_SESSION_BUS_ADDRESS",
+                "GTK_USE_PORTAL",
                 "HOME",
                 "LANG",
                 "PATH",
@@ -1489,6 +1493,7 @@ mod tests {
         );
         assert!(env.contains("WAYLAND_DISPLAY=wayland-0\n"));
         assert!(env.contains("AT_SPI_BUS_ADDRESS=unix:path=/run/hotseat/bus\n"));
+        assert!(env.contains("GTK_USE_PORTAL=1\n"));
         assert!(env.contains("LANG=C.UTF-8\n"));
         let home = seat_home(None).canonicalize().expect("a home");
         assert!(

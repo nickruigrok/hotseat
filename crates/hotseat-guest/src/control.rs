@@ -37,11 +37,11 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use hotseat_proto::{
-    ActionData, ActionOutcome, BudgetedSender, ByteBudget, ClickAction, ClickTarget, ControlAction,
-    FileOutcome, GuestMessage, HostMessage, InputEvent, Launch, MAX_CDP_QUEUED_BYTES,
-    MAX_CDP_SESSIONS, MouseButton, Point, RpcError, SeatEvent, SeatMode, StreamFrame, Theme,
-    Viewport, WaitMs, budgeted_queue, charge_evicting, decode_host_message, encode_guest_message,
-    largest_queue,
+    ActionData, ActionOutcome, BudgetedSender, ByteBudget, ClickAction, ClickTarget, ColorScheme,
+    ControlAction, FileOutcome, GuestMessage, HostMessage, InputEvent, Launch,
+    MAX_CDP_QUEUED_BYTES, MAX_CDP_SESSIONS, MouseButton, Point, RpcError, SeatEvent, SeatMode,
+    StreamFrame, Theme, Viewport, WaitMs, budgeted_queue, charge_evicting, decode_host_message,
+    encode_guest_message, largest_queue,
 };
 use thiserror::Error;
 #[cfg(target_os = "linux")]
@@ -68,6 +68,7 @@ use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::files::FilesRoot;
 use crate::init::{self, AppLauncher, SeatUser};
 use crate::mime;
+use crate::portal::PortalHandle;
 use crate::profile;
 use crate::shell::DesktopDir;
 use crate::shell_ipc::{self, FileHandler, ShellInfo, ShellRequest, ShellResponse};
@@ -1223,6 +1224,67 @@ async fn signals(commands: Sender<Command>, wake: UnixStream, reap_children: boo
 
 // ---- The session, on the compositor's thread --------------------------------
 
+/// A viewer's pointer move or scroll held back while more commands wait,
+/// so a backlog of them, which piles up while an app takes long to draw,
+/// reaches apps as one: the latest move, or a run of scrolls of one kind
+/// added up at the latest point. Anything else sends it first, keeping the
+/// order.
+#[derive(Debug, Default)]
+struct HeldInput(Option<InputEvent>);
+
+impl HeldInput {
+    /// Whether `event` is one it holds: a pointer move or a scroll.
+    const fn holds(event: &InputEvent) -> bool {
+        matches!(
+            event,
+            InputEvent::PointerMove { .. } | InputEvent::Wheel { .. }
+        )
+    }
+
+    /// Holds `event`, folded into the one held when it can be. Returns the
+    /// one held before when they can't fold, to send first. Scrolls that
+    /// cancel out are held as nothing.
+    fn hold(&mut self, event: InputEvent) -> Option<InputEvent> {
+        let (earlier, held) = match (self.0.take(), event) {
+            (Some(InputEvent::PointerMove { .. }), next @ InputEvent::PointerMove { .. }) => {
+                (None, next)
+            }
+            (
+                Some(InputEvent::Wheel {
+                    dx: before_x,
+                    dy: before_y,
+                    continuous: before,
+                    ..
+                }),
+                InputEvent::Wheel {
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    continuous,
+                },
+            ) if before == continuous => (
+                None,
+                InputEvent::Wheel {
+                    x,
+                    y,
+                    dx: before_x.saturating_add(dx),
+                    dy: before_y.saturating_add(dy),
+                    continuous,
+                },
+            ),
+            (earlier, next) => (earlier, next),
+        };
+        self.0 = Some(held).filter(|held| !matches!(held, InputEvent::Wheel { dx: 0, dy: 0, .. }));
+        earlier
+    }
+
+    /// What it holds, to send now.
+    const fn take(&mut self) -> Option<InputEvent> {
+        self.0.take()
+    }
+}
+
 /// Turns host messages into desktop changes. Who drives is decided by the
 /// [`Arbiter`] alone.
 pub struct Session {
@@ -1244,6 +1306,10 @@ pub struct Session {
     /// ([`shell_ipc::personalize`]), and where to send it to be saved.
     chosen_theme: Option<Theme>,
     saves: Option<watch::Sender<Option<Theme>>>,
+    /// A viewer's move or scroll waiting for the commands queued after it.
+    held: HeldInput,
+    /// The desktop portal, which tells apps the desktop's color scheme.
+    portal: Option<PortalHandle>,
 }
 
 impl fmt::Debug for Session {
@@ -1270,6 +1336,8 @@ impl Session {
             host_theme: Theme::default(),
             chosen_theme: None,
             saves: None,
+            held: HeldInput::default(),
+            portal: None,
         }
     }
 
@@ -1289,12 +1357,24 @@ impl Session {
         self
     }
 
-    /// Shows the host's theme with the person's choices on top.
+    /// Tells apps the desktop's color scheme through `portal`, as it
+    /// changes.
+    #[must_use]
+    pub fn with_portal(mut self, portal: Option<PortalHandle>) -> Self {
+        self.portal = portal;
+        self
+    }
+
+    /// Shows the host's theme with the person's choices on top, and tells
+    /// apps its color scheme.
     fn show_theme(&self, compositor: &mut Compositor) {
         compositor.set_theme(shell_ipc::personalize(
             self.host_theme.clone(),
             self.chosen_theme.as_ref(),
         ));
+        if let Some(portal) = &self.portal {
+            portal.set_scheme(compositor.color_scheme());
+        }
     }
 
     /// Adds what a person chose of the desktop's look, `theme`, to their
@@ -1350,11 +1430,34 @@ impl Session {
         self
     }
 
-    /// Handles one command; breaks on `Shutdown`. What the person chose of
-    /// the desktop's look on the desktop itself, as the input it brought
-    /// chose it, is kept as their choices in Settings are.
-    pub fn handle(&mut self, compositor: &mut Compositor, command: Command) -> ControlFlow<()> {
-        let flow = self.handle_command(compositor, command);
+    /// Handles one command; breaks on `Shutdown`. A viewer's move or
+    /// scroll waits while `more` commands are queued behind it, folding
+    /// into those that follow ([`HeldInput`]). What the person chose of the
+    /// desktop's look on the desktop itself, as the input it brought chose
+    /// it, is kept as their choices in Settings are.
+    pub fn handle(
+        &mut self,
+        compositor: &mut Compositor,
+        command: Command,
+        more: bool,
+    ) -> ControlFlow<()> {
+        let flow = match command {
+            Command::Host(HostMessage::Stream(StreamFrame::Input(event)))
+                if HeldInput::holds(&event) =>
+            {
+                if let Some(earlier) = self.held.hold(event) {
+                    self.viewer_input(compositor, &earlier);
+                }
+                if !more {
+                    self.send_held(compositor);
+                }
+                ControlFlow::Continue(())
+            }
+            command => {
+                self.send_held(compositor);
+                self.handle_command(compositor, command)
+            }
+        };
         if let Some(theme) = compositor.take_theme_choice() {
             self.choose_theme(compositor, &theme);
         }
@@ -1530,6 +1633,16 @@ impl Session {
                     return ShellResponse::Error(error.to_string());
                 }
             }
+            // Only a note in a toast, on one line and of a label's bounded
+            // length, and the desktop's folder listed again when asked.
+            ShellRequest::Notify { message, refresh } => {
+                if let Some(note) = shell_ipc::toast_note(&message) {
+                    compositor.show_toast(note);
+                }
+                if refresh {
+                    compositor.refresh_desktop();
+                }
+            }
         }
         ShellResponse::Info(self.shell_info(compositor))
     }
@@ -1538,11 +1651,7 @@ impl Session {
     /// drives.
     fn viewer_frame(&self, compositor: &mut Compositor, frame: StreamFrame) {
         match frame {
-            StreamFrame::Input(event) => {
-                if self.arbiter.accepts_viewer_input() {
-                    compositor.input(&event);
-                }
-            }
+            StreamFrame::Input(event) => self.viewer_input(compositor, &event),
             StreamFrame::Clipboard { mime, data } => {
                 if self.arbiter.accepts_viewer_input() && !compositor.set_clipboard_as(&mime, &data)
                 {
@@ -1597,6 +1706,20 @@ impl Session {
             | StreamFrame::Audio { .. }
             | StreamFrame::FileDownload { .. }
             | StreamFrame::RequestKeyframe => {}
+        }
+    }
+
+    /// A viewer's input, only while a person drives.
+    fn viewer_input(&self, compositor: &mut Compositor, event: &InputEvent) {
+        if self.arbiter.accepts_viewer_input() {
+            compositor.input(event);
+        }
+    }
+
+    /// Sends the viewer's move or scroll held back, if any.
+    fn send_held(&mut self, compositor: &mut Compositor) {
+        if let Some(event) = self.held.take() {
+            self.viewer_input(compositor, &event);
         }
     }
 
@@ -2176,6 +2299,14 @@ impl GuestConfig {
             .unwrap_or_else(|| FilesRoot::default_dir(self.user));
         FilesRoot::new(dir, self.user)
     }
+
+    /// The accessibility backend: the one given, else the apps' own on
+    /// their session bus.
+    fn a11y_backend(&self) -> Arc<dyn A11yBackend> {
+        self.a11y
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtSpi::new(self.runtime_dir.join(init::SESSION_BUS))))
+    }
 }
 
 /// The Wayland socket apps connect to under `runtime_dir`.
@@ -2282,18 +2413,16 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         ));
     }
 
-    let a11y = config
-        .a11y
-        .clone()
-        .unwrap_or_else(|| Arc::new(AtSpi::new(config.runtime_dir.join(init::SESSION_BUS))));
     let audio = audio_switch(&encoder, &compositor.mute_flag(), config);
+    let portal = desktop_portal(config, bus.as_ref(), compositor.color_scheme());
     let mut session = Session::new(Arc::new(Arbiter::default()), audio)
         .with_jobs(jobs_out)
-        .with_a11y(a11y)
-        .with_shell(config.files(), chosen_theme, saves);
+        .with_a11y(config.a11y_backend())
+        .with_shell(config.files(), chosen_theme, saves)
+        .with_portal(portal);
     drop(encoder);
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
-        session.handle(compositor, command)
+        session.handle(compositor, command, !commands_in.is_empty())
     });
     // Dropping the session drops the saves' sender so the I/O thread saves
     // the person's last choices; `keep_messages` holds the host connection
@@ -2402,6 +2531,19 @@ fn bind_shell(config: &GuestConfig) -> io::Result<(watch::Sender<Option<Theme>>,
             saves,
         },
     ))
+}
+
+/// The desktop portal, which apps read the color scheme from, on the
+/// apps' session `bus` when there is one.
+fn desktop_portal(
+    config: &GuestConfig,
+    bus: Option<&init::SessionBus>,
+    scheme: ColorScheme,
+) -> Option<PortalHandle> {
+    bus?;
+    PortalHandle::start(config.runtime_dir.join(init::SESSION_BUS), scheme)
+        .inspect_err(|error| tracing::warn!(%error, "the desktop portal didn't start"))
+        .ok()
 }
 
 /// The apps' session bus, if the Seat has a `dbus-daemon` and it starts.
@@ -2655,6 +2797,119 @@ mod tests {
 
     use super::*;
     use crate::cdp::fake::{FakeCdp, page};
+
+    /// What reaches apps of `events` arriving in one batch.
+    fn held(events: Vec<InputEvent>) -> Vec<InputEvent> {
+        let mut held = HeldInput::default();
+        let mut sent = Vec::new();
+        for event in events {
+            if HeldInput::holds(&event) {
+                sent.extend(held.hold(event));
+            } else {
+                sent.extend(held.take());
+                sent.push(event);
+            }
+        }
+        sent.extend(held.take());
+        sent
+    }
+
+    fn moved(x: u16) -> InputEvent {
+        InputEvent::PointerMove { x, y: 1 }
+    }
+
+    fn wheel(x: u16, dy: i32, continuous: bool) -> InputEvent {
+        InputEvent::Wheel {
+            x,
+            y: 1,
+            dx: 1,
+            dy,
+            continuous,
+        }
+    }
+
+    #[test]
+    fn a_batch_of_moves_reaches_apps_as_the_latest() {
+        assert_eq!(held(vec![moved(1), moved(2), moved(3)]), [moved(3)]);
+        assert_eq!(held(vec![moved(1)]), [moved(1)], "alone, at once");
+    }
+
+    #[test]
+    fn a_batch_of_scrolls_of_one_kind_adds_up_at_the_latest_point() {
+        assert_eq!(
+            held(vec![
+                wheel(1, 10, true),
+                wheel(2, 20, true),
+                wheel(3, 5, true)
+            ]),
+            [InputEvent::Wheel {
+                x: 3,
+                y: 1,
+                dx: 3,
+                dy: 35,
+                continuous: true,
+            }]
+        );
+        assert_eq!(
+            held(vec![wheel(1, i32::MAX, false), wheel(2, 1, false)]),
+            [InputEvent::Wheel {
+                x: 2,
+                y: 1,
+                dx: 2,
+                dy: i32::MAX,
+                continuous: false,
+            }],
+            "within range"
+        );
+    }
+
+    #[test]
+    fn scrolls_that_cancel_out_reach_apps_as_nothing() {
+        let back = InputEvent::Wheel {
+            x: 2,
+            y: 1,
+            dx: -1,
+            dy: -10,
+            continuous: true,
+        };
+        assert_eq!(held(vec![wheel(1, 10, true), back]), []);
+    }
+
+    #[test]
+    fn scrolls_of_two_kinds_and_input_between_keep_their_order() {
+        let down = InputEvent::PointerDown {
+            x: 2,
+            y: 1,
+            button: MouseButton::Left,
+        };
+        let key = InputEvent::KeyDown {
+            keysym: 0x61,
+            code: "KeyA".to_owned(),
+        };
+        assert_eq!(
+            held(vec![
+                wheel(1, 10, true),
+                wheel(1, 120, false),
+                moved(1),
+                moved(2),
+                down.clone(),
+                moved(3),
+                key.clone(),
+                wheel(4, 5, true),
+                moved(5),
+            ]),
+            [
+                wheel(1, 10, true),
+                wheel(1, 120, false),
+                moved(2),
+                down,
+                moved(3),
+                key,
+                wheel(4, 5, true),
+                moved(5),
+            ]
+        );
+    }
 
     /// Reads the next guest message from `host`.
     fn next(host: &mut UnixStream, received: &mut Vec<u8>) -> GuestMessage {

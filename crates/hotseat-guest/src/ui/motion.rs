@@ -285,6 +285,22 @@ impl SmoothScroll {
         self.target = target;
     }
 
+    /// Heads for `target` from `now`: gliding there when `smooth`, as a
+    /// wheel's notches do, else at once, as a touchpad's or Magic Mouse's
+    /// scroll does, which the viewer's system already eased. Returns
+    /// whether that moved it or where it heads, so it is drawn again: a
+    /// glide cut short at the target it had moves it, though not its
+    /// target.
+    pub fn scroll(&mut self, target: f32, now: Instant, smooth: bool) -> bool {
+        let before = (self.current.to_bits(), self.target.to_bits());
+        if smooth {
+            self.scroll_to(target, now);
+        } else {
+            self.jump_to(target);
+        }
+        (self.current.to_bits(), self.target.to_bits()) != before
+    }
+
     /// Moves to `offset` at once, as dragging a scrollbar or `Home` does.
     /// An offset that isn't a number is ignored.
     pub fn jump_to(&mut self, offset: f32) {
@@ -448,6 +464,22 @@ mod tests {
         again.scroll_to(500.0, now);
         again.clamp(200.0);
         assert_eq!(again.target().to_bits(), 200.0_f32.to_bits());
+    }
+
+    #[test]
+    fn a_scroll_says_whether_it_moved_and_one_at_once_ends_a_glide() {
+        let start = Instant::now();
+        let mut scroll = SmoothScroll::default();
+        scroll.jump_to(0.0);
+        assert!(scroll.scroll(100.0, start, true), "a new target");
+        assert!(!scroll.scroll(100.0, start, true), "the same target");
+        scroll.advance(start + Duration::from_millis(16));
+        assert!(scroll.is_active());
+        // At the same target, at once: the glide ends there.
+        assert!(scroll.scroll(100.0, start, false));
+        assert!(!scroll.is_active());
+        assert_eq!(scroll.offset(), 100);
+        assert!(!scroll.scroll(100.0, start, false), "nowhere to go");
     }
 
     #[test]

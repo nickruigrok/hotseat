@@ -399,10 +399,10 @@ impl AppView for TextEditor {
         moved || lit
     }
 
-    fn on_scroll(&mut self, x: i32, y: i32, delta: f32) -> bool {
+    fn on_scroll(&mut self, x: i32, y: i32, delta: f32, smooth: bool) -> bool {
         self.document
             .as_mut()
-            .is_ok_and(|view| view.on_scroll(x, y, delta))
+            .is_ok_and(|view| view.on_scroll(x, y, delta, smooth))
     }
 
     fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {

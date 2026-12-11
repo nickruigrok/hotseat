@@ -12,6 +12,8 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 crossbeam-channel.workspace = true
+# `hotseat-guest extract`: tar, gzip, zstd and zip's deflate.
+flate2.workspace = true
 futures-util.workspace = true
 hotseat-proto.workspace = true
 image.workspace = true
@@ -24,6 +26,7 @@ rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 swash.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true
 tokio = { workspace = true, features = ["io-util", "time"] }
@@ -40,6 +43,7 @@ wayland-protocols = { workspace = true, features = [
 ] }
 wayland-server.workspace = true
 x11rb.workspace = true
+zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

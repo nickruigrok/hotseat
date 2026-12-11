@@ -161,6 +161,7 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("tgz", "application/x-compressed-tar"),
     ("xz", "application/x-xz"),
     ("zst", "application/zstd"),
+    ("tzst", "application/x-zstd-compressed-tar"),
     ("bz2", "application/x-bzip2"),
     ("7z", "application/x-7z-compressed"),
     ("rar", "application/vnd.rar"),
@@ -169,6 +170,12 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("otf", "font/otf"),
     ("woff", "font/woff"),
     ("woff2", "font/woff2"),
+];
+/// Compressed tar archives, whose two extensions name another type than
+/// their last does, as `shared-mime-info` has them.
+const COMPRESSED_TARS: &[(&str, &str)] = &[
+    (".tar.gz", "application/x-compressed-tar"),
+    (".tar.zst", "application/x-zstd-compressed-tar"),
 ];
 /// The types outside `text/` that are text, which `shared-mime-info`
 /// subclasses from `text/plain`; `+xml` and `+json` types are too.
@@ -184,14 +191,23 @@ const TEXTUAL: &[&str] = &[
 ];
 
 /// The desktop file ids of the built-in Image Viewer and Text Editor,
-/// which their windows take as app ids too.
+/// which their windows take as app ids too, and of the archive extractor.
 pub const IMAGE_VIEWER: &str = "hotseat-image";
 pub const TEXT_EDITOR: &str = "hotseat-editor";
+pub const ARCHIVE_EXTRACTOR: &str = "hotseat-archive";
 
 /// The MIME type of the file at `path`, by its extension in the everyday
 /// table, lowercase; the file isn't read.
 #[must_use]
 pub fn mime_type_for(path: &Path) -> Option<String> {
+    let name = path.file_name()?.as_encoded_bytes();
+    let compressed_tar = COMPRESSED_TARS.iter().find(|(suffix, _)| {
+        name.len() > suffix.len()
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    });
+    if let Some(&(_, mime)) = compressed_tar {
+        return Some(mime.to_owned());
+    }
     let extension = extension(path)?;
     EXTENSIONS
         .iter()
@@ -535,8 +551,8 @@ pub fn handlers_for<'a>(
 
 /// The app whose icon the page of the file at `path` shows: its default
 /// app ([`handlers_for`]), unless that is a browser, which opens anything,
-/// or the built-in Image Viewer or Text Editor, which the page's own
-/// glyph already stands for.
+/// or the built-in Image Viewer, Text Editor or archive extractor, which
+/// the page's own glyph already stands for.
 #[must_use]
 pub fn document_app_for<'a>(
     path: &Path,
@@ -546,7 +562,10 @@ pub fn document_app_for<'a>(
     handlers_for(path, apps, mime_apps)
         .first()
         .copied()
-        .filter(|app| !app.is_browser && ![IMAGE_VIEWER, TEXT_EDITOR].contains(&app.id.as_str()))
+        .filter(|app| {
+            !app.is_browser
+                && ![IMAGE_VIEWER, TEXT_EDITOR, ARCHIVE_EXTRACTOR].contains(&app.id.as_str())
+        })
 }
 
 /// An app that opens a file, as the built-in apps are told of it.
@@ -814,7 +833,16 @@ mod tests {
             Some("application/pdf")
         );
         assert_eq!(mime("notes.md").as_deref(), Some("text/markdown"));
-        assert_eq!(mime("backup.tar.gz").as_deref(), Some("application/gzip"));
+        assert_eq!(
+            mime("backup.TAR.GZ").as_deref(),
+            Some("application/x-compressed-tar")
+        );
+        assert_eq!(
+            mime("code.tar.zst").as_deref(),
+            Some("application/x-zstd-compressed-tar")
+        );
+        assert_eq!(mime("notes.txt.gz").as_deref(), Some("application/gzip"));
+        assert_eq!(mime(".tar.gz").as_deref(), Some("application/gzip"));
         assert_eq!(mime("photo.JPEG").as_deref(), Some("image/jpeg"));
         assert_eq!(mime("main.rs").as_deref(), Some("text/rust"));
         for unknown in ["README", "archive.unknownext", ".bashrc", "dir/"] {

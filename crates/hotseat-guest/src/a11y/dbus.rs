@@ -1,7 +1,8 @@
-//! A minimal D-Bus client, enough for the accessibility bus: the wire
-//! format (header fields, the basic types, and arrays and structs of
-//! them), `EXTERNAL` authentication, and method calls that all end by one
-//! deadline.
+//! A minimal D-Bus client, enough for the accessibility bus and the
+//! desktop portal's settings: the wire format (header fields, the basic
+//! types, variants, and arrays and structs of them), `EXTERNAL`
+//! authentication, method calls that all end by one deadline, and the
+//! returns, errors and signals a peer serving calls sends.
 //!
 //! Decoding never panics and never allocates more than a message holds: a
 //! message over [`MAX_MESSAGE_LEN`] is refused from its header alone.
@@ -20,6 +21,8 @@ pub const MAX_MESSAGE_LEN: usize = 4 * 1024 * 1024;
 /// The fixed part of a header: endianness, type, flags, version, body
 /// length, serial and the header fields' length.
 const FIXED_HEADER_LEN: usize = 16;
+/// The header flag of a call whose sender wants no reply.
+const NO_REPLY_EXPECTED: u8 = 0x01;
 /// The longest line the bus may answer authentication with.
 const MAX_AUTH_LINE: usize = 512;
 /// The bus itself.
@@ -115,6 +118,8 @@ pub struct Message {
     pub body: Vec<u8>,
     /// Whether the body is big-endian.
     pub big_endian: bool,
+    /// Whether the sender asked for no reply (`NO_REPLY_EXPECTED`).
+    pub no_reply_expected: bool,
 }
 
 impl Message {
@@ -142,6 +147,57 @@ impl Message {
             signature: signature.to_owned(),
             body,
             big_endian: false,
+            no_reply_expected: false,
+        }
+    }
+
+    /// The return answering `call`, with a little-endian `body` of
+    /// `signature`.
+    #[must_use]
+    pub fn method_return(call: &Self, signature: &str, body: Vec<u8>) -> Self {
+        Self {
+            kind: Kind::Return,
+            serial: 0,
+            reply_serial: Some(call.serial),
+            path: None,
+            interface: None,
+            member: None,
+            error_name: None,
+            destination: call.sender.clone(),
+            sender: None,
+            signature: signature.to_owned(),
+            body,
+            big_endian: false,
+            no_reply_expected: false,
+        }
+    }
+
+    /// The error `name` answering `call`, saying `message`.
+    #[must_use]
+    pub fn error_reply(call: &Self, name: &str, message: &str) -> Self {
+        let mut body = Writer::default();
+        body.string(message);
+        Self {
+            kind: Kind::Error,
+            error_name: Some(name.to_owned()),
+            ..Self::method_return(call, "s", body.buf)
+        }
+    }
+
+    /// The signal `member` of `interface` from `path`, to whoever listens,
+    /// with a little-endian `body` of `signature`.
+    #[must_use]
+    pub fn signal(
+        path: &str,
+        interface: &str,
+        member: &str,
+        signature: &str,
+        body: Vec<u8>,
+    ) -> Self {
+        Self {
+            kind: Kind::Signal,
+            destination: None,
+            ..Self::call("", path, interface, member, signature, body)
         }
     }
 
@@ -151,7 +207,11 @@ impl Message {
         let mut out = Writer::default();
         out.byte(b'l');
         out.byte(self.kind.code());
-        out.byte(0);
+        out.byte(if self.no_reply_expected {
+            NO_REPLY_EXPECTED
+        } else {
+            0
+        });
         out.byte(1);
         out.u32(len_u32(self.body.len()));
         out.u32(self.serial);
@@ -208,12 +268,15 @@ impl Message {
         let mut header = Reader::new(buf, big_endian);
         header.byte()?;
         let kind = Kind::from_code(header.byte()?).ok_or(DbusError::Protocol("unknown type"))?;
-        header.byte()?;
+        let no_reply_expected = header.byte()? & NO_REPLY_EXPECTED != 0;
         if header.byte()? != 1 {
             return Err(DbusError::Protocol("unknown protocol version"));
         }
         let body_len = to_usize(header.u32()?)?;
         let serial = header.u32()?;
+        if serial == 0 {
+            return Err(DbusError::Protocol("a message's serial is never 0"));
+        }
         let fields_len = to_usize(header.u32()?)?;
         let fields_end = FIXED_HEADER_LEN
             .checked_add(fields_len)
@@ -241,6 +304,7 @@ impl Message {
             signature: String::new(),
             body: buf[body_start..total].to_vec(),
             big_endian,
+            no_reply_expected,
         };
         let mut fields = Reader::new(&buf[..fields_end], big_endian);
         fields.pos = FIXED_HEADER_LEN;
@@ -338,10 +402,23 @@ impl Writer {
         self.buf[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
     }
 
+    /// A `v` holding a value of `signature`, written by `value`.
+    pub fn variant(&mut self, signature: &str, value: impl FnOnce(&mut Self)) {
+        self.signature(signature);
+        value(self);
+    }
+
     /// A `v` holding a string of `signature`.
     pub fn variant_string(&mut self, signature: &str, value: &str) {
-        self.signature(signature);
-        self.string(value);
+        self.variant(signature, |out| out.string(value));
+    }
+
+    /// A dictionary entry, `{s…}`, of `key` and the value written by
+    /// `value`: an element of an array aligned to 8.
+    pub fn dict_entry(&mut self, key: &str, value: impl FnOnce(&mut Self)) {
+        self.pad(8);
+        self.string(key);
+        value(self);
     }
 }
 
@@ -531,6 +608,33 @@ impl Connection {
         connection.authenticate()?;
         connection.call(BUS_NAME, BUS_PATH, BUS_NAME, "Hello", "", Vec::new())?;
         Ok(connection)
+    }
+
+    /// Asks the bus for the well-known `name`, by the deadline.
+    ///
+    /// # Errors
+    ///
+    /// [`DbusError::Refused`] when another peer owns it, and as
+    /// [`Connection::call`].
+    pub fn request_name(&mut self, name: &str) -> Result<()> {
+        /// `DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER` and `_ALREADY_OWNER`.
+        const OWNER: [u32; 2] = [1, 4];
+        let mut body = Writer::default();
+        body.string(name);
+        body.u32(0);
+        let reply = self.call(BUS_NAME, BUS_PATH, BUS_NAME, "RequestName", "su", body.buf)?;
+        if OWNER.contains(&reply.reader().u32()?) {
+            Ok(())
+        } else {
+            Err(DbusError::Refused)
+        }
+    }
+
+    /// Its socket, what was read past the last answer, and the next serial:
+    /// for a peer that goes on to serve calls itself, without a deadline.
+    #[must_use]
+    pub fn into_parts(self) -> (UnixStream, Vec<u8>, u32) {
+        (self.stream, self.received, self.next_serial)
     }
 
     /// The time left, or [`DbusError::Timeout`].
@@ -746,6 +850,40 @@ mod tests {
     }
 
     #[test]
+    fn returns_errors_and_signals_round_trip() {
+        let mut call = Message::call("d", "/p", "i.f", "M", "", Vec::new());
+        call.serial = 9;
+        call.sender = Some(":1.7".to_owned());
+        let mut body = Writer::default();
+        body.array(8, |out| {
+            out.dict_entry("k", |out| {
+                out.variant("v", |out| out.variant("u", |out| out.u32(5)));
+            });
+        });
+        let answers = [
+            Message::method_return(&call, "a{sv}", body.buf),
+            Message::error_reply(&call, "e.Failed", "no"),
+        ];
+        for mut answer in answers {
+            answer.serial = 10;
+            let (decoded, _) = Message::decode(&answer.encode())
+                .expect("valid")
+                .expect("whole");
+            assert_eq!(decoded.reply_serial, Some(9));
+            assert_eq!(decoded.destination.as_deref(), Some(":1.7"));
+            assert_eq!(decoded, answer);
+        }
+        let mut signal = Message::signal("/p", "i.f", "Changed", "", Vec::new());
+        signal.serial = 11;
+        let (decoded, _) = Message::decode(&signal.encode())
+            .expect("valid")
+            .expect("whole");
+        assert_eq!(decoded.kind, Kind::Signal);
+        assert_eq!(decoded.destination, None);
+        assert_eq!(decoded.member.as_deref(), Some("Changed"));
+    }
+
+    #[test]
     fn a_boolean_is_0_or_1_and_nothing_else() {
         let mut body = Writer::default();
         for value in [0, 1, 2] {
@@ -771,8 +909,32 @@ mod tests {
         let mut string = good.clone();
         // The path's length now runs past the header.
         string[20..24].copy_from_slice(&200_u32.to_le_bytes());
-        for bad in [order, version, huge, string] {
+        let mut unnumbered = good.clone();
+        unnumbered[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        for bad in [order, version, huge, string, unnumbered] {
             assert!(Message::decode(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn a_call_that_wants_no_reply_says_so_both_ways() {
+        let mut call = Message::call("d", "/p", "i.f", "M", "", Vec::new());
+        call.serial = 4;
+        let plain = call.encode();
+        assert_eq!(plain[2], 0);
+        let (decoded, _) = Message::decode(&plain).expect("valid").expect("whole");
+        assert!(!decoded.no_reply_expected);
+
+        call.no_reply_expected = true;
+        let quiet = call.encode();
+        assert_eq!(quiet[2], NO_REPLY_EXPECTED);
+        let (decoded, _) = Message::decode(&quiet).expect("valid").expect("whole");
+        assert!(decoded.no_reply_expected);
+        assert_eq!(decoded, call);
+        // Other flags, such as `NO_AUTO_START`, say nothing of a reply.
+        let mut other = plain;
+        other[2] = 0x02;
+        let (decoded, _) = Message::decode(&other).expect("valid").expect("whole");
+        assert!(!decoded.no_reply_expected);
     }
 }

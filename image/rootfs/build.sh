@@ -29,6 +29,10 @@ PACKAGES=(
   pulseaudio
   pulseaudio-utils
   ca-certificates
+  curl
+  git
+  unzip
+  xz-utils
   sudo
   e2fsprogs
   fonts-inter
@@ -208,6 +212,17 @@ Exec=/sbin/hotseat-guest monitor
 Categories=System;Monitor;
 EOF
 chmod 0644 "$root/usr/local/share/applications/hotseat-monitor.desktop"
+# Double-clicking an archive extracts it beside itself; out of the menu.
+cat <<'EOF' >"$root/usr/local/share/applications/hotseat-archive.desktop"
+[Desktop Entry]
+Type=Application
+Name=Archive Extractor
+Comment=Extract archives
+Exec=/sbin/hotseat-guest extract %f
+NoDisplay=true
+MimeType=application/zip;application/x-tar;application/gzip;application/x-compressed-tar;application/zstd;application/x-zstd-compressed-tar;
+EOF
+chmod 0644 "$root/usr/local/share/applications/hotseat-archive.desktop"
 for hidden in foot-server footclient; do
   cat <<'EOF' >"$root/usr/local/share/applications/${hidden}.desktop"
 [Desktop Entry]
@@ -216,13 +231,27 @@ NoDisplay=true
 EOF
   chmod 0644 "$root/usr/local/share/applications/${hidden}.desktop"
 done
+# Copy and paste as on a Mac or a PC, Control+C still interrupting: a
+# viewer pastes with Control+V, and on a Mac its Command (Super) is still
+# held as it does.
 install -d -m 0755 "$root/etc/xdg/foot"
 cat <<'EOF' >"$root/etc/xdg/foot/foot.ini"
 [main]
 font=Noto Sans Mono:size=11
 pad=10x8 center
+
+[key-bindings]
+clipboard-copy=Control+Shift+c Super+c XF86Copy
+clipboard-paste=Control+v Control+Shift+v Super+v Control+Super+v Control+Shift+Super+v XF86Paste
 EOF
 chmod 0644 "$root/etc/xdg/foot/foot.ini"
+# Chromium's GTK3 backend loads its built-in dark stylesheet by theme name
+# when our desktop portal switches `gtk-theme` to `Adwaita-dark`.
+install -d -m 0755 "$root/usr/share/themes/Adwaita-dark/gtk-3.0"
+cat <<'EOF' >"$root/usr/share/themes/Adwaita-dark/gtk-3.0/gtk.css"
+@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-dark.css");
+EOF
+chmod 0644 "$root/usr/share/themes/Adwaita-dark/gtk-3.0/gtk.css"
 
 umount "$root/proc"
 in_root apt-get clean

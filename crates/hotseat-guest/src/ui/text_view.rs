@@ -463,9 +463,10 @@ impl TextView {
         }
     }
 
-    /// A scroll of `delta` pixels at `x`, `y`: down the page, or across it
-    /// with `Shift` held. Returns whether it must be drawn again.
-    pub fn on_scroll(&mut self, x: i32, y: i32, delta: f32) -> bool {
+    /// A scroll of `delta` pixels at `x`, `y`: down the page, gliding when
+    /// `smooth`, or across it with `Shift` held. Returns whether it must be
+    /// drawn again.
+    pub fn on_scroll(&mut self, x: i32, y: i32, delta: f32, smooth: bool) -> bool {
         if !self.area.contains(x, y) {
             return false;
         }
@@ -476,11 +477,7 @@ impl TextView {
         }
         let max = to_f32(self.max_scroll.1);
         let target = (self.scroll.target() + delta).clamp(0.0, max);
-        if (target - self.scroll.target()).abs() < f32::EPSILON {
-            return false;
-        }
-        self.scroll.scroll_to(target, Instant::now());
-        true
+        self.scroll.scroll(target, Instant::now(), smooth)
     }
 
     /// The cursor at `at`: the text cursor over the text.

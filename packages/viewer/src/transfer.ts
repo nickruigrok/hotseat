@@ -17,7 +17,9 @@ const PRECONDITION_FAILED = 412;
 const PNG = "image/png";
 const TEXT_MIME = "text/plain;charset=utf-8";
 const CONTROL_LEFT = 0xff_e3;
+const SHIFT_LEFT = 0xff_e1;
 const LOWER_V = 0x76;
+const UPPER_V = 0x56;
 // Path separators and control characters: what can't be in one segment.
 // oxlint-disable-next-line no-control-regex
 const UNSAFE = /[/\\\u0000-\u001F\u007F]/gu;
@@ -322,6 +324,8 @@ export interface TransferOptions {
   driving: () => boolean;
   /** Whether the person holds Control down on the Seat. */
   controlHeld: () => boolean;
+  /** Whether the person holds Shift down on the Seat. */
+  shiftHeld: () => boolean;
   /** Where a pointer event is on the Seat's screen. */
   seatPoint: (event: MouseEvent) => SeatPoint | null;
   send: (frame: StreamFrame) => void;
@@ -346,6 +350,7 @@ export const forwardTransfers = (
   canvas: HTMLCanvasElement,
   {
     controlHeld,
+    shiftHeld,
     driving: drives,
     seatPoint,
     send,
@@ -377,39 +382,62 @@ export const forwardTransfers = (
     }
   };
   /**
-   * Pastes in the Seat's focused app. A Control the person holds stays
-   * down: only one the viewer pressed itself is released.
+   * Pastes in the Seat's focused app, as Control+Shift+V when `shift` is
+   * held: apps paste without formatting then, and terminals paste. The
+   * Seat reads modifiers from the keys held, not from the keysym, so Shift
+   * is pressed as a key. A Control or Shift the person holds stays down:
+   * only one the viewer pressed itself is released.
    */
-  const pressPaste = (): void => {
+  const pressPaste = (shift: boolean): void => {
     const pressControl = !controlHeld();
+    const pressShift = shift && !shiftHeld();
     if (pressControl) {
       key("key_down", "ControlLeft", CONTROL_LEFT);
     }
-    key("key_down", "KeyV", LOWER_V);
-    key("key_up", "KeyV", LOWER_V);
+    if (pressShift) {
+      key("key_down", "ShiftLeft", SHIFT_LEFT);
+    }
+    const keysym = shift ? UPPER_V : LOWER_V;
+    key("key_down", "KeyV", keysym);
+    key("key_up", "KeyV", keysym);
+    if (pressShift) {
+      key("key_up", "ShiftLeft", SHIFT_LEFT);
+    }
     if (pressControl) {
       key("key_up", "ControlLeft", CONTROL_LEFT);
     }
   };
   /** Puts a clipboard on the Seat's and pastes it there. */
-  const paste = (clip: { mime: string; data: Uint8Array } | null): void => {
+  const paste = (
+    clip: { mime: string; data: Uint8Array } | null,
+    shift: boolean
+  ): void => {
     if (!driving()) {
       return;
     }
     if (clip) {
       sendSafely({ ...clip, type: "clipboard" });
     }
-    pressPaste();
+    pressPaste(shift);
   };
-  const pasteImage = async (image: File): Promise<void> => {
+  const pasteImage = async (image: File, shift: boolean): Promise<void> => {
     const png = await pngOf(image);
     paste(
-      png && png.length <= MAX_FILE_BYTES ? { data: png, mime: PNG } : null
+      png && png.length <= MAX_FILE_BYTES ? { data: png, mime: PNG } : null,
+      shift
     );
   };
-  const pasteRead = async (): Promise<void> => {
-    paste(await readClipboard());
+  const pasteRead = async (shift: boolean): Promise<void> => {
+    paste(await readClipboard(), shift);
   };
+  /**
+   * Whether Shift is held with the paste key the browser pastes for, from
+   * its press, repeats included, until a key comes up or the canvas loses
+   * focus: the `paste` event doesn't say, and a paste from a menu after it
+   * has no Shift. Not cleared in a microtask: the browser's `paste` comes
+   * after the `keydown` listeners, and their microtasks, have run.
+   */
+  let nativeShift = false;
   const drop = async (at: SeatPoint, dropped: File[]): Promise<void> => {
     const paths = await uploadFiles(files, token, dropped, signal);
     if (paths.length > 0 && driving()) {
@@ -471,6 +499,7 @@ export const forwardTransfers = (
         return;
       }
       event.preventDefault();
+      const shift = nativeShift;
       const data = event.clipboardData;
       const pasted = [...(data?.files ?? [])];
       const image = pasted.find((file) => file.type.startsWith("image/"));
@@ -478,9 +507,9 @@ export const forwardTransfers = (
       if (pasted.some((file) => !file.type.startsWith("image/"))) {
         void drop(last, pasted);
       } else if (image) {
-        void pasteImage(image);
+        void pasteImage(image, shift);
       } else if (text !== "") {
-        paste(textClip(text));
+        paste(textClip(text), shift);
       }
     },
     options
@@ -488,12 +517,19 @@ export const forwardTransfers = (
   canvas.addEventListener(
     "keydown",
     (event) => {
-      if (!driving() || event.repeat || pasteKey(event) !== "read") {
+      const kind = driving() ? pasteKey(event) : null;
+      nativeShift = kind === "native" && event.shiftKey;
+      if (kind !== "read" || event.repeat) {
         return;
       }
       event.preventDefault();
-      void pasteRead();
+      void pasteRead(event.shiftKey);
     },
     options
   );
+  const forgetShift = (): void => {
+    nativeShift = false;
+  };
+  canvas.addEventListener("keyup", forgetShift, options);
+  canvas.addEventListener("blur", forgetShift, options);
 };

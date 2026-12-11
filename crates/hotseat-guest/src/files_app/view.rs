@@ -2780,7 +2780,7 @@ impl AppView for FilesView {
         }
     }
 
-    fn on_scroll(&mut self, x: i32, y: i32, delta: f32) -> bool {
+    fn on_scroll(&mut self, x: i32, y: i32, delta: f32, smooth: bool) -> bool {
         if let Some(menu) = &mut self.menu {
             let Some(submenu) = menu.submenu.filter(|submenu| submenu.contains(x, y)) else {
                 return false;
@@ -2795,10 +2795,8 @@ impl AppView for FilesView {
                 .as_mut()
                 .is_some_and(|open_with| open_with.scroll(delta, submenu.height()));
         }
-        let before = self.scroll.target();
-        let target = (before + delta).clamp(0.0, self.max_scroll());
-        self.scroll.scroll_to(target, Instant::now());
-        target.to_bits() != before.to_bits()
+        let target = (self.scroll.target() + delta).clamp(0.0, self.max_scroll());
+        self.scroll.scroll(target, Instant::now(), smooth)
     }
 
     fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
