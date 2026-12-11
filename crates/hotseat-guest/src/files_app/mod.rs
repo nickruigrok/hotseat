@@ -56,7 +56,7 @@ const CODE: &[&str] = &[
     "rb", "php", "swift", "sql", "xml", "lua",
 ];
 const ARCHIVES: &[&str] = &[
-    "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "tzst", "7z", "rar",
+    "zip", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "7z", "rar",
 ];
 /// Decimal units after bytes, as file sizes are shown.
 const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];

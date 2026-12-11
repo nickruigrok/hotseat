@@ -107,7 +107,10 @@ fn arrows_cycle_through_the_folder_and_zoom_keys_reach_the_picture() {
     assert!(viewer.on_key(KEY_0, true, 0));
     assert_eq!(viewer.image().zoom(), Zoom::Fit);
     viewer.on_modifiers(CONTROL);
-    assert!(viewer.on_scroll(450, 330, -48.0, true), "Ctrl+scroll zooms");
+    assert!(
+        viewer.on_scroll(450, 330, (0.0, -48.0), true),
+        "Ctrl+scroll zooms"
+    );
     assert!(matches!(viewer.image().zoom(), Zoom::Scale(_)));
 }
 

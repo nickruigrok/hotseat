@@ -533,7 +533,10 @@ impl AppView for SettingsView {
         changed || self.hovered() != before
     }
 
-    fn on_scroll(&mut self, _x: i32, _y: i32, delta: f32, smooth: bool) -> bool {
+    fn on_scroll(&mut self, _x: i32, _y: i32, (_, delta): (f32, f32), smooth: bool) -> bool {
+        if delta == 0.0 {
+            return false;
+        }
         self.scroll_by(delta, smooth)
     }
 
@@ -1099,7 +1102,7 @@ mod tests {
 
     /// Turns the wheel by `delta` and lets the page glide all the way.
     fn wheel(view: &mut SettingsView, delta: f32) -> bool {
-        let moved = view.on_scroll(0, 0, delta, true);
+        let moved = view.on_scroll(0, 0, (0.0, delta), true);
         view.scroll.advance(Instant::now() + Duration::from_secs(1));
         moved
     }
@@ -1341,13 +1344,13 @@ mod tests {
     fn the_wheel_glides_the_page_to_rest() {
         let mut view = SettingsView::new(info(), "seat".to_owned());
         draw_at(&mut view, (780, 360));
-        assert!(view.on_scroll(0, 0, 40.0, true));
+        assert!(view.on_scroll(0, 0, (0.0, 40.0), true));
         assert!(view.animating(), "it glides");
         assert_eq!(scrolled(&view), 0, "from where it was");
         view.scroll.advance(Instant::now() + Duration::from_secs(1));
         assert_eq!(scrolled(&view), 40);
         // A touchpad's scroll, already smooth, moves the page at once.
-        assert!(view.on_scroll(0, 0, 10.0, false));
+        assert!(view.on_scroll(0, 0, (0.0, 10.0), false));
         assert!(!view.animating());
         assert_eq!(scrolled(&view), 50);
         assert!(!view.animating(), "and rests");

@@ -463,21 +463,28 @@ impl TextView {
         }
     }
 
-    /// A scroll of `delta` pixels at `x`, `y`: down the page, gliding when
-    /// `smooth`, or across it with `Shift` held. Returns whether it must be
+    /// A scroll of `delta` pixels, across and down, at `x`, `y`: down the
+    /// page gliding when `smooth`, and across it; a wheel that only turns
+    /// down scrolls across with `Shift` held. Returns whether it must be
     /// drawn again.
-    pub fn on_scroll(&mut self, x: i32, y: i32, delta: f32, smooth: bool) -> bool {
+    pub fn on_scroll(&mut self, x: i32, y: i32, (dx, dy): (f32, f32), smooth: bool) -> bool {
         if !self.area.contains(x, y) {
             return false;
         }
-        if self.modifiers & SHIFT != 0 {
-            let before = self.scroll_x;
-            self.scroll_x = (self.scroll_x + to_i32(delta.round())).clamp(0, self.max_scroll.0);
-            return self.scroll_x != before;
+        let (dx, dy) = if dx == 0.0 && self.modifiers & SHIFT != 0 {
+            (dy, 0.0)
+        } else {
+            (dx, dy)
+        };
+        let before = self.scroll_x;
+        self.scroll_x = (self.scroll_x + to_i32(dx.round())).clamp(0, self.max_scroll.0);
+        let across = self.scroll_x != before;
+        if dy == 0.0 {
+            return across;
         }
         let max = to_f32(self.max_scroll.1);
-        let target = (self.scroll.target() + delta).clamp(0.0, max);
-        self.scroll.scroll(target, Instant::now(), smooth)
+        let target = (self.scroll.target() + dy).clamp(0.0, max);
+        self.scroll.scroll(target, Instant::now(), smooth) || across
     }
 
     /// The cursor at `at`: the text cursor over the text.

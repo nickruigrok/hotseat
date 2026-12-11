@@ -226,7 +226,7 @@ Name=Archive Extractor
 Comment=Extract archives
 Exec=/sbin/hotseat-guest extract %f
 NoDisplay=true
-MimeType=application/zip;application/x-tar;application/gzip;application/x-compressed-tar;application/zstd;application/x-zstd-compressed-tar;
+MimeType=application/zip;application/x-tar;application/gzip;application/x-compressed-tar;application/zstd;application/x-zstd-compressed-tar;application/x-xz;application/x-xz-compressed-tar;application/x-bzip2;application/x-bzip-compressed-tar;
 EOF
 chmod 0644 "$root/usr/local/share/applications/hotseat-archive.desktop"
 # Double-clicking a Debian package shows it, to install; out of the menu.

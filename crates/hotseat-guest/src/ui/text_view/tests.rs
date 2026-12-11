@@ -470,11 +470,11 @@ fn it_draws_and_scrolls_long_text_keeping_the_caret_in_view() {
         pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0),
         "draws"
     );
-    assert!(view.on_scroll(100, 100, 120.0, true));
+    assert!(view.on_scroll(100, 100, (0.0, 120.0), true));
     view.finish_animations();
     draw(&mut view, (500, 300));
     assert_eq!(view.scroll.offset(), 120);
-    assert!(view.on_scroll(100, 100, -20.0, false));
+    assert!(view.on_scroll(100, 100, (0.0, -20.0), false));
     assert_eq!(view.scroll.offset(), 100, "a touchpad moves it at once");
     view.on_key(KEY_END, CONTROL);
     draw(&mut view, (500, 300));
@@ -489,14 +489,38 @@ fn it_draws_and_scrolls_long_text_keeping_the_caret_in_view() {
     draw(&mut view, (500, 300));
     assert!(view.scroll_x > 0, "across to the caret");
     view.set_modifiers(SHIFT);
-    assert!(view.on_scroll(100, 100, -10_000.0, true));
+    assert!(view.on_scroll(100, 100, (0.0, -10_000.0), true));
     assert_eq!(view.scroll_x, 0);
-    assert!(!view.on_scroll(9_000, 100, 10.0, true), "outside");
+    assert!(!view.on_scroll(9_000, 100, (0.0, 10.0), true), "outside");
     let mut found = TextView::new("abc".to_owned(), false).with_notice("Showing first 256 KB");
     found.open_find();
     let pixmap = draw(&mut found, (400, 200));
     assert!(pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0));
     assert_eq!(found.area.height(), 200 - FIND_BAR - NOTICE_BAR);
+}
+
+#[test]
+fn a_touchpad_scrolls_long_lines_across_and_a_wheel_with_shift_does_too() {
+    let text = format!("{}\n", "x".repeat(400)).repeat(100);
+    let mut view = TextView::new(text, false);
+    draw(&mut view, (500, 300));
+    let max_x = view.max_scroll.0;
+    assert!(max_x > 0, "the lines run past the page");
+
+    // Across and down at once, as two fingers move.
+    assert!(view.on_scroll(100, 100, (30.0, 20.0), false));
+    assert_eq!((view.scroll_x, view.scroll.offset()), (30, 20));
+    // Across alone leaves the page where it is, within the lines.
+    assert!(view.on_scroll(100, 100, (100_000.0, 0.0), false));
+    assert_eq!((view.scroll_x, view.scroll.offset()), (max_x, 20));
+    assert!(!view.on_scroll(100, 100, (5.0, 0.0), false), "at the end");
+    assert!(view.on_scroll(100, 100, (-100_000.0, 0.0), false));
+    assert_eq!(view.scroll_x, 0);
+
+    // A wheel that only turns down scrolls across with Shift held.
+    view.set_modifiers(SHIFT);
+    assert!(view.on_scroll(100, 100, (0.0, 48.0), true));
+    assert_eq!((view.scroll_x, view.scroll.offset()), (48, 20));
 }
 
 #[test]

@@ -3,6 +3,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use flate2::Compression;
 use flate2::write::{DeflateEncoder, GzEncoder};
+use lzma_rust2::{XzOptions, XzWriter};
 use tar::{EntryType, Header};
 
 use super::*;
@@ -111,6 +112,18 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 
 fn zstd_of(bytes: &[u8]) -> Vec<u8> {
     zstd::stream::encode_all(bytes, 1).expect("zstd")
+}
+
+fn xz_of(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = XzWriter::new(Vec::new(), XzOptions::with_preset(1)).expect("xz");
+    encoder.write_all(bytes).expect("compresses");
+    encoder.finish().expect("xz")
+}
+
+fn bzip2_of(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    encoder.write_all(bytes).expect("compresses");
+    encoder.finish().expect("bzip2")
 }
 
 /// One entry of a test zip archive.
@@ -288,39 +301,76 @@ fn several_items_extract_to_a_folder_named_after_the_archive_numbered_when_taken
 }
 
 #[test]
-fn zstd_and_plain_tar_archives_extract_by_any_of_their_names() {
+fn every_compressed_and_plain_tar_archive_extracts_by_any_of_its_names() {
     let dir = Dir::new("tar-kinds");
     let tar = tar_of(&[folder("pkg/"), file("pkg/x", b"x")]);
-    for (name, bytes) in [
-        ("one.tar.zst", zstd_of(&tar)),
-        ("two.TZST", zstd_of(&tar)),
-        ("three.tar", tar.clone()),
-    ] {
-        let out = extract(&dir.write(name, &bytes)).expect(name);
+    let names = [
+        ("1.tar.zst", zstd_of(&tar)),
+        ("2.TZST", zstd_of(&tar)),
+        ("3.tar", tar.clone()),
+        ("4.tar.xz", xz_of(&tar)),
+        ("5.TXZ", xz_of(&tar)),
+        ("6.tar.bz2", bzip2_of(&tar)),
+        ("7.tbz2", bzip2_of(&tar)),
+    ];
+    for (name, bytes) in &names {
+        let out = extract(&dir.write(name, bytes)).expect(name);
         assert_eq!(read(&out.join("x")), "x", "{name}");
     }
-    assert_eq!(
-        dir.names(),
-        [
-            "one.tar.zst",
-            "pkg",
-            "pkg 2",
-            "pkg 3",
-            "three.tar",
-            "two.TZST"
-        ]
-    );
+    let mut expected: Vec<String> = names.iter().map(|(name, _)| (*name).to_owned()).collect();
+    expected.push("pkg".to_owned());
+    expected.extend((2..=names.len()).map(|n| format!("pkg {n}")));
+    expected.sort();
+    assert_eq!(dir.names(), expected);
 }
 
 #[test]
 fn a_single_compressed_file_extracts_beside_its_archive() {
     let dir = Dir::new("single");
-    let gz = dir.write("data.json.gz", &gzip(b"{}"));
-    let zst = dir.write("data.json.zst", &zstd_of(b"[]"));
-    assert_eq!(extract(&gz).expect("gunzips"), dir.0.join("data.json"));
-    assert_eq!(extract(&zst).expect("unzstds"), dir.0.join("data 2.json"));
-    assert_eq!(read(&dir.0.join("data.json")), "{}");
-    assert_eq!(read(&dir.0.join("data 2.json")), "[]");
+    let cases = [
+        ("data.json.gz", gzip(b"{}"), "data.json", "{}"),
+        ("data.json.zst", zstd_of(b"[]"), "data 2.json", "[]"),
+        ("notes.txt.xz", xz_of(b"xz"), "notes.txt", "xz"),
+        ("notes.txt.bz2", bzip2_of(b"bz2"), "notes 2.txt", "bz2"),
+    ];
+    for (name, bytes, out, text) in cases {
+        let archive = dir.write(name, &bytes);
+        assert_eq!(extract(&archive).expect(name), dir.0.join(out));
+        assert_eq!(read(&dir.0.join(out)), text);
+    }
+}
+
+#[test]
+fn several_concatenated_streams_extract_as_one_file() {
+    let dir = Dir::new("streams");
+    for (name, bytes) in [
+        ("both.xz", [xz_of(b"one "), xz_of(b"two")].concat()),
+        ("both.bz2", [bzip2_of(b"one "), bzip2_of(b"two")].concat()),
+    ] {
+        let out = extract(&dir.write(name, &bytes)).expect(name);
+        assert_eq!(read(&out), "one two", "{name}");
+    }
+}
+
+#[test]
+fn an_xz_that_needs_too_much_memory_is_refused_before_it_allocates() {
+    let mut xz = xz_of(b"x");
+    // The block header after the 12-byte stream header: its size, then its
+    // LZMA2 filter (0x21) with one byte of properties, the dictionary's
+    // size, here set to 3 GiB, and its CRC-32 at its end.
+    let len = (usize::from(xz[12]) + 1) * 4;
+    let header = 12..12 + len - 4;
+    let filter = xz[header.clone()]
+        .windows(2)
+        .position(|pair| pair == [0x21, 0x01])
+        .expect("an LZMA2 filter");
+    xz[12 + filter + 2] = 39;
+    let mut crc = flate2::Crc::new();
+    crc.update(&xz[header.clone()]);
+    xz[header.end..header.end + 4].copy_from_slice(&crc.sum().to_le_bytes());
+    refused("huge.xz", &xz, |error| {
+        matches!(error, ExtractError::Method)
+    });
 }
 
 #[test]
@@ -628,6 +678,10 @@ fn a_bomb_stops_at_the_byte_cap_and_leaves_nothing() {
     let cases = [
         ("zeros.gz", gzip(&zeros)),
         ("zeros.tar.gz", gzip(&tar_of(&[file("big", &zeros)]))),
+        ("zeros.xz", xz_of(&zeros)),
+        ("zeros.tar.xz", xz_of(&tar_of(&[file("big", &zeros)]))),
+        ("zeros.bz2", bzip2_of(&zeros)),
+        ("zeros.tar.bz2", bzip2_of(&tar_of(&[file("big", &zeros)]))),
         ("zeros.zip", zip_of(&[zip_file("big", &zeros, true)])),
     ];
     for (name, bytes) in cases {
@@ -760,11 +814,27 @@ fn encrypted_unsupported_and_damaged_archives_are_refused() {
     refused("crc.zip", &corrupt, |error| {
         matches!(error, ExtractError::Damaged)
     });
-    refused(
-        "truncated.tar.gz",
-        &gzip(&tar_of(&[file("a", b"x")]))[..20],
-        |error| matches!(error, ExtractError::Damaged),
-    );
+    let tar = tar_of(&[file("a", b"x")]);
+    for (name, bytes) in [
+        ("truncated.tar.gz", gzip(&tar)),
+        ("truncated.tar.xz", xz_of(&tar)),
+        ("truncated.tar.bz2", bzip2_of(&tar)),
+    ] {
+        refused(name, &bytes[..20], |error| {
+            matches!(error, ExtractError::Damaged)
+        });
+    }
+    let mut flipped = bzip2_of(&tar);
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    refused("crc.tar.bz2", &flipped, |error| {
+        matches!(error, ExtractError::Damaged)
+    });
+    for name in ["notxz.xz", "notbz2.bz2"] {
+        refused(name, b"not compressed", |error| {
+            matches!(error, ExtractError::Damaged)
+        });
+    }
     refused("notazip.zip", b"PK nothing", |error| {
         matches!(error, ExtractError::Damaged)
     });
@@ -828,13 +898,25 @@ fn only_the_known_endings_name_a_format() {
         format_of(OsStr::new(name))
             .map(|(format, stem)| (format, stem.into_string().expect("utf-8")))
     };
-    assert_eq!(format("a.TAR.GZ"), Some((Format::TarGz, "a".to_owned())));
-    assert_eq!(format("a.b.tgz"), Some((Format::TarGz, "a.b".to_owned())));
-    assert_eq!(format("x.tar.zst"), Some((Format::TarZst, "x".to_owned())));
-    assert_eq!(format("x.gz"), Some((Format::Gz, "x".to_owned())));
-    assert_eq!(format("x.zst"), Some((Format::Zst, "x".to_owned())));
+    let tar = |codec, stem: &str| Some((Format::Tar(codec), stem.to_owned()));
+    let single = |codec, stem: &str| Some((Format::Single(codec), stem.to_owned()));
+    assert_eq!(format("a.TAR.GZ"), tar(Codec::Gz, "a"));
+    assert_eq!(format("a.b.tgz"), tar(Codec::Gz, "a.b"));
+    assert_eq!(format("x.tar.zst"), tar(Codec::Zst, "x"));
+    assert_eq!(
+        format("zen.linux-aarch64.tar.xz"),
+        tar(Codec::Xz, "zen.linux-aarch64")
+    );
+    assert_eq!(format("x.txz"), tar(Codec::Xz, "x"));
+    assert_eq!(format("x.Tar.Bz2"), tar(Codec::Bz2, "x"));
+    assert_eq!(format("x.tbz2"), tar(Codec::Bz2, "x"));
+    assert_eq!(format("x.tar"), tar(Codec::Plain, "x"));
+    assert_eq!(format("x.gz"), single(Codec::Gz, "x"));
+    assert_eq!(format("x.zst"), single(Codec::Zst, "x"));
+    assert_eq!(format("x.xz"), single(Codec::Xz, "x"));
+    assert_eq!(format("x.bz2"), single(Codec::Bz2, "x"));
     assert_eq!(format("x.Zip"), Some((Format::Zip, "x".to_owned())));
-    for none in [".zip", ".tgz", "x.xz", "x.tar.bz2", "zip"] {
+    for none in [".zip", ".tgz", ".xz", "x.7z", "x.lz", "zip"] {
         assert_eq!(format(none), None, "{none}");
     }
 }
@@ -900,12 +982,16 @@ fn progress_is_told_as_the_archive_is_read() {
 fn cancelling_while_reading_leaves_nothing_behind() {
     let data = noise(512 * 1024);
     let tar = tar_of(&[folder("pkg/"), file("pkg/a", &data), file("pkg/b", &data)]);
-    let archives: [(&str, Vec<u8>); 6] = [
+    let archives: [(&str, Vec<u8>); 10] = [
         ("pkg.tar", tar.clone()),
         ("pkg.tar.gz", gzip(&tar)),
         ("pkg.tar.zst", zstd_of(&tar)),
+        ("pkg.tar.xz", xz_of(&tar)),
+        ("pkg.tar.bz2", bzip2_of(&tar)),
         ("blob.gz", gzip(&data)),
         ("blob.zst", zstd_of(&data)),
+        ("blob.xz", xz_of(&data)),
+        ("blob.bz2", bzip2_of(&data)),
         (
             "pkg.zip",
             zip_of(&[

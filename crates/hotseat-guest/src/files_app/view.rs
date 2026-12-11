@@ -2775,7 +2775,10 @@ impl AppView for FilesView {
         }
     }
 
-    fn on_scroll(&mut self, x: i32, y: i32, delta: f32, smooth: bool) -> bool {
+    fn on_scroll(&mut self, x: i32, y: i32, (_, delta): (f32, f32), smooth: bool) -> bool {
+        if delta == 0.0 {
+            return false;
+        }
         if let Some(menu) = &mut self.menu {
             let Some(submenu) = menu.submenu.filter(|submenu| submenu.contains(x, y)) else {
                 return false;

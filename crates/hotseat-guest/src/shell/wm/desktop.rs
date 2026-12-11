@@ -1081,8 +1081,8 @@ impl WindowManager {
     }
 
     /// What a press set off besides what it did, to carry out as it
-    /// settles: a rename a press elsewhere committed, or closing the Quick
-    /// Look panel a press off it dismissed.
+    /// settles: a rename a press elsewhere committed, or closing an earlier
+    /// Quick Look panel replaced by a new one.
     pub fn take_deferred_action(&mut self) -> Option<ShellAction> {
         self.desktop.deferred.pop_front()
     }
