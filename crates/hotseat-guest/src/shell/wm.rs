@@ -2435,7 +2435,7 @@ impl WindowManager {
         if borderless || window.is_panel() {
             return true;
         }
-        let center = window.buffer.is_none();
+        let center = window.buffer.is_none() && (max.0 > 0 || max.1 > 0);
         let clamped_normal = window.clamp_normal(window.normal, work, center);
         if window.placement == Placement::Normal {
             let old = window.rect;
@@ -9436,5 +9436,11 @@ mod tests {
             Placement::Maximized,
             "full-screen maximize still fits"
         );
+
+        // A regular window declaring only min_size keeps its cascaded origin.
+        let regular = desk.wm.add_window("Files");
+        let before = desk.rect(regular);
+        desk.wm.set_size_limits(regular, (640, 400), (0, 0));
+        assert_eq!(desk.rect(regular), before, "cascaded origin preserved");
     }
 }
