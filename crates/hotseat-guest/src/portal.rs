@@ -274,8 +274,15 @@ fn body(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
 }
 
 /// A `SettingChanged` for each setting, all of which follow the scheme.
-fn changed(dark: bool) -> [Message; 3] {
-    settings(dark).map(|(namespace, key, value)| {
+///
+/// `gtk-theme` is emitted twice: on GTK 3's Wayland backend, Chromium's
+/// `notify::gtk-theme-name` handler samples the style context before the new
+/// theme's CSS has settled, leaving live toggles one step behind. A second
+/// notification right behind it lets Chromium re-read the freshly loaded
+/// theme on the first click with no timer or extra thread.
+fn changed(dark: bool) -> [Message; 4] {
+    let [appearance, gnome_scheme, gtk_theme] = settings(dark);
+    [appearance, gnome_scheme, gtk_theme, gtk_theme].map(|(namespace, key, value)| {
         Message::signal(
             PORTAL_PATH,
             SETTINGS,
@@ -713,17 +720,20 @@ mod tests {
         assert_eq!((first.kind, first.serial), (Kind::Return, 5));
         assert_eq!(value(&mut first.reader()), "u 2", "light");
 
-        // Every setting follows the scheme, so each says it changed.
+        // Every setting follows the scheme, with `gtk-theme` emitted twice so
+        // GTK 3 / Chromium re-samples the newly loaded theme on the first flip.
         for dark in [true, false] {
             handle.set_scheme(if dark {
                 ColorScheme::Dark
             } else {
                 ColorScheme::Light
             });
-            let signals: Vec<_> = (0..3)
+            let signals: Vec<_> = (0..4)
                 .map(|_| setting_changed(&next(&mut bus, &mut received)))
                 .collect();
-            assert_eq!(signals, every(dark));
+            let mut expected = every(dark);
+            expected.push(expected[2].clone());
+            assert_eq!(signals, expected);
         }
 
         // The same scheme again says nothing: the next message is the
