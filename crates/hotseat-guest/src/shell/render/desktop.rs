@@ -12,7 +12,7 @@ use crate::shell::wm::{
     ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL, DESKTOP_LABEL_TOP, DESKTOP_LINE,
     DropMark, Hover, RENAME_PADDING, SHADOW_EXTENT, WindowManager,
 };
-use crate::shell::{to_f32, to_i32, to_u8};
+use crate::shell::{TextStyle, to_f32, to_i32, to_u8};
 use crate::ui::draw::{Label, LabelCache, WHITE, pixmap_height, rgb, with_alpha};
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS, MENU_RISE};
@@ -59,7 +59,7 @@ impl DesktopLabels {
         if let Some(label) = self.labels.get(text).filter(|label| label.room == room) {
             return Arc::clone(label);
         }
-        let (first, second) = wrap(labels, text, room);
+        let (first, second) = wrap_lines(labels, text, DESKTOP_LABEL, room);
         let scale = labels.scale();
         let lines = [Some(first), second]
             .into_iter()
@@ -307,11 +307,17 @@ fn box_blur_2d(values: &mut [f32], width: usize, height: usize, radius: usize, l
     }
 }
 
-/// `text` in at most two lines of `room` pixels: the first broken after
-/// the last space that fits, or else between characters; the second is
-/// the rest, which drawing cuts with an ellipsis.
-fn wrap<'a>(labels: &mut LabelCache, text: &'a str, room: i32) -> (&'a str, Option<&'a str>) {
-    let width = |labels: &mut LabelCache, bytes: usize| labels.cursor_x(text, bytes, DESKTOP_LABEL);
+/// `text` in `style` in at most two lines of `room` pixels: the first
+/// broken after the last space that fits, or else between characters; the
+/// second is the rest, which drawing cuts with an ellipsis. Desktop icons
+/// and the Start menu's tiles name their apps and files so.
+pub(super) fn wrap_lines<'a>(
+    labels: &mut LabelCache,
+    text: &'a str,
+    style: TextStyle,
+    room: i32,
+) -> (&'a str, Option<&'a str>) {
+    let width = |labels: &mut LabelCache, bytes: usize| labels.cursor_x(text, bytes, style);
     if width(labels, text.len()) <= room {
         return (text, None);
     }
@@ -434,7 +440,7 @@ mod tests {
     use crate::shell::TextRenderer;
 
     #[test]
-    fn wrap_never_splits_a_multibyte_character() {
+    fn wrap_lines_never_splits_a_multibyte_character() {
         let mut labels = LabelCache::new(TextRenderer::bitmap());
         for text in [
             "résumé—日本語🚀file.txt",
@@ -443,7 +449,7 @@ mod tests {
             "日本語ファイル名テスト.pdf",
         ] {
             for room in [8, 16, 24, 32, 48, 64, 80] {
-                let (first, second) = wrap(&mut labels, text, room);
+                let (first, second) = wrap_lines(&mut labels, text, DESKTOP_LABEL, room);
                 assert!(!first.is_empty(), "{text:?} at {room}");
                 if let Some(rest) = second {
                     assert!(text.ends_with(rest), "{text:?} -> ({first:?}, {rest:?})");

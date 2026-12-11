@@ -193,7 +193,7 @@ fn desktop(scheme: ColorScheme, start: Start, extra: &[(&str, &str)]) -> Pixmap 
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Agent);
     wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
     wm.set_apps(vec![
-        app("chromium", "Chromium", "Browse the web"),
+        app("chromium", "Chromium Web Browser", "Browse the web"),
         app("hotseat-files", "Files", "Your files folder"),
         app(
             "hotseat-settings",
@@ -478,7 +478,7 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     wm.measure_menus_with(text());
     wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
     wm.set_apps(vec![
-        app("chromium", "Chromium", "Browse the web"),
+        app("chromium", "Chromium Web Browser", "Browse the web"),
         handler(
             "text-editor",
             "Text Editor",
@@ -654,7 +654,7 @@ fn taskbar_desk(scheme: ColorScheme) -> WindowManager {
     wm.measure_menus_with(text());
     wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
     wm.set_apps(vec![
-        app("chromium", "Chromium", "Browse the web"),
+        app("chromium", "Chromium Web Browser", "Browse the web"),
         app("hotseat-files", "Files", "Your files folder"),
         app("foot", "Terminal", "A command line"),
         app("gimp", "GIMP", "Edit images"),
@@ -786,7 +786,7 @@ fn start_menu_icons(scheme: ColorScheme) -> Pixmap {
         ),
         app("hotseat-settings", "Settings", "Appearance and system"),
         app("foot", "Terminal", "A command line"),
-        app("chromium", "Chromium", "Browse the web"),
+        app("chromium", "Chromium Web Browser", "Browse the web"),
     ]);
     wm.set_desktop_layout(DesktopLayout {
         slots: std::collections::BTreeMap::new(),

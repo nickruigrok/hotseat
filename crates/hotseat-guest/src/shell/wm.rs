@@ -147,10 +147,11 @@ const MENU_SEARCH_HEIGHT: i32 = 38;
 /// starts, from the card's top.
 pub const MENU_HEADER_Y: i32 = 78;
 const MENU_BODY_Y: i32 = 94;
-/// The apps grid: its columns, a tile's height, the gaps between columns
-/// and rows, and how many rows it shows, as the apps need.
+/// The apps grid: its columns, a tile's height, room for its icon and a
+/// name of up to two lines, the gaps between columns and rows, and how
+/// many rows it shows, as the apps need.
 const MENU_COLUMNS: usize = 4;
-const TILE_HEIGHT: i32 = 76;
+const TILE_HEIGHT: i32 = 92;
 const TILE_COLUMN_GAP: i32 = 4;
 const TILE_ROW_GAP: i32 = 4;
 const MENU_MIN_ROWS: i32 = 2;
@@ -8547,6 +8548,43 @@ mod tests {
             })
         );
         assert_eq!(desk.wm.audio_glyph(), Glyph::VolumeMuted);
+    }
+
+    #[test]
+    fn the_volume_popover_shows_a_full_volume_whole_in_every_font_and_scale() {
+        use crate::shell::text::TextRenderer;
+        use crate::ui::draw::{BODY, Label, LabelCache, rgb};
+        let mut desk = desk_with_apps(Theme::default());
+        let audio = middle(
+            desk.wm
+                .taskbar_layout()
+                .expect("taskbar")
+                .audio
+                .expect("audio"),
+        );
+        desk.click(audio.0, audio.1);
+        let room = desk.wm.volume_layout().expect("open").percent.width();
+        let ink = rgb(0, 0, 0);
+        // The system font, as the shell draws with, and the bitmap one it
+        // falls back to; drawn in its room as wide as with no limit, so
+        // nothing of it is cut for an ellipsis.
+        for text in [TextRenderer::new(None), TextRenderer::bitmap()] {
+            let mut labels = LabelCache::new(text);
+            for scale in [1, 2] {
+                labels.set_scale(scale);
+                let whole = labels
+                    .get("100%", BODY.tabular(), ink, i32::MAX)
+                    .map(Label::width);
+                let shown = labels
+                    .get("100%", BODY.tabular(), ink, room)
+                    .map(Label::width);
+                assert!(
+                    whole.is_some_and(|width| width <= room),
+                    "{whole:?} in {room}"
+                );
+                assert_eq!(shown, whole, "at {scale}x");
+            }
+        }
     }
 
     #[test]

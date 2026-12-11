@@ -97,14 +97,15 @@ const APPS_POLL: Duration = Duration::from_secs(2);
 /// apps' user's login shell is `nologin`.
 const TERMINAL: &str = "foot";
 const TERMINAL_SHELL: &str = "/bin/bash";
-/// A wheel notch's `wl_pointer.axis` distance: 10 units, the scale web
-/// browsers read a notch at.
+/// A wheel notch's `wl_pointer.axis` distance: 10 units, one scroll step
+/// by the convention Wayland's toolkits share.
 const NOTCH_PIXELS: f64 = 10.0;
 /// What a continuous scroll's pixels are divided by for `wl_pointer.axis`.
-/// Chromium reads the axis as 10 units to a 120-pixel notch, 12 pixels a
-/// unit, so pixels sent as they are scroll it 12 times too far; divided,
-/// its page moves pixel for pixel. The built-in apps read it at the same
-/// scale.
+/// Wayland's toolkits, GTK and Qt as much as the browsers, read 10 axis
+/// units as one scroll step, which moves a page about 120 pixels: a unit
+/// is 12 of them. Pixels sent as they are would scroll 12 times too far;
+/// divided, a page moves pixel for pixel. The built-in apps read the axis
+/// at the same scale.
 const CONTINUOUS_AXIS_DIVISOR: f64 = 12.0;
 /// How deep popups and subsurfaces may nest before the rest are ignored.
 const MAX_TREE_DEPTH: usize = 16;
@@ -232,6 +233,48 @@ pub enum LaunchRequest<'a> {
         /// Its arguments.
         args: &'a [OsString],
     },
+}
+
+/// The first bytes of every ELF binary.
+const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
+
+/// Whether `path` in the apps' home is a program to run as it is: a regular
+/// file, itself and not a link, with an execute bit, that starts as an ELF
+/// binary does, as an app's own binary or an `.AppImage`. Only paths inside
+/// the apps' home are inspected, walked one plain segment at a time via
+/// `desktop.home_folder` and never through a link, so an app can't point the
+/// root guest at a file or device outside its home. A script is never run on
+/// a double click, but opens in its app; a FIFO or device is never opened,
+/// and the file is opened without blocking and re-checked once open.
+fn is_elf_program(desktop: &DesktopDir, path: &Path) -> bool {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawMode, fstat, openat, statat};
+    use std::path::Component;
+    const EXECUTE: RawMode = 0o111;
+    let Some(Component::Normal(name)) = path.components().next_back() else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(dir) = desktop.home_folder(parent) else {
+        return false;
+    };
+    let is_exec_regular = |st_mode: RawMode| {
+        FileType::from_raw_mode(st_mode) == FileType::RegularFile && st_mode & EXECUTE != 0
+    };
+    if !statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| is_exec_regular(stat.st_mode))
+    {
+        return false;
+    }
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let Ok(fd) = openat(&dir, name, flags, Mode::empty()) else {
+        return false;
+    };
+    let runnable = fstat(&fd).is_ok_and(|stat| is_exec_regular(stat.st_mode));
+    let mut magic = [0; 4];
+    runnable && File::from(fd).read_exact(&mut magic).is_ok() && magic == ELF_MAGIC
 }
 
 /// What starts `app`: the Seat's browser, with its flags, when it is
@@ -515,7 +558,8 @@ impl Compositor {
 
     /// Opens the file at `path` with the app `app_id` names among those
     /// that open it ([`Compositor::file_handlers`]), or else with its
-    /// default app; with none named, a folder opens in Files. The browser
+    /// default app; with none named, a folder opens in Files, a shortcut
+    /// starts its app and a program ([`is_elf_program`]) runs. The browser
     /// opens a file at its `file:` URI with the Seat's flags, as it does
     /// when no other app can.
     ///
@@ -537,6 +581,18 @@ impl Compositor {
                 .and_then(|desktop| desktop.shortcut_at(path))
             {
                 return (self.launcher)(app_request(&app));
+            }
+            // A program in the apps' home, as an app's own binary or an
+            // `.AppImage`, runs directly.
+            if self
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| is_elf_program(desktop, path))
+            {
+                return (self.launcher)(LaunchRequest::Program {
+                    program: path.as_os_str(),
+                    args: &[],
+                });
             }
         }
         let command = {
@@ -3209,6 +3265,80 @@ fn write_some(file: &mut File, data: &[u8], written: &mut usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_executable_elf_file_in_home_is_a_program_to_run() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("hotseat-elf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let nested = home.join("apps");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&nested).expect("nested");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let desktop = DesktopDir::new(&home, None, Vec::new(), "chromium".into());
+        let file = |base: &Path, name: &str, bytes: &[u8], mode: u32| {
+            let path = base.join(name);
+            std::fs::write(&path, bytes).expect("writes");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("mode");
+            path
+        };
+        let elf = b"\x7fELF\x02\x01\x01\0rest of the header";
+        let app = file(&home, "app", elf, 0o755);
+        let nested_app = file(&nested, "tool", elf, 0o755);
+        let owner_only = file(&home, "owner-only", elf, 0o700);
+        let unmarked = file(&home, "library.so", elf, 0o644);
+        let script = file(&home, "run.sh", b"#!/bin/sh\necho hi\n", 0o755);
+        let short = file(&home, "short", b"\x7fEL", 0o755);
+        let link = home.join("link");
+        symlink(&app, &link).expect("link");
+        let outside_app = file(&outside, "outside-app", elf, 0o755);
+        let link_dir = home.join("link-dir");
+        symlink(&outside, &link_dir).expect("link dir");
+        let via_link_dir = link_dir.join("outside-app");
+        let via_parent = nested.join("../../outside/outside-app");
+        let folder = home.join("folder");
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let fifo = home.join("pipe");
+        #[cfg(target_os = "linux")]
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o755),
+            0,
+        )
+        .expect("fifo");
+        #[cfg(not(target_os = "linux"))]
+        {
+            let status = std::process::Command::new("mkfifo")
+                .args(["-m", "755"])
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+        }
+
+        assert!(is_elf_program(&desktop, &app));
+        assert!(is_elf_program(&desktop, &nested_app));
+        assert!(is_elf_program(&desktop, &owner_only), "any execute bit");
+        for not in [
+            &unmarked,
+            &script,
+            &short,
+            &link,
+            &outside_app,
+            &via_link_dir,
+            &via_parent,
+            &folder,
+            &fifo,
+            &home.join("missing"),
+        ] {
+            assert!(!is_elf_program(&desktop, not), "{}", not.display());
+        }
+        std::fs::remove_dir_all(&root).expect("cleans up");
+    }
 
     #[test]
     fn a_screen_is_drawn_at_2x_when_asked_and_small_enough() {

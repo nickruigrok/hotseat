@@ -83,10 +83,13 @@ const RESULTS_HEADER: &str = "RESULTS";
 const GRID_ICON: i32 = 40;
 const RESULT_ICON: i32 = 28;
 const SWITCHER_ICON: i32 = 16;
-/// Where a Start menu tile's icon starts from the tile's top, and the gap
-/// between the icon and the name's 16 pixel line.
+/// Where a Start menu tile's icon starts from the tile's top, the gap
+/// between the icon and its name, the name's lines, of which it takes up
+/// to two, and the room it keeps from the tile's sides.
 const TILE_ICON_TOP: i32 = 9;
 const TILE_NAME_GAP: i32 = 6;
+const TILE_LINE: i32 = 16;
+const TILE_NAME_INSET: i32 = 6;
 /// The accent's tint for what the accent marks softly: an open launcher,
 /// the search box's focus ring.
 const ACCENT_SOFT: u8 = 36;
@@ -2434,9 +2437,16 @@ fn draw_menu_apps(
             let center_x = item.x() + item.width() / 2;
             let tile = Rect::new_clamped(center_x - side / 2, item.y() + TILE_ICON_TOP, side, side);
             canvas.icon(&icon, tile, palette.dark, labels);
-            if let Some(name) = labels.get(&app.name, CAPTION, palette.text, item.width() - 12) {
-                let x = center_x - name.width() / 2;
-                canvas.label_centered(name, x, tile.bottom() + TILE_NAME_GAP + 8);
+            // The name centered under it, in two lines when one is too
+            // short, the second cut with an ellipsis only when still long.
+            let room = item.width() - 2 * TILE_NAME_INSET;
+            let (first, second) = desktop::wrap_lines(labels, &app.name, CAPTION, room);
+            let mut center_y = tile.bottom() + TILE_NAME_GAP + TILE_LINE / 2;
+            for line in [Some(first), second].into_iter().flatten() {
+                if let Some(name) = labels.get(line, CAPTION, palette.text, room) {
+                    canvas.label_centered(name, center_x - name.width() / 2, center_y);
+                }
+                center_y += TILE_LINE;
             }
             continue;
         }
