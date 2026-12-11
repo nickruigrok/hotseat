@@ -206,11 +206,15 @@ impl<S: SystemSource> ActivityMonitor<S> {
         let Some(row) = self.selected_row() else {
             return false;
         };
-        let (pid, name) = (row.process.pid, row.process.name.clone());
+        let (pid, started, name) = (
+            row.process.pid,
+            row.process.started,
+            row.process.name.clone(),
+        );
         if refusal(&row.process, self.own).is_some() {
             return false;
         }
-        match self.source.kill(pid, self.own.1) {
+        match self.source.kill(pid, self.own.1, started) {
             Ok(()) => {
                 self.selected = None;
                 let sample = self.source.sample();

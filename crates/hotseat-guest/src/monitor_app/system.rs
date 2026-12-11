@@ -36,6 +36,9 @@ pub struct Process {
     pub name: String,
     /// The user it runs as.
     pub uid: u32,
+    /// When it started, in clock ticks since boot (field 22 of `/proc/<pid>/stat`),
+    /// distinguishing a reused PID from the process sampled earlier.
+    pub started: u64,
     /// The processor ticks it has used.
     pub ticks: u64,
     /// The memory it holds, in bytes.
@@ -60,12 +63,14 @@ pub struct Sample {
 pub trait SystemSource {
     /// The system now.
     fn sample(&mut self) -> Sample;
-    /// Force-quits process `pid` if it still runs as `uid`.
+    /// Force-quits process `pid` if it still runs as `uid` with start time
+    /// `started`.
     ///
     /// # Errors
     ///
-    /// When it no longer runs, runs as another user, or can't be ended.
-    fn kill(&mut self, pid: u32, uid: u32) -> io::Result<()>;
+    /// When it no longer runs, its PID was reused, it runs as another user,
+    /// or it can't be ended.
+    fn kill(&mut self, pid: u32, uid: u32, started: u64) -> io::Result<()>;
 }
 
 /// Why a process may not be force-quit by the monitor running as process
@@ -135,17 +140,18 @@ pub fn parse_meminfo(meminfo: &str) -> Option<Usage> {
     })
 }
 
-/// The processor ticks a process has used, from its `/proc/<pid>/stat`:
-/// its user and system time, read after its name, which may hold spaces
-/// and parentheses.
+/// The processor ticks a process has used and its start time in clock ticks
+/// since boot, from its `/proc/<pid>/stat`, read after its name, which may
+/// hold spaces and parentheses.
 #[must_use]
-pub fn parse_process_ticks(stat: &str) -> Option<u64> {
+pub fn parse_process_stat(stat: &str) -> Option<(u64, u64)> {
     let (_, after) = stat.rsplit_once(')')?;
     let mut fields = after.split_ascii_whitespace();
-    // The state is field 3; user and system time are fields 14 and 15.
+    // Field 3 is state; fields 14 and 15 are utime and stime; field 22 is starttime.
     let user: u64 = fields.nth(11)?.parse().ok()?;
     let system: u64 = fields.next()?.parse().ok()?;
-    Some(user.saturating_add(system))
+    let started: u64 = fields.nth(6)?.parse().ok()?;
+    Some((user.saturating_add(system), started))
 }
 
 /// A process's name, real user and resident memory from its
@@ -194,11 +200,12 @@ impl ProcSource {
     fn process(&self, pid: u32) -> Option<Process> {
         let dir = PathBuf::from(pid.to_string());
         let (name, uid, memory) = parse_status(&self.read(dir.join("status"))?)?;
-        let ticks = parse_process_ticks(&self.read(dir.join("stat"))?)?;
+        let (ticks, started) = parse_process_stat(&self.read(dir.join("stat"))?)?;
         Some(Process {
             pid,
             name,
             uid,
+            started,
             ticks,
             memory,
         })
@@ -247,7 +254,7 @@ impl SystemSource for ProcSource {
     }
 
     #[cfg(target_os = "linux")]
-    fn kill(&mut self, pid: u32, uid: u32) -> io::Result<()> {
+    fn kill(&mut self, pid: u32, uid: u32, started: u64) -> io::Result<()> {
         use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
         if pid <= 1 || pid == std::process::id() {
             return Err(io::Error::new(
@@ -257,11 +264,22 @@ impl SystemSource for ProcSource {
         }
         let raw = i32::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let pid_handle = Pid::from_raw(raw).ok_or(io::ErrorKind::InvalidInput)?;
-        // The handle holds this very process: its user is checked after
-        // it is taken, so a process that took its id since can't be hit.
+        // Pin this exact task struct first, then re-verify both UID and start
+        // time so neither a foreign user nor a reused PID can be signalled.
         let handle = pidfd_open(pid_handle, PidfdFlags::empty())?;
-        let runs_as = self.process(pid).map(|process| process.uid);
-        if runs_as != Some(uid) {
+        let Some(current) = self.process(pid) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the process already ended",
+            ));
+        };
+        if current.started != started {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the process already ended",
+            ));
+        }
+        if current.uid != uid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "it runs as another user now",
@@ -272,7 +290,7 @@ impl SystemSource for ProcSource {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn kill(&mut self, _pid: u32, _uid: u32) -> io::Result<()> {
+    fn kill(&mut self, _pid: u32, _uid: u32, _started: u64) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "processes can be quit only on Linux",

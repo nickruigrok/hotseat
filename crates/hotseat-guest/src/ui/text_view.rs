@@ -810,9 +810,9 @@ impl TextView {
             (text_left, transform),
             &line_top,
         );
-        let first_column = usize::try_from(self.scroll_x).unwrap_or(0) / to_usize(self.advance);
-        let last_column =
-            first_column + usize::try_from(width).unwrap_or(0) / to_usize(self.advance) + 1;
+        let advance = self.advance.max(1.0);
+        let first_column = to_usize((to_f32(self.scroll_x.max(0)) / advance).floor());
+        let last_column = to_usize((to_f32(self.scroll_x.max(0) + width) / advance).ceil()) + 1;
         let mut widest = 0;
         for line in first..=last {
             let text = self.buffer.line(line);

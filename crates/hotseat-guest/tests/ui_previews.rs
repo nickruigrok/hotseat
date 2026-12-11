@@ -1040,6 +1040,7 @@ impl SystemSource for Steady {
                     pid,
                     name: name.to_owned(),
                     uid,
+                    started: u64::from(pid) * 100,
                     ticks: rate * self.samples,
                     memory,
                 })
@@ -1047,7 +1048,7 @@ impl SystemSource for Steady {
         }
     }
 
-    fn kill(&mut self, _pid: u32, _uid: u32) -> std::io::Result<()> {
+    fn kill(&mut self, _pid: u32, _uid: u32, _started: u64) -> std::io::Result<()> {
         Ok(())
     }
 }

@@ -8,6 +8,8 @@ use std::ops::Range;
 pub const TAB_WIDTH: usize = 4;
 /// The most edits kept to undo.
 pub const MAX_UNDO: usize = 500;
+/// The most text bytes retained across undo/redo history (32 MiB).
+const MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
 
 /// One change: `removed` at `at` replaced by `inserted`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,12 @@ struct Edit {
     typed: bool,
 }
 
+impl Edit {
+    const fn bytes(&self) -> usize {
+        self.removed.len().saturating_add(self.inserted.len())
+    }
+}
+
 /// Text with a caret, a selection and a history of edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextBuffer {
@@ -37,6 +45,7 @@ pub struct TextBuffer {
     goal: Option<usize>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
+    undo_bytes: usize,
     next_id: u64,
     /// The id of the text before the oldest edit kept.
     base_id: u64,
@@ -61,6 +70,7 @@ impl TextBuffer {
             goal: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_bytes: 0,
             next_id: 1,
             base_id: 0,
             saved_id: 0,
@@ -345,9 +355,11 @@ impl TextBuffer {
         self.splice(range.clone(), text);
         let caret = range.start + text.len();
         self.select(caret..caret);
-        self.redo.clear();
+        for dropped in self.redo.drain(..) {
+            self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes());
+        }
         let saved = self.saved_id;
-        if let Some(last) = self.undo.last_mut().filter(|last| {
+        let can_merge = self.undo.last().is_some_and(|last| {
             let starts_word = text.starts_with(char::is_whitespace)
                 && !last.inserted.ends_with(char::is_whitespace);
             typed
@@ -355,22 +367,35 @@ impl TextBuffer {
                 && last.id != saved
                 && last.at + last.inserted.len() == range.start
                 && !starts_word
-        }) {
+                && self.undo_bytes.saturating_add(text.len()) <= MAX_UNDO_BYTES
+        });
+        if can_merge && let Some(last) = self.undo.last_mut() {
             last.inserted.push_str(text);
+            self.undo_bytes = self.undo_bytes.saturating_add(text.len());
             return true;
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.undo.push(Edit {
+        let edit = Edit {
             id,
             at: range.start,
             removed,
             inserted: text.to_owned(),
             before,
             typed,
-        });
-        if self.undo.len() > MAX_UNDO {
+        };
+        let cost = edit.bytes();
+        if cost > MAX_UNDO_BYTES {
+            self.undo.clear();
+            self.undo_bytes = 0;
+            self.base_id = id;
+            return true;
+        }
+        self.undo.push(edit);
+        self.undo_bytes = self.undo_bytes.saturating_add(cost);
+        while self.undo.len() > MAX_UNDO || self.undo_bytes > MAX_UNDO_BYTES {
             let oldest = self.undo.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(oldest.bytes());
             self.base_id = oldest.id;
         }
         true

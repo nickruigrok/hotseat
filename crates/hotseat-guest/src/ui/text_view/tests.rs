@@ -294,6 +294,31 @@ fn crlf_line_breaks_move_and_delete_atomically() {
 }
 
 #[test]
+fn undo_history_respects_the_byte_budget() {
+    let chunk = "a".repeat(8 * 1024 * 1024);
+    let mut buffer = TextBuffer::new(chunk.clone(), true);
+    // Repeatedly replacing an 8 MiB document (16 MiB per edit) must evict
+    // older edits once MAX_UNDO_BYTES (32 MiB) is exceeded, keeping dirty true.
+    for _ in 0..4 {
+        buffer.select_all();
+        assert!(buffer.insert(&chunk));
+    }
+    assert!(buffer.dirty());
+    let mut undone = 0;
+    while buffer.undo() {
+        undone += 1;
+    }
+    assert!(
+        undone <= 2,
+        "at most two 16 MiB edits fit in 32 MiB: {undone}"
+    );
+    assert!(
+        buffer.dirty(),
+        "evicted history still remembers unsaved state"
+    );
+}
+
+#[test]
 fn a_read_only_view_selects_and_copies_but_never_changes() {
     let mut view = TextView::new("look only".to_owned(), false);
     for key in [KEY_SPACE, KEY_ENTER, KEY_BACKSPACE, KEY_ESC] {

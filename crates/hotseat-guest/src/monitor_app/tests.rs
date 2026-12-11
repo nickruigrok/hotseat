@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use hotseat_proto::ColorScheme;
 
-use super::system::{CpuTimes, Usage, parse_cpu, parse_meminfo, parse_process_ticks, parse_status};
+use super::system::{CpuTimes, Usage, parse_cpu, parse_meminfo, parse_process_stat, parse_status};
 use super::*;
 use crate::shell::TextRenderer;
 use crate::ui::shell_link::test_info;
@@ -15,7 +15,7 @@ const OWN: (u32, u32) = (500, 1000);
 #[derive(Debug, Default)]
 struct Script {
     samples: VecDeque<Sample>,
-    killed: Vec<(u32, u32)>,
+    killed: Vec<(u32, u32, u64)>,
     refuse: bool,
 }
 
@@ -28,11 +28,11 @@ impl SystemSource for Script {
         }
     }
 
-    fn kill(&mut self, pid: u32, uid: u32) -> io::Result<()> {
+    fn kill(&mut self, pid: u32, uid: u32, started: u64) -> io::Result<()> {
         if self.refuse {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        self.killed.push((pid, uid));
+        self.killed.push((pid, uid, started));
         for sample in &mut self.samples {
             sample.processes.retain(|process| process.pid != pid);
         }
@@ -45,6 +45,7 @@ fn process(pid: u32, name: &str, uid: u32, ticks: u64, memory: u64) -> Process {
         pid,
         name: name.to_owned(),
         uid,
+        started: u64::from(pid) * 100,
         ticks,
         memory,
     }
@@ -119,9 +120,10 @@ fn proc_files_are_parsed_and_bad_ones_refused() {
     );
     assert_eq!(parse_meminfo("MemTotal: 10 kB\n"), None);
 
-    let own = "4242 (Web (Content) 2) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 1 0";
-    assert_eq!(parse_process_ticks(own), Some(300));
-    assert_eq!(parse_process_ticks("1 (init) S 1"), None);
+    let own =
+        "4242 (Web (Content) 2) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 1 0 98765";
+    assert_eq!(parse_process_stat(own), Some((300, 98765)));
+    assert_eq!(parse_process_stat("1 (init) S 1"), None);
 
     let status = "Name:\tchromium\nState:\tS\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t  2048 kB\n";
     assert_eq!(
@@ -155,12 +157,12 @@ fn a_proc_folder_is_read_whole() {
     );
     write(
         root.join("7/stat"),
-        "7 (foot) S 1 7 7 0 -1 0 0 0 0 0 3 4 0 0",
+        "7 (foot) S 1 7 7 0 -1 0 0 0 0 0 3 4 0 0 20 0 1 0 700",
     );
     write(root.join("8/status"), "Name:\tkthreadd\nUid:\t0\t0\t0\t0\n");
     write(
         root.join("8/stat"),
-        "8 (kthreadd) S 0 0 0 0 -1 0 0 0 0 0 0 0 0 0",
+        "8 (kthreadd) S 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 800",
     );
     write(root.join("self/status"), "not a process");
     let sample = ProcSource::new(&root, &root).sample();
@@ -267,7 +269,7 @@ fn only_the_persons_own_other_processes_can_be_force_quit() {
         .expect("the row's button");
     assert!(monitor.on_pointer(PointerEvent::Press { x, y, modifiers: 0 }));
     assert!(monitor.on_pointer(PointerEvent::Release { x, y }));
-    assert_eq!(monitor.source.killed, [(41, OWN.1)]);
+    assert_eq!(monitor.source.killed, [(41, OWN.1, 4100)]);
     assert_eq!(monitor.selected(), None);
     assert!(!names(&monitor).contains(&"editor"), "gone at once");
 

@@ -36,7 +36,7 @@ pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     )?;
     let mode = match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
-            FileType::RegularFile => Mode::from_raw_mode(stat.st_mode),
+            FileType::RegularFile => Some(Mode::from_raw_mode(stat.st_mode)),
             FileType::Symlink => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -50,11 +50,18 @@ pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
                 ));
             }
         },
-        Err(rustix::io::Errno::NOENT) => Mode::from_bits_truncate(0o644),
+        Err(rustix::io::Errno::NOENT) => None,
         Err(error) => return Err(error.into()),
     };
 
-    let (temp, file) = create_beside(&dir)?;
+    // For a new file, let the kernel apply the inherited umask to 0666.
+    // For an existing file, start private (0600) and apply its mode before rename.
+    let create_mode = if mode.is_some() {
+        Mode::from_bits_truncate(0o600)
+    } else {
+        Mode::from_bits_truncate(0o666)
+    };
+    let (temp, file) = create_beside(&dir, create_mode)?;
     let written = write_through(file, mode, bytes)
         .and_then(|()| rustix::fs::renameat(&dir, &temp, &dir, name).map_err(io::Error::from));
     if let Err(error) = written {
@@ -68,7 +75,7 @@ pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Makes a new file in `dir` under a short free hidden name, never
 /// through a link; returns its name and the file.
-fn create_beside(dir: &impl rustix::fd::AsFd) -> io::Result<(OsString, File)> {
+fn create_beside(dir: &impl rustix::fd::AsFd, mode: Mode) -> io::Result<(OsString, File)> {
     let pid = std::process::id();
     for attempt in 0..ATTEMPTS {
         let temp = OsString::from(format!(".hotseat-edit-{pid}-{attempt}.tmp"));
@@ -76,7 +83,7 @@ fn create_beside(dir: &impl rustix::fd::AsFd) -> io::Result<(OsString, File)> {
             dir,
             &temp,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
+            mode,
         ) {
             Ok(fd) => return Ok((temp, File::from(fd))),
             Err(rustix::io::Errno::EXIST) => {}
@@ -89,10 +96,12 @@ fn create_beside(dir: &impl rustix::fd::AsFd) -> io::Result<(OsString, File)> {
     ))
 }
 
-/// Gives `file` its `mode`, past the umask, writes `bytes` into it and
-/// flushes it to disk.
-fn write_through(mut file: File, mode: Mode, bytes: &[u8]) -> io::Result<()> {
-    rustix::fs::fchmod(&file, mode)?;
+/// Gives `file` its existing `mode` when replacing a file, writes `bytes`
+/// into it and flushes it to disk.
+fn write_through(mut file: File, mode: Option<Mode>, bytes: &[u8]) -> io::Result<()> {
+    if let Some(mode) = mode {
+        rustix::fs::fchmod(&file, mode)?;
+    }
     file.write_all(bytes)?;
     file.sync_all()
 }
