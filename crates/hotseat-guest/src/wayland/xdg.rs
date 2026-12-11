@@ -89,6 +89,8 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
         }
         XdgKind::Toplevel(toplevel) => {
             if detached {
+                toplevel.pending_min_size = (0, 0);
+                toplevel.pending_max_size = (0, 0);
                 if let Some(window) = toplevel.window.take() {
                     toplevel.configured = None;
                     xdg.initial_commit = false;
@@ -97,7 +99,20 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
                 }
                 return;
             }
-            if toplevel.window.is_some() {
+            let (min_size, max_size) = (toplevel.pending_min_size, toplevel.pending_max_size);
+            if (max_size.0 > 0 && min_size.0 > max_size.0)
+                || (max_size.1 > 0 && min_size.1 > max_size.1)
+            {
+                toplevel.resource.post_error(
+                    xdg_toplevel::Error::InvalidSize,
+                    "min size exceeds max size",
+                );
+                return;
+            }
+            if let Some(window) = toplevel.window {
+                if state.wm.set_size_limits(window, min_size, max_size) {
+                    state.wm_has_damage = true;
+                }
                 return;
             }
             let title = toplevel.title.clone();
@@ -112,6 +127,9 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             let window = state.wm.add_window(title);
             state.wm.set_app_id(window, &app_id);
             state.wm.set_decorated(window, decorated);
+            if min_size != (0, 0) || max_size != (0, 0) {
+                state.wm.set_size_limits(window, min_size, max_size);
+            }
             state.wm_has_damage = true;
             state.windows.insert(window, id.clone());
             if let Some(Surface {
@@ -466,6 +484,8 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
                     configured: None,
                     decoration: None,
                     decoration_mode: zxdg_toplevel_decoration_v1::Mode::ServerSide,
+                    pending_min_size: (0, 0),
+                    pending_max_size: (0, 0),
                 }));
             }
             xdg_surface::Request::GetPopup {
@@ -649,8 +669,22 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
                     state.wm_has_damage = true;
                 }
             }
-            // Size hints and window menus aren't needed: the shell sizes
-            // windows by their frames.
+            xdg_toplevel::Request::SetMinSize { width, height } => {
+                if width < 0 || height < 0 {
+                    resource.post_error(xdg_toplevel::Error::InvalidSize, "negative min size");
+                    return;
+                }
+                // Double-buffered: latched on `wl_surface.commit`.
+                toplevel.pending_min_size = (width, height);
+            }
+            xdg_toplevel::Request::SetMaxSize { width, height } => {
+                if width < 0 || height < 0 {
+                    resource.post_error(xdg_toplevel::Error::InvalidSize, "negative max size");
+                    return;
+                }
+                // Double-buffered: latched on `wl_surface.commit`.
+                toplevel.pending_max_size = (width, height);
+            }
             _ => {}
         }
     }

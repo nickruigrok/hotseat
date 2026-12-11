@@ -25,7 +25,7 @@ use crate::damage::Rect;
 use crate::files_app::{label, size_label};
 use crate::shell_ipc::ShellRequest;
 use crate::ui::draw::{CAPTION, LabelCache, STRONG};
-use crate::ui::icons::{AppIcon, Glyph};
+use crate::ui::icons::AppIcon;
 use crate::ui::pane;
 use crate::ui::shell_link::ShellLink;
 use crate::ui::targets::Targets;
@@ -256,7 +256,7 @@ impl Extractor {
         let (width, height) = self.size;
         let top = (height - ICON - BAR_GAP - PROGRESS_HEIGHT) / 2;
         let icon = Rect::new_clamped(PADDING, top, ICON, ICON);
-        ui.app_icon_faded(&AppIcon::File(Glyph::Archive), icon, 1.0);
+        ui.app_icon_faded(&AppIcon::ArchiveExtractor, icon, 1.0);
 
         let side = ui.button_width("Cancel").max(MIN_BUTTON);
         let button_y = icon.y() + (ICON - CONTROL_HEIGHT) / 2;
@@ -294,7 +294,8 @@ impl Extractor {
 }
 
 impl AppView for Extractor {
-    const MIN_SIZE: (i32, i32) = (340, 120);
+    const MIN_SIZE: (i32, i32) = (380, 128);
+    const MAX_SIZE: Option<(i32, i32)> = Some((380, 128));
 
     fn title(&self) -> &'static str {
         "Extracting"

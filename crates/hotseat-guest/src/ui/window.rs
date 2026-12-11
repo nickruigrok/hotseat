@@ -149,6 +149,9 @@ pub enum Request {
 pub trait AppView {
     /// The smallest a person can make the window.
     const MIN_SIZE: (i32, i32) = (480, 360);
+    /// The largest a person can make the window, when bounded (compact
+    /// dialogs and progress sheets).
+    const MAX_SIZE: Option<(i32, i32)> = None;
     /// The window's title.
     fn title(&self) -> &str;
     /// The app's id, matching its desktop entry.
@@ -345,6 +348,9 @@ pub fn run_on<V: AppView + 'static>(
     toplevel.set_title(view.title().to_owned());
     toplevel.set_app_id(view.app_id().to_owned());
     toplevel.set_min_size(V::MIN_SIZE.0, V::MIN_SIZE.1);
+    if let Some((max_w, max_h)) = V::MAX_SIZE {
+        toplevel.set_max_size(max_w, max_h);
+    }
     // The compositor draws the titlebar; one without decorations to offer
     // still shows the window.
     if let Ok(decorations) =

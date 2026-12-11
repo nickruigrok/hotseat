@@ -25,7 +25,7 @@ use crate::shell::{TextStyle, to_f32};
 use crate::ui::draw::{
     BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache, STRONG, with_alpha, wrap_lines,
 };
-use crate::ui::icons::{AppIcon, Glyph};
+use crate::ui::icons::AppIcon;
 use crate::ui::pane;
 use crate::ui::shell_link::{self, AppError, ShellLink};
 use crate::ui::targets::Targets;
@@ -285,7 +285,7 @@ impl Installer {
         let room = width - 2 * PAGE_PADDING;
 
         let icon = Rect::new_clamped(left, PAGE_PADDING, ICON, ICON);
-        ui.app_icon_faded(&AppIcon::File(Glyph::Archive), icon, 1.0);
+        ui.app_icon_faded(&AppIcon::PackageInstaller, icon, 1.0);
         let text_left = icon.right() + GAP;
         let text_room = width - PAGE_PADDING - text_left;
         let name = self
@@ -425,7 +425,8 @@ fn wrap<'a>(
 }
 
 impl AppView for Installer {
-    const MIN_SIZE: (i32, i32) = (400, 290);
+    const MIN_SIZE: (i32, i32) = (460, 290);
+    const MAX_SIZE: Option<(i32, i32)> = Some((460, 290));
 
     fn title(&self) -> &str {
         &self.title

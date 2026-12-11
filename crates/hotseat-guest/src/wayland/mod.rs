@@ -2051,6 +2051,10 @@ struct Toplevel {
     /// Who draws the window's frame: the shell, unless the app asked to
     /// draw its own.
     decoration_mode: zxdg_toplevel_decoration_v1::Mode,
+    /// Double-buffered minimum and maximum content sizes (`0` = unbounded),
+    /// latched on `wl_surface.commit`.
+    pending_min_size: (i32, i32),
+    pending_max_size: (i32, i32),
 }
 
 #[derive(Debug)]
