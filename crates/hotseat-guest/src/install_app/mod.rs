@@ -22,7 +22,7 @@ use tiny_skia::Pixmap;
 use self::package::{Package, Step};
 use crate::damage::Rect;
 use crate::files_app::{label, size_label};
-use crate::shell::{to_f32, to_i32};
+use crate::shell::{TextStyle, to_f32, to_i32};
 use crate::ui::draw::{
     BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache, STRONG, with_alpha, wrap_lines,
 };
@@ -30,10 +30,10 @@ use crate::ui::icons::{AppIcon, Glyph};
 use crate::ui::pane;
 use crate::ui::shell_link::{self, AppError, ShellLink};
 use crate::ui::targets::Targets;
-use crate::ui::tokens::{CONTROL_HEIGHT, PAGE_PADDING};
+use crate::ui::tokens::{CONTROL_HEIGHT, PAGE_PADDING, PILL_RADIUS};
 use crate::ui::widgets::Ui;
-use crate::ui::window::{AppView, PointerEvent, Request};
-use crate::wayland::keys::{CONTROL, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_W};
+use crate::ui::window::{AppView, Copied, PointerEvent, Request};
+use crate::wayland::keys::{CONTROL, KEY_C, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_W};
 
 /// The window's size when it opens.
 pub const WINDOW_SIZE: (u32, u32) = (460, 290);
@@ -46,8 +46,12 @@ const GAP: i32 = 16;
 const BUTTON_GAP: i32 = 8;
 /// The narrowest button.
 const MIN_BUTTON: i32 = 88;
-/// The status band over the footer.
+/// The status band over the footer, and the wrapping of a warning notice.
 const STATUS_HEIGHT: i32 = 34;
+const NOTICE_INSET: i32 = 12;
+const NOTICE_PAD_Y: i32 = 8;
+const NOTICE_LINE: i32 = 16;
+const NOTICE_LINES: usize = 3;
 /// The footer's room above and below its buttons, under a hairline.
 const FOOTER_PADDING: i32 = 16;
 /// The indeterminate progress bar's height, pill width share, and sweep cycle.
@@ -272,11 +276,13 @@ impl Installer {
             Stage::Working(Step::Updating) => ("Updating package lists\u{2026}".to_owned(), false),
             Stage::Working(Step::Installing) => (format!("Installing {name}\u{2026}"), false),
             Stage::Installed => (format!("Installed {name}"), false),
-            Stage::Failed(reason) => (format!("Couldn't install {name}: {reason}"), true),
+            // The window header already names the package, so lead with the
+            // error itself rather than consuming the notice with a prefix.
+            Stage::Failed(reason) => (reason.clone(), true),
         })
     }
 
-    fn draw(&self, ui: &mut Ui<'_, Action>, description: &[&str]) {
+    fn draw(&self, ui: &mut Ui<'_, Action>, description: &[&str], warning_lines: &[&str]) {
         let palette = ui.palette;
         let (width, height) = self.size;
         let left = PAGE_PADDING;
@@ -307,32 +313,36 @@ impl Installer {
             text_room,
         );
 
+        let buttons_y = height - FOOTER_PADDING - CONTROL_HEIGHT;
+        let footer = buttons_y - FOOTER_PADDING;
+        let status_height = if warning_lines.len() > 1 {
+            i32::try_from(warning_lines.len()).unwrap_or(0) * NOTICE_LINE + 2 * NOTICE_PAD_Y
+        } else {
+            STATUS_HEIGHT
+        };
+        let status = Rect::new_clamped(left, footer - 10 - status_height, room, status_height);
+
         let mut y = icon.bottom() + 20;
         if let Ok(package) = &self.package {
             ui.label(&package.info.summary, (left, y), STRONG, palette.text, room);
             y += LINE + 6;
         }
+        // Leave room above a multi-line error notice so text never collides.
+        let desc_bottom = if warning_lines.is_empty() {
+            footer - 10
+        } else {
+            status.y() - 8
+        };
         for line in description {
+            if y + LINE > desc_bottom {
+                break;
+            }
             ui.label(line, (left, y), BODY, palette.text_muted, room);
             y += LINE;
         }
 
-        let buttons_y = height - FOOTER_PADDING - CONTROL_HEIGHT;
-        let footer = buttons_y - FOOTER_PADDING;
         ui.divider(0, footer, width);
-        let status = Rect::new_clamped(left, footer - 10 - STATUS_HEIGHT, room, STATUS_HEIGHT);
-        match self.status() {
-            Some((text, true)) => ui.notice(status, &text, None),
-            Some((text, false)) => {
-                let (style, color) = if matches!(self.stage, Stage::Ready) {
-                    (CAPTION, palette.text_muted)
-                } else {
-                    (CAPTION_STRONG, palette.accent)
-                };
-                ui.label_in(&text, status, style, color, false);
-            }
-            None => {}
-        }
+        self.draw_status(ui, status, warning_lines);
 
         if matches!(self.stage, Stage::Working(_)) {
             let track_y = buttons_y + (CONTROL_HEIGHT - PROGRESS_HEIGHT) / 2;
@@ -365,11 +375,53 @@ impl Installer {
             }
         }
     }
+
+    fn draw_status(&self, ui: &mut Ui<'_, Action>, status: Rect, warning_lines: &[&str]) {
+        let palette = ui.palette;
+        match self.status() {
+            Some((text, true)) => {
+                if warning_lines.len() <= 1 {
+                    ui.notice(status, &text, None);
+                } else {
+                    ui.fill(status, to_f32(PILL_RADIUS), with_alpha(palette.close, 30));
+                    let inner = status.width() - 2 * NOTICE_INSET;
+                    for (row, line) in warning_lines.iter().enumerate() {
+                        let cy = status.y()
+                            + NOTICE_PAD_Y
+                            + i32::try_from(row).unwrap_or(0) * NOTICE_LINE
+                            + NOTICE_LINE / 2;
+                        ui.label_centered(
+                            line,
+                            (status.x() + NOTICE_INSET, cy),
+                            CAPTION,
+                            palette.close,
+                            inner,
+                        );
+                    }
+                }
+            }
+            Some((text, false)) => {
+                let (style, color) = if matches!(self.stage, Stage::Ready) {
+                    (CAPTION, palette.text_muted)
+                } else {
+                    (CAPTION_STRONG, palette.accent)
+                };
+                ui.label_in(&text, status, style, color, false);
+            }
+            None => {}
+        }
+    }
 }
 
 /// `text` in `style` in at most `lines` lines of `room` pixels, the last
 /// cut where it doesn't fit.
-fn wrap<'a>(labels: &mut LabelCache, text: &'a str, room: i32, lines: usize) -> Vec<&'a str> {
+fn wrap<'a>(
+    labels: &mut LabelCache,
+    text: &'a str,
+    style: TextStyle,
+    room: i32,
+    lines: usize,
+) -> Vec<&'a str> {
     let mut wrapped = Vec::new();
     let mut rest = Some(text).filter(|text| !text.is_empty());
     while let Some(text) = rest {
@@ -377,7 +429,7 @@ fn wrap<'a>(labels: &mut LabelCache, text: &'a str, room: i32, lines: usize) -> 
             wrapped.push(text);
             break;
         }
-        let (line, next) = wrap_lines(labels, text, BODY, room);
+        let (line, next) = wrap_lines(labels, text, style, room);
         wrapped.push(line);
         rest = next.filter(|next| !next.is_empty());
     }
@@ -403,13 +455,25 @@ impl AppView for Installer {
         self.on_resize(width, height);
         let palette = self.link.palette();
         let pane = pane::begin(pixmap, &palette, (self.size, labels.scale()), false);
+        let room = self.size.0 - 2 * PAGE_PADDING;
         let description = self.package.as_ref().map_or_else(
             |_| Vec::new(),
             |package| {
-                let room = self.size.0 - 2 * PAGE_PADDING;
-                wrap(labels, &package.info.description, room, DESCRIPTION_LINES)
+                wrap(
+                    labels,
+                    &package.info.description,
+                    BODY,
+                    room,
+                    DESCRIPTION_LINES,
+                )
             },
         );
+        let warning_text = self
+            .status()
+            .and_then(|(text, warning)| warning.then_some(text));
+        let warning_lines = warning_text.as_deref().map_or_else(Vec::new, |text| {
+            wrap(labels, text, CAPTION, room - 2 * NOTICE_INSET, NOTICE_LINES)
+        });
         let mut hits = self.targets.begin();
         {
             let mut ui = Ui::new(
@@ -422,7 +486,7 @@ impl AppView for Installer {
                 &mut hits,
             )
             .with_pressed(self.targets.pressed());
-            self.draw(&mut ui, &description);
+            self.draw(&mut ui, &description, &warning_lines);
         }
         self.targets.end(hits);
     }
@@ -465,6 +529,13 @@ impl AppView for Installer {
             KEY_ESC => {
                 self.close();
                 true
+            }
+            KEY_C if modifiers & CONTROL != 0 => {
+                if let Some((text, true)) = self.status() {
+                    self.requests.push_back(Request::Copy(Copied::Text(text)));
+                    return true;
+                }
+                false
             }
             KEY_W if modifiers & CONTROL != 0 => {
                 self.close();
@@ -528,7 +599,7 @@ impl AppView for Installer {
             self.worker = None;
             self.working_since = None;
             if matches!(self.stage, Stage::Working(_)) {
-                self.stage = Stage::Failed("installing stopped unexpectedly".to_owned());
+                self.stage = Stage::Failed("Installing stopped unexpectedly.".to_owned());
             }
         } else if !matches!(self.stage, Stage::Working(_)) {
             self.working_since = None;

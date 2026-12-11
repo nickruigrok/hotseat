@@ -225,3 +225,18 @@ fn a_file_that_isnt_a_package_is_refused_before_anything_runs() {
     }
     std::fs::remove_dir_all(&dir).expect("removed");
 }
+
+#[test]
+fn a_failed_install_shows_and_copies_its_full_reason() {
+    let reason = "The following packages have unmet dependencies: ripgrep : Depends: libc6 (>= 2.99) but 2.41 is installed";
+    let mut view = installer(Ok(package("arm64", None))).with_stage(Stage::Failed(reason.into()));
+    assert_eq!(view.status(), Some((reason.to_owned(), true)));
+    let mut labels = LabelCache::new(crate::shell::TextRenderer::bitmap());
+    let lines = wrap(&mut labels, reason, CAPTION, 380, NOTICE_LINES);
+    assert!(lines.len() >= 2, "wraps onto multiple lines: {lines:?}");
+    assert!(view.on_key(KEY_C, true, CONTROL));
+    assert_eq!(
+        view.take_request(),
+        Some(Request::Copy(Copied::Text(reason.to_owned())))
+    );
+}

@@ -893,13 +893,26 @@ impl FilesView {
             .collect()
     }
 
+    /// Watches `dir` for changes, plus where a link leads when `dir` is or
+    /// goes through one: `DirWatch` never follows links itself, so Files
+    /// resolves the folder it opened as the user.
+    fn watch_dir(&mut self) {
+        let mut paths = vec![self.dir.clone()];
+        if let Ok(real) = std::fs::canonicalize(&self.dir)
+            && real != self.dir
+        {
+            paths.push(real);
+        }
+        self.watch.set_paths(paths);
+    }
+
     /// Shows `path`, its search, selection and scroll cleared; on failure,
     /// stays put with a notice.
     fn show(&mut self, path: PathBuf) -> bool {
         match self.list_dir(&path) {
             Ok(entries) => {
-                self.watch.set_paths(vec![path.clone()]);
                 self.dir = path;
+                self.watch_dir();
                 self.entries = entries;
                 self.search.clear();
                 self.notice = None;
@@ -1066,7 +1079,7 @@ impl FilesView {
                 }
             }
         }
-        self.watch.set_paths(vec![self.dir.clone()]);
+        self.watch_dir();
         self.resort();
     }
 

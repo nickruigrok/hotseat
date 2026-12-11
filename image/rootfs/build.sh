@@ -254,8 +254,10 @@ done
 install -d -m 0755 "$root/etc/xdg/foot"
 cat <<'EOF' >"$root/etc/xdg/foot/foot.ini"
 [main]
+title=Terminal
 font=Noto Sans Mono:size=11
 pad=10x8 center
+resize-by-cells=no
 
 [key-bindings]
 clipboard-copy=Control+Shift+c Super+c XF86Copy

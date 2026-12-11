@@ -3,14 +3,15 @@
 //! `inotify`: its descriptor goes in the caller's own `poll`, so nothing
 //! wakes while nothing changes.
 //!
-//! A folder not there yet is watched through its nearest ancestor that is,
-//! for the one name on the way to it, and watched itself once it is made;
-//! a file is watched the same way, through its folder. A burst of changes
-//! (a `tar` writing hundreds of files) is told once, [`SETTLE`] after the
-//! first of them began. Links are never followed, anywhere on the way: a
-//! path is walked from `/` one folder at a time, and a link on it is
-//! watched as a name in the folder holding it. Elsewhere than Linux
-//! nothing is watched, and nothing is told.
+//! A folder (or file) is watched along every existing ancestor on the way to
+//! it, each filtered to the next name in the path, plus the folder itself
+//! once it exists: renaming or replacing any parent re-arms the watch on the
+//! new tree, and a missing folder is watched once it is made. A burst of
+//! changes (a `tar` writing hundreds of files) is told once, [`SETTLE`] after
+//! the first of them began. Links are never followed, anywhere on the way: a
+//! path is walked from `/` one folder at a time, and a link on it is watched
+//! as a name in the folder holding it. Elsewhere than Linux nothing is
+//! watched, and nothing is told.
 
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
@@ -177,8 +178,8 @@ mod linux {
             .ok()
     }
 
-    /// Watches each of `targets` (absolute), or its nearest ancestor that
-    /// is a folder, and lets go of the watches in `old` no longer needed.
+    /// Watches each of `targets` (absolute) and every existing ancestor along
+    /// the way to it, and lets go of the watches in `old` no longer needed.
     pub(super) fn arm(
         inotify: &OwnedFd,
         targets: &[PathBuf],
@@ -186,23 +187,27 @@ mod linux {
     ) -> Vec<(i32, Option<OsString>)> {
         let mut watches = Vec::new();
         for target in targets {
-            let Some((folder, child)) = nearest_folder(target) else {
-                continue;
-            };
-            // The folder open, not its path, is watched: nothing on the
-            // way can be swapped for a link meanwhile.
-            let path = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
-            match inotify::add_watch(inotify, &path, FLAGS) {
-                Ok(wd) => watches.push((wd, child)),
-                Err(Errno::NOSPC) => {
-                    if !WARNED.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(
-                            "out of inotify watches: some folders aren't watched for changes"
-                        );
+            for (folder, child) in path_chain(target) {
+                // The folder open, not its path, is watched: nothing on the
+                // way can be swapped for a link meanwhile.
+                let path = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+                match inotify::add_watch(inotify, &path, FLAGS) {
+                    Ok(wd) => {
+                        let entry = (wd, child);
+                        if !watches.contains(&entry) {
+                            watches.push(entry);
+                        }
                     }
+                    Err(Errno::NOSPC) => {
+                        if !WARNED.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "out of inotify watches: some folders aren't watched for changes"
+                            );
+                        }
+                    }
+                    // Gone meanwhile: what made it so is told, and arms again.
+                    Err(_) => {}
                 }
-                // Gone meanwhile: what made it so is told, and arms again.
-                Err(_) => {}
             }
         }
         for (wd, _) in old {
@@ -215,29 +220,44 @@ mod linux {
         watches
     }
 
-    /// The deepest folder on the way to `target` reached from `/` without
-    /// following a link, open, and the name in it on the way to the
-    /// target, unless it is the target. Not for a relative path, or one
-    /// through `..`.
-    fn nearest_folder(target: &Path) -> Option<(OwnedFd, Option<OsString>)> {
+    /// Every existing folder on the way from `/` to `target` without
+    /// following a link, each paired with the next name along the path, plus
+    /// `(target, None)` when `target` itself is a folder. Empty for a
+    /// relative path or one through `..`.
+    fn path_chain(target: &Path) -> Vec<(OwnedFd, Option<OsString>)> {
         let mut parts = target.components();
         if parts.next() != Some(Component::RootDir) {
-            return None;
+            return Vec::new();
         }
-        let mut folder = fs::open("/", DIR, Mode::empty()).ok()?;
+        let mut names = Vec::new();
         for part in parts {
-            let name = match part {
-                Component::Normal(name) => name,
-                Component::CurDir => continue,
-                Component::RootDir | Component::Prefix(_) | Component::ParentDir => return None,
-            };
-            // A link (`ELOOP`), a file (`ENOTDIR`) or nothing there yet.
-            match fs::openat(&folder, name, DIR, Mode::empty()) {
-                Ok(next) => folder = next,
-                Err(_) => return Some((folder, Some(name.to_owned()))),
+            match part {
+                Component::Normal(name) => names.push(name),
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                    return Vec::new();
+                }
             }
         }
-        Some((folder, None))
+        let Ok(mut folder) = fs::open("/", DIR, Mode::empty()) else {
+            return Vec::new();
+        };
+        let mut chain = Vec::with_capacity(names.len() + 1);
+        for name in names {
+            // A link (`ELOOP`), a file (`ENOTDIR`) or nothing there yet.
+            match fs::openat(&folder, name, DIR, Mode::empty()) {
+                Ok(next) => {
+                    chain.push((folder, Some(name.to_owned())));
+                    folder = next;
+                }
+                Err(_) => {
+                    chain.push((folder, Some(name.to_owned())));
+                    return chain;
+                }
+            }
+        }
+        chain.push((folder, None));
+        chain
     }
 
     /// Reads every event waiting; returns whether any told of a change to
@@ -249,19 +269,25 @@ mod linux {
         loop {
             match reader.next() {
                 Ok(event) => {
+                    let events = event.events();
                     let name = event
                         .file_name()
                         .map(|name| OsStr::from_bytes(name.to_bytes()));
-                    changed |= event.events().contains(ReadFlags::QUEUE_OVERFLOW)
-                        || watches.iter().any(|(wd, child)| {
-                            *wd == event.wd()
-                                && match (child, name) {
-                                    (Some(child), Some(name)) => child == name,
-                                    // The whole folder watched, or the
-                                    // ancestor itself went.
-                                    _ => true,
-                                }
-                        });
+                    changed |= events.contains(ReadFlags::QUEUE_OVERFLOW)
+                        || (!events.contains(ReadFlags::IGNORED)
+                            && watches.iter().any(|(wd, child)| {
+                                *wd == event.wd()
+                                    && match (child, name) {
+                                        (None, _) => true,
+                                        (Some(child), Some(name)) => child == name,
+                                        // Only the ancestor itself moving or going
+                                        // invalidates the path, not an unrelated
+                                        // `ATTRIB` on an ancestor like `/tmp`.
+                                        (Some(_), None) => events.intersects(
+                                            ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF,
+                                        ),
+                                    }
+                            }));
                 }
                 Err(Errno::INTR) => {}
                 // `WOULDBLOCK` once all are read.
@@ -411,5 +437,28 @@ pub(crate) mod tests {
         // The link itself, replaced, is.
         assert!(told(&mut watch, || fs::remove_file(&link).expect("rm")));
         assert!(told(&mut watch, || fs::create_dir(&link).expect("mk")));
+    }
+
+    #[test]
+    fn renaming_a_parent_folder_rearms_the_watch() {
+        let dir = Dir::new("parent-rename");
+        let share = dir.0.join("share");
+        let target = share.join("applications");
+        fs::create_dir_all(&target).expect("mk");
+        let mut watch = DirWatch::new();
+        watch.set_paths(vec![target.clone()]);
+
+        // Moving an ancestor aside tells of the change and drops the old tree.
+        let moved = dir.0.join("share.old");
+        assert!(told(&mut watch, || fs::rename(&share, &moved).expect("mv")));
+        assert!(quiet(&mut watch, || {
+            fs::write(moved.join("applications/old.desktop"), "").expect("w");
+        }));
+
+        // Recreating the tree re-arms on the new target folder.
+        assert!(told(&mut watch, || fs::create_dir_all(&target).expect("mk")));
+        assert!(told(&mut watch, || {
+            fs::write(target.join("new.desktop"), "").expect("w");
+        }));
     }
 }
