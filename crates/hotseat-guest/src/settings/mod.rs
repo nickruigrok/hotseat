@@ -21,7 +21,7 @@ use crate::ui::window::{self, WindowError};
 /// The window's size when it opens: every page but an open image picker
 /// fits without scrolling.
 pub const WINDOW_SIZE: (u32, u32) = (920, 640);
-/// The most entries of the files folder looked at for images.
+/// The most entries of Documents looked at for images.
 const MAX_SCANNED: usize = 4096;
 /// The most images offered as wallpapers.
 const MAX_IMAGES: usize = 24;

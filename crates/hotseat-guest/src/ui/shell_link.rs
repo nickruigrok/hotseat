@@ -120,7 +120,7 @@ pub(crate) fn test_info(scheme: hotseat_proto::ColorScheme) -> ShellInfo {
         scheme,
         viewport: hotseat_proto::Viewport::default(),
         xwayland_active: false,
-        files_dir: std::path::PathBuf::from("/home/seat/Files"),
+        files_dir: std::path::PathBuf::from("/home/seat"),
         apps_count: 0,
         browser: String::new(),
         version: "0.0.0".to_owned(),

@@ -309,7 +309,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "seat_file_put",
-        description: "Write a file into the Seat's files directory.",
+        description: "Write a file into the Seat user's home, such as Documents/report.pdf. Hidden files and folders (a name starting with a dot) can't be reached.",
         input_schema: || {
             arguments(
                 props(json!({
@@ -323,7 +323,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "seat_file_get",
-        description: "Read a file from the Seat's files directory, as base64.",
+        description: "Read a file from the Seat user's home, such as Desktop/logo.png, as base64. Hidden files and folders can't be reached.",
         input_schema: || {
             arguments(
                 props(

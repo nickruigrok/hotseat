@@ -120,6 +120,12 @@ impl Picture {
     pub const fn pixmap(&self) -> &Pixmap {
         &self.pixmap
     }
+
+    /// Whether no pixel of it is see-through.
+    #[must_use]
+    pub const fn is_opaque(&self) -> bool {
+        self.opaque
+    }
 }
 
 /// Whether the file at `path` is a picture the viewer decodes, by its
@@ -156,6 +162,27 @@ pub fn load(path: &Path) -> Result<Picture, ImageError> {
 ///
 /// When it is over the limits, of a format not decoded, or damaged.
 pub fn decode(bytes: Vec<u8>, fallback: Option<ImageFormat>) -> Result<Picture, ImageError> {
+    decode_within(bytes, fallback, MAX_SIDE, MAX_PIXELS)
+}
+
+/// Like [`decode`], enforcing `max_side` per dimension and `max_pixels`
+/// total inside the image decoder itself so container formats (such as
+/// ICO-embedded PNGs) cannot amplify memory past the caller's cap.
+///
+/// # Errors
+///
+/// When it is over the limits, of a format not decoded, or damaged.
+pub(crate) fn decode_within(
+    bytes: Vec<u8>,
+    fallback: Option<ImageFormat>,
+    max_side: u32,
+    max_pixels: u64,
+) -> Result<Picture, ImageError> {
+    // Allow modest decoder scratch overhead on top of the RGBA image buffer
+    // while strictly capping allocations below `MAX_DECODED_BYTES`.
+    let max_alloc = max_pixels
+        .saturating_mul(8)
+        .clamp(4 * 1024 * 1024, MAX_DECODED_BYTES);
     let reader = || -> Result<ImageReader<Cursor<&[u8]>>, ImageError> {
         let mut reader = ImageReader::new(Cursor::new(bytes.as_slice()))
             .with_guessed_format()
@@ -166,9 +193,9 @@ pub fn decode(bytes: Vec<u8>, fallback: Option<ImageFormat>) -> Result<Picture, 
             reader.set_format(format);
         }
         let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_SIDE);
-        limits.max_image_height = Some(MAX_SIDE);
-        limits.max_alloc = Some(MAX_DECODED_BYTES);
+        limits.max_image_width = Some(max_side);
+        limits.max_image_height = Some(max_side);
+        limits.max_alloc = Some(max_alloc);
         reader.limits(limits);
         Ok(reader)
     };
@@ -177,13 +204,16 @@ pub fn decode(bytes: Vec<u8>, fallback: Option<ImageFormat>) -> Result<Picture, 
         .and_then(format_name)
         .ok_or(ImageError::Unsupported)?;
     let (width, height) = reader()?.into_dimensions()?;
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+    if width > max_side || height > max_side || u64::from(width) * u64::from(height) > max_pixels {
         return Err(ImageError::TooLarge);
     }
     let decoded = reader()?.decode()?;
     drop(bytes);
     let rgba = decoded.into_rgba8();
     let (width, height) = rgba.dimensions();
+    if width > max_side || height > max_side || u64::from(width) * u64::from(height) > max_pixels {
+        return Err(ImageError::TooLarge);
+    }
     let mut data = rgba.into_raw();
     let mut opaque = true;
     for pixel in data.as_chunks_mut::<4>().0 {
@@ -212,14 +242,38 @@ pub fn decode(bytes: Vec<u8>, fallback: Option<ImageFormat>) -> Result<Picture, 
 ///
 /// When it doesn't parse, or has no size.
 pub fn decode_svg(bytes: &[u8]) -> Result<Picture, ImageError> {
+    let max_side = u32::try_from(to_i32(SVG_SIDE)).unwrap_or(2048);
+    decode_svg_within(bytes, max_side, None)
+}
+
+/// Like [`decode_svg`], rendering the longer side directly at `max_side`
+/// pixels and rejecting documents with more than `max_nodes` SVG elements
+/// when given.
+///
+/// # Errors
+///
+/// When it doesn't parse, exceeds `max_nodes`, or has no size.
+pub(crate) fn decode_svg_within(
+    bytes: &[u8],
+    max_side: u32,
+    max_nodes: Option<usize>,
+) -> Result<Picture, ImageError> {
+    if max_side == 0 {
+        return Err(ImageError::Corrupt);
+    }
     let tree = parse_svg(bytes)?;
+    if let Some(limit) = max_nodes
+        && count_svg_nodes(tree.root(), 0, limit) > limit
+    {
+        return Err(ImageError::TooLarge);
+    }
     let size = tree.size();
     let longest = size.width().max(size.height());
-    let scale = SVG_SIDE / longest;
+    let target = to_f32(i32::try_from(max_side).unwrap_or(2048));
+    let scale = target / longest;
     if !scale.is_finite() || scale <= 0.0 {
         return Err(ImageError::Corrupt);
     }
-    let max_side = u32::try_from(to_i32(SVG_SIDE)).unwrap_or(2048);
     let pixels = |length: f32| u32::try_from(to_i32(length.ceil()).max(1)).unwrap_or(1);
     let mut pixmap = Pixmap::new(
         pixels(size.width() * scale).min(max_side),
@@ -239,6 +293,19 @@ pub fn decode_svg(bytes: &[u8]) -> Result<Picture, ImageError> {
         vector: true,
         opaque,
     })
+}
+
+fn count_svg_nodes(group: &usvg::Group, mut seen: usize, limit: usize) -> usize {
+    for node in group.children() {
+        seen += 1;
+        if let usvg::Node::Group(inner) = node {
+            seen = count_svg_nodes(inner, seen, limit);
+        }
+        if seen > limit {
+            break;
+        }
+    }
+    seen
 }
 
 /// The SVG document in `bytes`, parsed: only images inside it are kept,

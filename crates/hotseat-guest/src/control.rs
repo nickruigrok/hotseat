@@ -32,7 +32,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use hotseat_proto::{
@@ -893,10 +893,15 @@ async fn read_host(
                             path,
                             data,
                             no_replace,
+                            drop,
                         } => {
                             in_flight.admit().await;
                             transfer(serving, id, move |files| {
-                                files.put(&path, &data, no_replace)
+                                if drop {
+                                    files.stage_drop(&path, &data, SystemTime::now())
+                                } else {
+                                    files.put(&path, &data, no_replace)
+                                }
                             });
                         }
                         HostMessage::FileGet { id, path } => {
@@ -1658,6 +1663,31 @@ impl Session {
                     return ShellResponse::Error(error.to_string());
                 }
             }
+            // Only an app the guest reads, as where its entry is says.
+            ShellRequest::AppRemoval { app_id } => {
+                return ShellResponse::Removal(
+                    self.apps.as_ref().and_then(|apps| apps.removal(&app_id)),
+                );
+            }
+            // Only a package the app container's root installed, as the
+            // guest finds it again, uninstalled in the app container as
+            // the apps' user, through `sudo`, as the Package Installer
+            // installs one.
+            ShellRequest::UninstallApp { app_id } => {
+                let Some(entry) = self
+                    .apps
+                    .as_ref()
+                    .and_then(|apps| apps.package_entry(&app_id))
+                else {
+                    return ShellResponse::Error(format!(
+                        "\"{app_id}\" isn't an app installed into the Seat"
+                    ));
+                };
+                let args = [app_id.into(), entry.into_os_string()];
+                if let Err(error) = compositor.open_guest_app("uninstall", &args) {
+                    return ShellResponse::Error(error.to_string());
+                }
+            }
             // Only a note in a toast, on one line and of a label's bounded
             // length, and the desktop's folder listed again when asked.
             ShellRequest::Notify { message, refresh } => {
@@ -1716,17 +1746,20 @@ impl Session {
                 if !self.arbiter.accepts_viewer_input() {
                     return;
                 }
-                // Paths that leave the files directory are dropped here. On
-                // no app, the files land on the desktop, or in its folder
-                // under the point.
-                let dropped_on_app = self
-                    .files
+                // The paths are of files staged for the drop; those that
+                // leave the drop folder are dropped here. An app under the
+                // point is offered them to move, as Files takes them into
+                // the folder there, or to copy, as an app that only opens
+                // them reads them where they wait. On no app, they move
+                // onto the desktop, or into its folder under the point.
+                let drops = self.files.drops();
+                let dropped_on_app = drops
                     .uri_list(&paths)
                     .is_some_and(|uris| compositor.drop_files(x, y, &uris));
                 if dropped_on_app {
                     return;
                 }
-                if compositor.drop_host_files(x, y, &self.files, paths) {
+                if compositor.drop_host_files(x, y, &drops, paths) {
                     return;
                 }
                 tracing::debug!(x, y, "a viewer's drop landed on nothing that takes it");
@@ -2307,8 +2340,7 @@ pub struct GuestConfig {
     pub contain_apps: bool,
     /// Run X11 apps through Xwayland, started when the first connects.
     pub xwayland: Option<XWaylandConfig>,
-    /// Where files go to and come from: by default `Files` in the apps'
-    /// home.
+    /// Where files go to and come from: by default the apps' home.
     pub files_dir: Option<PathBuf>,
     /// The apps' home, where the desktop settings a person chooses are
     /// kept.
@@ -2539,9 +2571,13 @@ fn queue_desktop_jobs(queue: MessageSender<DesktopJob>) -> DesktopJobs {
 
 /// Fills the Start menu with the apps, kept up to date as they are
 /// installed, and the desktop with the icons of `Desktop` in the apps'
-/// home.
+/// home, whose selection an open Quick Look follows.
 fn show_apps(compositor: &mut Compositor, config: &GuestConfig) {
     compositor.set_app_sources(config.app_sources());
+    compositor.set_quick_look(
+        config.runtime_dir.join(crate::preview_app::SOCKET),
+        config.user.map(|user| user.uid),
+    );
     compositor.set_desktop(DesktopDir::new(
         &config.home,
         config.user,

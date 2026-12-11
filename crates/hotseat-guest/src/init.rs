@@ -25,14 +25,13 @@ use rustix::io::Errno;
 use rustix::process::{Pid, WaitOptions, wait};
 
 use crate::contain::SpawnRequest;
+use crate::files_app::{HOME_SKELETON, home_folders};
 
 /// The unprivileged account apps run as.
 pub const SEAT_USER: &str = "seat";
 /// The account's home, where its browser profile lives.
 pub const SEAT_HOME: &str = "/home/seat";
 pub(crate) use crate::apps::APP_PATH;
-/// Where files put on the Seat go in its home, as [`crate::files`] has it.
-const HOME_FILES: &str = "Files";
 /// The mode a home directory is made with.
 const DIR_MODE: RawMode = 0o755;
 /// The apps' session bus's socket in the runtime directory.
@@ -103,8 +102,9 @@ pub fn seat_home(user: Option<SeatUser>) -> PathBuf {
     }
 }
 
-/// Makes [`SEAT_HOME`] and its `Files` the `seat` user's to write, when
-/// the guest runs as root and apps run as `user`.
+/// Makes [`SEAT_HOME`] and its own folders, those of the image's home
+/// skeleton ([`HOME_SKELETON`]), the `seat` user's to write, when the guest
+/// runs as root and apps run as `user`.
 ///
 /// A root file system shared from the host by an unprivileged user, as
 /// libkrun's is, can show the home owned by root and refuse to change
@@ -125,7 +125,13 @@ pub fn ensure_seat_home(user: Option<SeatUser>) {
     let mounted = is_mounted(SEAT_HOME);
     #[cfg(not(target_os = "linux"))]
     let mounted = false;
-    match prepare_home(Path::new(SEAT_HOME), user, !mounted, mount_memory_home) {
+    let folders = home_folders(Path::new(HOME_SKELETON));
+    match prepare_home(
+        Path::new(SEAT_HOME),
+        (user, &folders),
+        !mounted,
+        mount_memory_home,
+    ) {
         Ok(()) => {}
         Err(error) if mounted => {
             tracing::error!(%error, home = SEAT_HOME, "the Seat's mounted home isn't writable by its user");
@@ -136,17 +142,18 @@ pub fn ensure_seat_home(user: Option<SeatUser>) {
     }
 }
 
-/// Makes `home` and its `Files` `user`'s: by changing their owner and
-/// mode, or, when `home`'s owner can't be changed and `allow_replace`
-/// holds, through `replace`, which puts an empty directory over it.
+/// Makes `home` and its own `folders`, by name, `user`'s: by changing
+/// their owner and mode, or, when `home`'s owner can't be changed and
+/// `allow_replace` holds, through `replace`, which puts an empty directory
+/// over it.
 ///
-/// `user` may write to `home`, so anything in it may be a trap: `Files`
+/// `user` may write to `home`, so anything in it may be a trap: each folder
 /// is opened from `home`'s descriptor without following a symbolic link,
 /// and owner and mode change only on the descriptors, never by path, so
 /// root never hands `user` a directory a link points to.
 fn prepare_home(
     home: &Path,
-    user: SeatUser,
+    (user, folders): (SeatUser, &[OsString]),
     allow_replace: bool,
     replace: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -167,32 +174,35 @@ fn prepare_home(
             ));
         }
     }
-    match mkdirat(&home_fd, HOME_FILES, Mode::from_raw_mode(DIR_MODE)) {
-        Ok(()) | Err(Errno::EXIST) => {}
-        Err(errno) => return Err(errno.into()),
-    }
-    let files_fd = match open_dir_nofollow(&home_fd, HOME_FILES) {
-        Ok(fd) => fd,
-        Err(errno @ (Errno::LOOP | Errno::NOTDIR | Errno::MLINK)) => {
-            tracing::warn!(home = %home.display(), "the home's `Files` is not a directory; it stays as it is");
+    for name in folders {
+        let name = name.as_os_str();
+        let shown = name.to_string_lossy();
+        match mkdirat(&home_fd, name, Mode::from_raw_mode(DIR_MODE)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        let folder_fd = match open_dir_nofollow(&home_fd, name) {
+            Ok(fd) => fd,
+            Err(errno @ (Errno::LOOP | Errno::NOTDIR | Errno::MLINK)) => {
+                tracing::warn!(home = %home.display(), name = %shown, "a folder of the home is not a directory; it stays as it is");
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "the home's `{shown}` is a symbolic link or no directory: {}",
+                        io::Error::from(errno)
+                    ),
+                ));
+            }
+            Err(errno) => return Err(errno.into()),
+        };
+        if !make_owned(&folder_fd, user)? {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "the home's `Files` is a symbolic link or no directory: {}",
-                    io::Error::from(errno)
-                ),
+                io::ErrorKind::PermissionDenied,
+                format!("the home's `{shown}` owner can't change"),
             ));
         }
-        Err(errno) => return Err(errno.into()),
-    };
-    if make_owned(&files_fd, user)? {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the home's `Files` owner can't change",
-        ))
     }
+    Ok(())
 }
 
 /// Opens the directory `home`, making it if it's missing and refusing a
@@ -2025,15 +2035,43 @@ mod tests {
         dir
     }
 
+    /// The home's own folders, as the image's home skeleton holds them.
+    fn folders() -> Vec<OsString> {
+        ["Desktop", "Documents", "Downloads"]
+            .map(OsString::from)
+            .to_vec()
+    }
+
     #[test]
-    fn a_home_its_user_owns_is_kept_and_gets_its_files() {
+    fn a_home_its_user_owns_is_kept_and_gets_the_skeletons_folders() {
         let dir = scratch("home");
         let home = dir.join("seat");
-        prepare_home(&home, me(), true, |_| panic!("an owned home stays")).expect("prepares");
+        // The skeleton's folders, but not what is hidden, a file or a link.
+        let skel = dir.join("skel");
+        for folder in ["Desktop", "Documents", "Downloads", ".config"] {
+            fs::create_dir_all(skel.join(folder)).expect("mkdir");
+        }
+        fs::write(skel.join(".bashrc"), "").expect("writes");
+        fs::write(skel.join("README"), "").expect("writes");
+        std::os::unix::fs::symlink(&dir, skel.join("Linked")).expect("symlink");
+        let skeleton = home_folders(&skel);
+        assert_eq!(skeleton, folders());
+        prepare_home(&home, (me(), &skeleton), true, |_| {
+            panic!("an owned home stays")
+        })
+        .expect("prepares");
         assert_eq!(owner_and_mode(&home).0, me().uid);
-        assert_eq!(owner_and_mode(&home.join("Files")).0, me().uid);
+        for folder in ["Desktop", "Documents", "Downloads"] {
+            assert_eq!(owner_and_mode(&home.join(folder)).0, me().uid, "{folder}");
+        }
+        for never in [".config", "README", "Linked"] {
+            assert!(!home.join(never).exists(), "{never}");
+        }
         // Again, with everything there already.
-        prepare_home(&home, me(), true, |_| panic!("an owned home stays")).expect("prepares");
+        prepare_home(&home, (me(), &folders()), true, |_| {
+            panic!("an owned home stays")
+        })
+        .expect("prepares");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2041,31 +2079,33 @@ mod tests {
     fn an_owned_home_its_user_cant_write_gets_its_owners_bits_back() {
         let dir = scratch("readonly-home");
         let home = dir.join("seat");
-        fs::create_dir_all(home.join("Files")).expect("mkdir");
-        set_mode(&home.join("Files"), 0o500);
+        fs::create_dir_all(home.join("Documents")).expect("mkdir");
+        set_mode(&home.join("Documents"), 0o500);
         set_mode(&home, 0o555);
-        prepare_home(&home, me(), false, |_| {
+        prepare_home(&home, (me(), &folders()), false, |_| {
             panic!("an owned home is never replaced")
         })
         .expect("prepares");
         assert_eq!(owner_and_mode(&home), (me().uid, 0o755));
-        assert_eq!(owner_and_mode(&home.join("Files")), (me().uid, 0o700));
+        assert_eq!(owner_and_mode(&home.join("Documents")), (me().uid, 0o700));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_files_link_out_of_the_home_is_refused_and_its_target_left_alone() {
+    fn a_documents_link_out_of_the_home_is_refused_and_its_target_left_alone() {
         let dir = scratch("files-link");
         let home = dir.join("seat");
         let target = dir.join("target");
         fs::create_dir_all(&home).expect("mkdir");
         fs::create_dir_all(&target).expect("mkdir");
         set_mode(&target, 0o500);
-        std::os::unix::fs::symlink(&target, home.join("Files")).expect("symlink");
+        std::os::unix::fs::symlink(&target, home.join("Documents")).expect("symlink");
         let before = owner_and_mode(&target);
 
-        prepare_home(&home, me(), true, |_| panic!("an owned home stays"))
-            .expect_err("a link in place of `Files` is refused");
+        prepare_home(&home, (me(), &folders()), true, |_| {
+            panic!("an owned home stays")
+        })
+        .expect_err("a link in place of `Documents` is refused");
 
         assert_eq!(
             owner_and_mode(&target),
@@ -2073,7 +2113,7 @@ mod tests {
             "the link's target is untouched"
         );
         assert!(
-            fs::symlink_metadata(home.join("Files"))
+            fs::symlink_metadata(home.join("Documents"))
                 .expect("stat")
                 .file_type()
                 .is_symlink(),
@@ -2092,12 +2132,12 @@ mod tests {
         set_mode(&home, 0o555);
         set_mode(&parent, 0o555);
 
-        prepare_home(&home, me(), false, |_| {
+        prepare_home(&home, (me(), &folders()), false, |_| {
             panic!("an owned home is never replaced")
         })
         .expect("prepares under a read-only parent");
         assert_eq!(owner_and_mode(&home), (me().uid, 0o755));
-        assert_eq!(owner_and_mode(&home.join("Files")).0, me().uid);
+        assert_eq!(owner_and_mode(&home.join("Documents")).0, me().uid);
 
         set_mode(&parent, 0o755);
         let _ = fs::remove_dir_all(&dir);
@@ -2113,8 +2153,10 @@ mod tests {
         std::os::unix::fs::symlink(&target, &home).expect("symlink");
         let before = owner_and_mode(&target);
 
-        prepare_home(&home, me(), true, |_| panic!("a link is never replaced"))
-            .expect_err("a link in place of `home` is refused");
+        prepare_home(&home, (me(), &folders()), true, |_| {
+            panic!("a link is never replaced")
+        })
+        .expect_err("a link in place of `home` is refused");
         assert_eq!(owner_and_mode(&target), before);
 
         set_mode(&target, 0o700);
@@ -2134,7 +2176,7 @@ mod tests {
             gid: me().gid,
         };
         let mut replaced = false;
-        let result = prepare_home(&home, other, true, |path| {
+        let result = prepare_home(&home, (other, &folders()), true, |path| {
             assert_eq!(path, home.as_path());
             replaced = true;
             Err(io::Error::other("no memory file system here"))
@@ -2160,7 +2202,7 @@ mod tests {
             uid: me().uid + 1,
             gid: me().gid,
         };
-        prepare_home(&home, other, false, |_| {
+        prepare_home(&home, (other, &folders()), false, |_| {
             panic!("a mounted home is never replaced")
         })
         .expect_err("the home stays someone else's");

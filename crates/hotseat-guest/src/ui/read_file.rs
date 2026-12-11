@@ -3,9 +3,10 @@
 
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::path::Path;
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
 
 /// What was read of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,17 +26,77 @@ pub struct FileBytes {
 /// When the file can't be opened or read, is a link, or isn't a regular
 /// file.
 pub fn read_regular(path: &Path, max: u64) -> io::Result<FileBytes> {
-    let file = File::from(rustix::fs::open(
+    let fd = rustix::fs::open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
-    )?);
-    if !file.metadata()?.is_file() {
+    )?;
+    if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::RegularFile {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
+    read_limited(File::from(fd), max)
+}
+
+/// Reads at most `max` bytes of the regular file at `path` inside `home`:
+/// every folder from `home` to its parent is opened refusing symbolic
+/// links ([`crate::files::open_home_folder`]), the file itself refuses a
+/// link and never blocks on a pipe, and every folder and file opened must
+/// be owned by `owner_uid` when given.
+///
+/// # Errors
+///
+/// When `path` leaves `home`, runs through a symbolic link, isn't owned by
+/// `owner_uid`, isn't a regular file, or can't be read.
+pub(crate) fn read_regular_confined(
+    home: &Path,
+    path: &Path,
+    owner_uid: Option<u32>,
+    max: u64,
+) -> io::Result<FileBytes> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a file path",
+        ));
+    };
+    let check_owner = |fd: &dyn AsFd| -> io::Result<()> {
+        if let Some(uid) = owner_uid
+            && fstat(fd)?.st_uid != uid
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "not owned by the apps' user",
+            ));
+        }
+        Ok(())
+    };
+    let dir = crate::files::open_home_folder(home, parent, |dir| check_owner(dir))?;
+    let fd = openat(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = fstat(&fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if owner_uid.is_some_and(|uid| stat.st_uid != uid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not owned by the apps' user",
+        ));
+    }
+    read_limited(File::from(fd), max)
+}
+
+fn read_limited(file: File, max: u64) -> io::Result<FileBytes> {
     let mut bytes = Vec::new();
     file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     let limit = usize::try_from(max).unwrap_or(usize::MAX);

@@ -1067,6 +1067,8 @@ pub enum Glyph {
     Archive,
     /// A house.
     Home,
+    /// A page of text before another: the Documents folder.
+    Documents,
     /// An arrow down into a tray.
     Download,
     /// An arrow up: the folder above.
@@ -1081,6 +1083,8 @@ pub enum Glyph {
     Close,
     /// A bin under its lid.
     Trash,
+    /// Four rounded tiles: the apps installed.
+    Apps,
     /// A speaker with a cross: no sound.
     VolumeMuted,
     /// A speaker with one wave: quiet.
@@ -1220,6 +1224,7 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
         | Glyph::Pdf
         | Glyph::Archive
         | Glyph::Home
+        | Glyph::Documents
         | Glyph::Download
         | Glyph::Up
         | Glyph::Chevron(_)
@@ -1227,6 +1232,7 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
         | Glyph::Eye
         | Glyph::Close
         | Glyph::Trash => paint_line_glyph(pixmap, kind, (x, y), color, t),
+        Glyph::Apps => apps_glyph(pixmap, (x, y), color, t),
         Glyph::VolumeMuted | Glyph::VolumeLow | Glyph::VolumeHigh => {
             volume_glyph(pixmap, kind, (x, y), color, t);
         }
@@ -1405,6 +1411,12 @@ fn paint_line_glyph(
         Glyph::File | Glyph::Text | Glyph::Code | Glyph::Pdf | Glyph::Archive => {
             page(pixmap, kind, (x, y), color, t);
         }
+        Glyph::Documents => {
+            // The page behind shows along the front one's left and top.
+            let behind: [&[(f32, f32)]; 1] = [&[(-6.25, 3.75), (-6.25, -7.0), (0.75, -7.0)]];
+            lines(pixmap, (x, y), &behind, STROKE, color, t);
+            page(pixmap, Glyph::Text, (x + 1.25, y + 1.25), color, t);
+        }
         Glyph::Home => {
             if let Some(path) = home_path((x, y)) {
                 stroke_round(pixmap, &path, STROKE, color, t);
@@ -1474,6 +1486,15 @@ fn paint_line_glyph(
             }
         }
         _ => {}
+    }
+}
+
+/// The apps glyph: four rounded tiles, two by two.
+fn apps_glyph(pixmap: &mut Pixmap, (x, y): (f32, f32), color: ColorU8, t: Transform) {
+    for (left, top) in [(-6.25, -6.25), (1.25, -6.25), (-6.25, 1.25), (1.25, 1.25)] {
+        if let Some(tile) = round_rect(x + left, y + top, 5.0, 5.0, 1.4) {
+            stroke_round(pixmap, &tile, STROKE, color, t);
+        }
     }
 }
 

@@ -1051,6 +1051,9 @@ mod tests {
             "all abandoned staging dirs must be removed across batches"
         );
         assert!(active.exists(), "actively locked staging dir must remain");
+        // Unlock rather than only close: a child another test forks keeps a
+        // copy of the descriptor, and with it the lock, until it execs.
+        lock_trash(&active_fd, FlockOperation::Unlock).expect("unlock");
         drop(active_fd);
 
         empty_trash(&root).expect("sweep after unlock");

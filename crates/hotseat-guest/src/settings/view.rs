@@ -13,6 +13,7 @@ use hotseat_proto::{
 use tiny_skia::{ColorU8, Pixmap, Transform};
 
 use crate::damage::Rect;
+use crate::files_app::DOCUMENTS;
 use crate::shell::{Palette, ShellStyle, to_f32};
 use crate::shell_ipc::{ShellClient, ShellInfo, ShellRequest, personalize, theme_config};
 use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache};
@@ -118,7 +119,7 @@ pub struct SettingsView {
     info: ShellInfo,
     style: ShellStyle,
     section: Section,
-    /// PNG and WebP images in the files folder a person can pick, listed
+    /// PNG and WebP images in Documents a person can pick, listed
     /// each time the picker opens.
     images: Vec<PathBuf>,
     /// The image last picked, while it is the wallpaper.
@@ -308,13 +309,18 @@ impl SettingsView {
         }
     }
 
-    /// Opens the image picker on the files folder as it is now, or closes
+    /// The Documents folder, whose images the picker offers.
+    fn documents(&self) -> PathBuf {
+        self.info.files_dir.join(DOCUMENTS)
+    }
+
+    /// Opens the image picker on Documents as it is now, or closes
     /// it, keeping the page scrolled within what is left of it.
     fn toggle_picker(&mut self) {
         let open = self.picker_height();
         self.picker_open = !self.picker_open;
         if self.picker_open {
-            self.images = super::wallpaper_images(&self.info.files_dir);
+            self.images = super::wallpaper_images(&self.documents());
         } else {
             self.content_height -= open - self.picker_height();
             self.clamp_scroll();
@@ -783,7 +789,7 @@ impl SettingsView {
             (left + lead, y),
             width - lead,
             "Custom image",
-            Some("A PNG or WebP image from your Files folder"),
+            Some("A PNG or WebP image from your Documents"),
             (badge + button, CONTROL_HEIGHT),
         );
         if custom {
@@ -803,13 +809,13 @@ impl SettingsView {
         card.bottom()
     }
 
-    /// The images in the files folder, one row each, from `y`.
+    /// The images in Documents, one row each, from `y`.
     fn image_picker(&self, ui: &mut Ui<'_, Action>, left: i32, y: i32, width: i32, custom: bool) {
         let palette = ui.palette;
         if self.images.is_empty() {
             let note = format!(
                 "No PNG or WebP images in {} yet",
-                self.info.files_dir.display()
+                self.documents().display()
             );
             ui.label_centered(
                 &note,
@@ -899,7 +905,7 @@ impl SettingsView {
             ("Version", self.info.version.clone()),
             ("Architecture", std::env::consts::ARCH.to_owned()),
             ("User", self.user.clone()),
-            ("Files folder", self.info.files_dir.display().to_string()),
+            ("Home folder", self.info.files_dir.display().to_string()),
             ("Installed apps", self.info.apps_count.to_string()),
         ];
         let y = ui.section("System", left, header.bottom(), width);
@@ -1041,7 +1047,7 @@ mod tests {
             scheme: ColorScheme::Light,
             viewport: Viewport::default(),
             xwayland_active: false,
-            files_dir: PathBuf::from("/home/seat/Files"),
+            files_dir: PathBuf::from("/home/seat"),
             apps_count: 3,
             browser: String::new(),
             version: "0.0.0".to_owned(),
@@ -1158,12 +1164,13 @@ mod tests {
 
     #[test]
     fn a_picked_image_that_is_not_webp_is_refused_with_a_notice() {
-        let files = std::env::temp_dir().join(format!("hotseat-picker-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&files);
+        let home = std::env::temp_dir().join(format!("hotseat-picker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let files = home.join("Documents");
         std::fs::create_dir_all(&files).expect("files");
         let mut view = SettingsView::new(
             ShellInfo {
-                files_dir: files.clone(),
+                files_dir: home.clone(),
                 ..info()
             },
             "seat".to_owned(),
@@ -1194,7 +1201,7 @@ mod tests {
             view.content_height - 360,
             "at once at the shorter page's end"
         );
-        std::fs::remove_dir_all(&files).expect("cleans up");
+        std::fs::remove_dir_all(&home).expect("cleans up");
     }
 
     #[test]
@@ -1398,13 +1405,14 @@ mod tests {
 
     #[test]
     fn narrowing_a_scrolled_window_clamps_and_redraws_in_place() {
-        let files = std::env::temp_dir().join(format!("hotseat-resize-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&files);
+        let home = std::env::temp_dir().join(format!("hotseat-resize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let files = home.join("Documents");
         std::fs::create_dir_all(&files).expect("files");
         std::fs::write(files.join("a.png"), "placeholder").expect("file");
         let mut view = SettingsView::new(
             ShellInfo {
-                files_dir: files.clone(),
+                files_dir: home.clone(),
                 ..info()
             },
             "seat".to_owned(),
@@ -1432,7 +1440,7 @@ mod tests {
         view.render(&mut second, &mut labels, 500, 360);
         assert_eq!(first_hits, view.hits);
         assert_eq!(first.data(), second.data());
-        std::fs::remove_dir_all(&files).expect("cleans up");
+        std::fs::remove_dir_all(&home).expect("cleans up");
     }
 
     #[test]
@@ -1476,6 +1484,8 @@ mod tests {
                     | ShellRequest::Launch { .. }
                     | ShellRequest::Handlers { .. }
                     | ShellRequest::SetDefaultHandler { .. }
+                    | ShellRequest::AppRemoval { .. }
+                    | ShellRequest::UninstallApp { .. }
                     | ShellRequest::Notify { .. } => server_state.lock().expect("lock").clone(),
                     ShellRequest::SetTheme { theme } => {
                         server_received.lock().expect("lock").push(theme.clone());

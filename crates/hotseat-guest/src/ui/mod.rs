@@ -14,6 +14,8 @@
 //! - [`text_field`]: a one-line text field's text, caret and selection.
 //! - [`text_view`]: text in a monospaced grid with line numbers, to read
 //!   or edit: the Text Editor's and Quick Look's.
+//! - [`thumbnails`]: pictures made small on a worker, for Files' rows,
+//!   Quick Look's folder and the desktop's icons.
 //! - [`tokens`]: Clarity's radii, spacing and sizes, shared by everything.
 //! - [`wallpaper`]: the built-in wallpapers and custom images.
 //! - [`widgets`]: the controls the built-in apps are made of.
@@ -35,6 +37,8 @@ pub mod targets;
 pub mod text_field;
 #[cfg(unix)]
 pub mod text_view;
+#[cfg(unix)]
+pub mod thumbnails;
 pub mod tokens;
 pub mod wallpaper;
 pub mod widgets;

@@ -10,6 +10,7 @@
 //! beside it, so nothing a link or a FIFO stands in for is ever read or
 //! written.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
 use rustix::io::Errno;
 
+use super::{home_folder, home_folder_glyph};
 use crate::file_uri;
 use crate::files::open_dir;
 use crate::ui::icons::Glyph;
@@ -51,11 +53,13 @@ pub(super) enum Favorite {
     Applications,
 }
 
-/// The folders Files keeps Favorites of: the home and the files folder.
+/// The folders Files keeps Favorites of: the home and the files folder,
+/// and the home's own folders by name ([`super::home_folders`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Roots {
     pub(super) home: PathBuf,
     pub(super) files: PathBuf,
+    pub(super) folders: Vec<OsString>,
 }
 
 impl Favorite {
@@ -89,44 +93,41 @@ impl Roots {
             })
     }
 
-    /// The Favorites before any are changed: the Desktop, Downloads, the
-    /// files folder and the Applications view.
+    /// The Favorites before any are changed: the Applications view, then
+    /// the home's own folders.
     pub(super) fn defaults(&self) -> Vec<Favorite> {
-        let folder = |path: PathBuf| Favorite::Folder { path, label: None };
-        vec![
-            folder(self.home.join("Desktop")),
-            folder(self.home.join("Downloads")),
-            folder(self.files.clone()),
-            Favorite::Applications,
-        ]
+        std::iter::once(Favorite::Applications)
+            .chain(self.folders.iter().map(|folder| Favorite::Folder {
+                path: self.home.join(folder),
+                label: None,
+            }))
+            .collect()
+    }
+
+    /// Which of the home's own folders `path` is.
+    pub(super) fn home_folder(&self, path: &Path) -> Option<&OsStr> {
+        home_folder(&self.home, &self.folders, path)
     }
 
     /// What `favorite` is called in the sidebar: its label, or a known
     /// folder's name, or its own.
-    pub(super) fn label(&self, favorite: &Favorite) -> String {
+    pub(super) fn label(favorite: &Favorite) -> String {
         match favorite {
             Favorite::Applications => "Applications".to_owned(),
             Favorite::Folder {
                 label: Some(label), ..
             } => label.clone(),
-            Favorite::Folder { path, label: None } if *path == self.files => "Files".to_owned(),
             Favorite::Folder { path, label: None } => super::label(path),
         }
     }
 
-    /// The glyph `favorite` is drawn with; none for the Applications view,
-    /// drawn as the launcher's grid.
-    pub(super) fn glyph(&self, favorite: &Favorite) -> Option<Glyph> {
+    /// The glyph `favorite` is drawn with.
+    pub(super) fn glyph(&self, favorite: &Favorite) -> Glyph {
         let Favorite::Folder { path, .. } = favorite else {
-            return None;
+            return Glyph::Apps;
         };
-        Some(if *path == self.home.join("Desktop") {
-            Glyph::Desktop
-        } else if *path == self.home.join("Downloads") {
-            Glyph::Download
-        } else {
-            Glyph::Folder
-        })
+        self.home_folder(path)
+            .map_or(Glyph::Folder, home_folder_glyph)
     }
 
     /// The Favorites saved in the home, or [`Roots::defaults`] while none
@@ -303,6 +304,7 @@ mod tests {
         Roots {
             home: PathBuf::from("/home/seat"),
             files: PathBuf::from("/home/seat/Files"),
+            folders: Vec::new(),
         }
     }
 
@@ -349,6 +351,7 @@ mod tests {
             Roots {
                 home: self.0.clone(),
                 files: self.0.join("Files"),
+                folders: ["Desktop", "Documents"].map(OsString::from).to_vec(),
             }
         }
     }
@@ -454,7 +457,7 @@ mod tests {
             "file:///home/seat/My%20Stuff Stuff\napplications:///\nfile:///home/seat/Files\n"
         );
         assert_eq!(roots().parse(text.as_bytes()), favorites);
-        let labels: Vec<String> = favorites.iter().map(|f| roots().label(f)).collect();
+        let labels: Vec<String> = favorites.iter().map(Roots::label).collect();
         assert_eq!(labels, ["Stuff", "Applications", "Files"]);
     }
 
@@ -468,6 +471,7 @@ mod tests {
         let roots = Roots {
             home: dir.clone(),
             files: dir.join("Files"),
+            folders: Vec::new(),
         };
         let original = format!(
             "file://{}/Desktop\nsftp://example.com/share Remote\nfile:///mnt/archive Archive\n",

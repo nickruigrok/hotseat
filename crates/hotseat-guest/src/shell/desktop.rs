@@ -20,7 +20,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, fchown};
 use std::path::{Path, PathBuf};
 
-use hotseat_proto::{FileOutcome, MAX_FILE_SEGMENT_LEN, file_path_segments};
+use hotseat_proto::{FileOutcome, MAX_FILE_SEGMENT_LEN};
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, mkdirat, openat,
     readlinkat, renameat_with, statat, symlinkat, unlinkat,
@@ -189,6 +189,21 @@ impl DesktopDir {
             owner,
             icon_dirs,
             browser,
+        }
+    }
+
+    /// The apps' home folder.
+    #[must_use]
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// The apps' user's uid when running as root.
+    #[must_use]
+    pub const fn owner_uid(&self) -> Option<u32> {
+        match self.owner {
+            Some(owner) => Some(owner.uid),
+            None => None,
         }
     }
 
@@ -542,13 +557,22 @@ impl DesktopDir {
         !trash::is_empty(&self.home)
     }
 
-    /// Deletes everything in the Trash for good.
+    /// Deletes everything in the Trash for good, returning any trashed
+    /// apps found before emptying so the caller can uninstall packages and
+    /// clear personal app data without orphaning hiding entries.
     ///
     /// # Errors
     ///
     /// Why something couldn't be deleted.
-    pub fn empty_trash(&self) -> io::Result<()> {
-        trash::empty_trash(&self.home)
+    pub fn empty_trash(&self) -> io::Result<Vec<crate::app_trash::TrashedApp>> {
+        let uid = self.owner_uid();
+        let apps: Vec<crate::app_trash::TrashedApp> = trash::list_trash(&self.home)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| crate::app_trash::trashed_app_confined(&self.home, &item, uid))
+            .collect();
+        trash::empty_trash(&self.home)?;
+        Ok(apps)
     }
 
     /// Puts a shortcut that starts `app` on the desktop, named after its
@@ -575,18 +599,20 @@ impl DesktopDir {
         })
     }
 
-    /// Copies the files at `paths` in `files` onto the desktop, or into its
-    /// folder `folder`, each under its own name or the first free numbered
-    /// one; returns how many were copied. Paths out of `files`, and what
-    /// isn't a regular file there, are skipped.
+    /// Moves the files staged for a drop at `paths` in `drops` onto the
+    /// desktop, or into its folder `folder`, each under its own name or the
+    /// first free numbered one; returns how many were moved. They are
+    /// renamed whole, so nothing of them stays behind, and copied only
+    /// across file systems. Paths out of `drops`, and what isn't the apps'
+    /// user's regular file there, are skipped.
     ///
     /// # Errors
     ///
     /// When the desktop or `folder` can't be opened, or why the first file
-    /// that couldn't be written failed, once the rest are copied.
+    /// that couldn't be moved failed, once the rest are moved.
     pub fn receive_dropped_files(
         &self,
-        files: &FilesRoot,
+        drops: &FilesRoot,
         paths: &[String],
         folder: Option<&str>,
     ) -> io::Result<usize> {
@@ -595,26 +621,32 @@ impl DesktopDir {
             Some(folder) => open_dir(&desktop, plain_name(folder)?)?,
             None => desktop,
         };
-        let mut copied = 0;
+        let mut moved = 0;
         let mut failed = None;
         for path in paths {
-            let Some(name) = file_path_segments(path)
-                .ok()
-                .and_then(|segments| segments.last().copied())
-            else {
+            let Ok((from, name)) = drops.open_parent(path) else {
                 continue;
             };
-            let FileOutcome::GetOk { data } = files.get(path) else {
-                continue;
-            };
-            match claim(name, false, |name| self.write_new(&target, name, &data)) {
-                Ok(_) => copied += 1,
+            let landed = claim(name, false, |candidate| {
+                match renameat_with(&from, name, &target, candidate, RenameFlags::NOREPLACE) {
+                    Err(Errno::XDEV) => {
+                        let FileOutcome::GetOk { data } = drops.get(path) else {
+                            return Err(io::ErrorKind::NotFound.into());
+                        };
+                        self.write_new(&target, candidate, &data)?;
+                        Ok(unlinkat(&from, name, AtFlags::empty())?)
+                    }
+                    renamed => Ok(renamed?),
+                }
+            });
+            match landed {
+                Ok(_) => moved += 1,
                 Err(error) => {
                     failed.get_or_insert(error);
                 }
             }
         }
-        failed.map_or(Ok(copied), Err)
+        failed.map_or(Ok(moved), Err)
     }
 
     /// Puts the files and folders at `paths`, in the apps' home, onto the
@@ -1677,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_files_are_copied_onto_the_desktop_under_free_names() {
+    fn dropped_files_are_moved_onto_the_desktop_under_free_names() {
         let home = Home::new("drop");
         let files = files_root(&home, &[("report.pdf", "new"), ("drops/photo.png", "png")]);
         fs::create_dir_all(home.0.join("files/folder")).expect("folder");
@@ -1706,6 +1738,9 @@ mod tests {
         assert_eq!(read("report.pdf"), "old");
         assert_eq!(read("report 2.pdf"), "new");
         assert_eq!(read("photo.png"), "png");
+        // Moved, nothing of them is left where they were staged.
+        assert!(!home.0.join("files/report.pdf").exists());
+        assert!(!home.0.join("files/drops/photo.png").exists());
     }
 
     #[test]

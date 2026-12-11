@@ -32,6 +32,11 @@
 //!   can't reach it through a DNS name it rebinds to the host.
 //! - `PUT` with `If-None-Match: *` writes only a file that isn't there yet,
 //!   and answers `412` for one that is.
+//! - A file path is relative to the Seat user's home (`Documents/a.pdf`);
+//!   no segment may start with `.`, so hidden files are never reached.
+//! - `PUT` with `x-hotseat-drop: 1` stages the file for a drop on the
+//!   screen (`StreamFrame::FileDrop`), in a hidden folder of the guest's
+//!   own rather than the home, so it lands only where it is dropped.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -592,6 +597,9 @@ async fn allow_any_origin(mut response: Response) -> Response {
     response
 }
 
+/// The header that stages a `PUT` for a drop on the screen.
+const DROP_HEADER: &str = "x-hotseat-drop";
+
 /// `OPTIONS /v1/seats/:id/files/*path`: the CORS preflight of a file call
 /// from another origin.
 async fn files_preflight() -> Response {
@@ -608,7 +616,9 @@ async fn files_preflight() -> Response {
             ),
             (
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("Authorization, Content-Type, If-None-Match"),
+                HeaderValue::from_static(
+                    "Authorization, Content-Type, If-None-Match, X-Hotseat-Drop",
+                ),
             ),
             (
                 header::ACCESS_CONTROL_MAX_AGE,
@@ -870,7 +880,8 @@ async fn replay(State(state): State<AppState>, SeatPath(id): SeatPath) -> ApiRes
 
 /// `PUT /v1/seats/:id/files/*path`: writes the body to the file, in any
 /// mode; with `If-None-Match: *`, only if no file is there yet (RFC 9110,
-/// 13.1.2), answering `412` otherwise.
+/// 13.1.2), answering `412` otherwise; with `x-hotseat-drop: 1`, staged
+/// for a drop rather than put in the home.
 async fn put_file(
     State(state): State<AppState>,
     SeatFile { id, path }: SeatFile,
@@ -895,9 +906,12 @@ async fn put_file(
     let no_replace = headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|value| value.as_bytes().trim_ascii() == b"*");
+    let drop = headers
+        .get(DROP_HEADER)
+        .is_some_and(|value| value.as_bytes().trim_ascii() == b"1");
     let bytes = state
         .manager
-        .put_file(&id, &path, Vec::from(body), no_replace)
+        .put_file(&id, &path, Vec::from(body), no_replace, drop)
         .await?;
     Ok(Json(json!({ "path": path, "bytes": bytes })).into_response())
 }

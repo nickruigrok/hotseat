@@ -22,12 +22,21 @@ impl Home {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("Files")).expect("files");
+        std::fs::create_dir_all(root.join("Documents")).expect("documents");
+        for folder in ["Desktop", "Documents", "Downloads"] {
+            std::fs::create_dir_all(Self::skeleton(&root).join(folder)).expect("skeleton");
+        }
         Self(root)
     }
 
+    /// The home skeleton its own folders come from, beside it.
+    fn skeleton(root: &Path) -> PathBuf {
+        root.with_extension("skel")
+    }
+
+    /// Its Documents, where Files opens.
     fn files(&self) -> PathBuf {
-        self.0.join("Files")
+        self.0.join("Documents")
     }
 
     /// What is in its Trash.
@@ -51,13 +60,14 @@ impl Home {
             scheme: ColorScheme::Light,
             viewport: Viewport::default(),
             xwayland_active: false,
-            files_dir: self.files(),
+            files_dir: self.0.clone(),
             apps_count: 3,
             browser: "/usr/bin/chromium".to_owned(),
             version: "0.0.0".to_owned(),
         };
-        let mut view =
-            FilesView::new(info, self.0.clone()).with_quick_look(self.0.join(preview_app::SOCKET));
+        let mut view = FilesView::new(info, self.0.clone())
+            .with_home_skeleton(&Self::skeleton(&self.0))
+            .with_quick_look(self.0.join(preview_app::SOCKET));
         draw(&mut view);
         view
     }
@@ -65,6 +75,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(Self::skeleton(&self.0));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -301,7 +312,7 @@ fn keys_walk_the_list_into_folders_and_back() {
     assert_eq!(view.dir, home.0, "up to the home");
     key(&mut view, KEY_UP, ALT);
     assert_eq!(view.dir, home.0, "never above it");
-    assert_eq!(selected(&view), ["Files"]);
+    assert_eq!(selected(&view), ["Documents"]);
 }
 
 #[test]
@@ -579,7 +590,19 @@ fn download_is_offered_for_one_file_in_files_and_menus_stay_in_the_window() {
     key(&mut view, KEY_ESC, 0);
 
     click(&mut view, Action::Place(Place::Home));
-    assert!(!menu_on(&mut view, "notes.txt").contains(&Item::Download));
+    assert!(
+        menu_on(&mut view, "notes.txt").contains(&Item::Download),
+        "the home is where the Seat's files are"
+    );
+    std::fs::write(home.0.join(".env"), "secret").expect("file");
+    view.refresh();
+    key(&mut view, KEY_H, CONTROL);
+    draw(&mut view);
+    assert!(
+        !menu_on(&mut view, ".env").contains(&Item::Download),
+        "a hidden file never leaves the Seat"
+    );
+    key(&mut view, KEY_H, CONTROL);
 
     let (width, height) = super::super::WINDOW_SIZE;
     let (width, height) = (
@@ -1182,12 +1205,55 @@ fn a_drag_ends_when_the_pointer_leaves_or_escape_is_pressed() {
 }
 
 #[test]
+fn the_homes_own_folders_are_never_cut_renamed_or_thrown_away() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt"]);
+    std::fs::create_dir_all(home.0.join("Desktop")).expect("desktop");
+    std::fs::create_dir_all(home.0.join("Projects")).expect("projects");
+    click(&mut view, Action::Place(Place::Home));
+    let menu_on = |view: &mut FilesView, name: &str| {
+        let at = center(view, row(view, name));
+        right_click(view, at);
+        let items = menu_items(view);
+        key(view, KEY_ESC, 0);
+        items
+    };
+    for kept in ["Desktop", "Documents"] {
+        let items = menu_on(&mut view, kept);
+        for refused in [Item::Cut, Item::Rename, Item::MoveToTrash] {
+            assert!(!items.contains(&refused), "{kept}: {refused:?}");
+        }
+        assert!(items.contains(&Item::Copy), "{kept}");
+    }
+    let items = menu_on(&mut view, "Projects");
+    assert!(items.contains(&Item::Rename) && items.contains(&Item::MoveToTrash));
+
+    click_row(&mut view, "Documents", 0);
+    for (pressed, modifiers) in [
+        (KEY_DELETE, 0),
+        (KEY_DELETE, SHIFT),
+        (KEY_F2, 0),
+        (KEY_X, CONTROL),
+    ] {
+        view.notice = None;
+        assert!(view.on_key(pressed, true, modifiers));
+        assert!(view.notice.is_some(), "{pressed}: says why");
+        assert!(view.rename.is_none(), "{pressed}");
+    }
+    assert!(
+        home.files().join("a.txt").is_file(),
+        "Documents and all in it stay"
+    );
+    assert_eq!(trash::list_trash(&home.0).unwrap_or_default(), []);
+}
+
+#[test]
 fn rows_dropped_on_downloads_or_the_desktop_make_it_first() {
     let home = Home::new();
     let mut view = home.view(&["a.txt", "b.txt"]);
     assert!(!home.0.join("Downloads").exists() && !home.0.join("Desktop").exists());
-    drag(&mut view, "a.txt", Action::Place(Place::Favorite(1)));
-    drag(&mut view, "b.txt", Action::Place(Place::Favorite(0)));
+    drag(&mut view, "a.txt", Action::Place(Place::Favorite(3)));
+    drag(&mut view, "b.txt", Action::Place(Place::Favorite(1)));
     assert_eq!(view.notice, None);
     assert!(home.0.join("Downloads/a.txt").is_file());
     assert!(home.0.join("Desktop/b.txt").is_file());
@@ -1222,7 +1288,7 @@ fn nothing_drops_into_itself_or_trashes_what_holds_the_trash() {
 
     click(&mut view, Action::Place(Place::Home));
     assert_eq!(
-        view.drop_target(Some(files), &names(&view, &["Files"])),
+        view.drop_target(Some(files), &names(&view, &["Documents"])),
         None,
         "onto itself"
     );
@@ -1232,7 +1298,12 @@ fn nothing_drops_into_itself_or_trashes_what_holds_the_trash() {
         "holds the Trash"
     );
     assert_eq!(
-        view.drop_target(Some(trash), &names(&view, &["Files"])),
+        view.drop_target(Some(trash), &names(&view, &["Documents"])),
+        None,
+        "one of the home's own folders stays"
+    );
+    assert_eq!(
+        view.drop_target(Some(trash), &names(&view, &["Documents/Inbox"])),
         Some(Target::Trash)
     );
 
@@ -1614,7 +1685,7 @@ fn ctrl_l_or_a_click_after_the_breadcrumbs_types_where_to_go() {
     assert_eq!(field.text(), home.files().to_string_lossy());
     assert_eq!(field.selection(), 0..field.text().len(), "all selected");
     // Typed over it, `~` is the home, and Enter goes there.
-    type_text(&mut view, "~/Files/Reports");
+    type_text(&mut view, "~/Documents/Reports");
     key(&mut view, KEY_ENTER, 0);
     assert_eq!(view.dir, home.files().join("Reports"));
     assert_eq!(path_field(&view), None, "the breadcrumbs again");

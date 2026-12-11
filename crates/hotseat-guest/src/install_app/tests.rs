@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hotseat_proto::ColorScheme;
 
@@ -239,4 +239,32 @@ fn a_failed_install_shows_and_copies_its_full_reason() {
         view.take_request(),
         Some(Request::Copy(Copied::Text(reason.to_owned())))
     );
+}
+
+#[test]
+fn only_one_package_that_the_system_doesnt_need_is_uninstalled() {
+    use super::package::{needed_by_system, owning_package};
+    let entry = "/usr/share/applications/draw.desktop";
+    let owner = |owners: &str| owning_package(owners, Path::new(entry));
+    assert_eq!(owner(&format!("draw: {entry}\n")), Ok("draw".to_owned()));
+    assert_eq!(
+        owner(&format!("draw:amd64: {entry}\n")),
+        Ok("draw".to_owned())
+    );
+    for refused in [
+        String::new(),
+        format!("draw, paint: {entry}\n"),
+        format!("draw: {entry}\npaint: {entry}\n"),
+        format!("-rf: {entry}\n"),
+        format!("Draw: {entry}\n"),
+        "draw: /usr/share/applications/other.desktop\n".to_owned(),
+        "dpkg-query: no path found matching pattern\n".to_owned(),
+    ] {
+        assert!(owner(&refused).is_err(), "{refused}");
+    }
+    assert!(needed_by_system("yes\noptional\n"));
+    assert!(needed_by_system("\nrequired\n"));
+    assert!(needed_by_system("no\nimportant\n"));
+    assert!(!needed_by_system("\noptional\n"));
+    assert!(!needed_by_system("no\nstandard\n"));
 }

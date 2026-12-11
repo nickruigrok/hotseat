@@ -12,11 +12,15 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{AtFlags, CWD, FileType, statat};
 use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket, sockopt};
+
+use crate::files::open_dir;
 
 /// The socket's name in the runtime folder.
 pub const SOCKET: &str = "hotseat-preview.sock";
@@ -74,6 +78,103 @@ pub fn toggle(socket: &Path, path: &Path) -> bool {
     send(socket, Ask::Toggle, path).is_ok()
 }
 
+type SharedSlot = Arc<(Mutex<NotifySlot>, Condvar)>;
+
+/// Off-thread, single-slot coalescing notifier for the root compositor:
+/// never blocks the compositor thread and verifies peer ownership on every
+/// send so a swapped symlink cannot trick root into writing to another socket.
+#[derive(Debug)]
+pub struct Notifier {
+    socket: PathBuf,
+    expected_uid: Option<u32>,
+    slot: Mutex<Option<SharedSlot>>,
+}
+
+#[derive(Debug, Default)]
+struct NotifySlot {
+    latest: Option<PathBuf>,
+    closed: bool,
+}
+
+impl Notifier {
+    /// Creates a lazy notifier targeting `socket`, requiring peer ownership
+    /// by `expected_uid` when given.
+    #[must_use]
+    pub const fn new(socket: PathBuf, expected_uid: Option<u32>) -> Self {
+        Self {
+            socket,
+            expected_uid,
+            slot: Mutex::new(None),
+        }
+    }
+
+    /// Queues `path` for Quick Look without blocking, replacing any unsent
+    /// earlier selection.
+    pub fn notify(&self, path: PathBuf) {
+        let Ok(mut guard) = self.slot.lock() else {
+            return;
+        };
+        let shared = if let Some(shared) = guard.as_ref() {
+            Arc::clone(shared)
+        } else {
+            let shared = Arc::new((Mutex::new(NotifySlot::default()), Condvar::new()));
+            let worker_shared = Arc::clone(&shared);
+            let socket = self.socket.clone();
+            let expected_uid = self.expected_uid;
+            let spawned = std::thread::Builder::new()
+                .name("quick-look-notify".to_owned())
+                .spawn(move || {
+                    let (lock, cvar) = &*worker_shared;
+                    loop {
+                        let next = {
+                            let Ok(mut state) = lock.lock() else {
+                                return;
+                            };
+                            while state.latest.is_none() && !state.closed {
+                                let Ok(res) = cvar.wait(state) else {
+                                    return;
+                                };
+                                state = res;
+                            }
+                            if state.closed {
+                                return;
+                            }
+                            state.latest.take()
+                        };
+                        if let Some(target) = next {
+                            let _ = send_verified(&socket, Ask::Show, &target, expected_uid);
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                return;
+            }
+            *guard = Some(Arc::clone(&shared));
+            shared
+        };
+        drop(guard);
+        let (lock, cvar) = &*shared;
+        if let Ok(mut state) = lock.lock() {
+            state.latest = Some(path);
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for Notifier {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.slot.lock()
+            && let Some(shared) = guard.as_ref()
+        {
+            let (lock, cvar) = &**shared;
+            if let Ok(mut state) = lock.lock() {
+                state.closed = true;
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
 /// Sends `ask` about `path` to the Quick Look listening at `socket` without
 /// blocking past [`TIMEOUT`] even if the listener stopped accepting.
 ///
@@ -81,6 +182,39 @@ pub fn toggle(socket: &Path, path: &Path) -> bool {
 ///
 /// When none listens there, or `path` can't be told within [`TIMEOUT`].
 pub fn send(socket_path: &Path, ask: Ask, path: &Path) -> io::Result<()> {
+    send_verified(socket_path, ask, path, None)
+}
+
+/// Like [`send`], additionally verifying without following links that
+/// `socket_path` is a socket owned by `expected_uid` and (on Linux) that
+/// the connected peer's `SO_PEERCRED` matches `expected_uid` before writing
+/// a single byte.
+///
+/// # Errors
+///
+/// When verification fails, none listens, or sending times out.
+pub fn send_verified(
+    socket_path: &Path,
+    ask: Ask,
+    path: &Path,
+    expected_uid: Option<u32>,
+) -> io::Result<()> {
+    if let Some(uid) = expected_uid {
+        let (Some(parent), Some(name)) = (socket_path.parent(), socket_path.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid socket path",
+            ));
+        };
+        let dir = open_dir(CWD, parent)?;
+        let stat = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Socket || stat.st_uid != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "quick look socket is not owned by the apps' user",
+            ));
+        }
+    }
     let message = encode(ask, path)?;
     let addr = SocketAddrUnix::new(socket_path)?;
     let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
@@ -96,6 +230,16 @@ pub fn send(socket_path: &Path, ask: Ask, path: &Path) -> io::Result<()> {
             }
         }
         Err(error) => return Err(error.into()),
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(uid) = expected_uid {
+        let cred = sockopt::socket_peercred(&fd)?;
+        if cred.uid.as_raw() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "quick look socket peer is not owned by the apps' user",
+            ));
+        }
     }
     let mut written = 0;
     while written < message.len() {
@@ -394,5 +538,27 @@ mod tests {
         fs::write(&socket, b"mine").expect("writes");
         assert!(Listener::bind(&socket).is_err());
         assert_eq!(fs::read(&socket).expect("kept"), b"mine");
+    }
+
+    #[test]
+    fn send_verified_refuses_symlinks_and_wrong_uid() {
+        let folder = Folder::new("verified");
+        let real = folder.0.join("real.sock");
+        let _listener = Listener::bind(&real).expect("binds");
+        let link = folder.0.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let my_uid = rustix::process::getuid().as_raw();
+        assert!(send_verified(&link, Ask::Show, Path::new("/home/seat/a"), Some(my_uid)).is_err());
+        assert!(
+            send_verified(
+                &real,
+                Ask::Show,
+                Path::new("/home/seat/a"),
+                Some(my_uid.wrapping_add(1)),
+            )
+            .is_err()
+        );
+        send_verified(&real, Ask::Show, Path::new("/home/seat/a"), Some(my_uid))
+            .expect("matching uid on real socket succeeds");
     }
 }

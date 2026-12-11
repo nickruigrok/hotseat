@@ -63,11 +63,11 @@ export type StreamFrame =
   | { type: "cursor"; hotX: number; hotY: number; image: CursorImage }
   | { type: "clipboard"; mime: string; data: Uint8Array }
   | { type: "audio"; tsUs: bigint; opus: Uint8Array }
-  /** A file under the Seat's files directory for the viewer to save. */
+  /** A file under the Seat user's home for the viewer to save. */
   | { type: "file_download"; path: string }
   | { type: "input"; event: InputEvent }
   | { type: "resize"; viewport: Viewport }
-  /** Files uploaded to the Seat's files directory, dropped at `x`, `y`. */
+  /** Files staged for a drop on the Seat, dropped at `x`, `y`; paths are under the drop folder. */
   | { type: "file_drop"; x: number; y: number; paths: string[] }
   /** The viewer lost its picture and needs the whole screen, from a keyframe. */
   | { type: "request_keyframe" }

@@ -2142,6 +2142,9 @@ async fn files_go_to_the_seat_and_come_back_whoever_drives() {
         "a%5c..%5cb",
         "a//b",
         "%2fetc/passwd",
+        ".bashrc",
+        "%2Essh/id_ed25519",
+        "Documents/.env",
     ] {
         let refused = host.call(Method::GET, &file(path), None).await;
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
@@ -2192,6 +2195,36 @@ async fn files_go_to_the_seat_and_come_back_whoever_drives() {
         .call(Method::GET, "/v1/seats/seat_unknown/files/a", None)
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_staged_for_a_drop_never_lands_in_the_home() {
+    let host = Host::start_on(Arc::new(ThreadDriver::with_snapshots()), None).await;
+    let id = host.create_seat(json!({})).await;
+    let file = format!("/v1/seats/{id}/files/abab/q1.pdf");
+    let staged = host
+        .send(
+            Method::PUT,
+            &file,
+            &[("x-hotseat-drop", "1"), ("if-none-match", "*")],
+            Bytes::from_static(b"%PDF"),
+        )
+        .await;
+    assert_eq!(staged.status, StatusCode::OK, "{}", staged.text());
+    assert_eq!(staged.json(), json!({ "path": "abab/q1.pdf", "bytes": 4 }));
+    // Staged, it is nowhere in the home until it is dropped.
+    let home = host.call(Method::GET, &file, None).await;
+    assert_eq!(home.status, StatusCode::NOT_FOUND, "{}", home.text());
+    let again = host
+        .send(
+            Method::PUT,
+            &file,
+            &[("x-hotseat-drop", "1"), ("if-none-match", "*")],
+            Bytes::from_static(b"%PDF"),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::PRECONDITION_FAILED);
     host.stop().await;
 }
 
@@ -2384,7 +2417,7 @@ async fn only_the_file_routes_answer_a_page_from_elsewhere_before_it_calls() {
         [
             Some("*".to_owned()),
             Some("GET, PUT, OPTIONS".to_owned()),
-            Some("Authorization, Content-Type, If-None-Match".to_owned()),
+            Some("Authorization, Content-Type, If-None-Match, X-Hotseat-Drop".to_owned()),
             Some("600".to_owned()),
             None,
         ]

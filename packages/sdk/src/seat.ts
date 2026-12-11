@@ -42,12 +42,13 @@ const isControl = (char: string): boolean => {
 };
 
 /**
- * Whether `segment` can name a file or directory under a Seat's files
- * directory, as hotseat-proto's `file_path_segments` decides: not empty,
- * not `.` or `..`, and without `\` or a control character.
+ * Whether `segment` can name a file or folder under a Seat user's home, as
+ * hotseat-proto's `file_path_segments` decides: not empty, not starting
+ * with `.` (no hidden file, `.` or `..`), and without `\` or a control
+ * character.
  */
 const validSegment = (segment: string): boolean => {
-  if (segment === "" || segment === "." || segment === "..") {
+  if (segment === "" || segment.startsWith(".")) {
     return false;
   }
   for (const char of segment) {
@@ -59,15 +60,15 @@ const validSegment = (segment: string): boolean => {
 };
 
 /**
- * A file's path under a Seat's files directory, each segment escaped.
- * Checked before it is escaped: an escaped `..` would still be a segment
- * the URL resolves, reaching past the files directory.
+ * A file's path under a Seat user's home, each segment escaped. Checked
+ * before it is escaped: an escaped `..` would still be a segment the URL
+ * resolves, reaching past the home.
  */
 const filePath = (path: string): string => {
   const segments = path.split("/");
   if (!segments.every(validSegment)) {
     throw new RangeError(
-      "a file path is `/`-separated names, relative, with no empty, `.` or `..` name, `\\` or control character"
+      "a file path is `/`-separated names, relative, with no empty name, no name starting with `.`, and no `\\` or control character"
     );
   }
   return segments.map(encodeURIComponent).join("/");
@@ -89,9 +90,14 @@ export interface EventSubscription {
   close: () => void;
 }
 
-/** The files under a Seat's files directory, readable and writable in any mode. */
+/**
+ * The files in a Seat user's home, readable and writable in any mode: a path
+ * such as `Documents/report.pdf`, `Desktop/logo.png` or `notes.txt` is the
+ * file Files shows there. Hidden files and folders, whose names start with
+ * `.`, are never reached.
+ */
 export interface SeatFiles {
-  /** Writes `data` to `path`, a relative path such as `reports/q1.csv`; text is sent as UTF-8. */
+  /** Writes `data` to `path`, a relative path such as `Documents/q1.csv`; text is sent as UTF-8. */
   put: (
     path: string,
     data: Uint8Array<ArrayBuffer> | string

@@ -1,5 +1,10 @@
 //! Files the host puts on the Seat and gets from it, confined to one
-//! directory.
+//! directory: the Seat user's home, so `Documents/report.pdf` is the file
+//! Files shows there. No path reaches a hidden file or folder
+//! ([`file_path_segments`] refuses a segment starting with `.`), so the
+//! person's dotfiles and settings stay out of reach. Files staged for a
+//! drop on the screen go to a hidden folder of the guest's own instead
+//! ([`FilesRoot::drops`]), so they land only where they are dropped.
 //!
 //! The guest runs as root while apps, as the `seat` user, own the
 //! directory, so anything in it may be a trap: a symbolic link out of it, a
@@ -18,6 +23,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::fchown;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use hotseat_proto::{FileOutcome, MAX_FILE_BYTES, file_path_segments};
 use rustix::fs::{
@@ -29,8 +35,14 @@ use rustix::io::Errno;
 use crate::file_uri;
 use crate::init::{SeatUser, seat_home};
 
-/// The files directory under the apps' home.
-const FILES_DIR: &str = "Files";
+/// The hidden folder, from the home, that files staged for a drop wait
+/// in: on the home's own file system, so a drop moves them out whole.
+const DROPS: &[&str] = &[".cache", "hotseat-drops"];
+/// How long a staged drop is kept, for an app that only opens it, such as
+/// a browser that uploads it when its form is sent.
+const DROP_TTL: Duration = Duration::from_hours(24);
+/// The most staged drops kept: past it, the oldest go.
+const MAX_DROPS: usize = 64;
 /// What a file being written is called until it is renamed into place.
 const TEMP_PREFIX: &str = ".hotseat-upload-";
 /// Temporary names tried before giving up, should something hold them.
@@ -46,6 +58,9 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct FilesRoot {
     dir: PathBuf,
     owner: Option<SeatUser>,
+    /// The folders below `dir`, walked from it, that are the root: none, or
+    /// [`DROPS`].
+    inner: &'static [&'static str],
 }
 
 /// Why a transfer failed, as a [`FileOutcome::Err`].
@@ -155,19 +170,110 @@ impl FilesRoot {
     /// Files in `dir`, owned by `owner` when the guest writes them as root.
     #[must_use]
     pub fn new(dir: PathBuf, owner: Option<SeatUser>) -> Self {
-        Self { dir, owner }
+        Self {
+            dir,
+            owner,
+            inner: &[],
+        }
     }
 
-    /// `Files` in the apps' home.
+    /// The apps' home.
     #[must_use]
     pub fn default_dir(user: Option<SeatUser>) -> PathBuf {
-        seat_home(user).join(FILES_DIR)
+        seat_home(user)
     }
 
     /// The directory.
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Where files staged for a drop wait, `.cache/hotseat-drops` in the
+    /// directory: made on the first, each folder on the way walked from
+    /// the directory without following a link, the apps' user's.
+    #[must_use]
+    pub fn drops(&self) -> Self {
+        Self {
+            inner: DROPS,
+            ..self.clone()
+        }
+    }
+
+    /// The root's own path: the directory, or a folder in it.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.inner
+            .iter()
+            .fold(self.dir.clone(), |path, name| path.join(name))
+    }
+
+    /// Stages `data` for a drop at `path` in [`FilesRoot::drops`], never over
+    /// a file already there, after clearing out drops past [`DROP_TTL`] or
+    /// [`MAX_DROPS`] so the folder never grows without bound.
+    #[must_use]
+    pub fn stage_drop(&self, path: &str, data: &[u8], now: SystemTime) -> FileOutcome {
+        let drops = self.drops();
+        drops.sweep(now);
+        drops.put(path, data, true)
+    }
+
+    /// Removes the folders in the root older than [`DROP_TTL`] at `now`,
+    /// then the oldest past [`MAX_DROPS`]: whatever is in them, never
+    /// through a link. A drop's own folder is made just before its files,
+    /// so one being staged is the newest and stays.
+    fn sweep(&self, now: SystemTime) {
+        let Ok(root) = self.open_root(false) else {
+            return;
+        };
+        let Ok(names) = crate::trash::children(&root) else {
+            return;
+        };
+        let mut aged: Vec<(SystemTime, std::ffi::CString)> = names
+            .into_iter()
+            .filter_map(|name| {
+                let stat = statat(&root, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW).ok()?;
+                Some((crate::files_app::stat_mtime(&stat), name))
+            })
+            .collect();
+        aged.sort_by_key(|(changed, _)| std::cmp::Reverse(*changed));
+        for (index, (changed, name)) in aged.iter().enumerate() {
+            let stale = now.duration_since(*changed).is_ok_and(|age| age > DROP_TTL);
+            if stale || index >= MAX_DROPS {
+                let _ = crate::trash::remove_at(&root, name, 0);
+            }
+        }
+    }
+
+    /// Opens the folder holding the regular file at `path` and names it, as
+    /// [`FilesRoot::get`] would read it: the Seat user's, reached through no
+    /// link. So the file can be moved out whole, with `renameat`.
+    ///
+    /// # Errors
+    ///
+    /// Why it can't be moved.
+    pub(crate) fn open_parent<'a>(&self, path: &'a str) -> io::Result<(OwnedFd, &'a str)> {
+        let failed = |failure: Failure| io::Error::other(failure.message);
+        let segments = segments(path).map_err(failed)?;
+        let Some((name, dirs)) = segments.split_last() else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let dir = self
+            .walk(self.open_root(false).map_err(failed)?, dirs, false)
+            .map_err(failed)?;
+        let stat = statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the path is not a regular file",
+            ));
+        }
+        if let Some(owner) = self.owner
+            && stat.st_uid != owner.uid
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok((dir, name))
     }
 
     /// Writes `data` to `path`, relative to the directory, making the
@@ -250,10 +356,11 @@ impl FilesRoot {
     /// left out; `None` when none is left.
     #[must_use]
     pub fn uri_list(&self, paths: &[String]) -> Option<Vec<u8>> {
+        let root = self.path();
         let list = file_uri::uri_list(paths.iter().filter_map(|path| {
             let segments = file_path_segments(path).ok()?;
             Some(
-                std::iter::once(self.dir.as_os_str())
+                std::iter::once(root.as_os_str())
                     .chain(segments.iter().map(OsStr::new))
                     .collect::<PathBuf>(),
             )
@@ -309,11 +416,12 @@ impl FilesRoot {
         Ok(fd)
     }
 
-    /// Opens the directory itself, making it when `create` and it isn't
-    /// there. It is never followed if it is a symbolic link: an app could
-    /// put one in its place.
+    /// Opens the root, making it when `create` and it isn't there: the
+    /// directory, then each of its `inner` folders walked from it. None is
+    /// ever followed if it is a symbolic link: an app could put one in its
+    /// place.
     fn open_root(&self, create: bool) -> Result<OwnedFd, Failure> {
-        match open_dir(CWD, &self.dir) {
+        let dir = match open_dir(CWD, &self.dir) {
             // Only the directory itself: parents made as root would shut
             // the apps out of their own home.
             Err(Errno::NOENT) if create => {
@@ -323,10 +431,11 @@ impl FilesRoot {
                 }
                 let root = open_dir(CWD, &self.dir)?;
                 self.chown(&root)?;
-                Ok(root)
+                root
             }
-            result => Ok(result?),
-        }
+            result => result?,
+        };
+        self.walk(dir, self.inner, create)
     }
 
     /// Walks `dirs` down from `root`, making each missing one when
@@ -547,6 +656,103 @@ mod tests {
         assert_eq!(
             std::fs::read(sandbox.outside().join("secret")).expect("kept"),
             b"secret"
+        );
+    }
+
+    #[test]
+    fn no_path_reaches_a_hidden_file_or_folder() {
+        let sandbox = Sandbox::new("hidden");
+        let root = sandbox.root();
+        assert!(matches!(
+            root.put("Documents/a.txt", b"x", false),
+            FileOutcome::PutOk { .. }
+        ));
+        std::fs::create_dir_all(sandbox.files().join(".ssh")).expect("ssh");
+        std::fs::write(sandbox.files().join(".ssh/id_ed25519"), b"key").expect("key");
+        for path in [".bashrc", ".ssh/id_ed25519", "Documents/.env", ".cache/x"] {
+            assert_eq!(code(&root.put(path, b"x", false)), "invalid_path", "{path}");
+            assert_eq!(code(&root.get(path)), "invalid_path", "{path}");
+        }
+        assert_eq!(
+            std::fs::read(sandbox.files().join(".ssh/id_ed25519")).expect("kept"),
+            b"key"
+        );
+        assert!(!sandbox.files().join(".bashrc").exists());
+    }
+
+    #[test]
+    fn a_drop_is_staged_out_of_the_home_and_old_drops_are_cleared() {
+        let sandbox = Sandbox::new("drops");
+        let root = sandbox.root();
+        let now = SystemTime::now();
+        assert!(matches!(
+            root.put("Documents/kept.txt", b"x", false),
+            FileOutcome::PutOk { .. }
+        ));
+        let drops = sandbox.files().join(".cache/hotseat-drops");
+        // An hour-old drop stays; one from two days ago, and the oldest past
+        // the most kept, go.
+        for (index, age) in std::iter::once(2 * 24 * 3600)
+            .chain((0..MAX_DROPS as u64 + 4).map(|n| 3600 + n))
+            .enumerate()
+        {
+            let folder = drops.join(format!("old-{index}"));
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(folder.join("a.bin"), b"a").expect("file");
+            File::open(&folder)
+                .and_then(|dir| dir.set_modified(now - Duration::from_secs(age)))
+                .expect("dated");
+        }
+        assert_eq!(
+            root.stage_drop("abab/q1 report.pdf", b"%PDF", now),
+            FileOutcome::PutOk { bytes: 4 }
+        );
+        assert_eq!(
+            std::fs::read(drops.join("abab/q1 report.pdf")).expect("staged"),
+            b"%PDF"
+        );
+        assert!(!sandbox.files().join("abab").exists(), "not in the home");
+        assert_eq!(code(&root.get("abab/q1 report.pdf")), "file_not_found");
+        assert!(!drops.join("old-0").exists(), "past a day");
+        assert!(drops.join("old-1").is_dir(), "the newest stay");
+        let left = std::fs::read_dir(&drops).expect("listed").count();
+        assert_eq!(left, MAX_DROPS + 1, "the most kept, and the new one");
+        assert!(sandbox.files().join("Documents/kept.txt").is_file());
+        // A staged name is taken once.
+        assert_eq!(
+            code(&root.stage_drop("abab/q1 report.pdf", b"again", now)),
+            "file_exists"
+        );
+        assert_eq!(
+            root.drops().uri_list(&["abab/q1 report.pdf".to_owned()]),
+            Some(
+                format!(
+                    "file://{}/q1%20report.pdf\r\n",
+                    drops.join("abab").display()
+                )
+                .into_bytes()
+            )
+        );
+    }
+
+    #[test]
+    fn a_drop_folder_that_is_a_link_is_never_followed() {
+        let sandbox = Sandbox::new("drops-link");
+        std::fs::create_dir_all(sandbox.files().join(".cache")).expect("cache");
+        symlink(
+            sandbox.outside(),
+            sandbox.files().join(".cache/hotseat-drops"),
+        )
+        .expect("link");
+        let root = sandbox.root();
+        assert_eq!(
+            code(&root.stage_drop("ab/planted", b"x", SystemTime::now())),
+            "invalid_path"
+        );
+        assert!(!sandbox.outside().join("ab").exists());
+        assert!(
+            sandbox.outside().join("secret").is_file(),
+            "nothing swept there"
         );
     }
 

@@ -332,7 +332,7 @@ export interface SetModeOptions {
 
 /** What `seat.files.put` answers. */
 export interface FileWritten {
-  /** The file's path under the Seat's files directory. */
+  /** The file's path under the Seat user's home. */
   path: string;
   /** How many bytes were written. */
   bytes: number;

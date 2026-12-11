@@ -16,6 +16,20 @@ import { FakeSocket } from "./fake-socket.ts";
 import { connectedSeat, sentFrames } from "./seat.ts";
 
 const FILES = "https://hotseat.test/v1/seats/seat_1/files";
+/** The folder a drop's files are staged in, from the random bytes stubbed. */
+const DROP = "ab".repeat(12);
+
+/** Makes the random bytes a drop's folder is named after all `0xab`. */
+const stubRandom = (): void => {
+  vi.spyOn(globalThis.crypto, "getRandomValues").mockImplementation(
+    <T extends ArrayBufferView | null>(array: T): T => {
+      if (array instanceof Uint8Array) {
+        array.fill(0xab);
+      }
+      return array;
+    }
+  );
+};
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
 
 /** The Seat is 1280×800; the page lays its canvas out at half that size. */
@@ -62,12 +76,14 @@ const calls = (
   url: string;
   method: string;
   authorization: string | null;
+  drop: string | null;
   ifNoneMatch: string | null;
 }[] =>
   fetch.mock.calls.map(([input, init]) => {
     const headers = new Headers(init?.headers);
     return {
       authorization: headers.get("authorization"),
+      drop: headers.get("x-hotseat-drop"),
       ifNoneMatch: headers.get("if-none-match"),
       method: init?.method ?? "GET",
       url: input instanceof Request ? input.url : input.toString(),
@@ -125,6 +141,7 @@ const CONTROL_V: StreamFrame[] = [
 describe("files dropped on the canvas", () => {
   beforeEach(() => {
     vi.stubGlobal("WebSocket", FakeSocket);
+    stubRandom();
   });
 
   afterEach(() => {
@@ -134,7 +151,7 @@ describe("files dropped on the canvas", () => {
     document.body.replaceChildren();
   });
 
-  it("are uploaded under safe, unique names and dropped where they land", async () => {
+  it("are staged under safe, unique names and dropped where they land", async () => {
     const fetch = fakeFetch();
     const { canvas, socket } = seatOnPage("human");
     const files = [
@@ -163,18 +180,23 @@ describe("files dropped on the canvas", () => {
     });
 
     expect(calls(fetch)).toStrictEqual(
-      ["q1%20report.pdf", "q1%20report%20(2).pdf", ".._etc_passwd"].map(
+      ["q1%20report.pdf", "q1%20report%20(2).pdf", "_etc_passwd"].map(
         (name) => ({
           authorization: "Bearer tok_abc",
+          drop: "1",
           ifNoneMatch: "*",
           method: "PUT",
-          url: `${FILES}/${name}`,
+          url: `${FILES}/${DROP}/${name}`,
         })
       )
     );
     expect(sent(socket)).toStrictEqual([
       {
-        paths: ["q1 report.pdf", "q1 report (2).pdf", ".._etc_passwd"],
+        paths: [
+          `${DROP}/q1 report.pdf`,
+          `${DROP}/q1 report (2).pdf`,
+          `${DROP}/_etc_passwd`,
+        ],
         type: "file_drop",
         x: 640,
         y: 200,
@@ -188,7 +210,7 @@ describe("files dropped on the canvas", () => {
     canvas.dispatchEvent(drag("drop", [file("a.txt"), file("b.txt")]));
     await vi.waitFor(() => {
       expect(sent(socket)).toStrictEqual([
-        { paths: ["b.txt"], type: "file_drop", x: 0, y: 0 },
+        { paths: [`${DROP}/b.txt`], type: "file_drop", x: 0, y: 0 },
       ]);
     });
   });
@@ -199,7 +221,7 @@ describe("files dropped on the canvas", () => {
     canvas.dispatchEvent(drag("drop", [file("notes.txt")]));
     await vi.waitFor(() => {
       expect(sent(socket)).toStrictEqual([
-        { paths: ["notes (3).txt"], type: "file_drop", x: 0, y: 0 },
+        { paths: [`${DROP}/notes (3).txt`], type: "file_drop", x: 0, y: 0 },
       ]);
     });
     expect(
@@ -207,7 +229,7 @@ describe("files dropped on the canvas", () => {
     ).toStrictEqual(
       ["notes.txt", "notes%20(2).txt", "notes%20(3).txt"].map((name) => ({
         ifNoneMatch: "*",
-        url: `${FILES}/${name}`,
+        url: `${FILES}/${DROP}/${name}`,
       }))
     );
   });
@@ -299,6 +321,7 @@ describe("a file the Seat offers", () => {
     expect(calls(fetch)).toStrictEqual([
       {
         authorization: "Bearer tok_abc",
+        drop: null,
         ifNoneMatch: null,
         method: "GET",
         url: `${FILES}/reports/q1%20final.pdf?download=1`,
@@ -318,6 +341,12 @@ describe("a file the Seat offers", () => {
     await expect(
       viewer.downloadFile("../../other/files/secret.txt")
     ).rejects.toThrow("invalid");
+    await expect(viewer.downloadFile(".ssh/id_ed25519")).rejects.toThrow(
+      "invalid"
+    );
+    await expect(viewer.downloadFile("Documents/.env")).rejects.toThrow(
+      "invalid"
+    );
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -339,7 +368,9 @@ describe("a file the Seat offers", () => {
     const paths = drop?.type === "file_drop" ? drop.paths : [];
     expect(new Set(paths).size).toBe(3);
     expect(
-      paths.every((path) => new TextEncoder().encode(path).length <= 255)
+      paths.every(
+        (path) => new TextEncoder().encode(path.split("/").at(-1)).length <= 255
+      )
     ).toBeTruthy();
   });
 
@@ -493,14 +524,15 @@ describe("the clipboard, while a person drives", () => {
     });
 
     socket.sent.length = 0;
+    stubRandom();
     paste([file("notes.txt")]);
     await vi.waitFor(() => {
       expect(sent(socket)).toStrictEqual([
-        { paths: ["notes.txt"], type: "file_drop", x: 128, y: 80 },
+        { paths: [`${DROP}/notes.txt`], type: "file_drop", x: 128, y: 80 },
       ]);
     });
     expect(calls(fetch).map(({ url }) => url)).toStrictEqual([
-      `${FILES}/notes.txt`,
+      `${FILES}/${DROP}/notes.txt`,
     ]);
   });
 

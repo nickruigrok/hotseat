@@ -112,12 +112,13 @@ pub enum HostMessage {
     Refresh,
     /// Stop the Seat.
     Shutdown,
-    /// Write a file under the Seat's files directory, replacing it whole,
+    /// Write a file under the Seat user's home, replacing it whole,
     /// answered by [`GuestMessage::FileResult`] with the same `id`.
     FilePut {
         /// The host's id for the transfer, shared with actions.
         id: u64,
-        /// The file, relative to the files directory.
+        /// The file, relative to the home, or to the drop folder when
+        /// `drop`.
         path: String,
         /// Its contents, base64 on the wire.
         #[serde(with = "base64_bytes")]
@@ -126,13 +127,19 @@ pub enum HostMessage {
         /// at `path`. Left off the wire when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_replace: bool,
+        /// Stage it for a drop on the screen ([`crate::StreamFrame::FileDrop`]),
+        /// in a hidden folder of the guest's own rather than among the
+        /// person's files: it lands only where it is dropped. Left off the
+        /// wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drop: bool,
     },
-    /// Read a file under the Seat's files directory, answered by
+    /// Read a file under the Seat user's home, answered by
     /// [`GuestMessage::FileResult`] with the same `id`.
     FileGet {
         /// The host's id for the transfer, shared with actions.
         id: u64,
-        /// The file, relative to the files directory.
+        /// The file, relative to the home.
         path: String,
     },
     /// Open a CDP session to a browser target, answered by
@@ -522,12 +529,14 @@ mod tests {
                 path: "reports/q1.bin".to_owned(),
                 data: vec![0, 1, 2, 255],
                 no_replace: false,
+                drop: false,
             },
             HostMessage::FilePut {
                 id: 8,
                 path: "reports/q1.bin".to_owned(),
                 data: vec![0, 1, 2, 255],
                 no_replace: true,
+                drop: true,
             },
             HostMessage::FileGet {
                 id: 9,
@@ -657,6 +666,7 @@ mod tests {
             path: "a.bin".to_owned(),
             data: b"RIFF".to_vec(),
             no_replace: false,
+            drop: false,
         })
         .expect("encodes");
         assert_eq!(
@@ -668,11 +678,12 @@ mod tests {
             path: "a.bin".to_owned(),
             data: b"RIFF".to_vec(),
             no_replace: true,
+            drop: true,
         })
         .expect("encodes");
         assert_eq!(
             control_payload(&put_new),
-            json!({ "type": "file_put", "id": 1, "path": "a.bin", "data": "UklGRg==", "noReplace": true })
+            json!({ "type": "file_put", "id": 1, "path": "a.bin", "data": "UklGRg==", "noReplace": true, "drop": true })
         );
         let messages = [
             (
@@ -736,6 +747,7 @@ mod tests {
             path: "a/".repeat(crate::files::MAX_FILE_PATH_LEN / 2 - 1) + "b",
             data: vec![0xff; crate::files::MAX_FILE_BYTES],
             no_replace: true,
+            drop: true,
         };
         let bytes = encode_host_message(&message).expect("fits");
         assert_eq!(decode_host_message(&bytes), Ok((message, bytes.len())));

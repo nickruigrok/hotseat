@@ -60,7 +60,7 @@ fn info(scheme: ColorScheme) -> ShellInfo {
         scheme,
         viewport: Viewport::default(),
         xwayland_active: false,
-        files_dir: PathBuf::from("/home/seat/Files"),
+        files_dir: PathBuf::from("/home/seat"),
         apps_count: 4,
         browser: String::new(),
         version: "0.0.0".to_owned(),
@@ -272,7 +272,7 @@ impl SampleHome {
         let home =
             std::env::temp_dir().join(format!("hotseat-files-preview-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let files = home.join("Files");
+        let files = home.join("Documents");
         let minutes = |count: u64| Duration::from_secs(60 * count);
         for (folder, age) in [
             ("Reports", minutes(2 * 24 * 60)),
@@ -306,14 +306,26 @@ impl SampleHome {
 
     fn info(&self, scheme: ColorScheme) -> ShellInfo {
         ShellInfo {
-            files_dir: self.0.join("Files"),
+            files_dir: self.0.clone(),
             ..info(scheme)
         }
     }
 }
 
+impl SampleHome {
+    /// The home skeleton beside it, holding the folders every home keeps.
+    fn skeleton(&self) -> PathBuf {
+        let skel = self.0.with_extension("skel");
+        for folder in ["Desktop", "Documents", "Downloads"] {
+            std::fs::create_dir_all(skel.join(folder)).expect("skeleton");
+        }
+        skel
+    }
+}
+
 impl Drop for SampleHome {
     fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.with_extension("skel"));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -354,7 +366,8 @@ fn files(
     scene: FilesScene,
     (width, height): (u32, u32),
 ) -> Pixmap {
-    let mut view = FilesView::new(home.info(scheme), home.0.clone());
+    let mut view =
+        FilesView::new(home.info(scheme), home.0.clone()).with_home_skeleton(&home.skeleton());
     let mut pixmap = Pixmap::new(width, height).expect("pixmap");
     let mut labels = LabelCache::new(text());
     let mut draw = |view: &mut FilesView| {

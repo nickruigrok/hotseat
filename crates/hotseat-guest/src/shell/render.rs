@@ -65,6 +65,7 @@ use crate::ui::draw::{
 };
 use crate::ui::icons::{self, AppIcon, Glyph};
 use crate::ui::motion::{ColorFade, Tween, ease_in_out_quad};
+use crate::ui::thumbnails::Thumbnails;
 use crate::ui::tokens::{
     CARD_RADIUS, CONTROL_RADIUS, PILL_RADIUS, POPUP_RADIUS, TITLEBAR_HEIGHT, TITLEBAR_ICON,
     TITLEBAR_ICON_GAP, WINDOW_RADIUS,
@@ -161,6 +162,8 @@ pub struct ShellRenderer {
     labels: LabelCache,
     /// The desktop's labels, wrapped and shadowed once.
     desktop_labels: desktop::DesktopLabels,
+    /// The desktop's pictures' thumbnails.
+    thumbnails: Thumbnails,
     /// The theme font `labels` was loaded for.
     font: Option<String>,
     /// Whether `labels` follows the theme's font; not when the caller chose
@@ -382,6 +385,7 @@ impl ShellRenderer {
             scratch: Vec::new(),
             labels: LabelCache::new(text),
             desktop_labels: desktop::DesktopLabels::default(),
+            thumbnails: Thumbnails::default(),
             font: wm.style().font.clone(),
             themed,
             wallpaper: None,
@@ -492,6 +496,25 @@ impl ShellRenderer {
         self.animating
     }
 
+    /// Confines the desktop's thumbnail worker below `home` without following
+    /// links and restricted to files owned by `owner_uid`.
+    pub fn confine_thumbnails(&mut self, home: std::path::PathBuf, owner_uid: Option<u32>) {
+        self.thumbnails = Thumbnails::confined(home, owner_uid);
+    }
+
+    /// What the worker making the desktop's thumbnails wakes the
+    /// compositor through, once it started.
+    #[must_use]
+    pub fn thumbnails_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.thumbnails.wake_fd()
+    }
+
+    /// Keeps the desktop's thumbnails made since; returns whether any
+    /// was, so the desktop's icons are drawn again.
+    pub fn take_thumbnails(&self) -> bool {
+        self.thumbnails.take_ready()
+    }
+
     /// When [`ShellRenderer::trim`] lets go of what only drawing needs,
     /// while it holds any and no fade runs.
     #[must_use]
@@ -578,6 +601,7 @@ impl ShellRenderer {
             .collect();
         let popups = popups_damaged_in_part(wm, &rects, screen);
         rects.extend(popups);
+        self.thumbnails.begin_pass();
         for &rect in &rects {
             let pixels = std::mem::take(&mut self.scratch);
             let Some(mut canvas) = Canvas::reusing(pixels, rect, self.scale, &backdrop, palette)
@@ -590,11 +614,24 @@ impl ShellRenderer {
                 &shadows,
                 &mut self.glass,
                 &mut self.labels,
-                &mut self.desktop_labels,
+                (&mut self.desktop_labels, &self.thumbnails),
             );
             canvas.copy_into(Arc::make_mut(&mut self.frame));
             self.scratch = canvas.pixmap.take();
         }
+        // On partial damage rects (e.g. hovering an uncached overflow icon),
+        // count already-cached desktop icons outside `rects` before deciding
+        // whether misses may be enqueued, preventing eviction thrash.
+        if self.thumbnails.has_wanted()
+            && let Ok(side) = u32::try_from(crate::shell::wm::DESKTOP_ICON * self.scale)
+        {
+            for index in 0..wm.desktop_items().len() {
+                if let Some((path, stamp)) = wm.desktop_file(index) {
+                    self.thumbnails.touch(&path, stamp, side);
+                }
+            }
+        }
+        self.thumbnails.end_pass();
         for (_, behind) in &mut self.spares {
             behind.extend_from_slice(&rects);
             if behind.len() > MAX_BEHIND {
@@ -1410,7 +1447,7 @@ fn draw_scene(
     shadows: &Shadows,
     glass: &mut PopupGlass,
     labels: &mut LabelCache,
-    desktop_labels: &mut desktop::DesktopLabels,
+    desktop: (&mut desktop::DesktopLabels, &Thumbnails),
 ) {
     let palette = canvas.palette;
     if wm.is_borderless() {
@@ -1433,7 +1470,7 @@ fn draw_scene(
         .rposition(|window| wm.window_motion(window).is_rest() && covers(canvas, wm, window));
     if hidden.is_none() {
         canvas.wallpaper();
-        desktop::draw_desktop(canvas, wm, labels, desktop_labels);
+        desktop::draw_desktop(canvas, wm, labels, desktop);
         desktop::draw_drop_mark(canvas, wm);
         if let Some(marquee) = wm.desktop_marquee() {
             draw_marquee(
@@ -3994,6 +4031,65 @@ mod tests {
             assert_eq!(pixel(incremental.frame(), x, y), pixel(&closed, x, y));
         }
         assert_matches_full_redraw(&wm, &incremental);
+    }
+
+    /// A picture on the desktop shows its icon until its thumbnail is
+    /// made, then itself, raised on the wallpaper.
+    #[test]
+    fn a_picture_on_the_desktop_shows_its_thumbnail_once_made() {
+        use crate::shell::{DesktopItem, DesktopKind};
+        let dir =
+            std::env::temp_dir().join(format!("hotseat-desktop-thumb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut picture = Pixmap::new(60, 40).expect("pixmap");
+        picture.fill(tiny_skia::Color::from_rgba8(220, 30, 30, 255));
+        let path = dir.join("photo.png");
+        std::fs::write(&path, picture.encode_png().expect("encodes")).expect("writes");
+        let metadata = std::fs::metadata(&path).expect("stat");
+        let modified = metadata.modified().expect("time");
+        let seconds = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after")
+            .as_secs();
+
+        let mut wm = WindowManager::new(800, 600, Theme::default(), SeatMode::Human);
+        let mut renderer = renderer(&wm);
+        let item = DesktopItem {
+            modified: i64::try_from(seconds).expect("fits"),
+            size: metadata.len(),
+            ..DesktopItem::new("photo.png", DesktopKind::File(Glyph::Image))
+        };
+        wm.set_desktop(dir.clone(), vec![item]);
+        let damage = wm.take_damage();
+        renderer.render(&wm, &damage);
+        let tile = wm.desktop_tile(0).expect("an icon");
+        let icon = crate::shell::wm::DESKTOP_ICON_TOP + crate::shell::wm::DESKTOP_ICON / 2;
+        let center = (tile.x() + tile.width() / 2, tile.y() + icon);
+        let red = |frame: &Pixmap| {
+            let color = pixel(frame, center.0, center.1);
+            color.red() > 200 && color.green() < 60 && color.blue() < 60
+        };
+        assert!(!red(renderer.frame()), "its icon meanwhile");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !renderer.take_thumbnails() {
+            assert!(Instant::now() < deadline, "the thumbnail is made");
+            let fd = renderer.thumbnails_fd().expect("a worker");
+            let mut fds = [rustix::event::PollFd::new(
+                &fd,
+                rustix::event::PollFlags::IN,
+            )];
+            let timeout = rustix::event::Timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            let _ = rustix::event::poll(&mut fds, Some(&timeout));
+        }
+        wm.damage_desktop();
+        let damage = wm.take_damage();
+        renderer.render(&wm, &damage);
+        assert!(red(renderer.frame()), "the picture itself");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Desktop icons draw over the wallpaper in both schemes, and

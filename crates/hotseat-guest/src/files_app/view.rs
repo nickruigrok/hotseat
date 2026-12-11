@@ -22,10 +22,12 @@ use tiny_skia::{Color, Pixmap, Transform};
 use super::bookmarks::{Favorite, MAX_FAVORITES, Roots};
 use super::table::{self, ICON, ICON_GAP, LIST_INSET, Press, ROW, RowLook, Selected, Table};
 use super::{
-    Column, Entry, Properties, UNTITLED, arrange, copy_into, items, label, list, list_trash,
-    move_into, move_into_as, new_folder, new_text_file, remove, rename, size_label,
+    Column, DOCUMENTS, Entry, HOME_SKELETON, Properties, UNTITLED, arrange, copy_into, home_folder,
+    home_folders, items, label, list, list_trash, move_into, move_into_as, new_folder,
+    new_text_file, remove, rename, size_label,
 };
-use crate::apps::{self, AppSources};
+use crate::app_trash::{self, TrashedApp};
+use crate::apps::{self, AppSources, Removal};
 use crate::damage::Rect;
 use crate::file_uri::TOO_MANY;
 use crate::files::open_home_folder;
@@ -34,11 +36,12 @@ use crate::shell::{ShellStyle, to_f32, to_i32};
 use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
 use crate::trash;
 use crate::ui::draw::{self, BODY, CAPTION, LabelCache, STRONG};
-use crate::ui::icons::{self, Direction, Glyph};
+use crate::ui::icons::{AppIcon, Direction, Glyph};
 use crate::ui::motion::{FAST, SmoothScroll, Tween};
 use crate::ui::open_with::{self, Choice, OpenWith, SubmenuAim};
 use crate::ui::pane;
 use crate::ui::text_field::TextField;
+use crate::ui::thumbnails::{Thumb, Thumbnails};
 use crate::ui::tokens::{CONTROL_RADIUS, MENU_RISE, PILL_RADIUS};
 use crate::ui::widgets::{
     Dwell, MenuEntry, MenuItem, NAV_ITEM_GAP, NAV_ITEM_HEIGHT, PropertiesLayout, Ui, draw_marquee,
@@ -563,9 +566,9 @@ struct Layout {
 }
 
 impl Layout {
-    /// The parts of a window `size` big, with a `notice` under the
-    /// toolbar or none, its folders opening in place when `tree`.
-    fn new(size: (i32, i32), notice: bool, tree: bool) -> Self {
+    /// The parts of a window `size` big, with a `notice` under the toolbar
+    /// or none.
+    fn new(size: (i32, i32), notice: bool) -> Self {
         let sheet = pane::sheet(size, true);
         let (sx, sw) = (sheet.x(), sheet.width());
         let tool = |x| Rect::new_clamped(x, TOOL_TOP, TOOL_BUTTON, TOOL_BUTTON);
@@ -592,7 +595,7 @@ impl Layout {
             hidden,
             search,
             crumbs: (up.right() + GUTTER, new_folder.x() - GUTTER),
-            table: Table::new(area, tree),
+            table: Table::new(area),
         }
     }
 }
@@ -605,7 +608,11 @@ pub struct FilesView {
     client: Option<ShellClient>,
     /// Where an open Quick Look listens, told of the selection.
     quick_look: Option<PathBuf>,
+    /// The pictures' thumbnails its rows show.
+    thumbnails: Thumbnails,
     home: PathBuf,
+    /// The home's own folders, by name ([`super::home_folders`]).
+    folders: Vec<OsString>,
     /// Where the Applications view finds the apps installed, as the
     /// Start menu does, and shortcuts' and apps' icons.
     apps: AppSources,
@@ -691,17 +698,18 @@ pub struct FilesView {
 
 impl FilesView {
     /// Files on a desktop described by `info`, for the user whose home is
-    /// `home`, open at the files folder, made if it isn't there yet.
-    /// Without a client, files neither open nor download.
+    /// `home`, open at its Documents, made if it isn't there yet. Without a
+    /// client, files neither open nor download.
     #[must_use]
     pub fn new(info: ShellInfo, home: PathBuf) -> Self {
         let (width, height) = super::WINDOW_SIZE;
-        let dir = info.files_dir.clone();
+        let dir = home.join(DOCUMENTS);
         // A folder that can't be made says so when it is listed.
         let _ = std::fs::create_dir_all(&dir);
         let roots = Roots {
             home: home.clone(),
             files: info.files_dir.clone(),
+            folders: home_folders(Path::new(HOME_SKELETON)),
         };
         let apps = AppSources {
             dirs: apps::default_dirs(&home),
@@ -715,8 +723,10 @@ impl FilesView {
             info,
             client: None,
             quick_look: None,
+            thumbnails: Thumbnails::default(),
             apps,
             favorites: roots.load(),
+            folders: roots.folders,
             home,
             dir: dir.clone(),
             listing: Listing::Folder,
@@ -770,12 +780,12 @@ impl FilesView {
         view
     }
 
-    /// Opens at `dir` instead of the files folder, such as a folder on the
+    /// Opens at `dir` instead of Documents, such as a folder on the
     /// desktop; a folder that doesn't list says so and stays at the files
     /// folder.
     #[must_use]
     pub fn at(mut self, dir: PathBuf) -> Self {
-        if dir == self.home.join("Desktop") && !dir.exists() {
+        if self.home_folder(&dir).is_some() && !dir.exists() {
             let _ = std::fs::create_dir_all(&dir);
         }
         let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
@@ -783,7 +793,7 @@ impl FilesView {
         self
     }
 
-    /// Opens at the Trash instead of the files folder.
+    /// Opens at the Trash instead of Documents.
     #[must_use]
     pub fn trash(mut self) -> Self {
         self.show(trash::files_dir(&self.home));
@@ -801,7 +811,7 @@ impl FilesView {
         self
     }
 
-    /// Opens at the Applications view instead of the files folder.
+    /// Opens at the Applications view instead of Documents.
     #[must_use]
     pub fn applications(mut self) -> Self {
         self.open_applications(History::Push);
@@ -838,6 +848,15 @@ impl FilesView {
         self
     }
 
+    /// Takes the home's own folders from the home skeleton at `skel` in
+    /// place of the image's ([`HOME_SKELETON`]).
+    #[must_use]
+    pub fn with_home_skeleton(mut self, skel: &Path) -> Self {
+        self.folders = home_folders(skel);
+        self.favorites = self.roots().load();
+        self
+    }
+
     // ---- Places and navigation ----------------------------------------------
 
     /// The home and the files folder, where Favorites are kept.
@@ -845,6 +864,7 @@ impl FilesView {
         Roots {
             home: self.home.clone(),
             files: self.info.files_dir.clone(),
+            folders: self.folders.clone(),
         }
     }
 
@@ -979,11 +999,10 @@ impl FilesView {
         if *path == trash::files_dir(&self.home) {
             return "Trash".to_owned();
         }
-        let roots = self.roots();
         self.favorites
             .iter()
             .find(|favorite| matches!(favorite, Favorite::Folder { path: at, .. } if at == path))
-            .map_or_else(|| label(path), |favorite| roots.label(favorite))
+            .map_or_else(|| label(path), Roots::label)
     }
 
     /// Watches `dir` and the folders opened in place in it for changes,
@@ -1117,13 +1136,13 @@ impl FilesView {
         }
     }
 
-    /// The folder of `place`, made first should it be one made on first
-    /// use, the Desktop or Downloads; a Favorite only while it is a real
-    /// folder, reached through no link. On failure, `None` with a notice.
+    /// The folder of `place`, made first should it be one of the home's
+    /// own, made on first use; a Favorite only while it is
+    /// a real folder, reached through no link. On failure, `None` with a
+    /// notice.
     fn place_dir(&mut self, place: Place) -> Option<PathBuf> {
         let path = self.place_path(place)?;
-        let made_on_use = [self.home.join("Desktop"), self.home.join("Downloads")];
-        if made_on_use.contains(&path)
+        if self.home_folder(&path).is_some()
             && let Err(error) = std::fs::create_dir_all(&path)
         {
             self.notice = failed("create", &[(label(&path), error)]);
@@ -1449,6 +1468,30 @@ impl FilesView {
             .collect()
     }
 
+    /// Which of the home's own folders ([`super::home_folders`]) `path` is.
+    fn home_folder(&self, path: &Path) -> Option<&OsStr> {
+        home_folder(&self.home, &self.folders, path)
+    }
+
+    /// The first of `paths` that is one of the home's own folders, which
+    /// are never deleted, moved, cut or renamed.
+    fn kept_folder(&self, paths: &[PathBuf]) -> Option<&OsStr> {
+        paths.iter().find_map(|path| self.home_folder(path))
+    }
+
+    /// Whether `paths` hold one of the home's own folders, which says so in
+    /// a notice: what was asked of them is refused.
+    fn refuse_kept(&mut self, paths: &[PathBuf]) -> bool {
+        let Some(folder) = self.kept_folder(paths) else {
+            return false;
+        };
+        self.notice = Some(format!(
+            "{} is one of your home's own folders, so it stays where it is.",
+            folder.to_string_lossy()
+        ));
+        true
+    }
+
     /// Scrolls the list so the row of `name` shows.
     fn reveal(&mut self, name: &OsStr) {
         if let Some(position) = self.position(name) {
@@ -1471,7 +1514,7 @@ impl FilesView {
     }
 
     fn layout(&self) -> Layout {
-        Layout::new(self.size, self.notice.is_some(), self.tree_view())
+        Layout::new(self.size, self.notice.is_some())
     }
 
     /// The list's height with every row shown.
@@ -1564,7 +1607,7 @@ impl FilesView {
 
     /// The apps that open `name`, its default first, when it alone is
     /// selected and is a regular file; none when the desktop can't say.
-    fn handlers(&mut self, name: &OsStr) -> Vec<FileHandler> {
+    fn handlers(&mut self, name: &OsStr) -> Vec<(FileHandler, AppIcon)> {
         let regular = self
             .entry(name)
             .is_some_and(|entry| entry.regular && !entry.is_folder());
@@ -1572,13 +1615,36 @@ impl FilesView {
             return Vec::new();
         }
         let path = self.dir.join(name);
-        self.client
+        let handlers = self
+            .client
             .as_mut()
             .and_then(|client| client.handlers(&path).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if handlers.is_empty() {
+            return Vec::new();
+        }
+        // Each app's icon as the Applications view finds it; an app read
+        // since only by the shell gets its initial.
+        let apps = self.apps.apps();
+        handlers
+            .into_iter()
+            .map(|handler| {
+                let icon = apps.iter().find(|app| app.id == handler.id).map_or_else(
+                    || {
+                        AppIcon::for_app(&apps::AppEntry {
+                            id: handler.id.clone(),
+                            name: handler.name.clone(),
+                            ..apps::AppEntry::default()
+                        })
+                    },
+                    AppIcon::for_app,
+                );
+                (handler, icon)
+            })
+            .collect()
     }
 
-    /// The selected item's path in the files folder, joined with `/`, when
+    /// The selected item's path in the home, joined with `/`, when
     /// it alone is selected and is a regular file the person can download.
     fn download_path(&self) -> Option<String> {
         let name = self.only_selected()?;
@@ -1594,7 +1660,8 @@ impl FilesView {
                 _ => None,
             })
             .collect();
-        Some(segments?.join("/"))
+        // A hidden file, or one in a hidden folder, never leaves the Seat.
+        Some(segments?.join("/")).filter(|path| hotseat_proto::file_path_segments(path).is_ok())
     }
 
     fn download(&mut self) {
@@ -1639,6 +1706,9 @@ impl FilesView {
     /// pasted, or copied.
     fn set_clipboard(&mut self, cut: bool) {
         let paths = self.target_paths();
+        if cut && self.refuse_kept(&paths) {
+            return;
+        }
         if !paths.is_empty() {
             self.clipboard = Clipboard::Own {
                 cut,
@@ -1735,6 +1805,16 @@ impl FilesView {
     /// Moves `paths` to the Trash, so `Ctrl+Z` takes it back; whether all
     /// of them went.
     fn move_to_trash(&mut self, paths: &[PathBuf]) -> bool {
+        if self.in_applications() {
+            let ids: Vec<String> = paths
+                .iter()
+                .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+                .collect();
+            return self.trash_apps(&ids);
+        }
+        if self.refuse_kept(paths) {
+            return false;
+        }
         let mut trashed = Vec::new();
         let mut failures = Vec::new();
         let files = trash::files_dir(&self.home);
@@ -1763,26 +1843,100 @@ impl FilesView {
         all
     }
 
-    /// Moves the Trash's items `names` back where they were.
+    /// Moves the Trash's items `names` back where they were; a package's
+    /// app, whose entry's copy is in the Trash, is shown again instead.
     fn restore(&mut self, names: &[OsString]) {
+        let apps = self.trashed_apps();
         let failures = names
             .iter()
             .filter_map(|name| {
-                let error = trash::restore_from_trash(&self.home, name).err()?;
-                Some((self.shown_label(name), error))
+                let restored = match apps.iter().find(|(trashed, _)| trashed == name) {
+                    Some((_, app)) if app.package => app_trash::unhide(&self.home, &app.id)
+                        .and_then(|()| trash::delete_permanently(&self.home, name)),
+                    _ => trash::restore_from_trash(&self.home, name).map(drop),
+                };
+                Some((self.shown_label(name), restored.err()?))
             })
             .collect();
         self.finish("restore", (Vec::new(), failures));
     }
 
     fn empty_trash(&mut self) {
-        let failures = trash::empty_trash(&self.home)
+        let apps = self.trashed_apps();
+        let emptied = trash::empty_trash(&self.home);
+        if emptied.is_ok() {
+            for (_, app) in &apps {
+                self.remove_app(app);
+            }
+        }
+        let failures = emptied
             .err()
             .map(|error| ("Trash".to_owned(), error))
             .into_iter()
             .collect();
         self.forget_deleted();
         self.finish("empty", (Vec::new(), failures));
+    }
+
+    /// The apps in the Trash ([`app_trash::trashed_app`]), by their names
+    /// there.
+    fn trashed_apps(&self) -> Vec<(OsString, TrashedApp)> {
+        trash::list_trash(&self.home)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                let app = app_trash::trashed_app(&self.home, &item)?;
+                Some((item.name, app))
+            })
+            .collect()
+    }
+
+    /// Finishes removing `app`, deleted from the Trash: uninstalls a
+    /// package's, which the desktop does, or clears the person's own
+    /// app's folders.
+    fn remove_app(&mut self, app: &TrashedApp) {
+        if !app.package {
+            app_trash::sweep_data(&self.home, &[&app.id]);
+            return;
+        }
+        let request = ShellRequest::UninstallApp {
+            app_id: app.id.clone(),
+        };
+        let asked = self.client.as_mut().map(|client| client.request(&request));
+        if let Some(Err(error)) = asked {
+            self.notice = failed("uninstall", &[(app.id.clone(), error)]);
+        }
+    }
+
+    /// How the app `id` may be removed, as the desktop says; none for one
+    /// that came with the Seat.
+    fn app_removal(&mut self, id: &OsStr) -> Option<Removal> {
+        let id = id.to_str()?;
+        self.client.as_mut()?.removal(id).ok().flatten()
+    }
+
+    /// Moves the apps `ids` the person may remove to the Trash
+    /// ([`app_trash`]); whether all of them went.
+    fn trash_apps(&mut self, ids: &[String]) -> bool {
+        let mut failures = Vec::new();
+        for id in ids {
+            let removal = self.app_removal(OsStr::new(id));
+            let label = self.shown_label(OsStr::new(id));
+            let trashed = match removal {
+                Some(Removal::Entry(path)) => trash::move_to_trash(&self.home, &path).map(drop),
+                Some(Removal::Package(entry)) => app_trash::hide_package(&self.home, id, &entry),
+                None => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "it came with the Seat, so it stays",
+                )),
+            };
+            if let Err(error) = trashed {
+                failures.push((label, error));
+            }
+        }
+        let all = failures.is_empty();
+        self.finish("move to the Trash", (Vec::new(), failures));
+        all
     }
 
     /// Drops from what `Ctrl+Z` takes back the moves to the Trash of items
@@ -2001,6 +2155,9 @@ impl FilesView {
 
     /// Starts renaming `name` in place, its stem selected.
     fn start_rename(&mut self, name: &OsStr) {
+        if !self.in_trash() && self.refuse_kept(&[self.dir.join(name)]) {
+            return;
+        }
         let Some(entry) = self.entry(name) else {
             return;
         };
@@ -2067,17 +2224,31 @@ impl FilesView {
 
     /// Deletes `names` for good, from the Trash or the folder.
     fn delete(&mut self, names: &[OsString]) {
-        let failures = names
-            .iter()
-            .filter_map(|name| {
-                let deleted = if self.in_trash() {
-                    trash::delete_permanently(&self.home, name)
-                } else {
-                    remove(&self.dir.join(name))
-                };
-                Some((self.shown_label(name), deleted.err()?))
-            })
-            .collect();
+        let paths: Vec<PathBuf> = names.iter().map(|name| self.dir.join(name)).collect();
+        if !self.in_trash() && self.refuse_kept(&paths) {
+            return;
+        }
+        let apps = if self.in_trash() {
+            self.trashed_apps()
+        } else {
+            Vec::new()
+        };
+        let mut failures = Vec::new();
+        for name in names {
+            let deleted = if self.in_trash() {
+                trash::delete_permanently(&self.home, name)
+            } else {
+                remove(&self.dir.join(name))
+            };
+            match deleted {
+                Ok(()) => {
+                    if let Some((_, app)) = apps.iter().find(|(trashed, _)| trashed == name) {
+                        self.remove_app(app);
+                    }
+                }
+                Err(error) => failures.push((self.shown_label(name), error)),
+            }
+        }
         if self.in_trash() {
             self.forget_deleted();
         }
@@ -2098,9 +2269,18 @@ impl FilesView {
 
     /// The menu for a right click on the row of `target`, with an `Open
     /// with` submenu of `handlers`, its default first, when it has any.
-    fn item_menu(&self, at: (i32, i32), target: OsString, handlers: Vec<FileHandler>) -> Menu {
+    fn item_menu(
+        &self,
+        at: (i32, i32),
+        target: OsString,
+        (handlers, removable): (Vec<(FileHandler, AppIcon)>, bool),
+    ) -> Menu {
         if self.in_applications() {
-            return Menu::new(at, vec![vec![Line::Item(Item::Open)]], Some(target));
+            let mut groups = vec![vec![Line::Item(Item::Open)]];
+            if removable {
+                groups.push(vec![Line::Item(Item::MoveToTrash)]);
+            }
+            return Menu::new(at, groups, Some(target));
         }
         if self.in_trash() {
             let restore = vec![Line::Item(Item::Restore)];
@@ -2118,16 +2298,24 @@ impl FilesView {
         if self.download_path().is_some() {
             open.push(Line::Item(Item::Download));
         }
-        let mut edit = vec![Line::Item(Item::Cut), Line::Item(Item::Copy)];
+        // The home's own folders stay: nothing offers to move or remove them.
+        let kept = self.kept_folder(&self.target_paths()).is_some();
+        let mut edit = if kept {
+            vec![Line::Item(Item::Copy)]
+        } else {
+            vec![Line::Item(Item::Cut), Line::Item(Item::Copy)]
+        };
         if self.clipboard.has_files() {
             edit.push(Line::Item(Item::Paste));
         }
         edit.push(Line::Item(Item::CopyPath));
         let mut change = Vec::new();
-        if self.selected.len() == 1 {
+        if self.selected.len() == 1 && !kept {
             change.push(Line::Item(Item::Rename));
         }
-        change.push(Line::Item(Item::MoveToTrash));
+        if !kept {
+            change.push(Line::Item(Item::MoveToTrash));
+        }
         let mut properties = vec![Line::Item(Item::Properties)];
         if self.selected.len() == 1 && self.can_add_to_sidebar(&self.dir.join(&target)) {
             properties.insert(0, Line::Item(Item::AddToSidebar));
@@ -2551,9 +2739,10 @@ impl FilesView {
     fn drop_target(&self, action: Option<Action>, paths: &[PathBuf]) -> Option<Target> {
         let dir = match action {
             Some(Action::Place(Place::Trash)) => {
-                let trashable = paths
-                    .iter()
-                    .all(|path| trash::is_trashable(&self.home, path));
+                let trashable = self.kept_folder(paths).is_none()
+                    && paths
+                        .iter()
+                        .all(|path| trash::is_trashable(&self.home, path));
                 return trashable.then_some(Target::Trash);
             }
             // Only folders known to be pinnable pin: another app's files
@@ -2750,7 +2939,8 @@ impl FilesView {
                 self.select_only(&name);
             }
             let handlers = self.handlers(&name);
-            self.menu = Some(self.item_menu(at, name, handlers));
+            let removable = self.in_applications() && self.app_removal(&name).is_some();
+            self.menu = Some(self.item_menu(at, name, (handlers, removable)));
         } else if matches!(hovered, Some(Action::Background | Action::RenameField)) {
             self.clear_selection();
             self.menu = Some(self.background_menu(at));
@@ -3389,13 +3579,17 @@ impl AppView for FilesView {
     }
 
     fn watch_fds(&self) -> Vec<BorrowedFd<'_>> {
-        self.watch.fd().into_iter().collect()
+        self.watch
+            .fd()
+            .into_iter()
+            .chain(self.thumbnails.wake_fd())
+            .collect()
     }
 
     fn on_watch(&mut self) -> bool {
         // Shown once the burst settles, at the watch's deadline.
         self.watch.drain();
-        false
+        self.thumbnails.take_ready()
     }
 
     fn finish_animations(&mut self) {
@@ -3706,21 +3900,13 @@ impl FilesView {
             let rect = Rect::new_clamped(8, *y, width - 16, NAV_ITEM_HEIGHT);
             let color = ui.nav_item(rect, text, selected == Some(place), Action::Place(place));
             let center = (rect.x() + 20, rect.y() + NAV_ITEM_HEIGHT / 2);
-            if let Some(glyph) = glyph {
-                ui.glyph(glyph, center, color);
-            } else {
-                // The Applications view, drawn as the launcher's grid.
-                let square =
-                    Rect::new_clamped(center.0 - ICON / 2, center.1 - ICON / 2, ICON, ICON);
-                let transform = ui.transform();
-                icons::launcher_glyph(ui.pixmap(), square, color, transform);
-            }
+            ui.glyph(glyph, center, color);
             *y += pitch;
         };
-        item(ui, &mut y, Place::Home, "Home", Some(Glyph::Home));
+        item(ui, &mut y, Place::Home, "Home", Glyph::Home);
         let first = y;
         for (index, favorite) in self.favorites.iter().enumerate() {
-            let text = roots.label(favorite);
+            let text = Roots::label(favorite);
             item(
                 ui,
                 &mut y,
@@ -4102,9 +4288,11 @@ impl FilesView {
             return;
         }
         let now = SystemTime::now();
+        self.thumbnails.begin_pass();
         for position in table.visible(self.scroll.offset(), self.shown.len()) {
             self.row(ui, table, position, now);
         }
+        self.thumbnails.end_pass();
         let Some(name) = self.rename.as_ref().map(|rename| rename.name.clone()) else {
             return;
         };
@@ -4162,7 +4350,18 @@ impl FilesView {
                 .as_ref()
                 .is_none_or(|rename| rename.name != entry.name),
         };
-        table.draw_row(ui, entry, &look, now);
+        let thumb = self.thumb(entry, ui.scale());
+        table.draw_row(ui, (entry, thumb.as_ref()), &look, now);
+    }
+
+    /// The thumbnail `entry`'s row shows in place of its icon when it is
+    /// a picture, once made: none for a link, which is shown as what it
+    /// points at, or in the Applications view.
+    fn thumb(&self, entry: &Entry, scale: i32) -> Option<Thumb> {
+        if self.in_applications() {
+            return None;
+        }
+        table::thumb(&self.thumbnails, &self.dir, entry, scale)
     }
 }
 
@@ -4185,6 +4384,7 @@ fn draw_menu(ui: &mut Ui<'_, Action>, menu: &Menu, show_hidden: bool) -> (Rect, 
                 checked: (*item == Item::ToggleHidden).then_some(show_hidden),
                 danger: item.danger(),
                 submenu: *item == Item::OpenWith,
+                icon: None,
                 action: Action::Menu(index),
             }),
             Line::Caption(text) => MenuEntry::Caption(text),

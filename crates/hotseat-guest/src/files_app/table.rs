@@ -21,6 +21,7 @@ use crate::files::open_dir;
 use crate::shell::{Palette, to_f32};
 use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, LabelCache, with_alpha};
 use crate::ui::icons::{Direction, Glyph};
+use crate::ui::thumbnails::{self, Thumb, Thumbnails};
 use crate::ui::tokens::{CONTROL_RADIUS, DOUBLE_CLICK, DOUBLE_CLICK_SLOP};
 use crate::ui::widgets::Ui;
 use crate::wayland::keys::{KEY_DOWN, KEY_END, KEY_HOME, KEY_PAGEDOWN, KEY_UP};
@@ -68,9 +69,6 @@ pub(crate) struct Table {
     content: (i32, i32),
     /// The columns shown, each with its left and width, Name first.
     columns: Vec<(Column, i32, i32)>,
-    /// Whether folders open in place, which indents every row past the
-    /// disclosure column.
-    tree: bool,
 }
 
 /// How one row is drawn.
@@ -111,9 +109,17 @@ pub(crate) type Spot<'a, A> = (Rect, Option<(i32, i32)>, &'a mut Vec<(Rect, A)>)
 
 impl Table {
     /// A table filling `area` of a window: its header at the top, the list
-    /// under it; `tree` when folders open in place.
-    pub(crate) fn new(area: Rect, tree: bool) -> Self {
-        let content = (area.x() + 20, area.width() - 40);
+    /// under it. Top-level icons align flush with the Name header; expandable
+    /// folders place their disclosure chevron in the left margin inside the
+    /// row highlight so rows never shift horizontally when folders appear or
+    /// disappear.
+    pub(crate) fn new(area: Rect) -> Self {
+        const LEFT_INSET: i32 = LIST_INSET + DISCLOSURE;
+        const RIGHT_INSET: i32 = 16;
+        let content = (
+            area.x() + LEFT_INSET,
+            area.width() - LEFT_INSET - RIGHT_INSET,
+        );
         let widths = |set: &[Column]| set.iter().map(|&column| width(column)).sum::<i32>();
         let set = COLUMN_SETS
             .into_iter()
@@ -131,7 +137,6 @@ impl Table {
             list: Rect::new_clamped(area.x(), list_top, area.width(), area.bottom() - list_top),
             content,
             columns,
-            tree,
         }
     }
 
@@ -196,19 +201,14 @@ impl Table {
         }
     }
 
-    /// How far right of the Name column `entry`'s icon is: past the
-    /// disclosure column, and one step for each folder opened in place it
-    /// is in, in a tree, but never so far the name loses its
-    /// [`NAME_ROOM`]; at its left in a flat list.
+    /// How far right of the Name column `entry`'s icon is: 0 at the top
+    /// level (flush with the Name header), and one step for each folder
+    /// opened in place it is inside, bounded so the name keeps [`NAME_ROOM`].
     pub(crate) fn indent(&self, entry: &Entry) -> i32 {
-        if !self.tree {
-            return 0;
-        }
         let deepest = self.name_width() - ICON - ICON_GAP - CELL_PADDING - NAME_ROOM;
-        let steps = to_i32_from(entry.depth).saturating_mul(INDENT);
-        DISCLOSURE
-            .saturating_add(steps)
-            .min(deepest.max(DISCLOSURE))
+        to_i32_from(entry.depth)
+            .saturating_mul(INDENT)
+            .min(deepest.max(0))
     }
 
     /// Where `entry`'s icon starts on the list's layer.
@@ -277,12 +277,13 @@ impl Table {
     }
 
     /// Draws `entry`'s row on the list's layer as `look` has it: its
-    /// selection or hover, its icon, name and columns, ages told as of
-    /// `now`, its disclosure chevron and the keyboard's ring.
+    /// selection or hover, its icon, or its picture's `thumb` once made,
+    /// its name and columns, ages told as of `now`, its disclosure chevron
+    /// and the keyboard's ring.
     pub(crate) fn draw_row<A: Copy + PartialEq>(
         &self,
         ui: &mut Ui<'_, A>,
-        entry: &Entry,
+        (entry, thumb): (&Entry, Option<&Thumb>),
         look: &RowLook<A>,
         now: SystemTime,
     ) {
@@ -311,10 +312,10 @@ impl Table {
         } else if hovered {
             ui.fill(rect, radius, fade(palette.hover));
         }
-        self.cells(ui, entry, (rect.y() + ROW / 2, look), now);
+        self.cells(ui, (entry, thumb), (rect.y() + ROW / 2, look), now);
         if let Some((open, action)) = look.disclose {
             let x = self.icon_x(entry) - DISCLOSURE;
-            let chevron = Rect::new_clamped(x - 4, rect.y(), DISCLOSURE + 4, ROW);
+            let chevron = Rect::new_clamped(x, rect.y(), DISCLOSURE, ROW);
             let lit = ui.hit(chevron, action);
             let color = if lit {
                 palette.text
@@ -326,7 +327,7 @@ impl Table {
             } else {
                 Direction::Right
             };
-            let center = (x + DISCLOSURE / 2 - 2, rect.y() + ROW / 2);
+            let center = (x + DISCLOSURE / 2, rect.y() + ROW / 2);
             ui.glyph(Glyph::SmallChevron(direction), center, fade(color));
         }
         if look.ring {
@@ -342,11 +343,12 @@ impl Table {
         }
     }
 
-    /// A row's icon, name and columns, centered on `center_y`.
+    /// A row's icon or thumbnail, name and columns, centered on
+    /// `center_y`.
     fn cells<A: Copy + PartialEq>(
         &self,
         ui: &mut Ui<'_, A>,
-        entry: &Entry,
+        (entry, thumb): (&Entry, Option<&Thumb>),
         (center_y, look): (i32, &RowLook<A>),
         now: SystemTime,
     ) {
@@ -355,12 +357,24 @@ impl Table {
         let indent = self.indent(entry);
         let icon_x = self.icon_x(entry);
         let square = Rect::new_clamped(icon_x, center_y - ICON / 2, ICON, ICON);
-        super::draw_icon(
-            ui,
-            square,
-            (entry.icon.as_ref(), entry.kind, entry.link),
-            look.cut,
-        );
+        if let Some(thumb) = thumb {
+            let (transform, dark) = (ui.transform(), palette.dark);
+            let opacity = if look.cut { 0.5 } else { 1.0 };
+            thumbnails::draw(
+                ui.pixmap(),
+                thumb,
+                square,
+                (transform, dark, opacity),
+                thumbnails::ROW,
+            );
+        } else {
+            super::draw_icon(
+                ui,
+                square,
+                (entry.icon.as_ref(), entry.kind, entry.link),
+                look.cut,
+            );
+        }
         if look.named {
             let room = self.name_width() - indent - ICON - ICON_GAP - CELL_PADDING;
             ui.label_centered(
@@ -400,6 +414,23 @@ impl Table {
             }
         }
     }
+}
+
+/// The thumbnail of `entry` in `dir` from `thumbnails`, for its row at
+/// `scale`, when it is a picture, once made: none for a link, which is
+/// shown as what it points at.
+pub(crate) fn thumb(
+    thumbnails: &Thumbnails,
+    dir: &Path,
+    entry: &Entry,
+    scale: i32,
+) -> Option<Thumb> {
+    if !entry.regular || entry.link {
+        return None;
+    }
+    let side = u32::try_from(ICON * scale).ok()?;
+    let stamp = (entry.modified?, entry.size?);
+    thumbnails.get(&dir.join(&entry.name), stamp, side)
 }
 
 /// Draws the list of `table` on `layer`, kept between frames and made

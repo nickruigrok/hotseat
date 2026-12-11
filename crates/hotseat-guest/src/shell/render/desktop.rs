@@ -15,6 +15,7 @@ use crate::shell::wm::{
 use crate::shell::{to_f32, to_i32, to_u8};
 use crate::ui::draw::{Label, LabelCache, WHITE, pixmap_height, rgb, with_alpha, wrap_lines};
 use crate::ui::text_field::TextField;
+use crate::ui::thumbnails::{self, Thumbnails};
 use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS, MENU_RISE};
 use crate::ui::widgets::{MENU_SHADOW_EXTENT, Ui};
 
@@ -91,7 +92,7 @@ pub(super) fn draw_desktop(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     labels: &mut LabelCache,
-    wrapped: &mut DesktopLabels,
+    (wrapped, thumbnails): (&mut DesktopLabels, &Thumbnails),
 ) {
     let palette = canvas.palette;
     let focused = wm.desktop_focused();
@@ -135,7 +136,18 @@ pub(super) fn draw_desktop(
             } else {
                 1.0
             };
-            canvas.icon_faded(&app_icon, icon, palette.dark, labels, opacity);
+            // A picture shows itself once its thumbnail is made.
+            let thumb = wm.desktop_file(index).and_then(|(path, stamp)| {
+                let side = u32::try_from(DESKTOP_ICON * canvas.scale).ok()?;
+                thumbnails.get(&path, stamp, side)
+            });
+            match thumb {
+                Some(thumb) => {
+                    let look = (canvas.transform, palette.dark, opacity);
+                    thumbnails::draw(&mut canvas.pixmap, &thumb, icon, look, thumbnails::DESKTOP);
+                }
+                None => canvas.icon_faded(&app_icon, icon, palette.dark, labels, opacity),
+            }
         }
         match rename {
             Some((renamed, field, text)) if renamed == index => {

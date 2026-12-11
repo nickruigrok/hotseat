@@ -1047,7 +1047,7 @@ fn images_and_file_lists_go_both_ways_between_apps_and_the_host() {
         ("image/png", png.clone(), &["image/png"][..]),
         (
             "text/uri-list",
-            b"file:///home/seat/Files/a.txt\r\n".to_vec(),
+            b"file:///home/seat/Documents/a.txt\r\n".to_vec(),
             &files[..],
         ),
     ] {
@@ -1062,7 +1062,7 @@ fn images_and_file_lists_go_both_ways_between_apps_and_the_host() {
         if offered.len() > 1 {
             assert_eq!(
                 paste(&mut client, &offer, offered[1]),
-                b"copy\nfile:///home/seat/Files/a.txt"
+                b"copy\nfile:///home/seat/Documents/a.txt"
             );
         }
         // Not as text.
@@ -1118,7 +1118,7 @@ fn an_apps_text_wins_over_its_image_of_the_same_copy() {
     );
 }
 
-const URIS: &[u8] = b"file:///home/seat/Files/q1%20report.pdf\r\n";
+const URIS: &[u8] = b"file:///home/seat/Documents/q1%20report.pdf\r\n";
 
 #[test]
 fn files_dropped_on_a_window_reach_its_app_to_copy() {
@@ -1136,9 +1136,13 @@ fn files_dropped_on_a_window_reach_its_app_to_copy() {
     client.roundtrip();
     assert_eq!(client.app.offered, ["text/uri-list"]);
     let copy = wl_data_device_manager::DndAction::Copy.bits();
+    let move_ = wl_data_device_manager::DndAction::Move.bits();
     assert_eq!(
         client.app.drag,
-        [DragEvent::SourceActions(copy), DragEvent::Enter(30.0, 40.0)]
+        [
+            DragEvent::SourceActions(copy | move_),
+            DragEvent::Enter(30.0, 40.0)
+        ]
     );
     let offer = client.app.drag_offer.clone().expect("a drag offer");
 
@@ -1563,7 +1567,7 @@ fn a_built_in_app_that_takes_no_files_lets_every_drop_go_unfinished() {
     let seat = Seat::start(Viewport::default());
     let (settings, mut from, surface, data, red) =
         built_in_beside_an_app(&seat, "Settings", || {
-            let info = shell_info(PathBuf::from("/home/seat/Files"));
+            let info = shell_info(PathBuf::from("/home/seat"));
             SettingsView::new(info, "seat".to_owned())
         });
     let to = at(&settings, 300, 200);
@@ -1595,14 +1599,14 @@ fn a_built_in_app_that_takes_no_files_lets_every_drop_go_unfinished() {
 fn files_finishes_only_a_drop_whose_files_it_read_and_took() {
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
-    let files_dir = home.0.join("Files");
+    let documents = home.0.join("Documents");
     let elsewhere = home.0.join("Elsewhere");
     std::fs::create_dir_all(&elsewhere).expect("folder");
     let dragged = elsewhere.join("report.txt");
     std::fs::write(&dragged, "report").expect("writes");
-    let (view_home, view_files) = (home.0.clone(), files_dir.clone());
+    let view_home = home.0.clone();
     let (files, mut from, surface, data, red) = built_in_beside_an_app(&seat, "Files", move || {
-        FilesView::new(shell_info(view_files), view_home)
+        FilesView::new(shell_info(view_home.clone()), view_home)
     });
     let to = at(&files, 500, 300);
 
@@ -1635,7 +1639,7 @@ fn files_finishes_only_a_drop_whose_files_it_read_and_took() {
         (from.app.finished, from.app.cancelled)
     );
     assert_eq!(from.app.cancelled, 1);
-    assert!(files_dir.join("report.txt").is_file());
+    assert!(documents.join("report.txt").is_file());
     assert!(!dragged.exists());
 
     // One it can't take, gone before it is dropped, is let go unfinished.
@@ -1660,7 +1664,7 @@ fn the_image_viewer_takes_a_picture_dragged_in_only_as_a_copy() {
     std::fs::write(&photo, picture.encode_png().expect("encodes")).expect("writes");
     let (viewer, mut from, surface, data, red) =
         built_in_beside_an_app(&seat, "Image Viewer", || {
-            let info = shell_info(PathBuf::from("/home/seat/Files"));
+            let info = shell_info(PathBuf::from("/home/seat"));
             ImageViewer::empty(ShellLink::offline(info))
         });
     let to = at(&viewer, 300, 200);
@@ -1807,9 +1811,9 @@ fn files_an_app_drags_onto_the_desktop_move_there_into_a_folder_or_into_the_tras
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
     std::fs::create_dir_all(home.0.join("Desktop/Projects")).expect("folder");
-    std::fs::create_dir_all(home.0.join("Files")).expect("files");
+    std::fs::create_dir_all(home.0.join("Documents")).expect("files");
     for name in ["a.txt", "b.txt", "c.txt"] {
-        std::fs::write(home.0.join("Files").join(name), name).expect("writes");
+        std::fs::write(home.0.join("Documents").join(name), name).expect("writes");
     }
     home.show(&seat);
     let mut client = Client::connect(&seat.socket);
@@ -1836,7 +1840,7 @@ fn files_an_app_drags_onto_the_desktop_move_there_into_a_folder_or_into_the_tras
         seat.input(InputEvent::PointerMove { x, y });
         seat.input(InputEvent::PointerDown { x, y, button });
         client.roundtrip();
-        let path = home.0.join("Files").join(name);
+        let path = home.0.join("Documents").join(name);
         client.app.copy_body = Some(format!("file://{}\r\n", path.display()).into_bytes());
         let serial = client.app.button_serial;
         start_drag(&mut client, &data, &surface, serial);
@@ -1856,7 +1860,7 @@ fn files_an_app_drags_onto_the_desktop_move_there_into_a_folder_or_into_the_tras
     assert_eq!(toast(&seat), None);
 
     // Let go anywhere else, nothing moves.
-    std::fs::write(home.0.join("Files/d.txt"), "d").expect("writes");
+    std::fs::write(home.0.join("Documents/d.txt"), "d").expect("writes");
     let (x, y) = at(&window, 30, 40);
     seat.input(InputEvent::PointerDown { x, y, button });
     client.roundtrip();
@@ -1871,7 +1875,7 @@ fn files_an_app_drags_onto_the_desktop_move_there_into_a_folder_or_into_the_tras
     });
     client.roundtrip();
     assert_eq!(client.app.cancelled, 1, "the taskbar takes no files");
-    assert!(home.0.join("Files/d.txt").is_file());
+    assert!(home.0.join("Documents/d.txt").is_file());
 }
 
 /// Drags the file at `path` out of `client`'s window, allowing only
@@ -1924,8 +1928,8 @@ fn drag_list_to(
 fn files_an_app_drags_onto_the_desktop_are_copied_unless_it_allows_a_move() {
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
-    std::fs::create_dir_all(home.0.join("Files")).expect("files");
-    let a = home.0.join("Files/a.txt");
+    std::fs::create_dir_all(home.0.join("Documents")).expect("files");
+    let a = home.0.join("Documents/a.txt");
     std::fs::write(&a, "a").expect("writes");
     home.show(&seat);
     let mut client = Client::connect(&seat.socket);
@@ -2035,8 +2039,8 @@ fn a_file_dragged_from_the_desktop_folder_onto_the_desktop_moves_to_where_it_is_
 fn a_paste_on_the_desktop_is_done_off_the_compositor_thread_and_shown_once_done() {
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
-    std::fs::create_dir_all(home.0.join("Files")).expect("files");
-    let a = home.0.join("Files/a.txt");
+    std::fs::create_dir_all(home.0.join("Documents")).expect("files");
+    let a = home.0.join("Documents/a.txt");
     std::fs::write(&a, "a").expect("writes");
     home.show(&seat);
     let (jobs_out, jobs) = unbounded();
@@ -2087,8 +2091,8 @@ fn a_paste_on_the_desktop_is_done_off_the_compositor_thread_and_shown_once_done(
 fn an_apps_drop_on_the_desktop_hears_it_finished_only_once_its_files_land() {
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
-    std::fs::create_dir_all(home.0.join("Files")).expect("files");
-    let a = home.0.join("Files/a.txt");
+    std::fs::create_dir_all(home.0.join("Documents")).expect("files");
+    let a = home.0.join("Documents/a.txt");
     std::fs::write(&a, "a").expect("writes");
     home.show(&seat);
     let (jobs_out, jobs) = unbounded();
@@ -2131,7 +2135,7 @@ fn an_apps_drop_on_the_desktop_hears_it_finished_only_once_its_files_land() {
     assert!(home.0.join("Desktop/a.txt").is_file());
 
     // Refused for want of room, it never landed.
-    let b = home.0.join("Files/b.txt");
+    let b = home.0.join("Documents/b.txt");
     std::fs::write(&b, "b").expect("writes");
     seat.with(|compositor| compositor.set_desktop_jobs(Box::new(Some)));
     drag_file_to(
@@ -2152,10 +2156,10 @@ fn an_apps_drop_into_a_desktop_folder_gone_before_it_lands_is_cancelled_and_move
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
     std::fs::create_dir_all(home.0.join("Desktop/Projects")).expect("folder");
-    std::fs::create_dir_all(home.0.join("Files")).expect("files");
+    std::fs::create_dir_all(home.0.join("Documents")).expect("files");
     let paths: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"]
         .iter()
-        .map(|name| home.0.join("Files").join(name))
+        .map(|name| home.0.join("Documents").join(name))
         .collect();
     for path in &paths {
         std::fs::write(path, "x").expect("writes");
@@ -2440,8 +2444,8 @@ fn toast(seat: &Seat) -> Option<String> {
 fn files_copied_on_the_desktop_paste_in_an_app_and_an_apps_cut_pastes_on_the_desktop_once() {
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
-    std::fs::create_dir_all(home.0.join("Files")).expect("files");
-    std::fs::write(home.0.join("Files/a.txt"), "a").expect("writes");
+    std::fs::create_dir_all(home.0.join("Documents")).expect("files");
+    std::fs::write(home.0.join("Documents/a.txt"), "a").expect("writes");
     home.show(&seat);
     let mut client = Client::connect(&seat.socket);
     open_red_window(&mut client);
@@ -2481,7 +2485,7 @@ fn files_copied_on_the_desktop_paste_in_an_app_and_an_apps_cut_pastes_on_the_des
 
     // Cut in the app, a file pastes on the desktop, moved, and the
     // clipboard empties.
-    let a = home.0.join("Files/a.txt");
+    let a = home.0.join("Documents/a.txt");
     client.app.copy_body = Some(format!("cut\nfile://{}", a.display()).into_bytes());
     let source = manager.create_data_source(&client.queue.handle(), ());
     source.offer("x-special/gnome-copied-files".to_owned());
@@ -2661,7 +2665,7 @@ fn a_shortcut_opened_from_files_starts_its_app_as_the_desktop_does() {
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
     home.show(&seat);
-    let files = home.0.join("Files");
+    let files = home.0.join("Documents");
     std::fs::create_dir_all(&files).expect("files");
     let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=App\nExec={exec}\n");
     std::fs::write(
@@ -2688,7 +2692,7 @@ fn a_folder_opened_by_its_path_opens_in_files() {
     let seat = Seat::start(Viewport::default());
     let home = DesktopHome::new();
     home.show(&seat);
-    let reports = home.0.join("Files/Reports");
+    let reports = home.0.join("Documents/Reports");
     std::fs::create_dir_all(&reports).expect("folder");
     let path = reports.clone();
     seat.with(move |compositor| compositor.open_file(&path, None))
@@ -3667,7 +3671,7 @@ fn a_built_in_app_draws_redraws_on_a_click_and_exits_on_close() {
                 scheme: ColorScheme::Light,
                 viewport: Viewport::default(),
                 xwayland_active: false,
-                files_dir: PathBuf::from("/home/seat/Files"),
+                files_dir: PathBuf::from("/home/seat"),
                 apps_count: 0,
                 browser: String::new(),
                 version: "0.0.0".to_owned(),

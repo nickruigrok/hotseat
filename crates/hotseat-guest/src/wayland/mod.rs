@@ -305,8 +305,8 @@ pub struct DesktopJob {
 /// What a [`DesktopJob`] does.
 #[derive(Debug)]
 enum DesktopWork {
-    /// Copies the host's drop, `paths` in `files`, onto the desktop or
-    /// into its folder `folder`.
+    /// Moves the host's drop, `paths` staged in `files`, onto the desktop
+    /// or into its folder `folder`.
     Receive {
         files: FilesRoot,
         paths: Vec<String>,
@@ -414,6 +414,8 @@ pub struct Compositor {
     /// container.
     app_sources: Option<AppSources>,
     apps_watch: DirWatch,
+    /// Quick Look's off-thread selection notifier while open.
+    quick_look: Option<crate::preview_app::Notifier>,
     /// What a person chose of the desktop's look on the desktop itself,
     /// such as the taskbar's edge, for the session to keep as it keeps
     /// what they choose in Settings.
@@ -490,6 +492,7 @@ impl Compositor {
             desktop_watch: DirWatch::new(),
             app_sources: None,
             apps_watch: DirWatch::new(),
+            quick_look: None,
             theme_choice: None,
             cpu_times: CpuTimes::default(),
             desktop_jobs: None,
@@ -662,6 +665,60 @@ impl Compositor {
         self.open_guest_app("preview", &[leaf.into()])
     }
 
+    /// Shows the file or folder at `path` on the desktop in the Quick Look
+    /// already open, in place, as Files' selection does, without blocking
+    /// the compositor thread.
+    fn follow_in_quick_look(&self, path: &Path) {
+        if let Some(notifier) = &self.quick_look {
+            notifier.notify(path.to_path_buf());
+        }
+    }
+
+    /// Takes what woke the desktop's watches, `ready` in the order
+    /// [`Compositor::turn`] polls them: the desktop's folder, the apps'
+    /// folders, and its pictures' thumbnails, made since, drawn.
+    fn take_watches(&mut self, ready: [bool; 3]) {
+        if ready[0] {
+            self.desktop_watch.drain();
+        }
+        if ready[1] {
+            self.apps_watch.drain();
+        }
+        if ready[2] && self.renderer.take_thumbnails() {
+            self.state.wm.damage_desktop();
+            self.state.wm_has_damage = true;
+        }
+    }
+
+    /// Tells the Quick Look listening at `socket`, run as `user` if not
+    /// the guest's own, of the desktop's selection while it is open.
+    pub fn set_quick_look(&mut self, socket: PathBuf, user: Option<u32>) {
+        self.quick_look = Some(crate::preview_app::Notifier::new(socket, user));
+    }
+
+    /// Empties the Trash from the desktop, uninstalling any trashed package
+    /// apps and sweeping personal app data inside the app container.
+    fn empty_desktop_trash(&mut self) {
+        let failed = "Couldn't empty the Trash".to_owned();
+        let Some(apps) = self.change_desktop(failed, DesktopDir::empty_trash) else {
+            return;
+        };
+        for app in apps {
+            let entry = app.package.then(|| {
+                self.app_sources
+                    .as_ref()
+                    .and_then(|sources| sources.package_entry(&app.id))
+            });
+            let mut args: Vec<OsString> = vec![app.id.into()];
+            if let Some(Some(path)) = entry {
+                args.push(path.into_os_string());
+            }
+            if let Err(error) = self.open_guest_app("uninstall", &args) {
+                tracing::warn!(%error, "couldn't finish removing a trashed app");
+            }
+        }
+    }
+
     /// Shows the file at `path` on the desktop in Quick Look; what fails
     /// says so in a toast.
     fn preview_from_desktop(&mut self, path: &Path) {
@@ -720,6 +777,8 @@ impl Compositor {
     /// Shows the icons of `desktop` under the windows, kept up to date with
     /// its folder.
     pub fn set_desktop(&mut self, desktop: DesktopDir) {
+        self.renderer
+            .confine_thumbnails(desktop.home().to_path_buf(), desktop.owner_uid());
         self.state.wm.set_desktop_layout(desktop.load_layout());
         self.desktop_watch.set_paths(desktop.watched());
         self.desktop = Some(desktop);
@@ -871,7 +930,7 @@ impl Compositor {
         match done.0 {
             Done::Received(Ok(_)) => {}
             Done::Received(Err(error)) => {
-                let text = "Couldn't copy the dropped files to Desktop".to_owned();
+                let text = "Couldn't move the dropped files to Desktop".to_owned();
                 self.report_failure(&error, text);
             }
             Done::Pasted { cut, paths, pasted } => {
@@ -941,6 +1000,7 @@ impl Compositor {
                 }
             }
             ShellAction::Preview(path) => self.preview_from_desktop(&path),
+            ShellAction::FollowSelection(path) => self.follow_in_quick_look(&path),
             ShellAction::OpenDesktopFileWith { path, app_id } => {
                 if let Err(error) = self.open_file(&path, Some(&app_id)) {
                     let app = self.app_name(&app_id);
@@ -1002,10 +1062,7 @@ impl Compositor {
                     self.state.wm.paste_into_desktop_rename(line);
                 }
             }
-            ShellAction::EmptyTrash => {
-                let failed = "Couldn't empty the Trash".to_owned();
-                self.change_desktop(failed, DesktopDir::empty_trash);
-            }
+            ShellAction::EmptyTrash => self.empty_desktop_trash(),
             ShellAction::DesktopRefresh => {
                 // Apps just installed or edited show too.
                 self.reload_apps();
@@ -1199,7 +1256,12 @@ impl Compositor {
 
     /// Opens the built-in app `name` with `args`: the guest is Files and
     /// Settings too, run as the apps' user.
-    fn open_guest_app(&mut self, name: &str, args: &[OsString]) -> io::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// When the guest's own program can't be found, or the app can't be
+    /// started.
+    pub fn open_guest_app(&mut self, name: &str, args: &[OsString]) -> io::Result<()> {
         std::env::current_exe().and_then(|program| {
             let args: Vec<OsString> = std::iter::once(name.into())
                 .chain(args.iter().cloned())
@@ -1211,7 +1273,7 @@ impl Compositor {
         })
     }
 
-    /// Copies the host's drop at screen point `x`, `y`, `paths` in
+    /// Moves the host's drop at screen point `x`, `y`, `paths` staged in
     /// `files`, onto the desktop or into its folder there
     /// ([`Compositor::finish_desktop_job`] shows them). Whether the desktop
     /// took them: not when a window, the taskbar or a popup is there.
@@ -1342,7 +1404,11 @@ impl Compositor {
         };
         let (extra_ready, x11_ready, io_ready, watches_ready) = {
             let display_fd = self.display.as_fd();
-            let watch_fds = [self.desktop_watch.fd(), self.apps_watch.fd()];
+            let watch_fds = [
+                self.desktop_watch.fd(),
+                self.apps_watch.fd(),
+                self.renderer.thumbnails_fd(),
+            ];
             // The X11 display while no Xwayland runs, or the Xwayland that
             // does.
             let x11_fd = match &self.x11_server {
@@ -1392,12 +1458,7 @@ impl Compositor {
                 .map(|index| index.and_then(|index| fds.get(index)).is_some_and(ready));
             (extra_ready, x11_ready, io_ready, watches_ready)
         };
-        if watches_ready[0] {
-            self.desktop_watch.drain();
-        }
-        if watches_ready[1] {
-            self.apps_watch.drain();
-        }
+        self.take_watches(watches_ready);
         self.accept_clients();
         loop {
             match self.display.dispatch_clients(&mut self.state) {
@@ -1998,9 +2059,11 @@ impl Compositor {
         true
     }
 
-    /// Drags the files of `uri_list`, a `text/uri-list`, onto the app under
-    /// screen point `x`, `y` and drops them there, to copy. `false` when no
-    /// app that takes drops is there.
+    /// Drags the files of `uri_list`, a `text/uri-list` of files staged for
+    /// the drop, onto the app under screen point `x`, `y` and drops them
+    /// there: to move when the app prefers it, as Files does to take them
+    /// into its folder, else to copy, as an app that only opens them reads
+    /// them where they are. `false` when no app that takes drops is there.
     pub fn drop_files(&mut self, x: u16, y: u16, uri_list: &[u8]) -> bool {
         self.state
             .drop_uris(i32::from(x), i32::from(y), Arc::from(uri_list))

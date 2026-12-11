@@ -157,8 +157,7 @@ mod guest {
         /// their accessibility trees too.
         #[arg(long, default_value = "dbus-daemon")]
         dbus_daemon: OsString,
-        /// Where files put on the Seat go; by default `Files` in the apps'
-        /// home.
+        /// Where files put on the Seat go; by default the apps' home.
         #[arg(long)]
         files_dir: Option<PathBuf>,
         /// The browser's remote debugging port, on the Seat's loopback.
@@ -225,6 +224,18 @@ mod guest {
             /// The package file (`.deb`).
             #[arg(allow_hyphen_values = true)]
             path: PathBuf,
+        },
+        /// Uninstalls the package an app the app container's root installed
+        /// came in, or sweeps a personal app's data folders, as deleting the
+        /// app from the Trash does.
+        Uninstall {
+            /// The app's desktop file id.
+            #[arg(allow_hyphen_values = true)]
+            id: String,
+            /// Its entry, as the app container sees it; omitted for a
+            /// personal entry (or orphaned hiding entry cleanup).
+            #[arg(allow_hyphen_values = true)]
+            entry: Option<PathBuf>,
         },
         /// The app container's init (`hotseat_guest::contain`).
         #[command(name = hotseat_guest::contain::APP_HOST, hide = true)]
@@ -293,6 +304,12 @@ mod guest {
                 return app_exit(
                     "Package Installer",
                     hotseat_guest::install_app::run(&absolute(path)),
+                );
+            }
+            Some(App::Uninstall { id, entry }) => {
+                return app_exit(
+                    "Uninstaller",
+                    hotseat_guest::install_app::run_uninstall(&id, entry.as_deref()),
                 );
             }
             Some(App::Container) => return app_host(),
