@@ -85,6 +85,22 @@ impl SpawnRequest {
     /// groups when it drops root.
     #[must_use]
     pub fn command(&self) -> Command {
+        let mut command = self.base_command();
+        // `Command` drops supplementary groups itself when root sets a user.
+        if let Some(gid) = self.gid {
+            command.gid(gid);
+        }
+        if let Some(uid) = self.uid {
+            command.uid(uid);
+        }
+        command
+    }
+
+    /// The command without user or group switching, so [`sys::spawn_app`]
+    /// can adjust `/proc/self/oom_score_adj` in the child while it still
+    /// holds `CAP_SYS_RESOURCE` before dropping root.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn base_command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
@@ -95,13 +111,6 @@ impl SpawnRequest {
             .process_group(0);
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
-        }
-        // `Command` drops supplementary groups itself when root sets a user.
-        if let Some(gid) = self.gid {
-            command.gid(gid);
-        }
-        if let Some(uid) = self.uid {
-            command.uid(uid);
         }
         command
     }
@@ -454,9 +463,9 @@ const fn branch(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use sys::confine_unprivileged;
-#[cfg(target_os = "linux")]
 pub use sys::{AppContainer, run_app_host};
+#[cfg(target_os = "linux")]
+pub(crate) use sys::{confine_unprivileged, spawn_app};
 
 /// The system calls, all here so `unsafe` stays in one audited place:
 /// `unshare`, `fork`, installing the filter, and `no_new_privs` for a
@@ -470,7 +479,7 @@ mod sys {
     use std::os::unix::fs::symlink;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
-    use std::process::{Command, ExitCode, Stdio};
+    use std::process::{Child, Command, ExitCode, Stdio};
     use std::sync::{Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -692,6 +701,103 @@ mod sys {
     fn reply(socket: BorrowedFd<'_>, reply: &impl Serialize) -> io::Result<()> {
         send(socket, &encode(reply)?, SendFlags::NOSIGNAL)?;
         Ok(())
+    }
+
+    /// An app's `oom_score_adj`: when the VM runs out of memory, the kernel
+    /// kills an app before the desktop, whose processes keep the `-1000`
+    /// the guest takes at boot and so are never killed.
+    const APP_OOM_SCORE_ADJ: &[u8] = b"200";
+
+    /// Writes [`APP_OOM_SCORE_ADJ`] to `/proc/self/oom_score_adj` in the
+    /// forked child using only async-signal-safe system calls, while the
+    /// child still holds `CAP_SYS_RESOURCE` and before it drops root or
+    /// runs any app code.
+    fn write_oom_score_adj() {
+        // SAFETY: the path is static and NUL-terminated; `open`, `write`
+        // and `close` are async-signal-safe and allocate or lock nothing.
+        let fd = unsafe {
+            libc::open(
+                c"/proc/self/oom_score_adj".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return;
+        }
+        let mut written = 0;
+        while written < APP_OOM_SCORE_ADJ.len() {
+            // SAFETY: `APP_OOM_SCORE_ADJ[written..]` is a valid static slice.
+            let count = unsafe {
+                libc::write(
+                    fd,
+                    APP_OOM_SCORE_ADJ.as_ptr().add(written).cast(),
+                    APP_OOM_SCORE_ADJ.len() - written,
+                )
+            };
+            if count > 0 {
+                written += usize::try_from(count).unwrap_or(APP_OOM_SCORE_ADJ.len());
+            } else if count < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            } else {
+                break;
+            }
+        }
+        // SAFETY: `fd` was opened above and is closed once here.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+
+    /// Starts `request` as an app, setting its `oom_score_adj` (and
+    /// `oom_score_adj_min` when root) to [`APP_OOM_SCORE_ADJ`] before
+    /// dropping privileges or executing the app, so neither the app nor
+    /// any child it forks ever inherits `-1000`.
+    ///
+    /// When `confine` is set (outside the app container), also sets
+    /// `no_new_privs` and installs the seccomp filter after dropping root.
+    ///
+    /// # Errors
+    ///
+    /// When the app can't be started or privilege drop fails.
+    pub(crate) fn spawn_app(request: &SpawnRequest, confine: bool) -> io::Result<Child> {
+        let mut command = request.base_command();
+        let uid = request.uid;
+        let gid = request.gid;
+        let program = confine
+            .then(|| NATIVE.and_then(|arch| filter(arch).ok()))
+            .flatten();
+        // SAFETY: the closure runs in the forked child before `exec` and
+        // makes only async-signal-safe calls (`open`/`write`/`close`,
+        // `geteuid`/`setgroups`/`setgid`/`setuid`, `prctl`), allocating
+        // and locking nothing (an `io::Error` from an errno is not boxed).
+        unsafe {
+            command.pre_exec(move || {
+                write_oom_score_adj();
+                if uid.is_some()
+                    && libc::geteuid() == 0
+                    && libc::setgroups(0, std::ptr::null()) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(gid) = gid
+                    && libc::setgid(gid) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(uid) = uid
+                    && libc::setuid(uid) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if confine {
+                    set_no_new_privs(true).map_err(io::Error::from)?;
+                    if let Some(program) = program.as_deref() {
+                        install_filter_raw(program)?;
+                    }
+                }
+                Ok(())
+            });
+        }
+        command.spawn()
     }
 
     /// Makes `command`'s process unable to gain privileges (through setuid
@@ -1007,7 +1113,12 @@ mod sys {
     }
 
     /// Drops every capability but [`KEPT_CAPABILITIES`] from the bounding
-    /// set, and from this process's own sets.
+    /// set, and from this process's own sets, except `CAP_SYS_RESOURCE`,
+    /// which this init keeps only in its own effective and permitted sets
+    /// (never the bounding or inheritable sets, so no `execve`'d app or
+    /// `sudo` process ever gains it) so each forked child can write `+200`
+    /// to `/proc/self/oom_score_adj` before dropping root or running
+    /// `execve`, raising its `oom_score_adj_min` floor too.
     fn drop_capabilities() -> io::Result<()> {
         let mut kept = CapabilitySet::empty();
         for capability in 0..=LAST_CAPABILITY {
@@ -1023,7 +1134,7 @@ mod sys {
             }
         }
         let current = step("reading capabilities", capabilities(None))?;
-        let held = kept & current.permitted;
+        let held = (kept | CapabilitySet::SYS_RESOURCE) & current.permitted;
         step(
             "dropping capabilities",
             set_capabilities(
@@ -1052,7 +1163,7 @@ mod sys {
                 return Ok(());
             };
             let answer = match decode::<SpawnRequest>(&message)
-                .and_then(|request| request.command().spawn())
+                .and_then(|request| spawn_app(&request, false))
             {
                 // The init reaps it when it exits.
                 Ok(_child) => Reply::Started,
@@ -1547,5 +1658,44 @@ mod tests {
             None,
         )
         .expect("AF_UNIX stays allowed");
+    }
+
+    /// Verifies that [`spawn_app`] sets `oom_score_adj` before `exec`, so
+    /// both the launched app and any child it forks immediately inherit
+    /// `200`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_app_sets_oom_score_adj_before_exec_and_inherits_to_children() {
+        let current: i32 = std::fs::read_to_string("/proc/self/oom_score_adj")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(1000);
+        if current > 200 {
+            return;
+        }
+        let out =
+            std::env::temp_dir().join(format!("hotseat-oom-score-test-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let request = SpawnRequest {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "cat /proc/self/oom_score_adj > {0}; /bin/sh -c 'cat /proc/self/oom_score_adj' >> {0}",
+                    out.display()
+                )
+                .into(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+            uid: None,
+            gid: None,
+        };
+        let mut child = spawn_app(&request, false).expect("spawns app");
+        assert!(child.wait().expect("waits").success());
+        let written = std::fs::read_to_string(&out).expect("reads output");
+        let _ = std::fs::remove_file(&out);
+        let scores: Vec<&str> = written.lines().map(str::trim).collect();
+        assert_eq!(scores, vec!["200", "200"]);
     }
 }

@@ -55,6 +55,9 @@ use crate::{HostError, Result};
 pub const DEFAULT_BIN: &str = "firecracker";
 /// The oldest Firecracker with a `VMGenID` device on every architecture.
 const MIN_VERSION: (u64, u64) = (1, 10);
+/// The oldest Firecracker whose balloon reports the guest's free pages;
+/// an older one refuses the field.
+const FREE_PAGE_REPORTING_VERSION: (u64, u64) = (1, 14);
 /// Firecracker's API socket, in the Seat's directory.
 const API_SOCKET: &str = "firecracker.sock";
 /// The VM's vsock socket, relative to the Seat's directory.
@@ -274,8 +277,12 @@ impl FirecrackerDriver {
             tokio::time::sleep(API_POLL).await;
         }
         let api = Api { socket };
-        api.check_vmgenid().await?;
-        Ok(Vmm { child, api })
+        let version = api.version().await?;
+        Ok(Vmm {
+            child,
+            api,
+            version,
+        })
     }
 
     /// The Seat's egress proxy, where Firecracker sends the guest's
@@ -318,6 +325,8 @@ enum HomeLease {
 struct Vmm {
     child: Child,
     api: Api,
+    /// Its major and minor version.
+    version: (u64, u64),
 }
 
 impl Vmm {
@@ -393,6 +402,21 @@ impl SeatDriver for FirecrackerDriver {
             }),
         )
         .await?;
+        // Memory the guest frees goes back to the host, through its
+        // virtio-balloon's free page reporting; the balloon itself stays
+        // empty. An older Firecracker boots without one.
+        if vmm.version >= FREE_PAGE_REPORTING_VERSION {
+            api.put(
+                "/balloon",
+                &json!({
+                    "amount_mib": 0,
+                    "deflate_on_oom": true,
+                    "stats_polling_interval_s": 0,
+                    "free_page_reporting": true,
+                }),
+            )
+            .await?;
+        }
         api.put(
             "/drives/rootfs",
             &json!({
@@ -737,8 +761,9 @@ impl Api {
         self.call(Method::PATCH, path, Some(body)).await.map(drop)
     }
 
-    /// Refuses a Firecracker without `VMGenID`.
-    async fn check_vmgenid(&self) -> Result<()> {
+    /// Firecracker's major and minor version, refusing one without
+    /// `VMGenID`.
+    async fn version(&self) -> Result<(u64, u64)> {
         let answer = self.call(Method::GET, "/version", None).await?;
         let version = serde_json::from_slice::<Value>(&answer)
             .ok()
@@ -747,7 +772,7 @@ impl Api {
                 HostError::Driver("firecracker didn't say which version it is".to_owned())
             })?;
         match parse_version(&version) {
-            Some(found) if found >= MIN_VERSION => Ok(()),
+            Some(found) if found >= MIN_VERSION => Ok(found),
             _ => Err(HostError::Driver(format!(
                 "firecracker {version} has no VMGenID device, so snapshot clones could share \
                  randomness; install Firecracker {}.{} or newer",
@@ -1285,6 +1310,32 @@ mod tests {
         let [dir] = mock.seat_dirs().try_into().expect("one VM");
         assert!(!dir.exists(), "nothing is left");
         assert_eq!(mock.take_calls(), vec![version_call()]);
+    }
+
+    #[tokio::test]
+    async fn a_firecracker_that_reports_free_pages_boots_with_an_empty_balloon() {
+        let mock = MockFirecracker::start("1.14.0");
+        let seat = mock
+            .driver()
+            .create(&SeatSpec::default(), &deny())
+            .await
+            .expect("boots");
+        let mut calls = mock.boot_calls();
+        calls.insert(
+            3,
+            call(
+                Method::PUT,
+                "/balloon",
+                json!({
+                    "amount_mib": 0,
+                    "deflate_on_oom": true,
+                    "stats_polling_interval_s": 0,
+                    "free_page_reporting": true,
+                }),
+            ),
+        );
+        assert_eq!(mock.take_calls(), calls);
+        seat.destroy().await.expect("goes");
     }
 
     /// Whether the profile `name` in `mock`'s data directory is free.

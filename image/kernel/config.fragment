@@ -62,6 +62,17 @@ CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
 CONFIG_VIRT_DRIVERS=y
 CONFIG_VMGENID=y
 
+# Memory: swap to zram, which the guest sets up at boot as compressed
+# swap in memory, zstd by default; a virtio balloon whose free page
+# reporting gives what the guest frees back to the host (it selects
+# PAGE_REPORTING); and pressure stall information in /proc/pressure.
+CONFIG_SWAP=y
+CONFIG_ZRAM=y
+CONFIG_ZRAM_BACKEND_ZSTD=y
+CONFIG_ZRAM_DEF_COMP_ZSTD=y
+CONFIG_VIRTIO_BALLOON=y
+CONFIG_PSI=y
+
 # virtio over MMIO: the root and home disks, and vsock to the host.
 CONFIG_VIRTIO_MENU=y
 CONFIG_VIRTIO_MMIO=y

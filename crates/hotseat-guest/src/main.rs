@@ -402,6 +402,8 @@ mod guest {
     #[cfg(target_os = "linux")]
     fn boot() {
         hotseat_guest::init::mount_pseudo_filesystems();
+        hotseat_guest::init::protect_from_oom_killer();
+        hotseat_guest::init::enable_zram_swap();
         hotseat_guest::init::mount_data_disk();
         hotseat_guest::init::bring_up_loopback();
     }
