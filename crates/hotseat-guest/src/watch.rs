@@ -245,16 +245,12 @@ mod linux {
         let mut chain = Vec::with_capacity(names.len() + 1);
         for name in names {
             // A link (`ELOOP`), a file (`ENOTDIR`) or nothing there yet.
-            match fs::openat(&folder, name, DIR, Mode::empty()) {
-                Ok(next) => {
-                    chain.push((folder, Some(name.to_owned())));
-                    folder = next;
-                }
-                Err(_) => {
-                    chain.push((folder, Some(name.to_owned())));
-                    return chain;
-                }
-            }
+            let next = fs::openat(&folder, name, DIR, Mode::empty());
+            chain.push((folder, Some(name.to_owned())));
+            let Ok(next) = next else {
+                return chain;
+            };
+            folder = next;
         }
         chain.push((folder, None));
         chain
