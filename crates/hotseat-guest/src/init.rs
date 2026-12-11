@@ -477,37 +477,15 @@ impl AppLauncher {
         if let Some(container) = &self.container {
             return container.spawn(&request);
         }
-        let mut command = request.command();
         #[cfg(target_os = "linux")]
-        if self.user.is_some() {
-            crate::contain::confine_unprivileged(&mut command);
+        {
+            crate::contain::spawn_app(&request, self.user.is_some()).map(drop)
         }
-        spawn_app(&mut command).map(drop)
+        #[cfg(not(target_os = "linux"))]
+        {
+            request.command().spawn().map(drop)
+        }
     }
-}
-
-/// An app's `oom_score_adj`: when the VM runs out of memory, the kernel
-/// kills an app before the desktop, whose processes keep the `-1000` the
-/// guest takes at boot and so are never killed.
-const APP_OOM_SCORE_ADJ: &str = "200";
-
-/// Starts an app's `command`, then marks it [`APP_OOM_SCORE_ADJ`].
-///
-/// This process marks it, as soon as it runs: an app started as another
-/// user can't mark itself before its program runs, as its `/proc` entry
-/// is root's until then. Where it can't be marked, as outside a VM, the
-/// app keeps this process's score.
-///
-/// # Errors
-///
-/// When the app can't be started.
-pub(crate) fn spawn_app(command: &mut Command) -> io::Result<Child> {
-    let child = command.spawn()?;
-    let _ = std::fs::write(
-        format!("/proc/{}/oom_score_adj", child.id()),
-        APP_OOM_SCORE_ADJ,
-    );
-    Ok(child)
 }
 
 /// The apps' session bus, running until it is dropped.
@@ -1082,9 +1060,9 @@ mod pid1 {
     }
 
     /// Keeps the kernel's OOM killer off the guest, its compositor
-    /// included, and off what it starts but apps (`spawn_app`), such as
-    /// the app container's init, which inherit it: when the VM runs out of
-    /// memory, an app goes, never the desktop. A failure is logged.
+    /// included, and off what it starts but apps (`crate::contain::spawn_app`),
+    /// such as the app container's init, which inherit it: when the VM runs
+    /// out of memory, an app goes, never the desktop. A failure is logged.
     pub fn protect_from_oom_killer() {
         if let Err(error) = fs::write("/proc/self/oom_score_adj", "-1000") {
             tracing::warn!(%error, "the desktop isn't kept from the OOM killer");
