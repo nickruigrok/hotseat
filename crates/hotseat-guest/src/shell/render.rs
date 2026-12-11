@@ -4,11 +4,11 @@
 //! The taskbar and the focused window are frosted glass: the wallpaper
 //! blurred once whenever it is drawn, then tinted once per glass, so a
 //! redraw only copies from it. A window's titlebar and an app's
-//! transparent sidebar show the same glass, with no seam between them;
-//! unfocused windows settle to the flat surface, so stacked windows stand
-//! apart. The Start menu and the
-//! switcher blur what is drawn behind them, windows and all, as they are
-//! drawn: they are small, so it is cheap. Window and popup shadows are
+//! transparent sidebar show the same calm Mica, with no seam between
+//! them; unfocused windows settle to the flat surface, so stacked windows
+//! stand apart. The Start menu, the switcher and the other popovers blur
+//! what is drawn behind them, windows and all, as they are drawn: they
+//! are small, so it is cheap. Window and popup shadows are
 //! blurred once per corner radius and scheme, and drawn as nine slices.
 //! The desktop's icons, on the wallpaper under the windows, and its
 //! context menus are drawn in [`desktop`]; the clock's Control Center in
@@ -47,18 +47,17 @@ use tiny_skia::{
     Transform,
 };
 
-use hotseat_proto::{ColorScheme, SeatMode, Wallpaper, WindowControlsPosition};
+use hotseat_proto::{ColorScheme, Wallpaper, WindowControlsPosition};
 
-use super::text::{TextRenderer, TextStyle};
+use super::text::TextRenderer;
 use super::theme::{Palette, ShellStyle};
 use super::wm::{
-    BAR, GHOST_EXTENT, Hover, LauncherMenu, LauncherMenuLayout, MENU_HEADER_Y, MODE_DOT,
-    MODE_DOT_GAP, MODE_HEIGHT, PILL_ICON, PILL_ICON_GAP, PILL_PADDING, Placement, SHADOW_EXTENT,
-    Switcher, TitleButton, Window, WindowId, WindowManager, WindowMotion, pill_label_room,
+    BAR, GHOST_EXTENT, Hover, LauncherMenu, LauncherMenuLayout, MENU_HEADER_Y, PREVIEW_CLOSE,
+    Placement, SHADOW_EXTENT, Switcher, TASK_ICON, TILE_HEADER, TILE_PADDING, TOAST_RISE, Task,
+    TaskPreviewLayout, TitleButton, ToastKind, Window, WindowId, WindowManager, WindowMotion,
     rise_area, rise_offset,
 };
 use super::{to_f32, to_i32, to_u8};
-use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::ui::draw::{
     self, BADGE, BODY, CAPTION, CAPTION_STRONG, Label, LabelCache, WHITE, mix, pixmap_height,
@@ -71,7 +70,7 @@ use crate::ui::tokens::{
     TITLEBAR_ICON_GAP, WINDOW_RADIUS,
 };
 use crate::ui::wallpaper;
-use crate::ui::widgets::{MENU_SHADOW_EXTENT, Ui, draw_marquee};
+use crate::ui::widgets::{MENU_SHADOW_EXTENT, TOAST_MAX_WIDTH, Ui, draw_marquee, toast_rect};
 
 /// The Start menu's search placeholder and empty states.
 const SEARCH_PLACEHOLDER: &str = "Search apps...";
@@ -110,20 +109,28 @@ const RIM_FADE: f32 = 48.0;
 const FROST_SATURATION: f32 = 1.42;
 const MICA_SATURATION: f32 = 1.35;
 const POPUP_SATURATION: f32 = 1.25;
-/// The mode pill's dot.
-const MODE_DOT_RADIUS: f32 = 3.25;
 /// The Quick Look panel's corner radius.
 const PANEL_RADIUS: f32 = 12.0;
 /// How strongly an app icon shows on a window without the focus and on a
 /// minimized window's taskbar button, which step back.
 const INACTIVE_ICON: f32 = 0.6;
-/// A resting taskbar mark's ink.
-const RESTING_MARK_ALPHA: u8 = 89;
-/// The mode pill's name, and the alpha of the mode's color in its tint
-/// (light, dark) and in its hairline.
-const MODE_LABEL: TextStyle = TextStyle::new(11.0, 500);
-const MODE_TINT: (u8, u8) = (26, 36);
-const MODE_EDGE: u8 = 44;
+/// A resting taskbar mark's ink, and every mark's thickness.
+const RESTING_MARK_ALPHA: u8 = 140;
+const MARK_HEIGHT: f32 = 3.0;
+/// A taskbar button of several windows draws as a front tile and a
+/// thinner card tucked behind it, all inside the button: how far the card
+/// peeks past the tile's right edge, how far it is inset above and below,
+/// and the tile's corner radius.
+const STACK_PEEK: i32 = 3;
+const STACK_INSET: i32 = 4;
+const STACK_RADIUS: f32 = 6.0;
+/// A toast's badge, its inset from the card's left, the gap before its
+/// words, the room after them, and the badge's tint.
+const TOAST_BADGE: i32 = 26;
+const TOAST_INSET: i32 = 9;
+const TOAST_GAP: i32 = 10;
+const TOAST_PADDING: i32 = 18;
+const TOAST_TINT: u8 = 40;
 /// How many earlier frames are kept to draw into while the encoder holds
 /// the current one and the one before.
 const SPARE_FRAMES: usize = 2;
@@ -569,26 +576,7 @@ impl ShellRenderer {
             .iter()
             .filter_map(|rect| rect.intersect(screen))
             .collect();
-        // A popup blurs what is drawn behind it, so one damaged in part is
-        // drawn again whole, last, over what the part drew: its glass is
-        // the same as a full redraw's. With the whole taskbar when it
-        // reaches onto it, as the window manager damages it, since a
-        // damage edge across the bar's rounded items draws them a shade
-        // off.
-        let bar = wm.taskbar_layout().map(|layout| layout.bar);
-        let popups: Vec<Rect> = popup_areas(wm)
-            .filter_map(|area| area.intersect(screen))
-            .filter(|&area| {
-                let touched = rects.iter().any(|rect| rect.intersect(area).is_some());
-                let whole = rects.iter().any(|rect| rect.intersect(area) == Some(area));
-                touched && !whole
-            })
-            .map(|area| match bar {
-                Some(bar) if area.intersect(bar).is_some() => area.union(bar),
-                _ => area,
-            })
-            .filter_map(|area| area.intersect(screen))
-            .collect();
+        let popups = popups_damaged_in_part(wm, &rects, screen);
         rects.extend(popups);
         for &rect in &rects {
             let pixels = std::mem::take(&mut self.scratch);
@@ -622,7 +610,7 @@ impl ShellRenderer {
             .into_iter()
             .chain(wm.switcher_layout().map(|(card, _)| card))
             .chain(wm.drawn_control_center().map(|(_, layout, _)| layout.card))
-            .chain(wm.drawn_volume().map(|(_, layout, _)| layout.card))
+            .chain(wm.drawn_task_preview().map(|(_, layout, _)| layout.card))
             .collect();
         self.glass.keep(&open);
         rects
@@ -716,8 +704,8 @@ fn wallpaper_key(width: u32, height: u32, style: &ShellStyle, scale: i32) -> Wal
     )
 }
 
-/// Where the open popups draw, their shadows and the popovers' rise
-/// included.
+/// Where the open popups and the toast draw, their shadows and the
+/// popovers' rise included: each blurs what is under it.
 fn popup_areas(wm: &WindowManager) -> impl Iterator<Item = Rect> {
     let from_above = wm.popovers_from_above();
     let menu = wm
@@ -729,13 +717,14 @@ fn popup_areas(wm: &WindowManager) -> impl Iterator<Item = Rect> {
     let control_center = wm
         .drawn_control_center()
         .map(|(_, layout, _)| layout.area(from_above));
-    let volume = wm
-        .drawn_volume()
+    let preview = wm
+        .drawn_task_preview()
         .map(|(_, layout, _)| layout.area(from_above));
     menu.into_iter()
         .chain(switcher)
         .chain(control_center)
-        .chain(volume)
+        .chain(preview)
+        .chain(wm.toast_area())
         .chain(desktop::context_menu_area(wm))
 }
 
@@ -1356,37 +1345,6 @@ impl<'a> Canvas<'a> {
         true
     }
 
-    /// Draws `label` with its top-left corner at `origin` on the screen at
-    /// `opacity`, clipped to `clip`.
-    fn faded(&mut self, label: &Label, origin: (i32, i32), clip: Rect, opacity: f32) {
-        let Some(drawn) = Rect::new(origin.0, origin.1, label.width(), label.height())
-            .and_then(|drawn| drawn.intersect(clip))
-            .filter(|&drawn| self.visible(drawn))
-        else {
-            return;
-        };
-        let pixel = self.pixel();
-        let paint = Paint {
-            shader: Pattern::new(
-                label.pixmap().as_ref(),
-                SpreadMode::Pad,
-                FilterQuality::Nearest,
-                opacity,
-                Transform::from_row(pixel, 0.0, 0.0, pixel, to_f32(origin.0), to_f32(origin.1)),
-            ),
-            ..Paint::default()
-        };
-        if let Some(path) = draw::rounded_rect_path(drawn, [0.0; 4], 0.0) {
-            self.pixmap.fill_path(
-                &path,
-                &paint,
-                tiny_skia::FillRule::Winding,
-                self.transform,
-                None,
-            );
-        }
-    }
-
     /// An empty canvas over `area` of the screen, with the same scale,
     /// backdrop and colors, for [`Self::composite`].
     fn layer(&self, area: Rect) -> Option<Self> {
@@ -1530,36 +1488,90 @@ fn draw_scene(
         draw_switcher(canvas, wm, shadows.popup(), glass, labels);
     }
     control_center::draw_control_center(canvas, wm, shadows.popup(), glass, labels);
-    volume::draw_volume(canvas, wm, shadows.popup(), glass, labels);
+    draw_task_preview(canvas, wm, shadows.popup(), glass, labels);
     desktop::draw_context_menu(canvas, wm, labels);
     draw_drag_ghost(canvas, wm, labels);
     draw_properties(canvas, wm, labels);
-    draw_toast(canvas, wm, labels);
+    draw_toast(canvas, wm, shadows.popup(), labels);
     draw_tooltip(canvas, wm, labels);
     screenshot::draw_region_screenshot(canvas, wm, labels);
 }
 
-/// The toast at the foot of the work area, over everything, at the
-/// opacity its fade has reached.
-fn draw_toast(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
-    let Some((text, opacity)) = wm.drawn_toast() else {
+/// The popups `rects` damage in part, on `screen`, to draw again whole,
+/// last, over what the parts drew: a popup blurs what is drawn behind
+/// it, so its glass is then the same as a full redraw's. With the whole
+/// taskbar when it reaches onto it, as the window manager damages it,
+/// since a damage edge across the bar's rounded items draws them a shade
+/// off.
+fn popups_damaged_in_part(wm: &WindowManager, rects: &[Rect], screen: Rect) -> Vec<Rect> {
+    let bar = wm.taskbar_layout().map(|layout| layout.bar);
+    popup_areas(wm)
+        .filter_map(|area| area.intersect(screen))
+        .filter(|&area| {
+            let touched = rects.iter().any(|rect| rect.intersect(area).is_some());
+            let whole = rects.iter().any(|rect| rect.intersect(area) == Some(area));
+            touched && !whole
+        })
+        .map(|area| match bar {
+            Some(bar) if area.intersect(bar).is_some() => area.union(bar),
+            _ => area,
+        })
+        .filter_map(|area| area.intersect(screen))
+        .collect()
+}
+
+/// The toast at the foot of the work area, over everything: a card of
+/// the popups' frosted glass, a tinted badge of what it reports before its
+/// words. It rises in fading in, and sinks away fading out.
+fn draw_toast(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    shadow: Option<&Shadow>,
+    labels: &mut LabelCache,
+) {
+    let Some((kind, text, opacity)) = wm.drawn_toast() else {
         return;
     };
     if !wm.toast_area().is_some_and(|area| canvas.visible(area)) {
         return;
     }
-    let area = wm.work_area();
-    if opacity >= 1.0 {
-        return float_ui(canvas, labels, |ui, origin| {
-            ui.toast(text, area.translate(-origin.0, -origin.1));
-        });
-    }
-    if let Some(mut layer) = canvas.layer(canvas.area) {
-        float_ui(&mut layer, labels, |ui, origin| {
-            ui.toast(text, area.translate(-origin.0, -origin.1));
-        });
-        canvas.composite(&layer, opacity, Transform::identity());
-    }
+    let palette = canvas.palette;
+    let chrome = TOAST_INSET + TOAST_BADGE + TOAST_GAP + TOAST_PADDING;
+    let label = labels
+        .get(text, BODY, palette.text, TOAST_MAX_WIDTH - chrome)
+        .cloned();
+    let width = chrome + label.as_ref().map_or(0, Label::width);
+    let card = toast_rect(width, wm.work_area());
+    // Blurred from what is under it before it is drawn, as it rests.
+    let behind = canvas.vibrancy(card);
+    let (glyph, tint) = match kind {
+        ToastKind::Done => (Glyph::Check, palette.accent),
+        ToastKind::Note => (Glyph::Info, palette.text_muted),
+        ToastKind::Failed => (Glyph::Alert, palette.close),
+    };
+    let draw = |canvas: &mut Canvas<'_>| {
+        draw_glass_card(
+            canvas,
+            &palette,
+            (card, CARD_RADIUS),
+            shadow,
+            behind.as_ref(),
+        );
+        let middle = card.y() + card.height() / 2;
+        let badge = (card.x() + TOAST_INSET + TOAST_BADGE / 2, middle);
+        canvas.circle(
+            (to_f32(badge.0), to_f32(badge.1)),
+            to_f32(TOAST_BADGE) / 2.0,
+            with_alpha(tint, TOAST_TINT),
+        );
+        canvas.glyph(glyph, badge, tint);
+        if let Some(label) = &label {
+            let x = card.x() + TOAST_INSET + TOAST_BADGE + TOAST_GAP;
+            canvas.label_centered(label, x, middle);
+        }
+    };
+    let below = to_i32(((1.0 - opacity) * to_f32(TOAST_RISE)).round());
+    draw_shifted(canvas, opacity, below, draw);
 }
 
 /// A desktop icon's Properties card, centered on the screen over all but
@@ -2006,13 +2018,8 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
     canvas.fill_rect(Rect::new_clamped(bar.x(), shine_y, bar.width(), 1), shine);
 
     let launcher = layout.launcher;
-    let item = [to_f32(BAR.item_radius); 4];
     let open = wm.launcher_menu().is_some();
-    if open {
-        canvas.fill_round(launcher, item, with_alpha(palette.accent, ACCENT_SOFT));
-    } else if wm.hover() == Some(Hover::Launcher) {
-        canvas.fill_round(launcher, item, palette.hover);
-    }
+    tray_button(canvas, wm, launcher, Hover::Launcher, open);
     if canvas.visible(launcher) {
         let color = if open {
             palette.accent
@@ -2022,42 +2029,19 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
         icons::launcher_glyph(&mut canvas.pixmap, launcher, color, canvas.transform);
     }
 
-    for &(index, icon) in &layout.pinned {
-        if let Some(app) = wm.pinned_app(index)
-            && canvas.visible(icon)
-        {
-            draw_pinned(canvas, wm, app, (index, icon), labels);
+    for (task, button) in wm.drawn_tasks(&layout) {
+        if canvas.visible(button) {
+            draw_task(canvas, wm, task, button, labels);
         }
     }
     if let Some(mark) = wm.taskbar_pin_mark() {
         canvas.fill_round(mark, [to_f32(mark.width()) / 2.0; 4], palette.accent);
     }
 
-    let focused = wm.focused();
-    for (id, pill) in wm.drawn_pills(&layout) {
-        let Some(window) = wm.window(id) else {
-            continue;
-        };
-        if canvas.visible(pill) {
-            draw_pill(canvas, wm, window, pill, focused == Some(id), labels);
-        }
-    }
-
-    if let Some(mode) = layout.mode {
-        draw_mode(canvas, wm, mode, labels);
-    }
-    if let Some(audio) = layout.audio {
-        draw_audio_button(canvas, wm, audio);
-    }
     if let Some(clock) = layout.clock {
-        // Lit in the accent while its Control Center is open, as the
-        // launcher is while the Start menu is.
+        // Lit while the Control Center it opens is open.
         let open = wm.control_center().is_some();
-        if open {
-            canvas.fill_round(clock, item, with_alpha(palette.accent, ACCENT_SOFT));
-        } else if wm.hover() == Some(Hover::Clock) {
-            canvas.fill_round(clock, item, palette.hover);
-        }
+        tray_button(canvas, wm, clock, Hover::Clock, open);
         let color = if open {
             palette.accent
         } else {
@@ -2069,183 +2053,210 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
             canvas.label_centered(label, x, clock.y() + clock.height() / 2);
         }
     }
+    draw_show_desktop(canvas, wm, layout.show_desktop);
 }
 
-/// The audio button: its glyph shows the volume, muted in tint while
-/// nothing is heard; lit in the accent while its volume popover is open.
-fn draw_audio_button(canvas: &mut Canvas<'_>, wm: &WindowManager, audio: Rect) {
+/// A tray button's face at `rect`: in the accent's tint while what it
+/// opens is `open`, else lit as the pointer's glow on it eases.
+fn tray_button(canvas: &mut Canvas<'_>, wm: &WindowManager, rect: Rect, hover: Hover, open: bool) {
     let palette = canvas.palette;
     let item = [to_f32(BAR.item_radius); 4];
-    let open = wm.volume_popover().is_some();
     if open {
-        canvas.fill_round(audio, item, with_alpha(palette.accent, ACCENT_SOFT));
-    } else if wm.hover() == Some(Hover::Audio) {
-        canvas.fill_round(audio, item, palette.hover);
-    }
-    let color = if open {
-        palette.accent
-    } else if wm.is_silent() {
-        palette.text_muted
+        canvas.fill_round(rect, item, with_alpha(palette.accent, ACCENT_SOFT));
     } else {
-        with_alpha(palette.text, 230)
-    };
-    let middle = (
-        audio.x() + audio.width() / 2,
-        audio.y() + audio.height() / 2,
-    );
-    canvas.glyph(wm.audio_glyph(), middle, color);
+        glow(canvas, rect, item, wm.taskbar_glow(hover));
+    }
 }
 
-/// The mode pill: softly tinted in the mode's color under a hairline of
-/// it, its dot and name centered on it.
-fn draw_mode(canvas: &mut Canvas<'_>, wm: &WindowManager, pill: Rect, labels: &mut LabelCache) {
-    if !canvas.visible(pill) {
+/// The palette's hover fill over `rect` at `amount` of its strength.
+fn glow(canvas: &mut Canvas<'_>, rect: Rect, radii: [f32; 4], amount: f32) {
+    if amount > 0.0 {
+        let hover = canvas.palette.hover;
+        let alpha = to_u8(f32::from(hover.alpha()) * amount.min(1.0));
+        canvas.fill_round(rect, radii, with_alpha(hover, alpha));
+    }
+}
+
+/// The Show desktop sliver at the bar's far edge: a hairline before it,
+/// lit as the pointer's glow on it eases.
+fn draw_show_desktop(canvas: &mut Canvas<'_>, wm: &WindowManager, sliver: Rect) {
+    if !canvas.visible(sliver) {
         return;
     }
     let palette = canvas.palette;
-    let color = palette.mode_color(wm.mode());
-    let radii = [to_f32(MODE_HEIGHT) / 2.0; 4];
-    let tint = if palette.dark {
-        MODE_TINT.1
-    } else {
-        MODE_TINT.0
-    };
-    canvas.fill_round(pill, radii, with_alpha(color, tint));
-    if wm.hover() == Some(Hover::Mode) {
-        canvas.fill_round(pill, radii, palette.hover);
-    }
-    canvas.outline(pill, radii, 1.0, with_alpha(color, MODE_EDGE));
-    let room = pill.width() - MODE_DOT - MODE_DOT_GAP;
-    let ink = mix(palette.text, color, 0.3);
-    let label = labels.get(mode_name(wm.mode()), MODE_LABEL, ink, room);
-    let content = MODE_DOT + MODE_DOT_GAP + label.map_or(0, Label::width);
-    let x = pill.x() + (pill.width() - content) / 2;
-    let center_y = pill.y() + pill.height() / 2;
-    let dot = (to_f32(x) + to_f32(MODE_DOT) / 2.0, to_f32(center_y));
-    if let Some(label) = label {
-        canvas.label_centered(label, x + MODE_DOT + MODE_DOT_GAP, center_y);
-    }
-    canvas.circle(dot, MODE_DOT_RADIUS, color);
+    glow(
+        canvas,
+        sliver,
+        [0.0; 4],
+        wm.taskbar_glow(Hover::ShowDesktop),
+    );
+    let height = sliver.height() / 2;
+    let hairline = Rect::new_clamped(
+        sliver.x(),
+        sliver.y() + (sliver.height() - height) / 2,
+        1,
+        height,
+    );
+    canvas.fill_rect(hairline, palette.border);
 }
 
-/// What the mode pill calls `mode`.
-const fn mode_name(mode: SeatMode) -> &'static str {
-    match mode {
-        SeatMode::Agent => "Agent",
-        SeatMode::Human => "Human",
-        SeatMode::Observe => "Observe",
-    }
-}
-
-/// A window's taskbar button: its app icon and whole title, or, compact,
-/// its icon alone, centered; between the two, the icon glides and the
-/// title fades out within the first half, never cut short. Raised when
-/// `active`, lit when hovered, and marked underneath while it runs.
-fn draw_pill(
+/// A taskbar button, a pinned app's or a group of windows': a compact
+/// square with its app icon centered, the same for every app. Raised
+/// while its app has the focus, lit as the pointer's glow on it eases,
+/// its icon shrinking while held and hopping as its app starts. More
+/// than one window draws it as a front tile with a thinner card tucked
+/// behind its right edge, all inside the button, its icon and mark
+/// centered on the tile; the one mark underneath shows its app runs, wide
+/// in the accent while focused.
+fn draw_task(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
-    window: &Window,
-    pill: Rect,
-    active: bool,
+    task: Task,
+    button: Rect,
     labels: &mut LabelCache,
 ) {
     let palette = canvas.palette;
     let radii = [to_f32(BAR.item_radius); 4];
-    if active {
-        let (fill, edge) = if palette.dark {
-            (with_alpha(WHITE, 28), with_alpha(WHITE, 22))
-        } else {
-            (with_alpha(WHITE, 92), ColorU8::from_rgba(15, 23, 42, 20))
-        };
-        canvas.fill_round(pill, radii, fill);
-        canvas.outline(pill, radii, 1.0, edge);
-    } else if wm.hover() == Some(Hover::Pill(window.id())) {
-        canvas.fill_round(pill, radii, palette.hover);
-    }
-    if wm.pressed_pill() == Some(window.id()) {
-        canvas.fill_round(pill, radii, palette.pressed);
-    }
-    let compact = wm.taskbar_compact();
-    let center_y = pill.y() + pill.height() / 2;
-    let labeled_x = to_f32(pill.x() + PILL_PADDING);
-    let centered_x = to_f32(pill.x() + (pill.width() - PILL_ICON) / 2);
-    let icon_x = to_i32((labeled_x + (centered_x - labeled_x) * compact).round());
-    let icon = Rect::new_clamped(icon_x, center_y - PILL_ICON / 2, PILL_ICON, PILL_ICON);
-    let dimmed = if window.is_minimized() {
-        INACTIVE_ICON
-    } else {
+    let windows = wm.task_windows(task);
+    let focused = wm.focused().is_some_and(|id| windows.contains(&id));
+    let previewed = wm
+        .task_preview()
+        .is_some_and(|preview| preview.task() == task);
+    let lit = if previewed {
         1.0
+    } else {
+        wm.taskbar_glow(task.hover())
     };
-    canvas.icon_faded(&wm.window_icon(window), icon, palette.dark, labels, dimmed);
-    let opacity = (1.0 - compact * 2.0).clamp(0.0, 1.0);
-    if opacity > 0.0 {
-        let (style, color) = match (active, window.is_minimized()) {
-            (true, _) => (CAPTION_STRONG, palette.text),
-            (false, true) => (CAPTION, palette.text_muted),
-            (false, false) => (CAPTION, palette.text),
-        };
-        let text_x = icon.right() + PILL_ICON_GAP;
-        let room = pill_label_room(window.title());
-        let clip = Rect::new(
-            text_x,
-            pill.y(),
-            pill.right() - PILL_PADDING - text_x,
-            pill.height(),
+    // Several windows: a front tile, and a thinner card tucked behind its
+    // right edge, both inside the button so its damage holds them whole.
+    // All taskbar tiles stay luminous Clarity glass (never muddied with a
+    // dark hover wash over a light card): hovering brightens the glass.
+    let button = if windows.len() > 1 {
+        let front = Rect::new_clamped(
+            button.x(),
+            button.y(),
+            button.width() - STACK_PEEK,
+            button.height(),
         );
-        if let (Some(label), Some(clip)) = (labels.get(window.title(), style, color, room), clip) {
-            let top = center_y - label.height() / 2;
-            canvas.faded(label, (text_x, top), clip, opacity);
+        // From just under the tile's hairline, so the two translucent
+        // fills never overlap.
+        let back = Rect::new_clamped(
+            front.right() - 1,
+            button.y() + STACK_INSET,
+            button.right() - front.right() + 1,
+            button.height() - 2 * STACK_INSET,
+        );
+        let peek = to_f32(STACK_PEEK);
+        let back_radii = [0.0, peek, peek, 0.0];
+        let (fill, edge) = task_card_tones(&palette, TaskCard::Behind);
+        canvas.fill_round(back, back_radii, fill);
+        canvas.outline(back, back_radii, 1.0, edge);
+        let radii = [STACK_RADIUS; 4];
+        let card = if focused || lit > 0.0 {
+            TaskCard::Active
+        } else {
+            TaskCard::Resting
+        };
+        let (fill, edge) = task_card_tones(&palette, card);
+        let fill = brighten_task_card(&palette, fill, lit);
+        canvas.fill_round(front, radii, fill);
+        canvas.outline(front, radii, 1.0, edge);
+        front
+    } else {
+        if focused {
+            let (fill, edge) = task_card_tones(&palette, TaskCard::Active);
+            let fill = brighten_task_card(&palette, fill, lit);
+            canvas.fill_round(button, radii, fill);
+            canvas.outline(button, radii, 1.0, edge);
+        } else if lit > 0.0 {
+            let (fill, edge) = task_card_tones(&palette, TaskCard::Active);
+            let scale = lit.min(1.0);
+            let fill = with_alpha(fill, to_u8(f32::from(fill.alpha()) * scale));
+            let edge = with_alpha(edge, to_u8(f32::from(edge.alpha()) * scale));
+            canvas.fill_round(button, radii, fill);
+            canvas.outline(button, radii, 1.0, edge);
         }
+        button
+    };
+
+    let icon = match task {
+        Task::Pinned(index) => wm.pinned_app(index).map(AppIcon::for_app),
+        Task::Windows(id) => wm.window(id).map(|window| wm.window_icon(window)),
+    };
+    if let Some(icon) = icon {
+        let side = to_i32((to_f32(TASK_ICON) * wm.task_icon_scale(task)).round());
+        let hop = to_i32(wm.task_hop(task).round());
+        let rect = Rect::new_clamped(
+            button.x() + (button.width() - side) / 2,
+            button.y() + (button.height() - side) / 2 - hop,
+            side,
+            side,
+        );
+        let minimized = !windows.is_empty()
+            && windows
+                .iter()
+                .all(|&id| wm.window(id).is_some_and(Window::is_minimized));
+        let opacity = match task {
+            // Carried along the bar, it fades where it was.
+            Task::Pinned(index) if wm.pinned_dragged(index) => desktop::DRAGGED_OPACITY,
+            _ if minimized => INACTIVE_ICON,
+            _ => 1.0,
+        };
+        canvas.icon_faded(&icon, rect, palette.dark, labels, opacity);
     }
-    // Two whole rows, a pixel above the pill's foot, clear of its icon
-    // and title, and centered to the subpixel as it glides.
-    let (width, accent) = wm.taskbar_mark(window);
-    let center = to_f32(pill.x()) + to_f32(pill.width()) / 2.0;
-    let top = to_f32(pill.bottom() - 3);
+
+    // A whole pill of rows a pixel above the button's foot, centered to
+    // the subpixel as it widens or narrows.
+    let (width, accent) = wm.task_mark(task);
+    let center = to_f32(button.x()) + to_f32(button.width()) / 2.0;
+    let top = to_f32(button.bottom() - 1) - MARK_HEIGHT;
     if width > 0.0
         && let Some(mark) = draw::rounded_path(
             (center - width / 2.0, top),
-            (center + width / 2.0, top + 2.0),
-            [1.0; 4],
+            (center + width / 2.0, top + MARK_HEIGHT),
+            [MARK_HEIGHT / 2.0; 4],
         )
     {
         // From a resting mark's quiet ink to the accent, as it glides.
         let alpha = f32::from(RESTING_MARK_ALPHA);
         let color = with_alpha(
-            mix(palette.text, palette.accent, accent),
+            mix(palette.text_muted, palette.accent, accent),
             to_u8(alpha + (255.0 - alpha) * accent),
         );
         draw::fill_path(&mut canvas.pixmap, &mark, color, canvas.transform);
     }
 }
 
-/// A pinned app with no window open, the `index`th pinned, on the taskbar:
-/// its icon alone, centered on a square the size of a window button's
-/// height, lit when hovered.
-fn draw_pinned(
-    canvas: &mut Canvas<'_>,
-    wm: &WindowManager,
-    app: &AppEntry,
-    (index, square): (usize, Rect),
-    labels: &mut LabelCache,
-) {
-    let palette = canvas.palette;
-    if wm.hover() == Some(Hover::Pinned(index)) {
-        canvas.fill_round(square, [to_f32(BAR.item_radius); 4], palette.hover);
+/// How a taskbar button's card stands out: the card stacked behind a
+/// button of several windows, the front tile at rest, and either while
+/// its app is focused or under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskCard {
+    Behind,
+    Resting,
+    Active,
+}
+
+/// A taskbar button's card as it stands out: its translucent fill and
+/// its hairline.
+fn task_card_tones(palette: &Palette, card: TaskCard) -> (ColorU8, ColorU8) {
+    let slate = |alpha| ColorU8::from_rgba(15, 23, 42, alpha);
+    match (palette.dark, card) {
+        (true, TaskCard::Active) => (with_alpha(WHITE, 28), with_alpha(WHITE, 22)),
+        (true, TaskCard::Resting) => (with_alpha(WHITE, 15), with_alpha(WHITE, 16)),
+        (true, TaskCard::Behind) => (with_alpha(WHITE, 9), with_alpha(WHITE, 13)),
+        (false, TaskCard::Active) => (with_alpha(WHITE, 155), slate(18)),
+        (false, TaskCard::Resting) => (with_alpha(WHITE, 112), slate(15)),
+        (false, TaskCard::Behind) => (with_alpha(WHITE, 72), slate(16)),
     }
-    let icon = Rect::new_clamped(
-        square.x() + (square.width() - PILL_ICON) / 2,
-        square.y() + (square.height() - PILL_ICON) / 2,
-        PILL_ICON,
-        PILL_ICON,
-    );
-    // Carried along the bar, it fades where it was.
-    let opacity = if wm.pinned_dragged(index) {
-        desktop::DRAGGED_OPACITY
-    } else {
-        1.0
-    };
-    canvas.icon_faded(&AppIcon::for_app(app), icon, palette.dark, labels, opacity);
+}
+
+/// Lifts a taskbar tile's luminous glass slightly while the pointer or its
+/// preview rests on it.
+fn brighten_task_card(palette: &Palette, fill: ColorU8, lit: f32) -> ColorU8 {
+    let boost = if palette.dark { 10.0 } else { 40.0 };
+    let alpha = to_u8((f32::from(fill.alpha()) + boost * lit.clamp(0.0, 1.0)).min(255.0));
+    with_alpha(fill, alpha)
 }
 
 /// A popup card of frosted glass: the Start menu and the switcher, over
@@ -2258,8 +2269,19 @@ fn draw_popup(
     shadow: Option<&Shadow>,
     behind: Option<&(Pixmap, Rect)>,
 ) {
-    let radius = POPUP_RADIUS;
-    let radii = [to_f32(POPUP_RADIUS); 4];
+    draw_glass_card(canvas, palette, (card, POPUP_RADIUS), shadow, behind);
+}
+
+/// A card of the popups' frosted glass at `card` with corners of `radius`,
+/// as [`draw_popup`] draws one.
+fn draw_glass_card(
+    canvas: &mut Canvas<'_>,
+    palette: &Palette,
+    (card, radius): (Rect, i32),
+    shadow: Option<&Shadow>,
+    behind: Option<&(Pixmap, Rect)>,
+) {
+    let radii = [to_f32(radius); 4];
     canvas.shadow(shadow, card);
     match behind {
         Some((glass, at)) if canvas.visible(card) => draw::image_rounded(
@@ -2317,16 +2339,32 @@ fn draw_risen(
     rise: f32,
     draw: impl FnOnce(&mut Canvas<'_>),
 ) {
-    if rise <= 0.0 {
+    let offset = rise_offset(rise, wm.popovers_from_above());
+    draw_shifted(canvas, rise, offset, draw);
+}
+
+/// Draws with `draw` at `opacity`, moved `offset` pixels down: as it is
+/// when wholly shown; else on a layer, faded and moved. Nothing at all
+/// once faded out.
+fn draw_shifted(
+    canvas: &mut Canvas<'_>,
+    opacity: f32,
+    offset: i32,
+    draw: impl FnOnce(&mut Canvas<'_>),
+) {
+    if opacity <= 0.0 {
         return;
     }
-    if rise >= 1.0 {
+    if opacity >= 1.0 {
         return draw(canvas);
     }
-    let offset = rise_offset(rise, wm.popovers_from_above());
     if let Some(mut layer) = canvas.layer(canvas.area.translate(0, -offset)) {
         draw(&mut layer);
-        canvas.composite(&layer, rise, Transform::from_translate(0.0, to_f32(offset)));
+        canvas.composite(
+            &layer,
+            opacity,
+            Transform::from_translate(0.0, to_f32(offset)),
+        );
     }
 }
 
@@ -2551,46 +2589,124 @@ fn draw_switcher_card(
     let palette = canvas.palette;
     draw_popup(canvas, &palette, card, shadow, behind);
 
-    for (index, (id, tile)) in tiles.iter().enumerate() {
-        let Some(window) = wm.window(*id) else {
-            continue;
-        };
-        if index == switcher.selected {
-            let radii = [to_f32(CARD_RADIUS); 4];
-            canvas.fill_round(*tile, radii, palette.hover);
-            canvas.outline(*tile, radii, 2.0, palette.accent);
-        }
-        let padding = 8;
-        let icon = Rect::new_clamped(
-            tile.x() + padding,
-            tile.y() + 16 - SWITCHER_ICON / 2,
-            SWITCHER_ICON,
-            SWITCHER_ICON,
-        );
-        canvas.icon(&wm.window_icon(window), icon, palette.dark, labels);
-        let title_x = tile.x() + 30;
-        if let Some(label) = labels.get(
-            window.title(),
-            CAPTION,
-            palette.text,
-            tile.right() - padding - title_x,
-        ) {
-            canvas.label_centered(label, title_x, tile.y() + 16);
-        }
-        let preview = Rect::new_clamped(
-            tile.x() + padding,
-            tile.y() + 32,
-            tile.width() - 2 * padding,
-            tile.height() - 32 - padding,
-        );
-        let radii = [to_f32(CONTROL_RADIUS); 4];
-        canvas.fill_round(preview, radii, palette.window);
-        if let Some(buffer) = window.buffer() {
-            let scale = (to_f32(preview.width()) / image_side(buffer.width()))
-                .min(to_f32(preview.height()) / image_side(buffer.height()));
-            canvas.image_in(buffer, (preview.x(), preview.y()), scale, preview, radii);
+    for (index, &(id, tile)) in tiles.iter().enumerate() {
+        if let Some(window) = wm.window(id) {
+            let selected = index == switcher.selected;
+            draw_window_tile(canvas, wm, window, tile, (selected, None), labels);
         }
     }
+}
+
+/// A taskbar button's preview, open or fading out: a card of a live
+/// thumbnail of each of its windows, rising off the taskbar.
+fn draw_task_preview(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    shadow: Option<&Shadow>,
+    glass: &mut PopupGlass,
+    labels: &mut LabelCache,
+) {
+    let Some((preview, layout, rise)) = wm.drawn_task_preview() else {
+        return;
+    };
+    if !canvas.visible(layout.area(wm.popovers_from_above())) {
+        return;
+    }
+    let behind = glass.get(canvas, layout.card);
+    let hovered = preview.hovered();
+    draw_risen(canvas, wm, rise, |canvas| {
+        let palette = canvas.palette;
+        draw_popup(canvas, &palette, layout.card, shadow, behind);
+        for &(id, tile) in &layout.tiles {
+            let Some(window) = wm.window(id) else {
+                continue;
+            };
+            let close = hovered
+                .filter(|&(hovered, _)| hovered == id)
+                .map(|(_, on_close)| on_close);
+            draw_window_tile(canvas, wm, window, tile, (false, close), labels);
+        }
+    });
+}
+
+/// A window's tile at `tile`, in the switcher or a taskbar button's
+/// preview: its app icon and title over its live pixels, scaled to fit.
+/// Ringed in the accent when `selected`; lit when hovered, which `close`
+/// says, with its close button, red while the pointer is on it.
+fn draw_window_tile(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    window: &Window,
+    tile: Rect,
+    (selected, close): (bool, Option<bool>),
+    labels: &mut LabelCache,
+) {
+    let palette = canvas.palette;
+    let radii = [to_f32(CARD_RADIUS); 4];
+    if selected {
+        canvas.fill_round(tile, radii, palette.hover);
+        canvas.outline(tile, radii, 2.0, palette.accent);
+    } else if close.is_some() {
+        canvas.fill_round(tile, radii, palette.hover);
+    }
+    let middle = tile.y() + TILE_HEADER / 2;
+    let icon = Rect::new_clamped(
+        tile.x() + TILE_PADDING,
+        middle - SWITCHER_ICON / 2,
+        SWITCHER_ICON,
+        SWITCHER_ICON,
+    );
+    canvas.icon(&wm.window_icon(window), icon, palette.dark, labels);
+    let title_x = icon.right() + TILE_PADDING;
+    let title_right = if close.is_some() {
+        TaskPreviewLayout::close(tile).x() - 2
+    } else {
+        tile.right() - TILE_PADDING
+    };
+    if let Some(label) = labels.get(window.title(), CAPTION, palette.text, title_right - title_x) {
+        canvas.label_centered(label, title_x, middle);
+    }
+    if let Some(on_close) = close {
+        let button = TaskPreviewLayout::close(tile);
+        let (fill, ink) = if on_close {
+            (palette.close, WHITE)
+        } else {
+            (palette.hover, palette.text)
+        };
+        canvas.fill_round(button, [to_f32(CONTROL_RADIUS); 4], fill);
+        let center = (
+            button.x() + PREVIEW_CLOSE / 2,
+            button.y() + PREVIEW_CLOSE / 2,
+        );
+        canvas.glyph(Glyph::Close, center, ink);
+    }
+    let preview = Rect::new_clamped(
+        tile.x() + TILE_PADDING,
+        tile.y() + TILE_HEADER,
+        tile.width() - 2 * TILE_PADDING,
+        tile.height() - TILE_HEADER - TILE_PADDING,
+    );
+    let radii = [to_f32(CONTROL_RADIUS); 4];
+    let Some(buffer) = window.buffer() else {
+        canvas.fill_round(preview, radii, palette.window);
+        return;
+    };
+    // Scaled to fit and centered, so a window of any shape shows whole.
+    let scale = (to_f32(preview.width()) / image_side(buffer.width()))
+        .min(to_f32(preview.height()) / image_side(buffer.height()));
+    let drawn = Rect::new_clamped(
+        0,
+        0,
+        to_i32(image_side(buffer.width()) * scale),
+        to_i32(image_side(buffer.height()) * scale),
+    );
+    let at = (
+        preview.x() + (preview.width() - drawn.width()) / 2,
+        preview.y() + (preview.height() - drawn.height()) / 2,
+    );
+    let shown = drawn.translate(at.0, at.1);
+    canvas.fill_round(shown, radii, palette.window);
+    canvas.image_in(buffer, at, scale, shown, radii);
 }
 
 fn image_side(pixels: u32) -> f32 {
@@ -2605,6 +2721,7 @@ mod tests {
     use tiny_skia::PremultipliedColorU8;
 
     use super::*;
+    use crate::apps::AppEntry;
 
     fn renderer(wm: &WindowManager) -> ShellRenderer {
         ShellRenderer::with_text(wm, TextRenderer::bitmap()).expect("renderer")
@@ -3078,7 +3195,7 @@ mod tests {
             let palette = wm.style().palette;
             let before = incremental.frame().clone();
             let (_, pill) = wm.taskbar_layout().expect("taskbar").pills[0];
-            let (x, y) = (pill.x() + PILL_PADDING + PILL_ICON / 2, pill.y() + 18);
+            let (x, y) = (pill.x() + pill.width() / 2, pill.y() + pill.height() / 2);
             let shown = pixel(&before, x, y).demultiply();
             assert_eq!(shown, blue, "{scheme:?}: the taskbar shows the app's icon");
 
@@ -3602,10 +3719,11 @@ mod tests {
         }
     }
 
-    /// The mode pill and the clock stand apart, the pill tinted in the
-    /// mode's color and the clock on the bare glass until hovered.
+    /// The clock and Show desktop's sliver sit on the bare glass until
+    /// hovered, the sliver behind a hairline; who drives the Seat shows
+    /// nowhere on the desktop.
     #[test]
-    fn the_mode_pill_and_the_clock_stand_apart_in_both_schemes() {
+    fn the_clock_and_show_desktop_sit_on_bare_glass_until_hovered_in_both_schemes() {
         for scheme in [ColorScheme::Light, ColorScheme::Dark] {
             let mut wm = WindowManager::new(800, 600, Theme::Mode(scheme), SeatMode::Agent);
             wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
@@ -3613,30 +3731,93 @@ mod tests {
             let damage = wm.take_damage();
             incremental.render(&wm, &damage);
             let layout = wm.taskbar_layout().expect("taskbar");
-            let (mode, clock) = (layout.mode.expect("mode"), layout.clock.expect("clock"));
+            let (clock, sliver) = (layout.clock.expect("clock"), layout.show_desktop);
             // The glass is dithered by a level.
-            let shown = |x: i32, y: i32| pixel(incremental.frame(), x, y).demultiply();
-            let bare = shown(clock.x() - 4, clock.y() + 4);
-            assert!(near(shown(clock.x() + 2, clock.y() + 2), bare, 2));
-            let inside = shown(mode.right() - 6, mode.y() + mode.height() / 2);
-            assert!(!near(inside, bare, 2), "{scheme:?}: the pill is tinted");
+            let shown = |frame: &Pixmap, x: i32, y: i32| pixel(frame, x, y).demultiply();
+            let bare = shown(incremental.frame(), clock.x() - 4, clock.y() + 4);
+            assert!(near(
+                shown(incremental.frame(), clock.x() + 2, clock.y() + 2),
+                bare,
+                2
+            ));
+            let middle_y = sliver.y() + sliver.height() / 2;
+            assert!(near(
+                shown(incremental.frame(), sliver.x() + 5, middle_y),
+                bare,
+                2
+            ));
+            assert!(
+                !near(shown(incremental.frame(), sliver.x(), middle_y), bare, 2),
+                "{scheme:?}: a hairline before the sliver"
+            );
 
+            let before = incremental.frame().clone();
             wm.set_mode(SeatMode::Human);
             let damage = wm.take_damage();
             incremental.render(&wm, &damage);
-            assert_matches_full_redraw(&wm, &incremental);
-            let (x, y) = (clock.x() + 2, clock.y() + 2);
+            assert_eq!(incremental.frame().data(), before.data(), "{scheme:?}");
+
+            for (x, y) in [
+                (clock.x() + 2, clock.y() + 2),
+                (sliver.x() + 5, sliver.y() + 4),
+            ] {
+                press(
+                    &mut wm,
+                    &InputEvent::PointerMove {
+                        x: u16::try_from(x).expect("x"),
+                        y: u16::try_from(y).expect("y"),
+                    },
+                );
+                let damage = wm.take_damage();
+                incremental.render(&wm, &damage);
+                let hovered = shown(incremental.frame(), x, y);
+                assert!(!near(hovered, bare, 2), "{scheme:?}: hovered at {x}, {y}");
+                assert_matches_full_redraw(&wm, &incremental);
+            }
+        }
+    }
+
+    /// A button of several windows draws its stacked card inside itself:
+    /// peeking past the front tile at its right edge, inset above and
+    /// below, so redrawing the button alone, as hovering it does, draws
+    /// the same as a full redraw.
+    #[test]
+    fn a_stacked_taskbar_button_draws_within_itself_in_both_schemes() {
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let mut wm = WindowManager::new(800, 600, Theme::Mode(scheme), SeatMode::Agent);
+            let first = wm.add_window("Notes");
+            wm.set_app_id(first, "editor");
+            let second = wm.add_window("Todo");
+            wm.set_app_id(second, "editor");
+            wm.add_window("Untitled");
+            let mut incremental = renderer(&wm);
+            let damage = wm.take_damage();
+            incremental.render(&wm, &damage);
+            let button = wm
+                .taskbar_layout()
+                .and_then(|layout| layout.task(Task::Windows(first)))
+                .expect("button");
+            let shown = |frame: &Pixmap, x: i32, y: i32| pixel(frame, x, y).demultiply();
+            let edge = button.right() - 1;
+            let bare = shown(incremental.frame(), edge, button.y() + 1);
+            assert!(
+                !near(
+                    shown(incremental.frame(), edge, button.y() + button.height() / 2),
+                    bare,
+                    2
+                ),
+                "{scheme:?}: the card behind peeks at the right edge"
+            );
+
             press(
                 &mut wm,
                 &InputEvent::PointerMove {
-                    x: u16::try_from(x).expect("x"),
-                    y: u16::try_from(y).expect("y"),
+                    x: u16::try_from(button.x() + 4).expect("x"),
+                    y: u16::try_from(button.y() + 4).expect("y"),
                 },
             );
             let damage = wm.take_damage();
             incremental.render(&wm, &damage);
-            let hovered = pixel(incremental.frame(), x, y).demultiply();
-            assert!(!near(hovered, bare, 2), "{scheme:?}: hovered");
             assert_matches_full_redraw(&wm, &incremental);
         }
     }
@@ -3704,8 +3885,11 @@ mod tests {
             pixel(incremental.frame(), below.0, below.1).demultiply(),
             green
         );
+        // Centered in the room under its header.
+        let preview_middle =
+            tile.y() + TILE_HEADER + (tile.height() - TILE_HEADER - TILE_PADDING) / 2;
         assert_eq!(
-            pixel(incremental.frame(), tile.x() + 20, tile.y() + 34).demultiply(),
+            pixel(incremental.frame(), tile.x() + 20, preview_middle).demultiply(),
             green
         );
     }

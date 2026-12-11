@@ -42,7 +42,7 @@ use wayland_server::{
 };
 
 use crate::file_uri::{self, COPIED_FILES, MAX_LIST_BYTES, URI_LIST};
-use crate::shell::wm::DesktopDrop;
+use crate::shell::wm::{DesktopDrop, ToastKind};
 
 use super::{
     CLIPBOARD_WRITE_TIMEOUT, ClipboardRead, ClipboardWrite, MAX_CLIPBOARD_WRITES, State, write_some,
@@ -465,7 +465,7 @@ impl State {
         if too_many {
             self.clear_clipboard();
             let text = format!("Couldn't copy: {}", file_uri::TOO_MANY);
-            self.wm.show_toast(text, Instant::now());
+            self.wm.show_toast(ToastKind::Failed, text, Instant::now());
         }
         // A paste the app stopped reading is given up on at its deadline.
         let now = Instant::now();
@@ -790,7 +790,7 @@ impl State {
     fn refuse_drag(&mut self, now: Instant) {
         self.cancel_drag();
         let text = format!("Couldn't drop: {}", file_uri::TOO_MANY);
-        self.wm.show_toast(text, now);
+        self.wm.show_toast(ToastKind::Failed, text, now);
     }
 
     /// Ends the drag landed: the dragging app hears it finished.

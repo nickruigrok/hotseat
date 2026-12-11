@@ -77,10 +77,9 @@ const TOOLTIP_HEIGHT: i32 = 26;
 const TOOLTIP_PADDING: i32 = 10;
 const TOOLTIP_GAP: i32 = 6;
 pub const TOOLTIP_MAX_WIDTH: i32 = 360;
-/// A toast's height, its text's padding at either end, its gap to the foot
-/// of the area it shows in, and its widest.
-const TOAST_HEIGHT: i32 = 36;
-const TOAST_PADDING: i32 = 16;
+/// A toast's height, its gap to the foot of the area it shows in, and its
+/// widest.
+pub const TOAST_HEIGHT: i32 = 44;
 const TOAST_MARGIN: i32 = 16;
 pub const TOAST_MAX_WIDTH: i32 = 480;
 /// How far a tooltip's or a toast's soft shadow reaches past it: its
@@ -1644,15 +1643,6 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         rect
     }
 
-    /// A toast of `text` at the foot of `area`, placed by [`toast_rect`]:
-    /// one line on a raised pill. Returns where it is.
-    pub fn toast(&mut self, text: &str, area: Rect) -> Rect {
-        let width = float_width(self.text_width(text, BODY), TOAST_PADDING, TOAST_MAX_WIDTH);
-        let rect = toast_rect(width, area);
-        self.float_pill(rect, text, BODY, TOAST_PADDING);
-        rect
-    }
-
     /// A raised pill floating over everything, as a menu's card does but
     /// lighter: a soft shadow within [`FLOAT_SHADOW_EXTENT`], the card's
     /// color and a hairline edge, with `text` in `style` centered on one
@@ -1796,7 +1786,7 @@ mod tests {
     #[test]
     fn a_toast_sits_at_the_foot_of_its_area() {
         let area = Rect::new_clamped(0, 0, 1280, 752);
-        let toast = toast_rect(float_width(200, TOAST_PADDING, TOAST_MAX_WIDTH), area);
+        let toast = toast_rect(232, area);
         assert_eq!(toast.bottom(), area.bottom() - TOAST_MARGIN);
         assert_eq!(toast.x() + toast.width() / 2, area.width() / 2);
         let widest = toast_rect(TOAST_MAX_WIDTH, area);

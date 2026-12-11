@@ -19,7 +19,7 @@ use crate::damage::Rect;
 use crate::files_app::natural;
 use crate::shell::desktop::{DesktopItem, DesktopKind, DesktopLayout, MAX_DESKTOP_ENTRIES};
 use crate::shell::wm::{
-    DRAG_THRESHOLD, Drag, GRABBING_CURSOR, Hit, Part, ShellAction, WindowManager,
+    DRAG_THRESHOLD, Drag, GRABBING_CURSOR, Hit, Part, ShellAction, Task, WindowManager,
 };
 use crate::ui::icons::AppIcon;
 use crate::ui::motion::{NORMAL, RectTween};
@@ -751,10 +751,10 @@ impl WindowManager {
                 }),
             },
             Drag::PinnedApp {
-                app,
+                index,
                 dragging: false,
                 ..
-            } => Some(ShellAction::LaunchApp(app)),
+            } => self.click_task(Task::Pinned(index)),
             Drag::PinnedApp { app, .. } => {
                 if let Some((at, _)) = pin {
                     self.pin_app(&app, at, now);

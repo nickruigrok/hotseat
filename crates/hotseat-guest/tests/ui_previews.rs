@@ -26,13 +26,15 @@ use hotseat_guest::monitor_app::{self, ActivityMonitor};
 use hotseat_guest::preview_app::{self, QuickLook};
 use hotseat_guest::settings::{Section, SettingsView, WINDOW_SIZE};
 use hotseat_guest::shell::desktop::DesktopLayout;
-use hotseat_guest::shell::wm::{ContextMenu, MenuCommand, MenuLine};
+use hotseat_guest::shell::wm::{
+    ContextMenu, MenuCommand, MenuLine, SystemLoad, Task, ToastKind, WindowId,
+};
 use hotseat_guest::shell::{
     DesktopItem, DesktopKind, ShellRenderer, ShellStyle, TextRenderer, WindowManager,
 };
 use hotseat_guest::shell_ipc::ShellInfo;
 use hotseat_guest::ui::draw::LabelCache;
-use hotseat_guest::ui::icons::Glyph;
+use hotseat_guest::ui::icons::{self, AppIcon, Glyph};
 use hotseat_guest::ui::shell_link::ShellLink;
 use hotseat_guest::ui::window::{AppView, PointerEvent};
 use hotseat_proto::{ColorScheme, InputEvent, MouseButton, SeatMode, Theme, Viewport};
@@ -706,7 +708,11 @@ fn click(wm: &mut WindowManager, rect: Rect, button: MouseButton, now: Instant) 
 fn taskbar_window_menu(scheme: ColorScheme) -> Pixmap {
     let mut wm = taskbar_desk(scheme);
     let layout = wm.taskbar_layout().expect("taskbar");
-    assert_eq!(layout.pinned.len(), 3, "Chromium's window stands for it");
+    assert_eq!(
+        layout.pinned.len(),
+        4,
+        "Chromium's window under its pinned button"
+    );
     let (_, files) = *layout.pills.last().expect("the Files button");
     click(&mut wm, files, MouseButton::Right, Instant::now());
     assert!(wm.context_menu().is_some(), "the button's menu is open");
@@ -749,15 +755,15 @@ fn taskbar_tooltip_toast(scheme: ColorScheme) -> Pixmap {
     let mut wm = taskbar_desk(scheme);
     let now = Instant::now();
     let layout = wm.taskbar_layout().expect("taskbar");
-    let &(_, gimp) = layout.pinned.get(1).expect("GIMP's icon");
+    let &(_, gimp) = layout.pinned.get(2).expect("GIMP's icon");
     let x = u16::try_from(gimp.x() + gimp.width() / 2).expect("x");
     let y = u16::try_from(gimp.y() + gimp.height() / 2).expect("y");
     wm.handle_input(&InputEvent::PointerMove { x, y }, now);
-    wm.show_toast("Pinned GIMP", now);
+    wm.show_toast(ToastKind::Done, "Pinned GIMP", now);
     wm.tick(now + Duration::from_millis(500));
     wm.finish_animations();
     assert_eq!(wm.tooltip().map(|(text, _)| text), Some("GIMP"));
-    assert!(wm.drawn_toast().is_some_and(|(_, shown)| shown >= 1.0));
+    assert!(wm.drawn_toast().is_some_and(|(_, _, shown)| shown >= 1.0));
     render_all(&wm)
 }
 
@@ -811,28 +817,224 @@ fn start_menu_icons(scheme: ColorScheme) -> Pixmap {
     render_all(&wm)
 }
 
-/// The audio button clicked: its volume popover open over the taskbar at
-/// two thirds, the pointer on the slider's thumb.
-fn volume_popover(scheme: ColorScheme) -> Pixmap {
-    let mut wm = taskbar_desk(scheme);
+/// Opens a window titled `title` of `app_id` showing `app`, sized to
+/// it, its titlebar dragged so its frame's top-left corner is at `at`.
+fn open_window(
+    wm: &mut WindowManager,
+    (title, app_id): (&str, &str),
+    app: Pixmap,
+    at: (i32, i32),
+) -> WindowId {
+    let id = wm.add_window(title);
+    wm.set_app_id(id, app_id);
+    let side = |pixels: u32| i32::try_from(pixels).expect("on screen");
+    wm.request_client_size(id, side(app.width()), side(app.height()));
+    wm.commit_client_buffer(id, app, &[]);
+    let rect = wm.window(id).expect("window").rect();
+    let point = |x: i32, y: i32| {
+        (
+            u16::try_from(x + 160).expect("x"),
+            u16::try_from(y + 14).expect("y"),
+        )
+    };
     let now = Instant::now();
-    let audio = wm
-        .taskbar_layout()
-        .and_then(|layout| layout.audio)
-        .expect("the audio button");
-    click(&mut wm, audio, MouseButton::Left, now);
-    let layout = wm.volume_layout().expect("the volume popover is open");
-    let track = layout.track;
-    let at = Rect::new_clamped(
-        track.x() + track.width() * 2 / 3,
-        track.y(),
-        1,
-        track.height(),
+    let (x, y) = point(rect.x(), rect.y());
+    let button = MouseButton::Left;
+    wm.handle_input(&InputEvent::PointerMove { x, y }, now);
+    wm.handle_input(&InputEvent::PointerDown { x, y, button }, now);
+    let (x, y) = point(at.0, at.1);
+    wm.handle_input(&InputEvent::PointerMove { x, y }, now);
+    wm.handle_input(&InputEvent::PointerUp { x, y, button }, now);
+    id
+}
+
+/// A desk at work: Files pinned with two windows open, under one button,
+/// and the Text Editor, the Image Viewer, which has the focus, and
+/// Activity Monitor open beside the pinned apps, each showing its app.
+fn busy_desk(scheme: ColorScheme, samples: &Samples, home: &SampleHome) -> WindowManager {
+    let (width, height) = (1280, 800);
+    let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
+    wm.measure_menus_with(text());
+    wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
+    wm.set_apps(vec![
+        app("chromium", "Chromium Web Browser", "Browse the web"),
+        app("hotseat-files", "Files", "Your files folder"),
+        app("hotseat-editor", "Text Editor", "Edit text and code"),
+        app("hotseat-image", "Image Viewer", "View pictures"),
+        app(
+            "hotseat-monitor",
+            "Activity Monitor",
+            "CPU, memory and apps",
+        ),
+        app("foot", "Terminal", "A command line"),
+        app("gimp", "GIMP", "Edit images"),
+    ]);
+    wm.set_desktop(
+        PathBuf::from("/home/seat/Desktop"),
+        vec![DesktopItem::trash(true)],
     );
-    click(&mut wm, at, MouseButton::Left, now);
-    assert!((60..=70).contains(&wm.volume()), "about two thirds");
+    wm.set_desktop_layout(DesktopLayout {
+        slots: std::collections::BTreeMap::new(),
+        pinned_apps: ["chromium", "hotseat-files", "foot", "gimp"]
+            .map(str::to_owned)
+            .to_vec(),
+    });
+    let folder = files(home, scheme, FilesScene::Folder, files_app::WINDOW_SIZE);
+    open_window(
+        &mut wm,
+        ("Q4 report - Files", "hotseat-files"),
+        folder,
+        (40, 40),
+    );
+    let search = files(home, scheme, FilesScene::Search, files_app::WINDOW_SIZE);
+    open_window(
+        &mut wm,
+        ("Pictures - Files", "hotseat-files"),
+        search,
+        (120, 90),
+    );
+    let editor = text_editor(samples, scheme);
+    open_window(
+        &mut wm,
+        ("greet.rs - Text Editor", "hotseat-editor"),
+        editor,
+        (380, 60),
+    );
+    let monitor = activity_monitor(scheme);
+    open_window(
+        &mut wm,
+        ("Activity Monitor", "hotseat-monitor"),
+        monitor,
+        (460, 150),
+    );
+    let viewer = image_viewer(samples, scheme);
+    open_window(
+        &mut wm,
+        ("Lakeside.png - Image Viewer", "hotseat-image"),
+        viewer,
+        (300, 100),
+    );
+    wm
+}
+
+/// The Clarity taskbar: the pinned apps in their places, Files
+/// running with two windows under its button, stacked, the running apps
+/// after a gap, the focused one's mark wide in the accent; the pointer on
+/// Files' button shows a live thumbnail of each of its windows, the first
+/// under the pointer with its close button. The clock and Show desktop's
+/// sliver at the far end.
+fn taskbar_previews(scheme: ColorScheme) -> Pixmap {
+    let (samples, home) = (Samples::new(), SampleHome::new());
+    let mut wm = busy_desk(scheme, &samples, &home);
+    let layout = wm.taskbar_layout().expect("taskbar");
+    assert_eq!(layout.pinned.len(), 4);
+    assert_eq!(layout.pills.len(), 3, "the running apps not pinned");
+    assert_eq!(
+        wm.task_windows(Task::Pinned(1)).len(),
+        2,
+        "Files' two windows"
+    );
+    let files = layout.task(Task::Pinned(1)).expect("Files' button");
+    let now = Instant::now();
+    let point = |rect: Rect| {
+        (
+            u16::try_from(rect.x() + rect.width() / 2).expect("x"),
+            u16::try_from(rect.y() + rect.height() / 2).expect("y"),
+        )
+    };
+    let (x, y) = point(files);
+    wm.handle_input(&InputEvent::PointerMove { x, y }, now);
+    wm.tick(now + Duration::from_millis(400));
+    let preview = wm.task_preview_layout().expect("Files' preview is open");
+    assert_eq!(preview.tiles.len(), 2);
+    let (x, y) = point(preview.tiles[0].1);
+    wm.handle_input(&InputEvent::PointerMove { x, y }, now);
     wm.finish_animations();
     render_all(&wm)
+}
+
+/// A toast of `kind` saying `text` over the desk at work.
+fn toast(scheme: ColorScheme, kind: ToastKind, text: &str) -> Pixmap {
+    let (samples, home) = (Samples::new(), SampleHome::new());
+    let mut wm = busy_desk(scheme, &samples, &home);
+    wm.show_toast(kind, text, Instant::now());
+    wm.finish_animations();
+    render_all(&wm)
+}
+
+/// `Alt+Tab` held over the desk at work: a large live preview of each
+/// window.
+fn switcher(scheme: ColorScheme) -> Pixmap {
+    let (samples, home) = (Samples::new(), SampleHome::new());
+    let mut wm = busy_desk(scheme, &samples, &home);
+    let now = Instant::now();
+    for code in ["AltLeft", "Tab"] {
+        let code = code.to_owned();
+        wm.handle_input(&InputEvent::KeyDown { keysym: 0, code }, now);
+    }
+    assert!(wm.switcher_layout().is_some(), "the switcher is open");
+    wm.finish_animations();
+    render_all(&wm)
+}
+
+/// Settings focused over the Image Viewer: its titlebar and transparent
+/// sidebar are one calm Mica surface, the wallpaper tinted, with no seam
+/// between them; the window under it doesn't show through.
+fn mica_window(scheme: ColorScheme) -> Pixmap {
+    let samples = Samples::new();
+    let mut wm = taskbar_desk(scheme);
+    let viewer = image_viewer(&samples, scheme);
+    open_window(
+        &mut wm,
+        ("Lakeside.png - Image Viewer", "hotseat-image"),
+        viewer,
+        (60, 40),
+    );
+    let (width, height) = WINDOW_SIZE;
+    let settings = settings(scheme, Section::Appearance, width, height);
+    let id = open_window(
+        &mut wm,
+        ("Settings", "hotseat-settings"),
+        settings,
+        (300, 110),
+    );
+    assert_eq!(wm.focused(), Some(id));
+    wm.finish_animations();
+    render_all(&wm)
+}
+
+/// The Trash on the desktop, empty and full, at 128, 64, 48 and 32
+/// pixels, and the Files sidebar's Trash glyph at 1x and 2x, on the
+/// scheme's surface.
+fn trash_icons(scheme: ColorScheme) -> Pixmap {
+    let palette = ShellStyle::resolve(&Theme::Mode(scheme)).palette;
+    let mut pixmap = Pixmap::new(480, 328).expect("pixmap");
+    pixmap.fill(Color::from_rgba8(
+        palette.surface.red(),
+        palette.surface.green(),
+        palette.surface.blue(),
+        255,
+    ));
+    let mut labels = LabelCache::new(text());
+    let dark = scheme == ColorScheme::Dark;
+    for (row, full) in [false, true].into_iter().enumerate() {
+        let top = 24 + 152 * i32::try_from(row).expect("row");
+        let mut x = 24;
+        for side in [128, 64, 48, 32] {
+            let y = top + (128 - side) / 2;
+            AppIcon::Trash { full }.draw(
+                &mut pixmap,
+                &mut labels,
+                Rect::new_clamped(x, y, side, side),
+                dark,
+                Transform::identity(),
+            );
+            x += side + 24;
+        }
+    }
+    icons::glyph(&mut pixmap, Glyph::Trash, (424, 88), palette.text, 1);
+    icons::glyph(&mut pixmap, Glyph::Trash, (212, 120), palette.text, 2);
+    pixmap
 }
 
 /// Quick Look on the landscape, floating over the windows in the middle
@@ -865,8 +1067,9 @@ fn quick_look_floating(samples: &Samples, scheme: ColorScheme) -> Pixmap {
     render_all(&wm)
 }
 
-/// The clock clicked: the Control Center open on this month, the pointer
-/// on its Screenshot button.
+/// The clock clicked: the Control Center open on this month, the volume
+/// set to two thirds, the memory and processor in use at its foot, and
+/// the pointer on its Screenshot button.
 fn control_center(scheme: ColorScheme) -> Pixmap {
     let mut wm = taskbar_desk(scheme);
     let now = Instant::now();
@@ -878,6 +1081,16 @@ fn control_center(scheme: ColorScheme) -> Pixmap {
     let layout = wm
         .control_center_layout()
         .expect("the Control Center is open");
+    wm.set_system_load(Some(SystemLoad { memory: 34, cpu: 4 }));
+    let track = layout.volume.track;
+    let at = Rect::new_clamped(
+        track.x() + track.width() * 2 / 3,
+        track.y(),
+        1,
+        track.height(),
+    );
+    click(&mut wm, at, MouseButton::Left, now);
+    assert!((60..=70).contains(&wm.volume()), "about two thirds");
     let screenshot = layout.screenshot;
     let x = u16::try_from(screenshot.x() + screenshot.width() / 2).expect("x");
     let y = u16::try_from(screenshot.y() + screenshot.height() / 2).expect("y");
@@ -1250,6 +1463,59 @@ fn app_previews(scheme: ColorScheme, name: &str) -> [(String, Pixmap); 10] {
     ]
 }
 
+/// The shell's own surfaces in `scheme`, each named for its file: the
+/// taskbar's menus, previews, tooltip and toasts, the Control Center,
+/// the switcher and the glass.
+fn shell_previews(scheme: ColorScheme, name: &str) -> Vec<(String, Pixmap)> {
+    vec![
+        (
+            format!("taskbar-window-menu-{name}.png"),
+            taskbar_window_menu(scheme),
+        ),
+        (format!("taskbar-menu-{name}.png"), taskbar_menu(scheme)),
+        (
+            format!("taskbar-tooltip-toast-{name}.png"),
+            taskbar_tooltip_toast(scheme),
+        ),
+        (
+            format!("desktop-properties-{name}.png"),
+            desktop_properties(scheme),
+        ),
+        (format!("control-center-{name}.png"), control_center(scheme)),
+        (
+            format!("screenshot-region-{name}.png"),
+            screenshot_region(scheme),
+        ),
+        (
+            format!("start-menu-icons-{name}.png"),
+            start_menu_icons(scheme),
+        ),
+        (
+            format!("taskbar-preview-{name}.png"),
+            taskbar_previews(scheme),
+        ),
+        (
+            format!("toast-done-{name}.png"),
+            toast(scheme, ToastKind::Done, "Saved screenshot to Desktop"),
+        ),
+        (
+            format!("toast-failed-{name}.png"),
+            toast(
+                scheme,
+                ToastKind::Failed,
+                "Couldn't move \u{201c}notes.md\u{201d} to the Trash",
+            ),
+        ),
+        (format!("trash-icons-{name}.png"), trash_icons(scheme)),
+        (format!("mica-window-{name}.png"), mica_window(scheme)),
+        (format!("switcher-{name}.png"), switcher(scheme)),
+        (
+            format!("quicklook-floating-{name}.png"),
+            quick_look_floating(&Samples::new(), scheme),
+        ),
+    ]
+}
+
 #[test]
 fn render_ui_previews() {
     let out = std::env::var_os("HOTSEAT_RENDER_PREVIEWS_DIR").map(PathBuf::from);
@@ -1305,33 +1571,7 @@ fn render_ui_previews() {
         ));
         previews.push((format!("desktop-icons-{name}.png"), desktop_icons(scheme)));
         previews.push((format!("desktop-drag-{name}.png"), desktop_drag(scheme)));
-        previews.push((
-            format!("taskbar-window-menu-{name}.png"),
-            taskbar_window_menu(scheme),
-        ));
-        previews.push((format!("taskbar-menu-{name}.png"), taskbar_menu(scheme)));
-        previews.push((
-            format!("taskbar-tooltip-toast-{name}.png"),
-            taskbar_tooltip_toast(scheme),
-        ));
-        previews.push((
-            format!("desktop-properties-{name}.png"),
-            desktop_properties(scheme),
-        ));
-        previews.push((format!("control-center-{name}.png"), control_center(scheme)));
-        previews.push((
-            format!("screenshot-region-{name}.png"),
-            screenshot_region(scheme),
-        ));
-        previews.push((
-            format!("start-menu-icons-{name}.png"),
-            start_menu_icons(scheme),
-        ));
-        previews.push((format!("volume-popover-{name}.png"), volume_popover(scheme)));
-        previews.push((
-            format!("quicklook-floating-{name}.png"),
-            quick_look_floating(&Samples::new(), scheme),
-        ));
+        previews.extend(shell_previews(scheme, name));
         previews.extend(app_previews(scheme, name));
         for (file, pixmap) in previews {
             let first = pixmap.pixels().first().copied();

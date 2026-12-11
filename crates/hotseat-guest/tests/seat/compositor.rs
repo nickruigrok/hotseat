@@ -19,7 +19,7 @@ use hotseat_guest::encoder::EncoderPipeline;
 use hotseat_guest::file_uri;
 use hotseat_guest::files_app::FilesView;
 use hotseat_guest::settings::SettingsView;
-use hotseat_guest::shell::wm::{ControlPart, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH};
+use hotseat_guest::shell::wm::{ControlPart, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, ToastKind};
 use hotseat_guest::shell::{DesktopDir, WindowManager};
 use hotseat_guest::shell_ipc::ShellInfo;
 use hotseat_guest::ui::tokens::{CARD_INSET, TITLEBAR_HEIGHT};
@@ -280,7 +280,7 @@ fn a_minimized_window_is_suspended_and_asked_for_no_frames_until_restored() {
     surface.commit();
     client.roundtrip();
     let frames = client.app.frames;
-    seat.with(|compositor| compositor.show_toast("Redraws the desktop"));
+    seat.with(|compositor| compositor.show_toast(ToastKind::Note, "Redraws the desktop"));
     thread::sleep(Duration::from_millis(100));
     client.roundtrip();
     assert_eq!(client.app.frames, frames, "no frame for a minimized window");
@@ -3762,14 +3762,15 @@ fn a_region_screenshot_is_the_screen_without_its_overlay_at_the_screens_full_sca
         "every pixel at 2x"
     );
 
-    // Where the badge showed, along the taskbar, below the first one's
-    // toast: as the whole screen showed it.
+    // Where the badge showed, at the selection's bottom-right corner along
+    // the taskbar, clear of the first one's toast and its shadow: as the
+    // whole screen showed it.
     let band = |image: &tiny_skia::Pixmap, (x, y): (i32, i32)| {
-        let area = tiny_skia::IntRect::from_xywh(2 * x, 2 * y, 2 * 500, 2 * 40).expect("area");
+        let area = tiny_skia::IntRect::from_xywh(2 * x, 2 * y, 2 * 140, 2 * 40).expect("area");
         image.clone_rect(area).expect("inside").data().to_vec()
     };
     assert!(
-        band(&taken, (0, 548 - 10)) == band(&whole, (200, 548)),
+        band(&taken, (560 - 200, 548 - 10)) == band(&whole, (560, 548)),
         "no scrim, border or badge in the screenshot"
     );
 }
@@ -3817,31 +3818,34 @@ fn click_rect(seat: &Seat, rect: Rect) {
 }
 
 #[test]
-fn the_taskbars_sound_reaches_the_speaker_and_the_control_center_switches_the_scheme() {
+fn the_control_centers_sound_reaches_the_speaker_and_it_switches_the_scheme() {
     let viewport = Viewport::default();
     let seat = Seat::start(viewport);
-    // Where the guest draws the taskbar and its popovers.
+    // Where the guest draws the taskbar and its Control Center.
     let mut desk = WindowManager::new(
         viewport.width,
         viewport.height,
         Theme::default(),
         SeatMode::Agent,
     );
-    let layout = desk.taskbar_layout().expect("taskbar");
-    let (audio, clock) = (
-        layout.audio.expect("audio button"),
-        layout.clock.expect("clock"),
+    let clock = desk
+        .taskbar_layout()
+        .expect("taskbar")
+        .clock
+        .expect("clock");
+    desk.handle_input(
+        &InputEvent::PointerDown {
+            x: u16::try_from(clock.x() + 1).expect("x"),
+            y: u16::try_from(clock.y() + 1).expect("y"),
+            button: MouseButton::Left,
+        },
+        Instant::now(),
     );
-    let at = |rect: Rect| InputEvent::PointerDown {
-        x: u16::try_from(rect.x() + 1).expect("x"),
-        y: u16::try_from(rect.y() + 1).expect("y"),
-        button: MouseButton::Left,
-    };
-    desk.handle_input(&at(audio), Instant::now());
-    let volume = desk.volume_layout().expect("open");
+    let center = desk.control_center_layout().expect("open");
+    let volume = center.volume;
 
     let speaker = seat.with(|compositor| compositor.audio_control());
-    click_rect(&seat, audio);
+    click_rect(&seat, clock);
     click_rect(&seat, volume.mute);
     assert!(speaker.is_muted(), "the speaker is muted at once");
     click_rect(&seat, volume.mute);
@@ -3851,9 +3855,6 @@ fn the_taskbars_sound_reaches_the_speaker_and_the_control_center_switches_the_sc
     click_rect(&seat, middle);
     assert_eq!(speaker.volume(), 50, "heard at half at once");
 
-    desk.handle_input(&at(clock), Instant::now());
-    let center = desk.control_center_layout().expect("open");
-    click_rect(&seat, clock);
     click_rect(&seat, center.part(ControlPart::Appearance));
     assert_eq!(
         seat.with(Compositor::take_theme_choice),

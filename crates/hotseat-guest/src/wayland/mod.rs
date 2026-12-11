@@ -77,9 +77,10 @@ use crate::file_uri;
 use crate::files::FilesRoot;
 use crate::files_app::Properties;
 use crate::mime;
+use crate::monitor_app::system::{self, CpuTimes};
 use crate::shell::desktop::Pasted;
 use crate::shell::theme::ShellStyle;
-use crate::shell::wm::{Cell, DesktopDrop};
+use crate::shell::wm::{Cell, DesktopDrop, SystemLoad, ToastKind};
 use crate::shell::{DesktopDir, DesktopItem, ShellAction, ShellRenderer, WindowId, WindowManager};
 use crate::ui::draw;
 use crate::watch::DirWatch;
@@ -417,6 +418,10 @@ pub struct Compositor {
     /// such as the taskbar's edge, for the session to keep as it keeps
     /// what they choose in Settings.
     theme_choice: Option<Theme>,
+    /// The processor's time when the Control Center last read it, for the
+    /// next reading to measure the share busy since: zero until the first,
+    /// which measures it since boot.
+    cpu_times: CpuTimes,
     /// What runs pastes and drops onto the desktop off the compositor's
     /// thread; without, they run in place.
     desktop_jobs: Option<DesktopJobs>,
@@ -486,6 +491,7 @@ impl Compositor {
             app_sources: None,
             apps_watch: DirWatch::new(),
             theme_choice: None,
+            cpu_times: CpuTimes::default(),
             desktop_jobs: None,
             pasting_cut: None,
             audio: Arc::default(),
@@ -754,8 +760,8 @@ impl Compositor {
 
     /// Shows `text` in a toast at the foot of the screen, in place of any
     /// toast showing: it fades out by itself.
-    pub fn show_toast(&mut self, text: impl Into<String>) {
-        self.state.wm.show_toast(text, Instant::now());
+    pub fn show_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
+        self.state.wm.show_toast(kind, text, Instant::now());
     }
 
     /// The toast showing, if any: what the person last did that failed,
@@ -789,11 +795,33 @@ impl Compositor {
         self.theme_choice.take()
     }
 
+    /// Reads the memory and the processor in use once, for the Control
+    /// Center that just opened: the processor's busy share since it last
+    /// read it. Nothing polls; without `/proc` it shows none.
+    fn sample_system_load(&mut self) {
+        let read = |path| std::fs::read_to_string(path).ok();
+        let memory = read("/proc/meminfo")
+            .as_deref()
+            .and_then(system::parse_meminfo);
+        let cpu = read("/proc/stat").as_deref().and_then(system::parse_cpu);
+        let load = memory.zip(cpu).map(|(memory, cpu)| {
+            let busy = cpu.busy.saturating_sub(self.cpu_times.busy);
+            let total = cpu.total.saturating_sub(self.cpu_times.total);
+            self.cpu_times = cpu;
+            SystemLoad {
+                memory: percent(memory.used, memory.total),
+                cpu: percent(busy, total),
+            }
+        });
+        self.state.wm.set_system_load(load);
+        self.state.wm_has_damage = true;
+    }
+
     /// Logs why what the person asked for failed, and tells them `text`
     /// in a toast.
     fn report_failure(&mut self, error: &io::Error, text: String) {
         tracing::warn!(%error, "{text}");
-        self.show_toast(text);
+        self.show_toast(ToastKind::Failed, text);
     }
 
     /// Makes a change to the desktop's folder, then shows the folder as it
@@ -836,7 +864,7 @@ impl Compositor {
         };
         let refused = jobs(job)?;
         tracing::warn!("too many pastes and drops wait; one was refused");
-        self.show_toast("Desktop is still busy with other files".to_owned());
+        self.show_toast(ToastKind::Note, "Desktop is still busy with other files");
         Some(refused.work)
     }
 
@@ -886,7 +914,7 @@ impl Compositor {
                 if let Some(clip) = Clip::new("image/png", &png) {
                     self.state.copy(clip);
                 }
-                self.show_toast("Saved screenshot to Desktop");
+                self.show_toast(ToastKind::Done, "Saved screenshot to Desktop");
             }
             Done::Screenshot(Err(error)) => {
                 self.report_failure(&error, SCREENSHOT_FAILED.to_owned());
@@ -968,6 +996,12 @@ impl Compositor {
                     self.report_failure(&error, "Couldn't open Settings".to_owned());
                 }
             }
+            ShellAction::OpenActivityMonitor => {
+                if let Err(error) = self.open_guest_app("monitor", &[]) {
+                    self.report_failure(&error, "Couldn't open Activity Monitor".to_owned());
+                }
+            }
+            ShellAction::SampleSystemLoad => self.sample_system_load(),
             ShellAction::CopyText(text) => self.state.copy(Clip::text(text.as_bytes())),
             ShellAction::PasteIntoRename => {
                 if let Some(text) = self.clipboard() {
@@ -1005,7 +1039,7 @@ impl Compositor {
     /// the compositor's thread.
     fn take_screenshot(&mut self, area: Option<Rect>) {
         if self.desktop.is_none() {
-            self.show_toast(SCREENSHOT_FAILED);
+            self.show_toast(ToastKind::Failed, SCREENSHOT_FAILED);
             return;
         }
         let name = screenshot_name(SystemTime::now());
@@ -1022,7 +1056,7 @@ impl Compositor {
         )
         .and_then(|area| self.renderer.frame().clone_rect(area));
         let Some(image) = image else {
-            self.show_toast(SCREENSHOT_FAILED);
+            self.show_toast(ToastKind::Failed, SCREENSHOT_FAILED);
             return;
         };
         // Refused when too many wait, which a toast says.
@@ -1103,7 +1137,7 @@ impl Compositor {
             desktop.move_into_folder(&names, folder)
         });
         if moved.is_some_and(|moved| moved < names.len()) {
-            self.show_toast(failed);
+            self.show_toast(ToastKind::Failed, failed);
         }
     }
 
@@ -1162,7 +1196,7 @@ impl Compositor {
         if let Some(cell) = at {
             self.state.wm.place_desktop_item(&name, cell);
         }
-        self.show_toast(format!("Added {} to Desktop", app.name));
+        self.show_toast(ToastKind::Done, format!("Added {} to Desktop", app.name));
     }
 
     /// Opens Files with `args`.
@@ -3175,6 +3209,12 @@ impl State {
             protocol::send_preferred_scale(&surface.resource, scale);
         }
     }
+}
+
+/// What share of `whole` `part` is, in whole percent.
+fn percent(part: u64, whole: u64) -> u8 {
+    let share = u128::from(part) * 100 / u128::from(whole.max(1));
+    u8::try_from(share.min(100)).unwrap_or(100)
 }
 
 /// `name` in curly quotes, as a toast names a file.

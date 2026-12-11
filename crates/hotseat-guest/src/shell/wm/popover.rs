@@ -1,7 +1,8 @@
 //! How the shell's popovers off the taskbar, the Start menu, the Control
-//! Center and the volume, come and go: each rises [`POPOVER_RISE`] pixels
-//! from the taskbar's side into place as it fades in, and sinks back as it
-//! fades out. Settled open or closed, nothing runs.
+//! Center and a taskbar button's preview, come and go: each rises
+//! [`POPOVER_RISE`] pixels from the taskbar's side into place as it fades
+//! in, and sinks back as it fades out. Settled open or closed, nothing
+//! runs.
 
 use std::time::{Duration, Instant};
 
@@ -108,6 +109,14 @@ impl<T> Popover<T> {
     pub(super) fn open(&mut self, popover: T) {
         self.closing = None;
         self.open = Some(popover);
+    }
+
+    /// Opens `popover` as of `at`, rising from then rather than from the
+    /// next tick: one a timer opens rises from when it was due, so a tick
+    /// late for it finds it as far along as it should be.
+    pub(super) fn open_at(&mut self, popover: T, at: Instant) {
+        self.open(popover);
+        self.rise.tick(true, at, at);
     }
 
     /// Closes it at `now`: at once for everything but drawing, which fades

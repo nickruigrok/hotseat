@@ -92,17 +92,41 @@ const EDITOR_NIB: [ColorU8; 2] = [rgb(0x1E, 0x29, 0x3B), rgb(0xE2, 0xE8, 0xF0)];
 const MONITOR_BASELINE: ColorU8 = with_alpha(WHITE, 38);
 const MONITOR_PULSE: ColorU8 = rgb(0x2D, 0xD4, 0xBF);
 
-/// Trash: the bin and its lid from top to bottom, light and dark, and the
-/// grooves down the bin.
-const BIN: [(ColorU8, ColorU8); 2] = [
-    (rgb(0xA8, 0xB4, 0xC4), rgb(0x6B, 0x7A, 0x90)),
-    (rgb(0x8A, 0x98, 0xAC), rgb(0x52, 0x5E, 0x70)),
+/// Trash: frosted metal, light and dark. The bin from top to bottom, the
+/// lid from top to bottom and its handle, the hairline round both, and
+/// the ribs down the bin, each a groove beside a glint.
+const BIN: [[(f32, ColorU8); 3]; 2] = [
+    [
+        (0.0, rgb(0xDD, 0xE3, 0xEB)),
+        (0.45, rgb(0xB5, 0xC0, 0xCD)),
+        (1.0, rgb(0x7D, 0x8B, 0xA0)),
+    ],
+    [
+        (0.0, rgb(0x9C, 0xA8, 0xB9)),
+        (0.45, rgb(0x73, 0x80, 0x94)),
+        (1.0, rgb(0x46, 0x50, 0x61)),
+    ],
 ];
 const BIN_LID: [(ColorU8, ColorU8); 2] = [
-    (rgb(0x94, 0xA3, 0xB8), rgb(0x64, 0x74, 0x8B)),
-    (rgb(0xA3, 0xB0, 0xC2), rgb(0x71, 0x80, 0x96)),
+    (rgb(0xF8, 0xFA, 0xFC), rgb(0xAB, 0xB7, 0xC6)),
+    (rgb(0xB8, 0xC3, 0xD1), rgb(0x76, 0x83, 0x97)),
 ];
-const BIN_GROOVE: [ColorU8; 2] = [with_alpha(BLACK, 46), with_alpha(BLACK, 64)];
+const BIN_HANDLE: [ColorU8; 2] = [rgb(0x94, 0xA3, 0xB8), rgb(0x8A, 0x97, 0xAA)];
+const BIN_EDGE: [ColorU8; 2] = [
+    ColorU8::from_rgba(0x0F, 0x17, 0x2A, 56),
+    ColorU8::from_rgba(0x0F, 0x17, 0x2A, 90),
+];
+const BIN_RIB: [(ColorU8, ColorU8); 2] = [
+    (with_alpha(BLACK, 30), with_alpha(WHITE, 110)),
+    (with_alpha(BLACK, 56), with_alpha(WHITE, 46)),
+];
+/// A full bin's paper from top to bottom, and its folded corners, light
+/// and dark.
+const BIN_PAPER: [(ColorU8, ColorU8); 2] = [
+    (rgb(0xFF, 0xFF, 0xFF), rgb(0xF1, 0xF5, 0xF9)),
+    (rgb(0xF1, 0xF5, 0xF9), rgb(0xCB, 0xD5, 0xE1)),
+];
+const BIN_PAPER_FOLD: [ColorU8; 2] = [rgb(0xD5, 0xDD, 0xE7), rgb(0xA9, 0xB5, 0xC5)];
 
 /// A file: its page's inset from the grid's sides and top, corners and
 /// folded corner, in grid units.
@@ -161,7 +185,7 @@ pub enum AppIcon {
     PackageInstaller,
     /// A zipper and pull tab on a warm amber tile.
     ArchiveExtractor,
-    /// A bin, with paper heaped under its lifted lid when `full`.
+    /// A bin under its lid; open, with paper standing in it, when `full`.
     Trash {
         /// Whether anything is in it.
         full: bool,
@@ -353,7 +377,7 @@ impl AppIcon {
             Self::ActivityMonitor => icon.monitor((stroke(1.0), stroke(2.25))),
             Self::PackageInstaller => icon.package(stroke(1.6)),
             Self::ArchiveExtractor => icon.archive(),
-            Self::Trash { full } => icon.trash(*full, scheme, stroke(1.75)),
+            Self::Trash { full } => icon.trash(*full, scheme, (stroke(1.75), stroke(0.9))),
             Self::File(kind) => {
                 icon.page(scheme);
                 icon.kind(*kind, scheme);
@@ -593,12 +617,19 @@ impl Icon<'_> {
     /// rim over it along the top, and a little depth along the foot.
     fn lit(&mut self, ring: ColorU8) {
         let edge = tile(self.pixel / 2.0);
+        self.rim(edge, ring, (TILE_INSET, GRID - TILE_INSET));
+    }
+
+    /// Strokes `edge` one pixel wide in `ring`, a specular rim over it
+    /// along its top at `span.0` and a little depth along its foot at
+    /// `span.1`.
+    fn rim(&mut self, edge: Option<Path>, ring: ColorU8, span: (f32, f32)) {
         if let Some(path) = &edge {
             draw::stroke_path(self.pixmap, path, self.pixel, ring, self.grid);
         }
         let light = draw::vertical_ramp(
-            TILE_INSET,
-            GRID - TILE_INSET,
+            span.0,
+            span.1,
             &[
                 (0.0, with_alpha(WHITE, 89)),
                 (0.35, with_alpha(WHITE, 0)),
@@ -758,55 +789,114 @@ impl Icon<'_> {
         self.fill(round_rect(18.2, 27.3, 3.6, 3.8, 1.4), ARCHIVE_TILE.1);
     }
 
-    /// A bin, lit from above, under its lid; when `full`, two sheets of
-    /// paper heaped over its rim, the lid tipped up on them.
-    fn trash(&mut self, full: bool, scheme: usize, handle: f32) {
-        let base = self.grid;
+    /// A bin of frosted metal under its lid, both lit from above, ribbed
+    /// down its sides; when `full`, its lid is off and two folded sheets
+    /// of paper stand out of its mouth, behind its rim. The handle is
+    /// `handle` wide and the ribs `rib`.
+    fn trash(&mut self, full: bool, scheme: usize, (handle, rib): (f32, f32)) {
+        let pixel = self.pixel;
         if full {
-            for (x, y, angle) in [(11.0, 4.0, -10.0), (20.0, 2.0, 16.0)] {
-                self.grid = base.pre_concat(Transform::from_rotate_at(angle, x + 5.5, y + 6.0));
-                let sheet = round_rect(x, y, 11.0, 12.0, 1.5);
-                self.fill(sheet.clone(), FOLDER_SHEET);
-                if let Some(sheet) = sheet {
-                    let edge = PAGE_EDGE[scheme];
-                    draw::stroke_path(self.pixmap, &sheet, self.pixel, edge, self.grid);
+            // Its dark mouth, then the paper standing in it.
+            let base = self.grid;
+            let mouth = BIN[scheme][2].1;
+            self.fill(round_rect(10.0, 10.0, 20.0, 4.0, 2.0), mouth);
+            for (center, angle) in [((16.5, 9.0), -8.0), ((23.5, 8.0), 10.0)] {
+                self.grid = base.pre_concat(Transform::from_rotate_at(angle, center.0, center.1));
+                let sheet = rounded_polygon(center, &PAGE, 1.25);
+                self.gradient(sheet.clone(), BIN_PAPER[scheme], (center.1 - 6.75, 12.0));
+                if let Some(sheet) = &sheet {
+                    draw::stroke_path(self.pixmap, sheet, pixel, PAGE_EDGE[0], self.grid);
+                }
+                let fold = [(1.25, -6.75), (5.25, -2.75), (1.25, -2.75)];
+                self.fill(rounded_polygon(center, &fold, 0.75), BIN_PAPER_FOLD[scheme]);
+                for (y, width) in [(-1.25, 6.0), (1.25, 4.5)] {
+                    let line = round_rect(center.0 - 3.0, center.1 + y, width, 0.9, 0.45);
+                    self.fill(line, BIN_PAPER_FOLD[scheme]);
                 }
             }
             self.grid = base;
         }
-        let mut body = PathBuilder::new();
-        body.move_to(9.0, 13.0);
-        body.line_to(31.0, 13.0);
-        body.line_to(28.9, 33.6);
-        body.quad_to(28.6, 36.5, 25.7, 36.5);
-        body.line_to(14.3, 36.5);
-        body.quad_to(11.4, 36.5, 11.1, 33.6);
-        body.close();
-        let body = body.finish();
-        self.gradient(body.clone(), BIN[scheme], (13.0, 36.5));
-        let rim = (with_alpha(WHITE, 90), with_alpha(WHITE, 0));
-        let pixel = self.pixel;
-        self.stroke_lit(body, rim, (13.0, 13.0 + 4.0 * pixel));
-        for (top, bottom) in [(15.25, 16.1), (20.0, 20.0), (24.75, 23.9)] {
-            let mut groove = PathBuilder::new();
-            groove.move_to(top, 17.0);
-            groove.line_to(bottom, 32.5);
-            self.stroke(groove.finish(), handle * 0.85, BIN_GROOVE[scheme]);
+        let (top, foot) = (12.0, 36.5);
+        let corners = [(9.5, top), (30.5, top), (28.0, foot), (12.0, foot)];
+        let bin = |inset: f32, drop: f32| {
+            let shrunk = [
+                (inset, inset),
+                (-inset, inset),
+                (-inset, -inset),
+                (inset, -inset),
+            ];
+            let mut points = corners;
+            for ((x, y), (dx, dy)) in points.iter_mut().zip(shrunk) {
+                *x += dx;
+                *y += dy + drop;
+            }
+            rounded_polygon((0.0, 0.0), &points, 3.0 - inset)
+        };
+        self.fill(bin(0.0, pixel), with_alpha(BLACK, 40));
+        if let (Some(body), Some(metal)) =
+            (bin(0.0, 0.0), draw::vertical_ramp(top, foot, &BIN[scheme]))
+        {
+            draw::paint_path(self.pixmap, &body, metal, None, self.grid);
         }
+        // Where `share` of the way across the bin is at `y`, as it tapers.
+        let across = |share: f32, y: f32| {
+            let along = (y - top) / (foot - top);
+            let left = corners[0].0 + (corners[3].0 - corners[0].0) * along;
+            let right = corners[1].0 + (corners[2].0 - corners[1].0) * along;
+            left + (right - left) * share
+        };
+        // A frosted sheen down its left, fading toward its foot.
+        let sheen = [
+            (across(0.06, top + 3.0), top + 3.0),
+            (across(0.2, top + 3.0), top + 3.0),
+            (across(0.2, foot - 3.0), foot - 3.0),
+            (across(0.06, foot - 3.0), foot - 3.0),
+        ];
+        let frost = (with_alpha(WHITE, 72), with_alpha(WHITE, 0));
+        self.gradient(rounded_polygon((0.0, 0.0), &sheen, 1.0), frost, (top, foot));
+        // The ribs, a groove and a glint beside it, following the taper.
+        let (groove, glint) = BIN_RIB[scheme];
+        for share in [0.27, 0.5, 0.73] {
+            for (offset, color) in [(0.0, groove), (rib, glint)] {
+                let mut line = PathBuilder::new();
+                line.move_to(across(share, 17.5) + offset, 17.5);
+                line.line_to(across(share, 32.0) + offset, 32.0);
+                self.stroke(line.finish(), rib, color);
+            }
+        }
+        self.rim(bin(pixel / 2.0, 0.0), BIN_EDGE[scheme], (top, foot));
         if full {
-            self.grid = base.pre_concat(Transform::from_rotate_at(-16.0, 7.5, 12.0));
+            // The rim round its mouth, over the paper's feet.
+            self.bin_bar((8.5, 10.5), (23.0, 3.0), scheme);
+        } else {
+            // The lid's shade on the bin just under it, the handle, and
+            // the lid over the handle's feet.
+            let shade = (with_alpha(BLACK, 56), with_alpha(BLACK, 0));
+            self.gradient(round_rect(10.0, 13.0, 20.0, 2.5, 1.0), shade, (13.0, 15.5));
+            let mut grip = PathBuilder::new();
+            grip.move_to(16.0, 10.0);
+            grip.line_to(16.0, 8.0);
+            grip.quad_to(16.0, 6.5, 17.5, 6.5);
+            grip.line_to(22.5, 6.5);
+            grip.quad_to(24.0, 6.5, 24.0, 8.0);
+            grip.line_to(24.0, 10.0);
+            self.stroke(grip.finish(), handle, BIN_HANDLE[scheme]);
+            self.bin_bar((7.0, 9.0), (26.0, 4.5), scheme);
         }
-        let mut grip = PathBuilder::new();
-        grip.move_to(15.5, 9.0);
-        grip.line_to(15.5, 6.75);
-        grip.quad_to(15.5, 5.25, 17.0, 5.25);
-        grip.line_to(23.0, 5.25);
-        grip.quad_to(24.5, 5.25, 24.5, 6.75);
-        grip.line_to(24.5, 9.0);
-        let lid = BIN_LID[scheme];
-        self.stroke(grip.finish(), handle, lid.0);
-        self.gradient(round_rect(7.0, 8.5, 26.0, 4.5, 2.25), lid, (8.5, 13.0));
-        self.grid = base;
+    }
+
+    /// A bar of the bin's lid metal, its corners fully round, from
+    /// `(left, top)` and `(width, height)` across, lit from above and
+    /// edged with the bin's hairline in the `scheme`.
+    fn bin_bar(&mut self, (left, top): (f32, f32), (width, height): (f32, f32), scheme: usize) {
+        let bar = |inset: f32| {
+            let (width, height) = (width - 2.0 * inset, height - 2.0 * inset);
+            round_rect(left + inset, top + inset, width, height, height / 2.0)
+        };
+        let span = (top, top + height);
+        self.gradient(bar(0.0), BIN_LID[scheme], span);
+        let pixel = self.pixel;
+        self.rim(bar(pixel / 2.0), BIN_EDGE[scheme], span);
     }
 
     /// `kind`'s glyph on the page, in its color in the `scheme`, a little
@@ -999,6 +1089,16 @@ pub enum Glyph {
     VolumeHigh,
     /// A viewfinder's corners round a shutter dot: a screenshot.
     Screenshot,
+    /// A gear: settings.
+    Settings,
+    /// A pulse line: the system's activity.
+    Activity,
+    /// A tick: done.
+    Check,
+    /// A small `i`: a note.
+    Info,
+    /// An exclamation mark: something failed.
+    Alert,
 }
 
 /// The way a chevron points.
@@ -1082,17 +1182,7 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
                 t,
             );
         }
-        Glyph::Appearance => {
-            draw::stroke_circle(pixmap, (x, y), 6.5, STROKE, color, t);
-            let mut half = PathBuilder::new();
-            half.move_to(x, y - 6.5);
-            half.cubic_to(x - 3.6, y - 6.5, x - 6.5, y - 3.6, x - 6.5, y);
-            half.cubic_to(x - 6.5, y + 3.6, x - 3.6, y + 6.5, x, y + 6.5);
-            half.close();
-            if let Some(path) = half.finish() {
-                draw::fill_path(pixmap, &path, color, t);
-            }
-        }
+        Glyph::Appearance => appearance_glyph(pixmap, (x, y), color, t),
         Glyph::Desktop => {
             if let Some(screen) =
                 draw::rounded_path((x - 6.5, y - 5.75), (x + 6.5, y + 2.75), [2.25; 4])
@@ -1116,18 +1206,7 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
             );
         }
         Glyph::Image => image_glyph(pixmap, (x, y), color, t),
-        Glyph::Sun => {
-            draw::stroke_circle(pixmap, (x, y), 2.75, SMALL_STROKE, color, t);
-            for step in 0_u8..8 {
-                let angle = f32::from(step) * std::f32::consts::FRAC_PI_4;
-                let (sin, cos) = angle.sin_cos();
-                let ray = [
-                    (x + 5.0 * cos, y + 5.0 * sin),
-                    (x + 6.5 * cos, y + 6.5 * sin),
-                ];
-                draw::line(pixmap, ray, SMALL_STROKE, color, t);
-            }
-        }
+        Glyph::Sun => sun_glyph(pixmap, (x, y), color, t),
         Glyph::Moon => {
             if let Some(path) = moon_path((x, y)) {
                 draw::stroke_path(pixmap, &path, SMALL_STROKE, color, t);
@@ -1152,7 +1231,84 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
             volume_glyph(pixmap, kind, (x, y), color, t);
         }
         Glyph::Screenshot => screenshot_glyph(pixmap, (x, y), color, t),
+        Glyph::Settings => gear_glyph(pixmap, (x, y), color, t),
+        Glyph::Activity => {
+            let pulse = [
+                (-6.75, 0.5),
+                (-3.5, 0.5),
+                (-1.5, -4.75),
+                (1.5, 5.25),
+                (3.5, 0.5),
+                (6.75, 0.5),
+            ];
+            lines(pixmap, (x, y), &[&pulse], STROKE, color, t);
+        }
+        Glyph::Check => {
+            let tick = [(-3.75, 0.25), (-1.0, 3.0), (4.0, -2.75)];
+            lines(pixmap, (x, y), &[&tick], STROKE + 0.25, color, t);
+        }
+        Glyph::Info => {
+            draw::fill_circle(pixmap, (x, y - 3.75), 1.125, color, t);
+            let stem: [(f32, f32); 2] = [(0.0, -0.75), (0.0, 4.0)];
+            lines(pixmap, (x, y), &[&stem], STROKE + 0.25, color, t);
+        }
+        Glyph::Alert => {
+            let stem: [(f32, f32); 2] = [(0.0, -4.25), (0.0, 1.0)];
+            lines(pixmap, (x, y), &[&stem], STROKE + 0.25, color, t);
+            draw::fill_circle(pixmap, (x, y + 4.0), 1.125, color, t);
+        }
     }
+}
+
+/// A ring, its left half filled: light and dark side by side.
+fn appearance_glyph(pixmap: &mut Pixmap, (x, y): (f32, f32), color: ColorU8, t: Transform) {
+    draw::stroke_circle(pixmap, (x, y), 6.5, STROKE, color, t);
+    let mut half = PathBuilder::new();
+    half.move_to(x, y - 6.5);
+    half.cubic_to(x - 3.6, y - 6.5, x - 6.5, y - 3.6, x - 6.5, y);
+    half.cubic_to(x - 6.5, y + 3.6, x - 3.6, y + 6.5, x, y + 6.5);
+    half.close();
+    if let Some(path) = half.finish() {
+        draw::fill_path(pixmap, &path, color, t);
+    }
+}
+
+/// A small disc ringed by eight short rays.
+fn sun_glyph(pixmap: &mut Pixmap, (x, y): (f32, f32), color: ColorU8, t: Transform) {
+    draw::stroke_circle(pixmap, (x, y), 2.75, SMALL_STROKE, color, t);
+    for step in 0_u8..8 {
+        let angle = f32::from(step) * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        let ray = [
+            (x + 5.0 * cos, y + 5.0 * sin),
+            (x + 6.5 * cos, y + 6.5 * sin),
+        ];
+        draw::line(pixmap, ray, SMALL_STROKE, color, t);
+    }
+}
+
+/// A gear of eight rounded teeth round a hub.
+fn gear_glyph(pixmap: &mut Pixmap, center: (f32, f32), color: ColorU8, t: Transform) {
+    let (outer, inner) = (6.75, 4.75);
+    let polar = |radius: f32, degrees: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        (radius * cos, radius * sin)
+    };
+    let teeth: Vec<(f32, f32)> = (0_u8..8)
+        .flat_map(|tooth| {
+            let middle = f32::from(tooth) * 45.0;
+            [
+                polar(inner, middle - 15.0),
+                polar(outer, middle - 9.0),
+                polar(outer, middle + 9.0),
+                polar(inner, middle + 15.0),
+            ]
+        })
+        .collect();
+    if let Some(gear) = rounded_polygon(center, &teeth, 0.75) {
+        stroke_round(pixmap, &gear, STROKE, color, t);
+    }
+    draw::stroke_circle(pixmap, center, 2.25, STROKE, color, t);
 }
 
 /// A frame's four corners around a dot, a region taken.
@@ -1313,15 +1469,9 @@ fn paint_line_glyph(
             lines(pixmap, (x, y), &cross, STROKE, color, t);
         }
         Glyph::Trash => {
-            let bin: [&[(f32, f32)]; 3] = [
-                &[(-6.5, -4.25), (6.5, -4.25)],
-                &[(-2.25, -4.25), (-2.25, -6.25), (2.25, -6.25), (2.25, -4.25)],
-                &[(-5.0, -2.0), (-4.25, 6.25), (4.25, 6.25), (5.0, -2.0)],
-            ];
-            lines(pixmap, (x, y), &bin, STROKE, color, t);
-            let grooves: [&[(f32, f32)]; 2] =
-                [&[(-1.75, 0.25), (-1.5, 3.75)], &[(1.75, 0.25), (1.5, 3.75)]];
-            lines(pixmap, (x, y), &grooves, SMALL_STROKE, color, t);
+            if let Some(bin) = trash_path((x, y)) {
+                stroke_round(pixmap, &bin, STROKE, color, t);
+            }
         }
         _ => {}
     }
@@ -1404,6 +1554,43 @@ fn eye_path((x, y): (f32, f32)) -> Option<Path> {
     eye.cubic_to(x - 2.6, y + 4.6, x - 5.25, y + 3.3, x - 6.75, y);
     eye.close();
     eye.finish()
+}
+
+/// Hugeicons' delete-02, stroke rounded: a bin narrowing to its rounded
+/// foot, the rim across its top, the lid's handle over it and two slats
+/// down the bin, from its 24 unit grid scaled to 16 pixels around
+/// `center`, the rim a twelfth of a pixel low so its stroke's edges fall
+/// on whole pixels, as the other glyphs' lines do.
+fn trash_path((x, y): (f32, f32)) -> Option<Path> {
+    let mut bin = PathBuilder::new();
+    bin.move_to(19.5, 5.5);
+    bin.line_to(18.8803, 15.5251);
+    bin.cubic_to(18.7219, 18.0864, 18.6428, 19.3671, 18.0008, 20.2879);
+    bin.cubic_to(17.6833, 20.7431, 17.2747, 21.1273, 16.8007, 21.416);
+    bin.cubic_to(15.8421, 22.0, 14.559, 22.0, 11.9927, 22.0);
+    bin.cubic_to(9.42312, 22.0, 8.1383, 22.0, 7.17905, 21.4149);
+    bin.cubic_to(6.7048, 21.1257, 6.296, 20.7408, 5.97868, 20.2848);
+    bin.cubic_to(5.33688, 19.3626, 5.25945, 18.0801, 5.10461, 15.5152);
+    bin.line_to(4.5, 5.5);
+    bin.move_to(3.0, 5.5);
+    bin.line_to(21.0, 5.5);
+    bin.move_to(16.0557, 5.5);
+    bin.line_to(15.3731, 4.09173);
+    bin.cubic_to(14.9196, 3.15626, 14.6928, 2.68852, 14.3017, 2.39681);
+    bin.cubic_to(14.215, 2.3321, 14.1231, 2.27454, 14.027, 2.2247);
+    bin.cubic_to(13.5939, 2.0, 13.0741, 2.0, 12.0345, 2.0);
+    bin.cubic_to(10.9688, 2.0, 10.436, 2.0, 9.99568, 2.23412);
+    bin.cubic_to(9.8981, 2.28601, 9.80498, 2.3459, 9.71729, 2.41317);
+    bin.cubic_to(9.32164, 2.7167, 9.10063, 3.20155, 8.65861, 4.17126);
+    bin.line_to(8.05292, 5.5);
+    for slat in [9.5, 14.5] {
+        bin.move_to(slat, 16.5);
+        bin.line_to(slat, 10.5);
+    }
+    let scale = 16.0 / 24.0;
+    let (left, top) = (x - 12.0 * scale, y - 4.25 - 5.5 * scale);
+    bin.finish()?
+        .transform(Transform::from_row(scale, 0.0, 0.0, scale, left, top))
 }
 
 /// A rounded folder silhouette with a curved tab shoulder.
@@ -1759,10 +1946,10 @@ mod tests {
             pixmap
         };
         let (empty, full) = (draw(false, &mut labels), draw(true, &mut labels));
-        // Over the lid's right end, where a full bin's lid tips up.
-        let at = |pixmap: &Pixmap| pixmap.pixel(29, 5).expect("pixel");
-        assert_eq!(at(&empty).alpha(), 0, "nothing over an empty bin's lid");
-        assert!(at(&full).alpha() > 0, "a full one's heap and lid");
+        // Above the empty bin's handle, where a full bin's paper stands.
+        let at = |pixmap: &Pixmap| pixmap.pixel(20, 4).expect("pixel");
+        assert_eq!(at(&empty).alpha(), 0, "nothing over an empty bin's handle");
+        assert_eq!(at(&full).alpha(), 255, "a full one's paper");
     }
 
     #[test]

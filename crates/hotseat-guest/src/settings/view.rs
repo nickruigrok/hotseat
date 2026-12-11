@@ -110,7 +110,6 @@ enum Action {
     Taskbar(TaskbarPosition),
     Controls(WindowControlsPosition),
     Clock,
-    ModeIndicator,
 }
 
 /// Settings' state and drawing.
@@ -263,10 +262,6 @@ impl SettingsView {
                 self.refresh();
                 config.clock = Some(!self.style.clock);
             }
-            Action::ModeIndicator => {
-                self.refresh();
-                config.mode_indicator = Some(!self.style.mode_indicator);
-            }
         }
         let picked = match action {
             Action::Image(index) => self.images.get(index).cloned(),
@@ -298,7 +293,6 @@ impl SettingsView {
                 usize::from(style.window_controls == WindowControlsPosition::Left)
             }
             Action::Clock => usize::from(style.clock),
-            Action::ModeIndicator => usize::from(style.mode_indicator),
             _ => return None,
         };
         Some(to_f32(i32::try_from(index).unwrap_or(0)))
@@ -855,12 +849,7 @@ impl SettingsView {
     fn desktop(&self, ui: &mut Ui<'_, Action>, left: i32, y: i32, width: i32) -> i32 {
         let style = &self.style;
         let y = ui.section("Taskbar", left, y, width);
-        ui.card(Rect::new_clamped(
-            left,
-            y,
-            width,
-            2 * ROW_HEIGHT + TALL_ROW_HEIGHT,
-        ));
+        ui.card(Rect::new_clamped(left, y, width, 2 * ROW_HEIGHT));
         let options = ["Bottom", "Top", "Hidden"];
         let size = (ui.segmented_width(&options, &[]), CONTROL_HEIGHT);
         let control = ui.row((left, y), width, "Position", None, size);
@@ -874,17 +863,6 @@ impl SettingsView {
         let position = self.drawn_position(Action::Clock);
         ui.toggle((control.x(), control.y()), position, Action::Clock);
         let y = y + ROW_HEIGHT;
-        ui.divider(left + CARD_INSET, y, width - 2 * CARD_INSET);
-        let control = ui.row(
-            (left, y),
-            width,
-            "Show mode indicator",
-            Some("Whether the agent or a person is driving"),
-            TOGGLE_SIZE,
-        );
-        let position = self.drawn_position(Action::ModeIndicator);
-        ui.toggle((control.x(), control.y()), position, Action::ModeIndicator);
-        let y = y + TALL_ROW_HEIGHT;
 
         let y = ui.section("Windows", left, y, width);
         ui.card(Rect::new_clamped(left, y, width, ROW_HEIGHT));

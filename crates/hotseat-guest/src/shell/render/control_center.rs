@@ -1,18 +1,20 @@
 //! The Control Center, over the windows on the popups' frosted glass: a
 //! month's calendar, today ringed in the accent, the quick controls under
-//! a hairline as tiles, a round badge beside a name and a state, and the
-//! mode and screen size at its foot. Its buttons light when hovered and
-//! darken while held, as the shell's other buttons do; its tiles brighten
-//! when hovered. It rises off the taskbar as it fades in, and sinks as it
-//! fades out.
+//! a hairline as tiles, a round badge beside a name and a state, the
+//! volume row, and at its foot under another hairline the memory and
+//! processor in use, which open Activity Monitor, and Settings' gear. Its
+//! buttons light when hovered and darken while held, as the shell's other
+//! buttons do; its tiles brighten when hovered. It rises off the taskbar
+//! as it fades in, and sinks as it fades out.
 
 use tiny_skia::{ColorU8, Pixmap};
 
-use super::{Canvas, PopupGlass, Shadow, draw_popup, draw_risen, mode_name};
+use super::volume::draw_volume_row;
+use super::{Canvas, PopupGlass, Shadow, draw_popup, draw_risen};
 use crate::calendar::{Month, WEEKDAY_NAMES};
 use crate::damage::Rect;
 use crate::shell::wm::{
-    CalendarLayout, ControlCenter, ControlCenterLayout, ControlPart, MODE_DOT, WindowManager,
+    CalendarLayout, ControlCenter, ControlCenterLayout, ControlPart, WindowManager,
 };
 use crate::shell::{TextStyle, to_f32};
 use crate::ui::draw::{BODY, CAPTION, HEADING, LabelCache, STRONG, WHITE, with_alpha};
@@ -43,6 +45,11 @@ const TILE_SHEEN: [u8; 2] = [190, 22];
 /// the accent, hovered and held.
 const BADGE_TINT: [u8; 2] = [18, 30];
 const BADGE_ACCENT_TINT: (u8, u8) = (46, 72);
+/// The footer's glyphs' side, their inset from a button's left, and the
+/// gap before the words.
+const GLYPH: i32 = 16;
+const FOOTER_INSET: i32 = 6;
+const FOOTER_GAP: i32 = 6;
 
 /// The Control Center, open or fading out.
 pub(super) fn draw_control_center(
@@ -86,7 +93,17 @@ fn draw_card(
         canvas.fill_rect(divider, palette.border);
     }
     draw_controls(canvas, wm, center, layout, labels);
-    draw_footer(canvas, wm, layout, labels);
+    let lifted = center.hovered() == Some(ControlPart::Volume) || wm.is_dragging_volume();
+    let mute = lit(wm, center, ControlPart::Mute);
+    draw_volume_row(canvas, wm, &layout.volume, (mute, lifted), labels);
+    let divider = Rect::new_clamped(
+        layout.appearance.x(),
+        layout.footer_divider,
+        layout.screenshot.right() - layout.appearance.x(),
+        1,
+    );
+    canvas.fill_rect(divider, palette.border);
+    draw_footer(canvas, wm, center, layout, labels);
 }
 
 /// The month's name, its buttons, the weekdays and the days.
@@ -287,47 +304,42 @@ fn draw_tile(
     }
 }
 
-/// Who drives, beside their mode's dot, and the screen's size.
+/// The footer: the memory and processor in use, read as the Control
+/// Center opened, behind the activity glyph as a flat button that opens
+/// Activity Monitor, and Settings' gear at the right.
 fn draw_footer(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
+    center: &ControlCenter,
     layout: &ControlCenterLayout,
     labels: &mut LabelCache,
 ) {
     let palette = canvas.palette;
-    let footer = layout.footer;
-    let middle = footer.y() + footer.height() / 2;
-    let dot = MODE_DOT / 2;
-    canvas.circle(
-        (to_f32(footer.x() + dot), to_f32(middle)),
-        to_f32(MODE_DOT) / 2.0,
-        palette.mode_color(wm.mode()),
+    let activity = layout.activity;
+    flat_button(canvas, activity, lit(wm, center, ControlPart::Activity));
+    let middle = activity.y() + activity.height() / 2;
+    let glyph_x = activity.x() + FOOTER_INSET + GLYPH / 2;
+    canvas.glyph(Glyph::Activity, (glyph_x, middle), palette.text_muted);
+    let words = wm.system_load().map_or_else(
+        || "Activity Monitor".to_owned(),
+        |load| format!("RAM {}% · CPU {}%", load.memory, load.cpu),
     );
-    let name = Rect::new_clamped(
-        footer.x() + MODE_DOT + 6,
-        footer.y(),
-        footer.width() / 2,
-        footer.height(),
-    );
-    text(
-        canvas,
-        labels,
-        mode_name(wm.mode()),
-        name,
-        (CAPTION, palette.text_muted),
-        false,
-    );
-    let (width, height) = wm.size();
-    let size = format!("{width} × {height}");
-    let Some(label) = labels.get(
-        &size,
-        CAPTION.tabular(),
+    let left = activity.x() + FOOTER_INSET + GLYPH + FOOTER_GAP;
+    let room = activity.right() - FOOTER_INSET - left;
+    if let Some(label) = labels.get(&words, CAPTION.tabular(), palette.text_muted, room) {
+        canvas.label_centered(label, left, middle);
+    }
+
+    let settings = layout.settings;
+    flat_button(canvas, settings, lit(wm, center, ControlPart::Settings));
+    canvas.glyph(
+        Glyph::Settings,
+        (
+            settings.x() + settings.width() / 2,
+            settings.y() + settings.height() / 2,
+        ),
         palette.text_muted,
-        footer.width() / 2,
-    ) else {
-        return;
-    };
-    canvas.label_centered(label, footer.right() - label.width(), middle);
+    );
 }
 
 /// Whether `part` is lit, and whether it is held down.

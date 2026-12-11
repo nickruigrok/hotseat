@@ -1,15 +1,17 @@
-//! The Control Center: the taskbar clock's popover, with a month's
-//! calendar in UTC and quick controls for the desktop's look and a
-//! screenshot. A click on the clock opens and closes it; a press off it,
-//! `Escape`, the Start menu, the volume, a context menu or the switcher
-//! closes it, as only one of the shell's popovers is ever open. Settled,
-//! it runs nothing by itself: it changes on input, and when the clock
-//! turns a day.
+//! The Control Center: the popover of the taskbar's clock, with a month's
+//! calendar in UTC, quick controls for the desktop's look and a
+//! screenshot, the volume, and at its foot the memory and processor in
+//! use, which open the Activity Monitor, beside Settings. A click on the
+//! clock opens and closes it; a press off it, `Escape`, the Start menu, a context menu or the
+//! switcher closes it, as only one of the shell's popovers is ever open.
+//! Settled, it runs nothing by itself: it changes on input, and when the
+//! clock turns a day; the memory and processor are read once as it opens.
 
 use std::ops::ControlFlow;
 
 use hotseat_proto::{ColorScheme, MouseButton, TaskbarPosition};
 
+use super::audio::VolumeRow;
 use super::popover::{POPOVER_SHADOW, rise_area};
 use super::{Drag, Hit, ShellAction, WindowManager};
 use crate::calendar::Month;
@@ -28,23 +30,29 @@ const HEADER_GAP: i32 = 4;
 const WEEKDAYS: i32 = 22;
 /// The gap between the header and the weekdays.
 const BELOW_HEADER: i32 = 8;
-/// The gap either side of the hairline between the calendar and the
-/// controls, and above the footer.
+/// The gap either side of the hairlines between the calendar and the
+/// controls, and between the controls and the footer.
 const SECTION_GAP: i32 = 12;
 /// The quick controls' tiles' height, roomy enough for a round badge
-/// beside two lines, and the gap between them.
+/// beside two lines, and the gap between them and above the volume row.
 const CONTROL: i32 = 48;
 const CONTROL_GAP: i32 = 8;
-/// The footer: the mode and the screen's size.
-const FOOTER: i32 = 16;
+/// The volume row's height.
+const VOLUME_ROW: i32 = 36;
+/// The footer: the memory and processor pill, as wide as `RAM 100% · CPU
+/// 100%` and its glyph need, and Settings' square button.
+const FOOTER: i32 = 28;
+const ACTIVITY_WIDTH: i32 = 176;
 /// The weeks the calendar shows.
 const WEEKS: i32 = 6;
 
 /// The shortest a day row shrinks to before the calendar gives way to the
 /// quick controls on a very short screen.
 const MIN_DAY_HEIGHT: i32 = 20;
-/// The card's height with no calendar rows: quick controls, footer and insets.
-const COMPACT_HEIGHT: i32 = 2 * CARD_INSET + CONTROL + SECTION_GAP + FOOTER;
+/// The card's height with no calendar rows: quick controls, volume,
+/// footer and insets.
+const COMPACT_HEIGHT: i32 =
+    2 * CARD_INSET + CONTROL + CONTROL_GAP + VOLUME_ROW + 2 * SECTION_GAP + 1 + FOOTER;
 /// Everything in the full card besides the six day rows.
 const CALENDAR_OVERHEAD: i32 =
     COMPACT_HEIGHT + HEADER + BELOW_HEADER + WEEKDAYS + 2 * SECTION_GAP + 1;
@@ -68,6 +76,23 @@ pub enum ControlPart {
     Appearance,
     /// Closes the Control Center and starts a region screenshot.
     Screenshot,
+    /// Mutes the sound, or turns it back on.
+    Mute,
+    /// Sets the volume where it is pressed, and follows the pointer.
+    Volume,
+    /// Closes the Control Center and opens the Activity Monitor.
+    Activity,
+    /// Closes the Control Center and opens Settings.
+    Settings,
+}
+
+/// The memory and processor in use, each in percent, read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemLoad {
+    /// Of the memory.
+    pub memory: u8,
+    /// Of the processor.
+    pub cpu: u8,
 }
 
 /// The open Control Center: the month its calendar shows, and the part
@@ -136,15 +161,21 @@ pub struct ControlCenterLayout {
     pub appearance: Rect,
     /// The screenshot's tile, beside it.
     pub screenshot: Rect,
-    /// The mode and the screen's size.
-    pub footer: Rect,
+    /// The volume, under the tiles.
+    pub volume: VolumeRow,
+    /// The hairline's top edge, above the footer.
+    pub footer_divider: i32,
+    /// The memory and processor in use, at the footer's left.
+    pub activity: Rect,
+    /// Settings' button, at the footer's right.
+    pub settings: Rect,
 }
 
 impl ControlCenterLayout {
     /// The `layout`'s clickable parts currently shown.
     #[must_use]
     pub fn parts(&self) -> Vec<(ControlPart, Rect)> {
-        let mut parts = Vec::with_capacity(5);
+        let mut parts = Vec::with_capacity(9);
         if let Some(calendar) = &self.calendar {
             parts.extend([
                 (ControlPart::PreviousMonth, calendar.previous),
@@ -155,6 +186,10 @@ impl ControlCenterLayout {
         parts.extend([
             (ControlPart::Appearance, self.appearance),
             (ControlPart::Screenshot, self.screenshot),
+            (ControlPart::Mute, self.volume.mute),
+            (ControlPart::Volume, self.volume.slider),
+            (ControlPart::Activity, self.activity),
+            (ControlPart::Settings, self.settings),
         ]);
         parts
     }
@@ -189,6 +224,22 @@ impl WindowManager {
     #[must_use]
     pub const fn control_center(&self) -> Option<&ControlCenter> {
         self.control_center.get()
+    }
+
+    /// The memory and processor in use, as read when the Control Center
+    /// opened; `None` until read, or where they can't be.
+    #[must_use]
+    pub const fn system_load(&self) -> Option<SystemLoad> {
+        self.system_load
+    }
+
+    /// Shows the memory and processor in use, read for the Control Center
+    /// as it opened.
+    pub fn set_system_load(&mut self, load: Option<SystemLoad>) {
+        if self.system_load != load {
+            self.system_load = load;
+            self.damage_control_center();
+        }
     }
 
     /// The open Control Center's parts.
@@ -264,14 +315,22 @@ impl WindowManager {
             left + inner - appearance.right() - CONTROL_GAP,
             CONTROL,
         );
-        top += CONTROL + SECTION_GAP;
-        let footer = Rect::new_clamped(left, top, inner, FOOTER);
+        top += CONTROL + CONTROL_GAP;
+        let volume = VolumeRow::new(Rect::new_clamped(left, top, inner, VOLUME_ROW));
+        top += VOLUME_ROW + SECTION_GAP;
+        let footer_divider = top;
+        top += 1 + SECTION_GAP;
+        let activity = Rect::new_clamped(left, top, ACTIVITY_WIDTH.min(inner - FOOTER), FOOTER);
+        let settings = Rect::new_clamped(left + inner - FOOTER, top, FOOTER, FOOTER);
         ControlCenterLayout {
             card: Rect::new_clamped(x, y, width, height),
             calendar,
             appearance,
             screenshot,
-            footer,
+            volume,
+            footer_divider,
+            activity,
+            settings,
         }
     }
 
@@ -292,8 +351,9 @@ impl WindowManager {
         (self.control_center_layout()?.part_at(x, y) == Some(part)).then_some(part)
     }
 
-    /// A click on the clock: opens the Control Center at this month, or
-    /// closes it.
+    /// A click on the clock: opens the Control Center at this month,
+    /// asking for the memory and processor in use to be read once, or
+    /// closes it when open.
     pub(super) fn toggle_control_center(&mut self) {
         if self.control_center.is_open() {
             self.close_control_center();
@@ -302,24 +362,29 @@ impl WindowManager {
         self.dismiss_switcher();
         self.close_launcher_menu();
         self.close_context_menu();
-        self.close_volume_popover();
+        self.close_task_preview();
         self.damage_control_center();
         self.control_center.open(ControlCenter {
             month: Month::of(self.today),
             hovered: None,
         });
+        let (x, y) = self.pointer;
+        self.hover_control_center(x, y);
+        self.system_load = None;
+        self.defer_action(Some(ShellAction::SampleSystemLoad));
         self.damage_control_center();
         self.damage_clock();
     }
 
-    /// Closes the Control Center, which fades out from the next tick.
+    /// Closes the Control Center, which fades out from the next tick, and
+    /// lets go of what of it is held.
     pub(super) fn close_control_center(&mut self) {
+        if matches!(self.drag, Some(Drag::Control(_) | Drag::VolumeSlider)) {
+            self.drag = None;
+        }
         if self.control_center.is_open() {
             self.damage_control_center();
             self.control_center.close(self.now);
-            if matches!(self.drag, Some(Drag::Control(_))) {
-                self.drag = None;
-            }
             self.damage_control_center();
             self.damage_clock();
         }
@@ -339,34 +404,63 @@ impl WindowManager {
     }
 
     /// A press on `hit` while the Control Center is open: on it, it takes
-    /// the press, and a part pressed with the primary button acts on
-    /// release over it; a click on the clock leaves it for the clock to
-    /// close; anywhere else, it closes, and the press goes on to do what
-    /// it does.
+    /// the press; with the primary button the mute button and the slider
+    /// act at once, the slider then following the pointer until it is let
+    /// go, and the other parts act on release over them. A click on the
+    /// clock leaves it for the clock to close; anywhere else, it closes,
+    /// and the press goes on to do what it does.
     pub(super) fn press_control_center(
         &mut self,
         hit: Hit,
         (x, y): (i32, i32),
         button: MouseButton,
-    ) -> ControlFlow<()> {
+    ) -> ControlFlow<Option<ShellAction>> {
         let Some(layout) = self.control_center_layout() else {
             return ControlFlow::Continue(());
         };
         match hit {
             Hit::ControlCenter => {
-                if button == MouseButton::Left
-                    && let Some(part) = layout.part_at(x, y)
-                {
-                    self.drag = Some(Drag::Control(part));
-                    self.damage_control_center();
+                if button != MouseButton::Left {
+                    return ControlFlow::Break(None);
                 }
-                ControlFlow::Break(())
+                ControlFlow::Break(match layout.part_at(x, y) {
+                    Some(ControlPart::Mute) => self.toggle_mute(),
+                    Some(ControlPart::Volume) => {
+                        self.drag = Some(Drag::VolumeSlider);
+                        // The thumb lifts as it is held, even pressed
+                        // where the volume already is.
+                        self.damage_control_center();
+                        self.slide_volume(x)
+                    }
+                    Some(part) => {
+                        self.drag = Some(Drag::Control(part));
+                        self.damage_control_center();
+                        None
+                    }
+                    None => None,
+                })
             }
             Hit::Clock if button == MouseButton::Left => ControlFlow::Continue(()),
             _ => {
                 self.close_control_center();
                 ControlFlow::Continue(())
             }
+        }
+    }
+
+    /// A key while the Control Center is open: `Escape` closes it, the
+    /// arrows nudge the volume and `M` mutes it or turns it back on. The
+    /// rest go on.
+    pub(super) fn control_center_key(&mut self, code: &str) -> ControlFlow<Option<ShellAction>> {
+        match code {
+            "Escape" => {
+                self.close_control_center();
+                ControlFlow::Break(None)
+            }
+            "ArrowLeft" | "ArrowDown" => ControlFlow::Break(self.nudge_volume(-1)),
+            "ArrowRight" | "ArrowUp" => ControlFlow::Break(self.nudge_volume(1)),
+            "KeyM" => ControlFlow::Break(self.toggle_mute()),
+            _ => ControlFlow::Continue(()),
         }
     }
 
@@ -403,6 +497,16 @@ impl WindowManager {
                 self.begin_region_screenshot();
                 None
             }
+            ControlPart::Activity => {
+                self.close_control_center();
+                Some(ShellAction::OpenActivityMonitor)
+            }
+            ControlPart::Settings => {
+                self.close_control_center();
+                Some(ShellAction::OpenSettings)
+            }
+            // They act as they are pressed.
+            ControlPart::Mute | ControlPart::Volume => None,
         }
     }
 

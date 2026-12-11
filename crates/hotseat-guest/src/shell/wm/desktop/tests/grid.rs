@@ -333,8 +333,8 @@ fn a_shortcut_dropped_on_the_taskbar_pins_its_app_and_stays_on_the_desktop() {
     assert_eq!(desk.wm.desktop_items()[1].name, "editor.desktop");
 
     // Over the tray, nothing is pinned.
-    let audio = layout.audio.expect("the audio button");
-    let tray = (audio.x() + 2, audio.y() + 2);
+    let clock = layout.clock.expect("the clock");
+    let tray = (clock.x() + 2, clock.y() + 2);
     desk.click(desk.icon(1));
     desk.drag_to(desk.icon(1), tray);
     assert_eq!(desk.wm.taskbar_pin_mark(), None);

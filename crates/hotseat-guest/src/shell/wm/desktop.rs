@@ -243,10 +243,6 @@ pub enum MenuCommand {
     ShowDesktop,
     /// Opens Settings.
     Settings,
-    /// Mutes the Seat's sound.
-    Mute,
-    /// Turns the Seat's sound back on.
-    Unmute,
 }
 
 impl MenuCommand {
@@ -283,8 +279,6 @@ impl MenuCommand {
             Self::TaskbarPosition => "Taskbar position",
             Self::ShowDesktop => "Show desktop",
             Self::Settings => "Settings",
-            Self::Mute => "Mute",
-            Self::Unmute => "Unmute",
         }
     }
 
@@ -321,9 +315,7 @@ impl MenuCommand {
             | Self::Close
             | Self::OpenApp
             | Self::TaskbarPosition
-            | Self::Settings
-            | Self::Mute
-            | Self::Unmute => None,
+            | Self::Settings => None,
         }
     }
 
@@ -433,7 +425,6 @@ pub(super) enum MenuTarget {
     Window(WindowId),
     Pinned(String),
     Taskbar,
-    Audio,
 }
 
 /// The edges the taskbar's `Taskbar position` offers, in its order.
@@ -1713,7 +1704,7 @@ impl WindowManager {
     ) {
         self.close_context_menu();
         self.close_control_center();
-        self.close_volume_popover();
+        self.close_task_preview();
         let lines = grouped(groups);
         let work = self.work_area();
         let entries: Vec<MenuEntry<'_, usize>> = (0..)
@@ -1895,7 +1886,6 @@ impl WindowManager {
         if let MenuTarget::Window(_)
         | MenuTarget::Pinned(_)
         | MenuTarget::Taskbar
-        | MenuTarget::Audio
         | MenuTarget::App(_) = menu.target
         {
             return self.run_taskbar_command(command, menu.target, now);
