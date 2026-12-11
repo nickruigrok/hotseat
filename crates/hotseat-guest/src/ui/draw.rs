@@ -413,6 +413,44 @@ pub fn copy_rect(from: &Pixmap, to: &mut Pixmap, rect: Rect) {
     }
 }
 
+/// `text` in `style` in at most two lines of `room` pixels: the first
+/// broken after the last space that fits, or else between characters; the
+/// second is the rest, which drawing cuts with an ellipsis. Desktop icons
+/// and the Start menu's tiles name their apps and files so, and the
+/// Package Installer wraps a package's description so.
+pub fn wrap_lines<'a>(
+    labels: &mut LabelCache,
+    text: &'a str,
+    style: TextStyle,
+    room: i32,
+) -> (&'a str, Option<&'a str>) {
+    let width = |labels: &mut LabelCache, bytes: usize| labels.cursor_x(text, bytes, style);
+    if width(labels, text.len()) <= room {
+        return (text, None);
+    }
+    // The longest start that fits, by halving: the pen only moves on.
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
+    let (mut low, mut high) = (0, ends.len());
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if width(labels, ends[middle - 1]) <= room {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let Some(&fits) = low.checked_sub(1).and_then(|index| ends.get(index)) else {
+        return (text, None);
+    };
+    if text[fits..].starts_with(' ') {
+        return (&text[..fits], Some(text[fits..].trim_start()));
+    }
+    match text[..fits].rfind(' ').filter(|&space| space > 0) {
+        Some(space) => (&text[..space], Some(text[space + 1..].trim_start())),
+        None => (&text[..fits], Some(&text[fits..])),
+    }
+}
+
 /// Asserts that `twice`, a frame drawn at 2x, halved, shows `once`, the
 /// same frame at 1x: hairlines and edges anti-alias a little differently,
 /// in under a 500th of the pixels; a label drawn even 3 pixels out of place

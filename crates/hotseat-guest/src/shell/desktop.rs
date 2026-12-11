@@ -150,16 +150,6 @@ pub struct DesktopLayout {
     pub pinned_apps: Vec<String>,
 }
 
-/// When the folder or any `.desktop` entry in it last changed, to tell that
-/// it did without listing and re-parsing everything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stamp {
-    modified: (i128, i128),
-    inode: u64,
-    device: i128,
-    shortcuts: u64,
-}
-
 /// What a paste onto the desktop made, and what failed.
 #[derive(Debug, Default)]
 pub struct Pasted {
@@ -208,27 +198,11 @@ impl DesktopDir {
         &self.dir
     }
 
-    /// When the folder or any `.desktop` entry in `items` last changed;
-    /// `None` while the folder doesn't exist or isn't a real directory.
+    /// What to watch for the desktop to change: the folder, and the
+    /// Trash, whose icon shows whether it is full.
     #[must_use]
-    pub fn stamp(&self, items: &[DesktopItem]) -> Option<Stamp> {
-        let dir = open_dir(CWD, &self.dir).ok()?;
-        let dir_stat = fstat(&dir).ok()?;
-        let mut shortcuts = FNV_OFFSET;
-        for item in items {
-            if !item.name.ends_with(SHORTCUT) {
-                continue;
-            }
-            mix_bytes(&mut shortcuts, item.name.as_bytes());
-            if let Ok(name) = plain_name(&item.name)
-                && let Ok(stat) = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
-            {
-                mix_stat(&mut shortcuts, &stat);
-            } else {
-                mix_bytes(&mut shortcuts, &[0xff]);
-            }
-        }
-        Some(make_stamp(&dir_stat, shortcuts))
+    pub fn watched(&self) -> Vec<PathBuf> {
+        vec![self.dir.clone(), trash::files_dir(&self.home)]
     }
 
     /// The icons: folders first, then the rest by what they say, ignoring
@@ -236,25 +210,13 @@ impl DesktopDir {
     /// aren't UTF-8 and links out of the folder are left out.
     #[must_use]
     pub fn scan(&self) -> Vec<DesktopItem> {
-        self.scan_with_stamp().0
-    }
-
-    /// Like [`DesktopDir::scan`], also capturing the [`Stamp`] from the same
-    /// `O_NOFOLLOW` directory descriptor *before* reading entries and from
-    /// each opened `.desktop` descriptor as it is read, closing TOCTOU gaps.
-    #[must_use]
-    pub fn scan_with_stamp(&self) -> (Vec<DesktopItem>, Option<Stamp>) {
         let Ok(dir) = open_dir(CWD, &self.dir) else {
-            return (Vec::new(), None);
-        };
-        let Ok(dir_stat) = fstat(&dir) else {
-            return (Vec::new(), None);
+            return Vec::new();
         };
         let Ok(entries) = Dir::read_from(&dir) else {
-            return (Vec::new(), Some(make_stamp(&dir_stat, FNV_OFFSET)));
+            return Vec::new();
         };
         let mut items = Vec::new();
-        let mut shortcut_stats: Vec<(String, Option<rustix::fs::Stat>)> = Vec::new();
         for entry in entries.take(MAX_SCANNED) {
             if items.len() == MAX_DESKTOP_ENTRIES {
                 break;
@@ -273,9 +235,6 @@ impl DesktopDir {
                 continue;
             };
             if let Some((kind, stat)) = self.kind_of(&dir, entry.file_name(), name) {
-                if name.ends_with(SHORTCUT) {
-                    shortcut_stats.push((name.to_owned(), stat));
-                }
                 // A link's own `lstat` is what is kept of it.
                 let link = stat
                     .is_some_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Symlink);
@@ -294,22 +253,7 @@ impl DesktopDir {
                 item.name.clone(),
             )
         });
-        let mut shortcuts = FNV_OFFSET;
-        for item in &items {
-            if !item.name.ends_with(SHORTCUT) {
-                continue;
-            }
-            mix_bytes(&mut shortcuts, item.name.as_bytes());
-            if let Some((_, Some(stat))) =
-                shortcut_stats.iter().find(|(name, _)| name == &item.name)
-            {
-                mix_stat(&mut shortcuts, stat);
-            } else {
-                mix_bytes(&mut shortcuts, &[0xff]);
-            }
-        }
-        let stamp = make_stamp(&dir_stat, shortcuts);
-        (items, Some(stamp))
+        items
     }
 
     fn kind_of(
@@ -1152,35 +1096,6 @@ fn exec_arg(arg: &str) -> String {
     quoted
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-fn mix_bytes(hash: &mut u64, bytes: &[u8]) {
-    for &byte in bytes {
-        *hash ^= u64::from(byte);
-        *hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-}
-
-fn mix_stat(hash: &mut u64, stat: &rustix::fs::Stat) {
-    mix_bytes(hash, &stat.st_mtime.to_le_bytes());
-    mix_bytes(hash, &stat.st_mtime_nsec.to_le_bytes());
-    mix_bytes(hash, &stat.st_ctime.to_le_bytes());
-    mix_bytes(hash, &stat.st_ctime_nsec.to_le_bytes());
-    mix_bytes(hash, &stat.st_ino.to_le_bytes());
-    mix_bytes(hash, &stat.st_size.to_le_bytes());
-    mix_bytes(hash, &stat.st_uid.to_le_bytes());
-    mix_bytes(hash, &stat.st_mode.to_le_bytes());
-}
-
-fn make_stamp(stat: &rustix::fs::Stat, shortcuts: u64) -> Stamp {
-    Stamp {
-        modified: (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec)),
-        inode: stat.st_ino,
-        device: i128::from(stat.st_dev),
-        shortcuts,
-    }
-}
-
 /// Shortens `text` to at most `max_bytes` on a UTF-8 character boundary.
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
@@ -1403,7 +1318,6 @@ mod tests {
     fn a_desktop_that_is_a_link_or_missing_shows_nothing() {
         let home = Home::new("desktop-link");
         assert_eq!(home.desktop_dir().scan(), []);
-        assert_eq!(home.desktop_dir().stamp(&[]), None);
         fs::write(home.outside().join("note.txt"), "").expect("writes");
         symlink(home.outside(), home.desktop()).expect("symlink");
         assert_eq!(home.desktop_dir().scan(), []);
@@ -1453,18 +1367,6 @@ mod tests {
             fs::write(home.desktop().join(format!("file {index:04}.txt")), "").expect("writes");
         }
         assert_eq!(home.desktop_dir().scan().len(), MAX_DESKTOP_ENTRIES);
-    }
-
-    #[test]
-    fn the_stamp_changes_when_the_folder_does() {
-        let home = Home::new("stamp");
-        home.with(&[]);
-        let desktop = home.desktop_dir();
-        let before = desktop.stamp(&[]).expect("a folder");
-        assert_eq!(desktop.stamp(&[]), Some(before));
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        fs::write(home.desktop().join("new.txt"), "").expect("writes");
-        assert_ne!(desktop.stamp(&[]), Some(before));
     }
 
     #[test]
@@ -2027,19 +1929,6 @@ mod tests {
             .expect("truncates and creates");
         assert!(created.ends_with(".desktop"));
         assert!(created.len() <= MAX_FILE_SEGMENT_LEN);
-
-        // Editing an existing `.desktop` file in place changes `stamp()` even
-        // though the directory's own mtime does not change.
-        let items = desktop.scan();
-        let before = desktop.stamp(&items).expect("stamp before");
-        let shortcut_path = home.desktop().join(&created);
-        fs::write(
-            &shortcut_path,
-            "[Desktop Entry]\nType=Application\nName=Updated Name\nExec=/usr/bin/true\n",
-        )
-        .expect("rewrites");
-        let after = desktop.stamp(&items).expect("stamp after");
-        assert_ne!(before, after, "in-place shortcut edit updates stamp");
     }
 
     /// Makes `home/Files` holding `files`, by path in it and text; a path

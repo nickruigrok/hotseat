@@ -377,18 +377,6 @@ impl Trust {
     pub(crate) fn read_text(&self, path: &Path, max: u64) -> Option<String> {
         String::from_utf8(self.read(path, max)?).ok()
     }
-
-    /// What `path` is, by `stat`, as [`Trust`] reads it: a link below an
-    /// untrusted root is itself what is told, never what it names.
-    fn stat(&self, path: &Path) -> Option<Stat> {
-        let (dir, name) = (path.parent()?, path.file_name()?);
-        let flags = if self.trusts(dir) {
-            AtFlags::empty()
-        } else {
-            AtFlags::SYMLINK_NOFOLLOW
-        };
-        statat(self.open_dir(dir)?, name, flags).ok()
-    }
 }
 
 /// Where the apps and the files they open are read from: desktop entries,
@@ -411,11 +399,6 @@ pub struct AppSources {
     pub mime_types: Vec<PathBuf>,
 }
 
-/// When everything [`AppSources`] reads from last changed, to tell that it
-/// did without reading it all again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourcesStamp(Vec<Option<(i128, i128, u64, i128)>>);
-
 impl AppSources {
     /// What the guest trusts of them: neither the apps' user's home nor
     /// the writable layers the app container's root fills.
@@ -435,57 +418,47 @@ impl AppSources {
         )
     }
 
-    /// Each place's modification time, inode and size, or that it is
-    /// missing, plus each discovered subdirectory and `.desktop` entry inside
-    /// `self.dirs`: a handful of `stat` calls, so it is cheap to ask often
-    /// while still catching in-place edits and files added inside existing
-    /// vendor subdirectories. Nothing untrusted is reached through a link
-    /// ([`Trust`]).
+    /// The places to watch for the apps or what opens which file to
+    /// change ([`crate::watch`]): the applications directories and the
+    /// folders in them, walked as [`discover_apps`] walks them, the icon
+    /// directories, and the `mimeapps.list` and `mime.types` files.
+    /// No folder in them is found through an untrusted link ([`Trust`]),
+    /// and the watch follows no link on the way to any of them.
     #[must_use]
-    pub fn stamp(&self) -> SourcesStamp {
+    pub fn watched(&self) -> Vec<PathBuf> {
         let trust = self.trust();
-        let places = self
+        let mut places: Vec<PathBuf> = self
             .dirs
             .iter()
             .chain(&self.icon_dirs)
             .chain(&self.mimeapps)
-            .chain(&self.mime_types);
-        let mut stamps: Vec<Option<(i128, i128, u64, i128)>> = places
-            .map(|place| trust.stat(place).map(stat_key))
+            .chain(&self.mime_types)
+            .cloned()
             .collect();
         let mut scanned = 0;
         for dir in &self.dirs {
-            let Some(dir_fd) = trust.open_dir(dir) else {
-                continue;
-            };
-            stamps.push(None);
-            let trusted = trust.trusts(dir);
-            stamp_dir(&dir_fd, trusted, 0, &mut scanned, &mut stamps);
+            if let Some(dir_fd) = trust.open_dir(dir) {
+                collect_folders(&dir_fd, dir, 0, &mut scanned, &mut places);
+            }
         }
-        SourcesStamp(stamps)
+        places
     }
 }
 
-fn stat_key(stat: Stat) -> (i128, i128, u64, i128) {
-    (
-        i128::from(stat.st_mtime),
-        i128::from(stat.st_mtime_nsec),
-        stat.st_ino,
-        i128::from(stat.st_size),
-    )
-}
-
-/// Stamps subdirectories and `.desktop` entries inside `dir` in sorted order
-/// without following links in untrusted directories or ever walking into
-/// symlinked subdirectories.
-fn stamp_dir(
-    dir: &OwnedFd,
-    trusted: bool,
+/// Collects the folders inside `dir`, open as `dir_fd`, to [`MAX_DEPTH`]
+/// and within [`MAX_SCANNED`] names, as [`collect_entries`] walks them:
+/// never through a link.
+fn collect_folders(
+    dir_fd: &OwnedFd,
+    dir: &Path,
     depth: usize,
     scanned: &mut usize,
-    stamps: &mut Vec<Option<(i128, i128, u64, i128)>>,
+    found: &mut Vec<PathBuf>,
 ) {
-    let Ok(entries) = Dir::read_from(dir) else {
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = Dir::read_from(dir_fd) else {
         return;
     };
     let mut names = Vec::new();
@@ -501,47 +474,18 @@ fn stamp_dir(
             break;
         }
         *scanned += 1;
-        if let Ok(name) = raw.to_str() {
+        let is_dir = statat(dir_fd, raw, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory);
+        if is_dir && let Ok(name) = raw.to_str() {
             names.push(name.to_owned());
         }
     }
     names.sort();
-    let mut subdirs = Vec::new();
     for name in names {
-        let Ok(stat) = statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) else {
-            continue;
-        };
-        let kind = FileType::from_raw_mode(stat.st_mode);
-        if kind == FileType::Directory {
-            stamps.push(Some(stat_key(stat)));
-            if depth < MAX_DEPTH {
-                subdirs.push(name);
-            }
-            continue;
-        }
-        if !name.ends_with(".desktop") {
-            continue;
-        }
-        match kind {
-            FileType::RegularFile => stamps.push(Some(stat_key(stat))),
-            FileType::Symlink if trusted => {
-                stamps.push(
-                    statat(dir, name.as_str(), AtFlags::empty())
-                        .ok()
-                        .map(stat_key),
-                );
-            }
-            FileType::CharacterDevice if stat.st_rdev == 0 => stamps.push(Some(stat_key(stat))),
-            _ => {}
-        }
-    }
-    for name in subdirs {
-        if *scanned >= MAX_SCANNED {
-            return;
-        }
-        if let Ok(subdir) = openat(dir, name.as_str(), DIR_FLAGS, Mode::empty()) {
-            stamps.push(None);
-            stamp_dir(&subdir, trusted, depth + 1, scanned, stamps);
+        if let Ok(sub_fd) = openat(dir_fd, name.as_str(), DIR_FLAGS, Mode::empty()) {
+            let sub = dir.join(&name);
+            found.push(sub.clone());
+            collect_folders(&sub_fd, &sub, depth + 1, scanned, found);
         }
     }
 }
@@ -1985,7 +1929,7 @@ mod tests {
     }
 
     #[test]
-    fn no_list_or_stamp_in_the_home_or_the_layers_follows_a_link() {
+    fn no_list_or_watch_in_the_home_or_the_layers_follows_a_link() {
         use std::os::unix::fs::symlink;
 
         let home = Dir::new("trust-lists-home");
@@ -2039,21 +1983,27 @@ mod tests {
                 .is_some()
         );
 
-        // The stamp tells of a link, never of what it names.
-        let sources = AppSources {
-            home: home.0.clone(),
-            dirs: dirs.to_vec(),
-            ..AppSources::default()
-        };
-        let stamp = sources.stamp().0;
-        assert!(stamp[0].is_some());
-        assert_eq!(stamp[1], None, "a linked folder in the home");
-        let sources = AppSources {
-            home: layers.0.clone(),
-            dirs: vec![layers.0.join("usr/upper/local/applications")],
-            ..AppSources::default()
-        };
-        assert_eq!(sources.stamp().0, [None], "a linked folder in the layers");
+        // Nothing is watched through a link, in the home or the layers.
+        fs::create_dir_all(outside.0.join("applications/vendor")).expect("mkdir");
+        for (home, dirs) in [(&home, &dirs[..2]), (&layers, &dirs[2..])] {
+            let sources = AppSources {
+                home: home.0.clone(),
+                dirs: dirs.to_vec(),
+                ..AppSources::default()
+            };
+            assert_eq!(sources.watched(), dirs);
+        }
+        // Nor does a watch on them: what is behind the links changes
+        // unseen.
+        #[cfg(target_os = "linux")]
+        {
+            let mut watch = crate::watch::DirWatch::new();
+            watch.set_paths(dirs.to_vec());
+            fs::write(outside.0.join("applications/smuggled.desktop"), "").expect("writes");
+            fs::write(outside.0.join("applications/vendor/x.desktop"), "").expect("writes");
+            let wait = std::time::Duration::from_millis(100);
+            assert!(!crate::watch::tests::readable(&watch, wait));
+        }
     }
 
     #[test]
@@ -2130,43 +2080,28 @@ mod tests {
     }
 
     #[test]
-    fn the_sources_stamp_changes_when_an_app_is_installed_or_edited() {
-        let dir = Dir::new("stamp");
-        let vendor = dir.0.join("vendor");
-        fs::create_dir_all(&vendor).expect("vendor");
+    fn the_sources_watch_every_folder_apps_are_read_from() {
+        let dir = Dir::new("watched");
+        fs::create_dir_all(dir.0.join("vendor/deeper")).expect("vendor");
+        fs::write(dir.0.join("calc.desktop"), app("Calculator", "galculator")).expect("writes");
         let sources = AppSources {
             dirs: vec![dir.0.clone(), dir.0.join("missing")],
+            icon_dirs: vec![dir.0.join("icons")],
             mimeapps: vec![dir.0.join("mimeapps.list")],
+            mime_types: vec![dir.0.join("mime.types")],
             ..AppSources::default()
         };
-        let before = sources.stamp();
-        assert_eq!(sources.stamp(), before, "nothing changed");
-        dir.entry("calc", &app("Calculator", "galculator"));
-        let after_install = sources.stamp();
-        assert_ne!(after_install, before);
-        // Editing an existing `.desktop` entry in place leaves the top-level
-        // directory's mtime unchanged, so the file itself must be stamped.
-        fs::write(
-            dir.0.join("calc.desktop"),
-            format!(
-                "{}\nMimeType=text/plain;\n",
-                app("Calculator", "galculator")
-            ),
-        )
-        .expect("edits in place");
-        let after_edit = sources.stamp();
-        assert_ne!(after_edit, after_install, "in-place edit changes stamp");
-        // Adding an entry inside an existing vendor subdirectory leaves the
-        // top-level directory unchanged, so subdirectories must be stamped.
-        fs::write(vendor.join("tool.desktop"), app("Tool", "tool")).expect("writes vendor");
-        let after_subdir = sources.stamp();
-        assert_ne!(
-            after_subdir, after_edit,
-            "vendor subdir install changes stamp"
+        assert_eq!(
+            sources.watched(),
+            [
+                dir.0.clone(),
+                dir.0.join("missing"),
+                dir.0.join("icons"),
+                dir.0.join("mimeapps.list"),
+                dir.0.join("mime.types"),
+                dir.0.join("vendor"),
+                dir.0.join("vendor/deeper"),
+            ]
         );
-        fs::write(dir.0.join("mimeapps.list"), "[Default Applications]\n").expect("writes");
-        assert_ne!(sources.stamp(), after_subdir);
-        let (apps, _) = sources.load();
-        assert_eq!(apps.len(), 2);
     }
 }

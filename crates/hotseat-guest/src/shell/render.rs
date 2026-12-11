@@ -2440,7 +2440,7 @@ fn draw_menu_apps(
             // The name centered under it, in two lines when one is too
             // short, the second cut with an ellipsis only when still long.
             let room = item.width() - 2 * TILE_NAME_INSET;
-            let (first, second) = desktop::wrap_lines(labels, &app.name, CAPTION, room);
+            let (first, second) = draw::wrap_lines(labels, &app.name, CAPTION, room);
             let mut center_y = tile.bottom() + TILE_NAME_GAP + TILE_LINE / 2;
             for line in [Some(first), second].into_iter().flatten() {
                 if let Some(name) = labels.get(line, CAPTION, palette.text, room) {

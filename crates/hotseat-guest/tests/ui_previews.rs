@@ -16,6 +16,8 @@ use hotseat_guest::damage::Rect;
 use hotseat_guest::editor_app::{self, TextEditor};
 use hotseat_guest::files_app::{self, FilesView, Properties};
 use hotseat_guest::image_app::{self, ImageViewer};
+use hotseat_guest::install_app::package::{InstallAction, Package, parse_package_info};
+use hotseat_guest::install_app::{self, Installer};
 use hotseat_guest::mime::MimeApps;
 use hotseat_guest::monitor_app::system::{CpuTimes, Process, Sample, SystemSource, Usage};
 use hotseat_guest::monitor_app::{self, ActivityMonitor};
@@ -1155,8 +1157,35 @@ fn activity_monitor(scheme: ColorScheme) -> Pixmap {
     app_window(scheme, &mut monitor, monitor_app::WINDOW_SIZE)
 }
 
-/// The built-in viewers, editor and monitor in `scheme`, called `name`.
-fn app_previews(scheme: ColorScheme, name: &str) -> [(String, Pixmap); 5] {
+/// The Package Installer on a package built for `architecture`, on an
+/// `arm64` machine, at `stage`.
+fn package_installer(scheme: ColorScheme, architecture: &str, stage: install_app::Stage) -> Pixmap {
+    let shown = format!(
+        "ripgrep\n14.1.1-1\n{architecture}\n4521\n\
+         recursively searches directories for a regex pattern\n \
+         ripgrep is a line-oriented search tool that recursively searches the current \
+         directory for a regex pattern. By default, ripgrep will respect gitignore rules \
+         and automatically skip hidden files and directories and binary files.\n"
+    );
+    let package = Package {
+        path: PathBuf::from("/home/seat/Downloads/ripgrep_14.1.1-1_arm64.deb"),
+        info: parse_package_info(&shown).expect("parses"),
+        host_architecture: "arm64".to_owned(),
+        installed: None,
+        action: InstallAction::Install,
+    };
+    let mut installer = Installer::with_package(
+        ShellLink::offline(info(scheme)),
+        "ripgrep_14.1.1-1_arm64.deb".to_owned(),
+        Ok(package),
+    )
+    .with_stage(stage);
+    app_window(scheme, &mut installer, install_app::WINDOW_SIZE)
+}
+
+/// The built-in viewers, editor, monitor and installer in `scheme`, called
+/// `name`.
+fn app_previews(scheme: ColorScheme, name: &str) -> [(String, Pixmap); 9] {
     let samples = Samples::new();
     [
         (
@@ -1178,6 +1207,26 @@ fn app_previews(scheme: ColorScheme, name: &str) -> [(String, Pixmap); 5] {
         (
             format!("activity-monitor-{name}.png"),
             activity_monitor(scheme),
+        ),
+        (
+            format!("installer-ready-{name}.png"),
+            package_installer(scheme, "arm64", install_app::Stage::Ready),
+        ),
+        (
+            format!("installer-installing-{name}.png"),
+            package_installer(
+                scheme,
+                "arm64",
+                install_app::Stage::Working(install_app::package::Step::Installing),
+            ),
+        ),
+        (
+            format!("installer-installed-{name}.png"),
+            package_installer(scheme, "arm64", install_app::Stage::Installed),
+        ),
+        (
+            format!("installer-arch-mismatch-{name}.png"),
+            package_installer(scheme, "amd64", install_app::Stage::Ready),
         ),
     ]
 }

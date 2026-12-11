@@ -68,7 +68,7 @@ use self::mapping::Mapping;
 pub(crate) use self::x11::MAX_X11_WINDOWS;
 pub(crate) use self::x11::{X11Properties, X11Request};
 use crate::a11y::A11yWindow;
-use crate::apps::{AppEntry, AppSources, SourcesStamp};
+use crate::apps::{AppEntry, AppSources};
 use crate::audio::AudioControl;
 use crate::calendar;
 use crate::damage::Rect;
@@ -77,22 +77,16 @@ use crate::file_uri;
 use crate::files::FilesRoot;
 use crate::files_app::Properties;
 use crate::mime;
-use crate::shell::desktop::{Pasted, Stamp};
+use crate::shell::desktop::Pasted;
 use crate::shell::theme::ShellStyle;
 use crate::shell::wm::{Cell, DesktopDrop};
 use crate::shell::{DesktopDir, DesktopItem, ShellAction, ShellRenderer, WindowId, WindowManager};
 use crate::ui::draw;
+use crate::watch::DirWatch;
 use crate::xwayland::{Server, XWayland};
 
 /// Frames and frame callbacks run at most this often: 60 a second.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-/// How often the desktop's folder is looked at for changes made elsewhere:
-/// in a terminal, in Files or by an agent.
-const DESKTOP_POLL: Duration = Duration::from_secs(1);
-/// How often the apps' directories and associations are looked at for
-/// apps installed or removed, as in the app container: a few `stat`
-/// calls, and a fresh read only when one changed.
-const APPS_POLL: Duration = Duration::from_secs(2);
 /// The terminal `Open in Terminal` starts, and the shell it runs: the
 /// apps' user's login shell is `nologin`.
 const TERMINAL: &str = "foot";
@@ -409,16 +403,16 @@ pub struct Compositor {
     x11_server: Option<Server>,
     /// When the taskbar clock next turns a minute.
     clock_due: Instant,
-    /// The desktop's icons' folder, when the desktop shows one.
+    /// The desktop's icons' folder, when the desktop shows one, and it
+    /// and the Trash watched for changes made elsewhere: in a terminal,
+    /// in Files or by an agent.
     desktop: Option<DesktopDir>,
-    /// When it changed as last listed, and when it is next looked at.
-    desktop_stamp: Option<Stamp>,
-    desktop_due: Instant,
-    /// Where the apps are read from, when they are kept up to date; when
-    /// they changed as last read, and when they are next looked at.
+    desktop_watch: DirWatch,
+    /// Where the apps are read from, when they are kept up to date, and
+    /// those places watched for apps installed or removed, as in the app
+    /// container.
     app_sources: Option<AppSources>,
-    apps_stamp: Option<SourcesStamp>,
-    apps_due: Instant,
+    apps_watch: DirWatch,
     /// What a person chose of the desktop's look on the desktop itself,
     /// such as the taskbar's edge, for the session to keep as it keeps
     /// what they choose in Settings.
@@ -488,11 +482,9 @@ impl Compositor {
             x11_server: None,
             clock_due: Instant::now(),
             desktop: None,
-            desktop_stamp: None,
-            desktop_due: Instant::now(),
+            desktop_watch: DirWatch::new(),
             app_sources: None,
-            apps_stamp: None,
-            apps_due: Instant::now(),
+            apps_watch: DirWatch::new(),
             theme_choice: None,
             desktop_jobs: None,
             pasting_cut: None,
@@ -523,30 +515,17 @@ impl Compositor {
         self.reload_apps();
     }
 
-    /// Reads the apps and their associations from their sources again.
+    /// Reads the apps and their associations from their sources again,
+    /// and watches the places they were read from.
     fn reload_apps(&mut self) {
         let Some(sources) = &self.app_sources else {
             return;
         };
-        // Stamped first, so a change while they are read is seen next time.
-        self.apps_stamp = Some(sources.stamp());
-        self.apps_due = Instant::now() + APPS_POLL;
+        // Watched first, so a change while they are read is seen.
+        self.apps_watch.set_paths(sources.watched());
         let (apps, mime_apps) = sources.load();
         self.state.wm.set_mime_apps(mime_apps);
         self.set_apps(apps);
-    }
-
-    /// Reads the apps again if their sources changed since they were last
-    /// read, once [`APPS_POLL`] has passed.
-    fn watch_apps(&mut self, now: Instant) {
-        if now < self.apps_due {
-            return;
-        }
-        self.apps_due = now + APPS_POLL;
-        let stamp = self.app_sources.as_ref().map(AppSources::stamp);
-        if stamp != self.apps_stamp {
-            self.reload_apps();
-        }
     }
 
     /// The apps that open the file at `path`, its default first, as the
@@ -743,6 +722,7 @@ impl Compositor {
     /// its folder.
     pub fn set_desktop(&mut self, desktop: DesktopDir) {
         self.state.wm.set_desktop_layout(desktop.load_layout());
+        self.desktop_watch.set_paths(desktop.watched());
         self.desktop = Some(desktop);
         self.refresh_desktop();
     }
@@ -764,32 +744,12 @@ impl Compositor {
         let Some(desktop) = &self.desktop else {
             return;
         };
-        let (mut items, stamp) = desktop.scan_with_stamp();
+        let mut items = desktop.scan();
         items.insert(0, DesktopItem::trash(desktop.trash_full()));
-        self.desktop_stamp = stamp;
-        self.desktop_due = Instant::now() + DESKTOP_POLL;
         self.state
             .wm
             .set_desktop(desktop.path().to_path_buf(), items);
         self.state.wm_has_damage = true;
-    }
-
-    /// Lists the desktop's folder again if it or any `.desktop` file in it
-    /// changed, or the Trash filled or emptied, since it was last listed,
-    /// once [`DESKTOP_POLL`] has passed.
-    fn watch_desktop(&mut self, now: Instant) {
-        if now < self.desktop_due {
-            return;
-        }
-        self.desktop_due = now + DESKTOP_POLL;
-        let Some(desktop) = &self.desktop else {
-            return;
-        };
-        let items = self.state.wm.stored_desktop_items();
-        let trash = DesktopItem::trash(desktop.trash_full());
-        if desktop.stamp(items) != self.desktop_stamp || items.first() != Some(&trash) {
-            self.refresh_desktop();
-        }
     }
 
     /// Shows `text` in a toast at the foot of the screen, in place of any
@@ -1342,8 +1302,8 @@ impl Compositor {
             .chain(self.state.drop_deadline())
             .chain(self.state.drag_deadline())
             .chain(self.x11_server.as_ref().and_then(Server::deadline))
-            .chain(self.desktop.as_ref().map(|_| self.desktop_due))
-            .chain(self.app_sources.as_ref().map(|_| self.apps_due))
+            .chain(self.desktop_watch.due())
+            .chain(self.apps_watch.due())
             .chain(self.state.wm.deadline())
             .chain([self.clock_due])
             .min()
@@ -1352,8 +1312,9 @@ impl Compositor {
             (Some(due), Some(limit)) => Some(due.min(limit)),
             (due, limit) => due.or(limit),
         };
-        let extra_ready = {
+        let (extra_ready, x11_ready, io_ready, watches_ready) = {
             let display_fd = self.display.as_fd();
+            let watch_fds = [self.desktop_watch.fd(), self.apps_watch.fd()];
             // The X11 display while no Xwayland runs, or the Xwayland that
             // does.
             let x11_fd = match &self.x11_server {
@@ -1371,6 +1332,12 @@ impl Compositor {
             if let Some(x11) = &x11_fd {
                 fds.push(PollFd::new(x11, PollFlags::IN));
             }
+            let watch_indexes = watch_fds.each_ref().map(|fd| {
+                fd.as_ref().map(|fd| {
+                    fds.push(PollFd::new(fd, PollFlags::IN));
+                    fds.len() - 1
+                })
+            });
             let pipes = fds.len();
             for read in &self.state.clipboard_reads {
                 fds.push(PollFd::new(&read.stream, PollFlags::IN));
@@ -1393,9 +1360,16 @@ impl Compositor {
             let extra_ready = extra.is_some() && fds.get(2).is_some_and(ready);
             let x11_ready = x11_fd.is_some() && fds.get(x11_index).is_some_and(ready);
             let io_ready = fds.get(pipes..).is_some_and(|rest| rest.iter().any(ready));
-            (extra_ready, x11_ready, io_ready)
+            let watches_ready = watch_indexes
+                .map(|index| index.and_then(|index| fds.get(index)).is_some_and(ready));
+            (extra_ready, x11_ready, io_ready, watches_ready)
         };
-        let (extra_ready, x11_ready, io_ready) = extra_ready;
+        if watches_ready[0] {
+            self.desktop_watch.drain();
+        }
+        if watches_ready[1] {
+            self.apps_watch.drain();
+        }
         self.accept_clients();
         loop {
             match self.display.dispatch_clients(&mut self.state) {
@@ -1491,11 +1465,12 @@ impl Compositor {
         if Instant::now() >= self.clock_due {
             self.tick_clock();
         }
-        if self.desktop.is_some() {
-            self.watch_desktop(Instant::now());
+        let now = Instant::now();
+        if self.desktop_watch.take_due(now) {
+            self.refresh_desktop();
         }
-        if self.app_sources.is_some() {
-            self.watch_apps(Instant::now());
+        if self.apps_watch.take_due(now) {
+            self.reload_apps();
         }
         // What a press set off besides what it did, as the press settles.
         while let Some(action) = self.state.wm.take_deferred_action() {

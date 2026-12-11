@@ -37,6 +37,9 @@
 //! - [`profile`]: the browser's profile, readied to open only the page
 //!   a cold start asks for.
 //! - [`egress`]: the apps' way out, through the host's egress proxy.
+//! - [`watch`]: folders watched for changes made anywhere, with
+//!   `inotify`.
+//! - [`install_app`]: the Package Installer, for `.deb` packages.
 //! - [`init`]: PID 1's duties and starting apps.
 //! - [`xwayland`]: X11 apps, through Xwayland started when one connects.
 
@@ -71,6 +74,8 @@ pub mod files_app;
 pub mod image_app;
 #[cfg(unix)]
 pub mod init;
+#[cfg(unix)]
+pub mod install_app;
 pub mod mime;
 #[cfg(unix)]
 pub mod monitor_app;
@@ -94,6 +99,8 @@ pub mod trash;
 pub mod ui;
 #[cfg(target_os = "linux")]
 mod vsock;
+#[cfg(unix)]
+pub mod watch;
 #[cfg(unix)]
 pub mod wayland;
 #[cfg(unix)]

@@ -10,6 +10,7 @@ mod tests;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -41,6 +42,7 @@ use crate::ui::widgets::{
     menu_step, properties_layout,
 };
 use crate::ui::window::{AppView, Copied, DropAction, PointerEvent, Request};
+use crate::watch::DirWatch;
 use crate::wayland::keys::{
     ALT, CONTROL, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC,
     KEY_F, KEY_F2, KEY_F5, KEY_H, KEY_HOME, KEY_KPENTER, KEY_L, KEY_LEFT, KEY_N, KEY_PAGEDOWN,
@@ -659,6 +661,9 @@ pub struct FilesView {
     /// Where shortcuts' icons are found.
     icon_dirs: Vec<PathBuf>,
     dir: PathBuf,
+    /// `dir` watched, to show what changes in it at once, wherever it is
+    /// changed.
+    watch: DirWatch,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     /// What `dir` holds, sorted.
@@ -740,6 +745,7 @@ impl FilesView {
             icon_dirs: apps::default_icon_dirs(&home),
             home,
             dir: dir.clone(),
+            watch: DirWatch::new(),
             back: Vec::new(),
             forward: Vec::new(),
             entries: Vec::new(),
@@ -892,6 +898,7 @@ impl FilesView {
     fn show(&mut self, path: PathBuf) -> bool {
         match self.list_dir(&path) {
             Ok(entries) => {
+                self.watch.set_paths(vec![path.clone()]);
                 self.dir = path;
                 self.entries = entries;
                 self.search.clear();
@@ -1041,7 +1048,8 @@ impl FilesView {
     }
 
     /// Lists `dir` again, keeping the selection and scroll by name; a
-    /// folder that is gone gives way to its nearest ancestor that lists.
+    /// folder that is gone gives way to its nearest ancestor that lists,
+    /// watched in its place.
     fn refresh(&mut self) {
         loop {
             if let Ok(entries) = self.list_dir(&self.dir) {
@@ -1058,6 +1066,7 @@ impl FilesView {
                 }
             }
         }
+        self.watch.set_paths(vec![self.dir.clone()]);
         self.resort();
     }
 
@@ -2886,11 +2895,29 @@ impl AppView for FilesView {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.tooltip.deadline()
+        self.tooltip
+            .deadline()
+            .into_iter()
+            .chain(self.watch.due())
+            .min()
     }
 
     fn on_deadline(&mut self, now: Instant) -> bool {
-        self.tooltip.wake(now)
+        let changed = self.watch.take_due(now);
+        if changed {
+            self.refresh();
+        }
+        self.tooltip.wake(now) || changed
+    }
+
+    fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.watch.fd()
+    }
+
+    fn on_watch(&mut self) -> bool {
+        // Shown once the burst settles, at the watch's deadline.
+        self.watch.drain();
+        false
     }
 
     fn finish_animations(&mut self) {
