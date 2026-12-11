@@ -615,6 +615,34 @@ fn the_title_bar_close_button_asks_the_app_to_close() {
 }
 
 #[test]
+fn a_press_off_quick_look_asks_it_to_close() {
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let (surface, _xdg, toplevel) = open_red_toplevel(&mut client);
+    toplevel.set_app_id("hotseat-preview".to_owned());
+    surface.commit();
+    client.roundtrip();
+    let window = only_window(&seat);
+    let (x, y) = (2, 2);
+    assert!(
+        window.x > x && window.y > y,
+        "centered, clear of the corner"
+    );
+    seat.input(InputEvent::PointerDown {
+        x: 2,
+        y: 2,
+        button: MouseButton::Left,
+    });
+    seat.input(InputEvent::PointerUp {
+        x: 2,
+        y: 2,
+        button: MouseButton::Left,
+    });
+    client.roundtrip();
+    assert!(client.app.closed);
+}
+
+#[test]
 fn a_resized_screen_resizes_the_output_and_maximized_windows() {
     let seat = Seat::start(Viewport::default());
     let mut client = Client::connect(&seat.socket);
@@ -3674,39 +3702,44 @@ fn click_rect(seat: &Seat, rect: Rect) {
 }
 
 #[test]
-fn the_control_center_mutes_the_speaker_and_switches_the_scheme_as_settings_does() {
+fn the_taskbars_sound_reaches_the_speaker_and_the_control_center_switches_the_scheme() {
     let viewport = Viewport::default();
     let seat = Seat::start(viewport);
-    // Where the guest draws the clock and the Control Center.
+    // Where the guest draws the taskbar and its popovers.
     let mut desk = WindowManager::new(
         viewport.width,
         viewport.height,
         Theme::default(),
         SeatMode::Agent,
     );
-    let clock = desk
-        .taskbar_layout()
-        .and_then(|layout| layout.clock)
-        .expect("clock");
+    let layout = desk.taskbar_layout().expect("taskbar");
+    let (audio, clock) = (
+        layout.audio.expect("audio button"),
+        layout.clock.expect("clock"),
+    );
     let at = |rect: Rect| InputEvent::PointerDown {
         x: u16::try_from(rect.x() + 1).expect("x"),
         y: u16::try_from(rect.y() + 1).expect("y"),
         button: MouseButton::Left,
     };
+    desk.handle_input(&at(audio), Instant::now());
+    let volume = desk.volume_layout().expect("open");
+
+    let speaker = seat.with(|compositor| compositor.audio_control());
+    click_rect(&seat, audio);
+    click_rect(&seat, volume.mute);
+    assert!(speaker.is_muted(), "the speaker is muted at once");
+    click_rect(&seat, volume.mute);
+    assert!(!speaker.is_muted());
+    let track = volume.track;
+    let middle = Rect::new_clamped(track.x() + track.width() / 2, track.y(), 1, track.height());
+    click_rect(&seat, middle);
+    assert_eq!(speaker.volume(), 50, "heard at half at once");
+
     desk.handle_input(&at(clock), Instant::now());
-    let layout = desk.control_center_layout().expect("open");
-
-    let muted = seat.with(|compositor| compositor.mute_flag());
+    let center = desk.control_center_layout().expect("open");
     click_rect(&seat, clock);
-    click_rect(&seat, layout.part(ControlPart::Audio));
-    assert!(
-        muted.load(Ordering::Acquire),
-        "the speaker is muted at once"
-    );
-    click_rect(&seat, layout.part(ControlPart::Audio));
-    assert!(!muted.load(Ordering::Acquire));
-
-    click_rect(&seat, layout.part(ControlPart::Appearance));
+    click_rect(&seat, center.part(ControlPart::Appearance));
     assert_eq!(
         seat.with(Compositor::take_theme_choice),
         Some(Theme::Mode(ColorScheme::Dark)),

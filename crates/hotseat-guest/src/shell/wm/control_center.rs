@@ -1,19 +1,21 @@
 //! The Control Center: the taskbar clock's popover, with a month's
-//! calendar in UTC and quick controls for the desktop's look, the Seat's
-//! sound and a screenshot. A click on the clock opens and closes it; a
-//! press off it, `Escape`, the Start menu, a context menu or the switcher
-//! closes it, as only one of the shell's popovers is ever open. It runs
-//! nothing by itself: it changes on input, and when the clock turns a day.
+//! calendar in UTC and quick controls for the desktop's look and a
+//! screenshot. A click on the clock opens and closes it; a press off it,
+//! `Escape`, the Start menu, the volume, a context menu or the switcher
+//! closes it, as only one of the shell's popovers is ever open. Settled,
+//! it runs nothing by itself: it changes on input, and when the clock
+//! turns a day.
 
 use std::ops::ControlFlow;
 
 use hotseat_proto::{ColorScheme, MouseButton, TaskbarPosition};
 
-use super::{Drag, Hit, SHADOW_EXTENT, ShellAction, WindowManager};
+use super::popover::{POPOVER_SHADOW, rise_area};
+use super::{Drag, Hit, ShellAction, WindowManager};
 use crate::calendar::Month;
 use crate::damage::Rect;
-use crate::ui::tokens::{CARD_INSET, CONTROL_HEIGHT};
-use crate::ui::widgets::{MENU_MARGIN, MENU_SHADOW_EXTENT};
+use crate::ui::tokens::CARD_INSET;
+use crate::ui::widgets::MENU_MARGIN;
 
 /// A day's cell in the calendar.
 pub const DAY_CELL: (i32, i32) = (38, 32);
@@ -29,8 +31,9 @@ const BELOW_HEADER: i32 = 8;
 /// The gap either side of the hairline between the calendar and the
 /// controls, and above the footer.
 const SECTION_GAP: i32 = 12;
-/// The quick controls' height and the gap between them.
-const CONTROL: i32 = CONTROL_HEIGHT + 4;
+/// The quick controls' tiles' height, roomy enough for a round badge
+/// beside two lines, and the gap between them.
+const CONTROL: i32 = 48;
 const CONTROL_GAP: i32 = 8;
 /// The footer: the mode and the screen's size.
 const FOOTER: i32 = 16;
@@ -63,8 +66,6 @@ pub enum ControlPart {
     Today,
     /// Switches the desktop between light and dark.
     Appearance,
-    /// Mutes the Seat's sound, or turns it back on.
-    Audio,
     /// Closes the Control Center and starts a region screenshot.
     Screenshot,
 }
@@ -131,8 +132,9 @@ pub struct ControlCenterLayout {
     pub card: Rect,
     /// The monthly calendar, when the screen is tall enough for it.
     pub calendar: Option<CalendarLayout>,
+    /// The scheme's tile, at the left of the controls' row.
     pub appearance: Rect,
-    pub audio: Rect,
+    /// The screenshot's tile, beside it.
     pub screenshot: Rect,
     /// The mode and the screen's size.
     pub footer: Rect,
@@ -142,7 +144,7 @@ impl ControlCenterLayout {
     /// The `layout`'s clickable parts currently shown.
     #[must_use]
     pub fn parts(&self) -> Vec<(ControlPart, Rect)> {
-        let mut parts = Vec::with_capacity(6);
+        let mut parts = Vec::with_capacity(5);
         if let Some(calendar) = &self.calendar {
             parts.extend([
                 (ControlPart::PreviousMonth, calendar.previous),
@@ -152,7 +154,6 @@ impl ControlCenterLayout {
         }
         parts.extend([
             (ControlPart::Appearance, self.appearance),
-            (ControlPart::Audio, self.audio),
             (ControlPart::Screenshot, self.screenshot),
         ]);
         parts
@@ -176,10 +177,10 @@ impl ControlCenterLayout {
             .map_or(self.card, |(_, rect)| rect)
     }
 
-    /// Where it draws, its shadow included.
+    /// Where it draws, its shadow and the room it rises through included.
     #[must_use]
-    pub fn area(&self) -> Rect {
-        self.card.outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT))
+    pub fn area(&self, from_above: bool) -> Rect {
+        rise_area(self.card, POPOVER_SHADOW, from_above)
     }
 }
 
@@ -187,16 +188,30 @@ impl WindowManager {
     /// The open Control Center.
     #[must_use]
     pub const fn control_center(&self) -> Option<&ControlCenter> {
-        self.control_center.as_ref()
+        self.control_center.get()
     }
 
-    /// The open Control Center's parts: at the screen's right, just off
-    /// the taskbar, above it at the foot and under it at the top. On short
-    /// screens the day rows compress first, then the calendar hides so the
-    /// quick controls always fit on screen.
+    /// The open Control Center's parts.
     #[must_use]
     pub fn control_center_layout(&self) -> Option<ControlCenterLayout> {
-        self.control_center.as_ref()?;
+        self.control_center.get()?;
+        Some(self.control_center_card())
+    }
+
+    /// The Control Center to draw, open or fading out, its parts and how
+    /// far it has risen into place.
+    #[must_use]
+    pub fn drawn_control_center(&self) -> Option<(&ControlCenter, ControlCenterLayout, f32)> {
+        let center = self.control_center.drawn()?;
+        let rise = self.control_center.rise(self.now);
+        (rise > 0.0).then(|| (center, self.control_center_card(), rise))
+    }
+
+    /// The Control Center's parts: at the screen's right, just off the
+    /// taskbar, above it at the foot and under it at the top. On short
+    /// screens the day rows compress first, then the calendar hides so the
+    /// quick controls always fit on screen.
+    pub(super) fn control_center_card(&self) -> ControlCenterLayout {
         let work = self.work_area();
         let width = CONTROL_CENTER_SIZE.0;
         let available = (work.height() - 2 * MENU_MARGIN).max(0);
@@ -241,45 +256,29 @@ impl WindowManager {
                 divider,
             }
         });
-        let control = (inner - 2 * CONTROL_GAP) / 3;
+        let control = (inner - CONTROL_GAP) / 2;
         let appearance = Rect::new_clamped(left, top, control, CONTROL);
-        let audio = appearance.translate(control + CONTROL_GAP, 0);
         let screenshot = Rect::new_clamped(
-            audio.right() + CONTROL_GAP,
+            appearance.right() + CONTROL_GAP,
             top,
-            left + inner - audio.right() - CONTROL_GAP,
+            left + inner - appearance.right() - CONTROL_GAP,
             CONTROL,
         );
         top += CONTROL + SECTION_GAP;
         let footer = Rect::new_clamped(left, top, inner, FOOTER);
-        Some(ControlCenterLayout {
+        ControlCenterLayout {
             card: Rect::new_clamped(x, y, width, height),
             calendar,
             appearance,
-            audio,
             screenshot,
             footer,
-        })
+        }
     }
 
     /// The day it is, counted from 1 January 1970, in UTC.
     #[must_use]
     pub const fn today(&self) -> i64 {
         self.today
-    }
-
-    /// Whether the Seat's sound is muted.
-    #[must_use]
-    pub const fn is_muted(&self) -> bool {
-        self.muted
-    }
-
-    /// Shows the Seat's sound as `muted`, or on.
-    pub fn set_muted(&mut self, muted: bool) {
-        if self.muted != muted {
-            self.muted = muted;
-            self.damage_control_center();
-        }
     }
 
     /// The Control Center's part held down while the pointer is on it,
@@ -296,14 +295,16 @@ impl WindowManager {
     /// A click on the clock: opens the Control Center at this month, or
     /// closes it.
     pub(super) fn toggle_control_center(&mut self) {
-        if self.control_center.is_some() {
+        if self.control_center.is_open() {
             self.close_control_center();
             return;
         }
         self.dismiss_switcher();
         self.close_launcher_menu();
         self.close_context_menu();
-        self.control_center = Some(ControlCenter {
+        self.close_volume_popover();
+        self.damage_control_center();
+        self.control_center.open(ControlCenter {
             month: Month::of(self.today),
             hovered: None,
         });
@@ -311,14 +312,15 @@ impl WindowManager {
         self.damage_clock();
     }
 
-    /// Closes the Control Center.
+    /// Closes the Control Center, which fades out from the next tick.
     pub(super) fn close_control_center(&mut self) {
-        if self.control_center.is_some() {
+        if self.control_center.is_open() {
             self.damage_control_center();
-            self.control_center = None;
+            self.control_center.close(self.now);
             if matches!(self.drag, Some(Drag::Control(_))) {
                 self.drag = None;
             }
+            self.damage_control_center();
             self.damage_clock();
         }
     }
@@ -328,7 +330,7 @@ impl WindowManager {
         let hovered = self
             .control_center_layout()
             .and_then(|layout| layout.part_at(x, y));
-        if let Some(center) = &mut self.control_center
+        if let Some(center) = self.control_center.get_mut()
             && center.hovered != hovered
         {
             center.hovered = hovered;
@@ -384,7 +386,7 @@ impl WindowManager {
         match part {
             ControlPart::PreviousMonth | ControlPart::NextMonth | ControlPart::Today => {
                 let today = Month::of(self.today);
-                if let Some(center) = &mut self.control_center {
+                if let Some(center) = self.control_center.get_mut() {
                     center.month = match part {
                         ControlPart::PreviousMonth => center.month.previous(),
                         ControlPart::NextMonth => center.month.next(),
@@ -397,10 +399,6 @@ impl WindowManager {
                 ColorScheme::Light => ColorScheme::Dark,
                 ColorScheme::Dark => ColorScheme::Light,
             })),
-            ControlPart::Audio => {
-                self.set_muted(!self.muted);
-                Some(ShellAction::SetMuted(self.muted))
-            }
             ControlPart::Screenshot => {
                 self.begin_region_screenshot();
                 None
@@ -416,7 +414,7 @@ impl WindowManager {
         }
         let before = Month::of(self.today);
         self.today = today;
-        if let Some(center) = &mut self.control_center {
+        if let Some(center) = self.control_center.get_mut() {
             if center.month == before {
                 center.month = Month::of(today);
             }
@@ -424,18 +422,14 @@ impl WindowManager {
         }
     }
 
-    /// Redraws the Control Center, its shadow included, leaving its frosted
-    /// glass as it was: with the whole taskbar when it reaches onto it, as
-    /// for the Start menu.
+    /// Redraws the Control Center, open or fading out, its shadow and the
+    /// room it rises through included, leaving its frosted glass as it
+    /// was: with the whole taskbar when it reaches onto it, as for the
+    /// Start menu.
     pub(super) fn damage_control_center(&mut self) {
-        if let Some(layout) = self.control_center_layout() {
-            let area = layout.area();
-            self.popup_damage.add(area);
-            if let Some(bar) = self.taskbar_bar()
-                && area.intersect(bar).is_some()
-            {
-                self.popup_damage.add(bar);
-            }
+        if self.control_center.drawn().is_some() {
+            let card = self.control_center_card().card;
+            self.damage_card(card);
         }
     }
 

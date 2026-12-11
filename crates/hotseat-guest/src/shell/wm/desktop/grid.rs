@@ -14,6 +14,7 @@ use super::{
     DESKTOP_GAP, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_MARGIN, DESKTOP_TILE_HEIGHT,
     DESKTOP_TILE_WIDTH,
 };
+use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::files_app::natural;
 use crate::shell::desktop::{DesktopItem, DesktopKind, DesktopLayout, MAX_DESKTOP_ENTRIES};
@@ -638,7 +639,17 @@ impl WindowManager {
                 self.close_launcher_menu();
                 self.drag = Some(Drag::LauncherApp { app });
             }
-            Some(Drag::LauncherApp { .. }) => {}
+            Some(Drag::LauncherApp { .. } | Drag::PinnedApp { dragging: true, .. }) => {}
+            Some(Drag::PinnedApp {
+                start, dragging, ..
+            }) => {
+                if !past_threshold(*start, (x, y)) {
+                    return;
+                }
+                *dragging = true;
+                // Its icon fades where it was.
+                self.damage_taskbar();
+            }
             _ => return,
         }
         let (drop, cursor) = self.desktop_drop_at(x, y);
@@ -671,6 +682,7 @@ impl WindowManager {
         now: Instant,
     ) -> Option<ShellAction> {
         let pin = self.pin_drop_at(x, y);
+        let pinnable = self.pinnable_app().cloned();
         let names = self.dragged_names();
         let target = self.items_drop_at(x, y);
         let filed: Vec<String> = names
@@ -693,6 +705,14 @@ impl WindowManager {
                 ..
             } => {
                 self.select_desktop(Some(pressed));
+                None
+            }
+            // A shortcut carried onto the taskbar pins its app there, and
+            // stays where it is.
+            Drag::DesktopItems { moved: true, .. } if pin.is_some() && pinnable.is_some() => {
+                if let (Some((at, _)), Some(app)) = (pin, pinnable) {
+                    self.pin_app(&app, at, now);
+                }
                 None
             }
             Drag::DesktopItems {
@@ -730,14 +750,30 @@ impl WindowManager {
                     at: Some(cell),
                 }),
             },
+            Drag::PinnedApp {
+                app,
+                dragging: false,
+                ..
+            } => Some(ShellAction::LaunchApp(app)),
+            Drag::PinnedApp { app, .. } => {
+                if let Some((at, _)) = pin {
+                    self.pin_app(&app, at, now);
+                }
+                None
+            }
             _ => None,
         }
     }
 
-    /// Redraws what a drag on the desktop draws, which is going: its
-    /// ghost, its marquee, its drop marks and the icons it faded.
+    /// Redraws what a drag on the desktop or the taskbar draws, which is
+    /// going: its ghost, its marquee, its drop marks and the icons it
+    /// faded.
     pub(in crate::shell::wm) fn end_desktop_drag(&mut self) {
         self.set_pin_drop(None);
+        // A pinned icon carried shows where it was again.
+        if matches!(self.drag, Some(Drag::PinnedApp { dragging: true, .. })) {
+            self.damage_taskbar();
+        }
         if let Some(ghost) = self.drag_ghost() {
             self.damage.add(ghost.rect.outset(GHOST_EXTENT));
             self.damage_desktop_selection();
@@ -853,8 +889,16 @@ impl WindowManager {
                     (ring.map(DropMark::Ring), Some(GRABBING_CURSOR))
                 }
                 Some(ItemsDrop::Window) => (None, Some(COPY_CURSOR)),
+                None if self.pin_drop_at(x, y).is_some() => (None, Some(COPY_CURSOR)),
                 None => (None, Some(NO_DROP_CURSOR)),
             },
+            Some(Drag::PinnedApp { dragging: true, .. }) => {
+                if self.pin_drop_at(x, y).is_some() {
+                    (None, Some(GRABBING_CURSOR))
+                } else {
+                    (None, Some(NO_DROP_CURSOR))
+                }
+            }
             Some(Drag::LauncherApp { .. }) => {
                 if self.desktop_area_at(x, y) {
                     let cell = self.first_free_cell(self.desktop_cell_at(x, y));
@@ -907,8 +951,40 @@ impl WindowManager {
             && self.desktop_is_selected(index)
     }
 
+    /// The Start menu app a drag would pin to the taskbar: the app carried
+    /// from the Start menu, the pinned icon carried along the bar, or the
+    /// installed app a lone desktop shortcut carried starts.
+    pub(in crate::shell::wm) fn pinnable_app(&self) -> Option<&AppEntry> {
+        match &self.drag {
+            Some(
+                Drag::LauncherApp { app }
+                | Drag::PinnedApp {
+                    app,
+                    dragging: true,
+                    ..
+                },
+            ) => Some(app),
+            Some(Drag::DesktopItems { moved: true, .. }) => {
+                let names = self.dragged_names();
+                let [name] = names.as_slice() else {
+                    return None;
+                };
+                let index = self.desktop_index(name)?;
+                let DesktopKind::Shortcut(shortcut) = &self.desktop.items.get(index)?.kind else {
+                    return None;
+                };
+                self.apps.iter().find(|app| {
+                    app.id == shortcut.id
+                        || (app.program == shortcut.program && app.args == shortcut.args)
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// What a drag carries under the pointer: the icon pressed, followed
-    /// by the count of the icons dragged, or the Start menu app carried.
+    /// by the count of the icons dragged, or the app carried from the Start
+    /// menu or along the taskbar.
     #[must_use]
     pub fn drag_ghost(&self) -> Option<DragGhost> {
         let (x, y) = self.pointer;
@@ -928,7 +1004,14 @@ impl WindowManager {
                 ),
                 count: self.dragged_names().len(),
             }),
-            Some(Drag::LauncherApp { app }) => Some(DragGhost {
+            Some(
+                Drag::LauncherApp { app }
+                | Drag::PinnedApp {
+                    app,
+                    dragging: true,
+                    ..
+                },
+            ) => Some(DragGhost {
                 icon: AppIcon::for_app(app),
                 rect: Rect::new_clamped(
                     x - DESKTOP_ICON / 2,

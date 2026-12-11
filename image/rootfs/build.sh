@@ -162,6 +162,7 @@ Type=Application
 Name=Terminal
 Comment=Command line terminal
 Exec=foot /bin/bash
+Icon=foot
 EOF
 chmod 0644 "$root/usr/local/share/applications/foot.desktop"
 cat <<'EOF' >"$root/usr/local/share/applications/hotseat-settings.desktop"
@@ -170,6 +171,7 @@ Type=Application
 Name=Settings
 Comment=Appearance, desktop and system settings
 Exec=/sbin/hotseat-guest settings
+Icon=hotseat-settings
 EOF
 chmod 0644 "$root/usr/local/share/applications/hotseat-settings.desktop"
 cat <<'EOF' >"$root/usr/local/share/applications/hotseat-files.desktop"
@@ -188,6 +190,7 @@ Type=Application
 Name=Image Viewer
 Comment=View pictures
 Exec=/sbin/hotseat-guest image %f
+Icon=hotseat-image
 Categories=Graphics;Viewer;
 MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;image/vnd.microsoft.icon;image/x-icon;image/x-tga;image/x-portable-anymap;image/x-portable-bitmap;image/x-portable-graymap;image/x-portable-pixmap;image/x-portable-arbitrarymap;image/qoi;image/vnd.radiance;image/vnd.ms-dds;image/x-farbfeld;image/svg+xml;
 EOF
@@ -199,6 +202,7 @@ Type=Application
 Name=Text Editor
 Comment=Edit text and code
 Exec=/sbin/hotseat-guest edit %f
+Icon=hotseat-editor
 Categories=Utility;TextEditor;
 MimeType=text/plain;text/markdown;text/csv;text/tab-separated-values;text/x-log;text/rust;text/x-python;text/javascript;text/x-typescript;text/css;text/x-csrc;text/x-chdr;text/x-c++src;text/x-c++hdr;text/x-go;text/x-java;application/json;application/yaml;application/toml;application/xml;application/x-shellscript;application/sql;
 EOF
@@ -209,6 +213,7 @@ Type=Application
 Name=Activity Monitor
 Comment=View CPU, memory, disk and running apps
 Exec=/sbin/hotseat-guest monitor
+Icon=hotseat-monitor
 Categories=System;Monitor;
 EOF
 chmod 0644 "$root/usr/local/share/applications/hotseat-monitor.desktop"

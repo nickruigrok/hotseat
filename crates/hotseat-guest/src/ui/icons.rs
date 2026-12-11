@@ -68,6 +68,25 @@ const GEAR: [(ColorU8, ColorU8); 2] = [
 const TERMINAL: (ColorU8, ColorU8) = (rgb(0x23, 0x28, 0x33), rgb(0x13, 0x16, 0x1D));
 const TERMINAL_PROMPT: ColorU8 = rgb(0x34, 0xD3, 0x99);
 const TERMINAL_CURSOR: ColorU8 = rgb(0xF1, 0xF5, 0xF9);
+/// Image Viewer: the sky falling to teal from top to bottom, the sun, and
+/// the far and near peaks, each from top to bottom.
+const PICTURE_SKY: (ColorU8, ColorU8) = (rgb(0x7D, 0xD3, 0xFC), rgb(0x14, 0xB8, 0xA6));
+const PICTURE_SUN: (ColorU8, ColorU8) = (rgb(0xFE, 0xF0, 0x8A), rgb(0xF5, 0x9E, 0x0B));
+const PICTURE_FAR: ColorU8 = with_alpha(WHITE, 150);
+const PICTURE_NEAR: (ColorU8, ColorU8) = (rgb(0xFF, 0xFF, 0xFF), rgb(0xCC, 0xFB, 0xF1));
+/// Text Editor: the tile from top to bottom, light and dark, its lines of
+/// text, and the pen's body and nib.
+const EDITOR_TILE: [(ColorU8, ColorU8); 2] = [
+    (rgb(0xFF, 0xFD, 0xF7), rgb(0xE7, 0xE5, 0xDE)),
+    (rgb(0x3E, 0x47, 0x56), rgb(0x29, 0x30, 0x3C)),
+];
+const EDITOR_TEXT: [ColorU8; 2] = [rgb(0x94, 0xA3, 0xB8), rgb(0x94, 0xA3, 0xB8)];
+const EDITOR_PEN: [ColorU8; 2] = [rgb(0x25, 0x63, 0xEB), rgb(0x60, 0xA5, 0xFA)];
+const EDITOR_NIB: [ColorU8; 2] = [rgb(0x1E, 0x29, 0x3B), rgb(0xE2, 0xE8, 0xF0)];
+/// Activity Monitor: the terminal's charcoal tile, a faint baseline and
+/// the pulse on it.
+const MONITOR_BASELINE: ColorU8 = with_alpha(WHITE, 38);
+const MONITOR_PULSE: ColorU8 = rgb(0x2D, 0xD4, 0xBF);
 
 /// Trash: the bin and its lid from top to bottom, light and dark, and the
 /// grooves down the bin.
@@ -122,6 +141,12 @@ pub enum AppIcon {
     Settings,
     /// A prompt on a dark tile.
     Terminal,
+    /// Peaks under a sun on a sky falling to teal.
+    ImageViewer,
+    /// Lines of text and a pen on a light tile.
+    TextEditor,
+    /// A pulse on a dark tile.
+    ActivityMonitor,
     /// A bin, with paper heaped under its lifted lid when `full`.
     Trash {
         /// Whether anything is in it.
@@ -169,6 +194,12 @@ impl AppIcon {
             Some(Self::Settings)
         } else if is(&["foot", "footclient"]) {
             Some(Self::Terminal)
+        } else if is(&[crate::mime::IMAGE_VIEWER]) {
+            Some(Self::ImageViewer)
+        } else if is(&[crate::mime::TEXT_EDITOR]) {
+            Some(Self::TextEditor)
+        } else if is(&[crate::monitor_app::APP_ID]) {
+            Some(Self::ActivityMonitor)
         } else {
             None
         }
@@ -292,6 +323,9 @@ impl AppIcon {
                 let cursor = round_rect(21.0, 24.5, 9.0, 3.0, 1.5);
                 icon.fill(cursor, TERMINAL_CURSOR);
             }
+            Self::ImageViewer => icon.picture(),
+            Self::TextEditor => icon.editor(scheme, (stroke(2.0), stroke(4.5))),
+            Self::ActivityMonitor => icon.monitor((stroke(1.0), stroke(2.25))),
             Self::Trash { full } => icon.trash(*full, scheme, stroke(1.75)),
             Self::File(kind) => {
                 icon.page(scheme);
@@ -469,6 +503,73 @@ impl Icon<'_> {
         corner.line_to(right, top + PAGE_FOLD);
         corner.close();
         self.fill(corner.finish(), PAGE_FOLD_FILL[scheme]);
+    }
+
+    /// Image Viewer's picture: two rounded peaks, the far one paler, under
+    /// a warm sun, on the sky.
+    fn picture(&mut self) {
+        self.tile(PICTURE_SKY);
+        self.lit(with_alpha(WHITE, 51));
+        self.gradient(
+            PathBuilder::from_circle(27.5, 13.0, 4.0),
+            PICTURE_SUN,
+            (9.0, 17.0),
+        );
+        let far = [(7.0, 31.0), (16.5, 16.5), (26.0, 31.0)];
+        self.fill(rounded_polygon((0.0, 0.0), &far, 2.5), PICTURE_FAR);
+        let near = [(14.0, 31.0), (24.0, 19.5), (34.0, 31.0)];
+        self.gradient(
+            rounded_polygon((0.0, 0.0), &near, 2.5),
+            PICTURE_NEAR,
+            (19.5, 31.0),
+        );
+    }
+
+    /// Text Editor's page of text on a light tile, in the `scheme`, its
+    /// lines `text` wide and a pen `pen` wide writing across its foot.
+    fn editor(&mut self, scheme: usize, (text, pen): (f32, f32)) {
+        self.tile(EDITOR_TILE[scheme]);
+        self.lit(if scheme == 1 {
+            with_alpha(WHITE, 26)
+        } else {
+            ColorU8::from_rgba(0x0F, 0x17, 0x2A, 31)
+        });
+        for (y, length) in [(11.5, 20.0), (16.5, 16.0), (21.5, 13.0), (26.5, 8.0)] {
+            let mut line = PathBuilder::new();
+            line.move_to(10.0, y);
+            line.line_to(10.0 + length, y);
+            self.stroke(line.finish(), text, EDITOR_TEXT[scheme]);
+        }
+        let mut body = PathBuilder::new();
+        body.move_to(31.5, 17.5);
+        body.line_to(24.5, 24.5);
+        self.stroke(body.finish(), pen, EDITOR_PEN[scheme]);
+        let nib = [(21.6, 24.1), (24.9, 27.4), (19.0, 30.0)];
+        self.fill(rounded_polygon((0.0, 0.0), &nib, 0.6), EDITOR_NIB[scheme]);
+    }
+
+    /// Activity Monitor's pulse, `pulse` wide, running along a faint
+    /// baseline, `baseline` wide, on charcoal.
+    fn monitor(&mut self, (baseline, pulse): (f32, f32)) {
+        self.tile(TERMINAL);
+        self.lit(with_alpha(WHITE, 61));
+        let mut line = PathBuilder::new();
+        line.move_to(8.5, 21.0);
+        line.line_to(31.5, 21.0);
+        self.stroke(line.finish(), baseline, MONITOR_BASELINE);
+        let mut beat = PathBuilder::new();
+        beat.move_to(8.5, 21.0);
+        for (x, y) in [
+            (14.0, 21.0),
+            (16.5, 16.0),
+            (19.5, 28.0),
+            (23.0, 11.5),
+            (26.0, 21.0),
+            (31.5, 21.0),
+        ] {
+            beat.line_to(x, y);
+        }
+        self.stroke(beat.finish(), pulse, MONITOR_PULSE);
     }
 
     /// A bin, lit from above, under its lid; when `full`, two sheets of
@@ -702,6 +803,14 @@ pub enum Glyph {
     Close,
     /// A bin under its lid.
     Trash,
+    /// A speaker with a cross: no sound.
+    VolumeMuted,
+    /// A speaker with one wave: quiet.
+    VolumeLow,
+    /// A speaker with two waves: loud.
+    VolumeHigh,
+    /// A viewfinder's corners round a shutter dot: a screenshot.
+    Screenshot,
 }
 
 /// The way a chevron points.
@@ -851,6 +960,75 @@ fn paint_glyph(pixmap: &mut Pixmap, kind: Glyph, center: (i32, i32), color: Colo
         | Glyph::Eye
         | Glyph::Close
         | Glyph::Trash => paint_line_glyph(pixmap, kind, (x, y), color, t),
+        Glyph::VolumeMuted | Glyph::VolumeLow | Glyph::VolumeHigh => {
+            volume_glyph(pixmap, kind, (x, y), color, t);
+        }
+        Glyph::Screenshot => screenshot_glyph(pixmap, (x, y), color, t),
+    }
+}
+
+/// A frame's four corners around a dot, a region taken.
+fn screenshot_glyph(pixmap: &mut Pixmap, center: (f32, f32), color: ColorU8, t: Transform) {
+    // Each corner's two arms, meeting softly.
+    let (half_width, half_height, arm) = (6.5, 5.5, 3.25);
+    for (side, end) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = [
+            (side * half_width, end * (half_height - arm)),
+            (side * half_width, end * half_height),
+            (side * (half_width - arm), end * half_height),
+        ];
+        lines(pixmap, center, &[&corner], STROKE, color, t);
+    }
+    draw::fill_circle(pixmap, center, 1.75, color, t);
+}
+
+/// A speaker's cone, and by `kind` a cross beside it, or one or two waves.
+fn volume_glyph(
+    pixmap: &mut Pixmap,
+    kind: Glyph,
+    (x, y): (f32, f32),
+    color: ColorU8,
+    t: Transform,
+) {
+    // Shifted left so the cone and what is beside it center together.
+    let x = x - 1.0;
+    let cone = [
+        (-5.5, -2.25),
+        (-3.0, -2.25),
+        (0.5, -5.5),
+        (0.5, 5.5),
+        (-3.0, 2.25),
+        (-5.5, 2.25),
+    ];
+    if let Some(cone) = rounded_polygon((x, y), &cone, 1.0) {
+        stroke_round(pixmap, &cone, STROKE, color, t);
+    }
+    let waves: &[f32] = match kind {
+        Glyph::VolumeLow => &[3.5],
+        Glyph::VolumeHigh => &[3.5, 6.75],
+        _ => {
+            let cross: [&[(f32, f32)]; 2] = [
+                &[(3.25, -2.25), (7.75, 2.25)],
+                &[(7.75, -2.25), (3.25, 2.25)],
+            ];
+            lines(pixmap, (x, y), &cross, STROKE, color, t);
+            &[]
+        }
+    };
+    for &radius in waves {
+        let mut wave = PathBuilder::new();
+        for step in 0_u8..=12 {
+            let angle = (-48.0 + 8.0 * f32::from(step)).to_radians();
+            let point = (x + 0.75 + radius * angle.cos(), y + radius * angle.sin());
+            if step == 0 {
+                wave.move_to(point.0, point.1);
+            } else {
+                wave.line_to(point.0, point.1);
+            }
+        }
+        if let Some(wave) = wave.finish() {
+            stroke_round(pixmap, &wave, STROKE, color, t);
+        }
     }
 }
 
@@ -1233,6 +1411,18 @@ mod tests {
         assert_eq!(AppIcon::for_window("Hotseat-Files", "Home"), AppIcon::Files);
         assert_eq!(AppIcon::for_window("FOOT", "~"), AppIcon::Terminal);
         assert_eq!(
+            AppIcon::for_window("hotseat-image", "photo.png"),
+            AppIcon::ImageViewer
+        );
+        assert_eq!(
+            AppIcon::for_app(&entry("hotseat-editor", "Text Editor", false)),
+            AppIcon::TextEditor
+        );
+        assert_eq!(
+            AppIcon::for_window("Hotseat-Monitor", "Activity Monitor"),
+            AppIcon::ActivityMonitor
+        );
+        assert_eq!(
             AppIcon::for_app(&entry("Hotseat-Settings", "Settings", false)),
             AppIcon::Settings
         );
@@ -1277,6 +1467,9 @@ mod tests {
                 AppIcon::Files,
                 AppIcon::Settings,
                 AppIcon::Terminal,
+                AppIcon::ImageViewer,
+                AppIcon::TextEditor,
+                AppIcon::ActivityMonitor,
                 AppIcon::Trash { full: false },
                 AppIcon::Trash { full: true },
                 AppIcon::for_window("", "Notes"),
@@ -1299,6 +1492,9 @@ mod tests {
                 (AppIcon::Files, (20, 17), (20, 33)),
                 (AppIcon::Settings, (20, 5), (20, 35)),
                 (AppIcon::Terminal, (20, 5), (20, 35)),
+                (AppIcon::ImageViewer, (20, 5), (20, 35)),
+                (AppIcon::TextEditor, (20, 5), (20, 35)),
+                (AppIcon::ActivityMonitor, (20, 5), (20, 35)),
                 (AppIcon::Trash { full: false }, (18, 15), (18, 35)),
                 (AppIcon::Trash { full: true }, (18, 15), (18, 35)),
                 (AppIcon::for_window("", "Notes"), (8, 8), (8, 32)),

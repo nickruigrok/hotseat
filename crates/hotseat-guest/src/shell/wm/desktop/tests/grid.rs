@@ -178,16 +178,8 @@ fn ctrl_shift_and_ctrl_a_select_many_and_delete_moves_them_to_the_trash() {
         )),
         "never the Trash"
     );
-    desk.key("Delete");
-    assert_eq!(desk.chord(&["ShiftLeft"], "Delete"), None, "asks first");
     assert_eq!(
-        desk.lines().first(),
-        Some(&super::MenuLine::Caption(
-            "Permanently delete 4 items?".to_owned()
-        ))
-    );
-    assert_eq!(
-        desk.key("Enter"),
+        desk.chord(&["ShiftLeft"], "Delete"),
         Some(ShellAction::DesktopDelete(
             ["Projects", "editor.desktop", "notes.md", "photo.png"]
                 .map(str::to_owned)
@@ -317,6 +309,55 @@ fn icons_dragged_onto_a_folder_the_trash_or_a_window_go_there() {
         }),
         "never the Trash"
     );
+}
+
+#[test]
+fn a_shortcut_dropped_on_the_taskbar_pins_its_app_and_stays_on_the_desktop() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.wm.set_apps(vec![
+        app("editor", "Text Editor"),
+        app("calc", "Calculator"),
+    ]);
+    let layout = desk.wm.taskbar_layout().expect("taskbar");
+    let bar = layout.bar;
+    let on_bar = (bar.x() + 600, bar.y() + bar.height() / 2);
+    desk.click(desk.icon(1));
+    desk.drag_to(desk.icon(1), on_bar);
+    let mark = desk.wm.taskbar_pin_mark().expect("marked");
+    assert!(bar.contains(mark.x(), mark.y()));
+    assert_eq!(desk.wm.cursor(), "copy");
+    assert_eq!(desk.release(on_bar), None, "the shortcut stays");
+    assert_eq!(desk.wm.pinned_apps(), ["editor"]);
+    assert_eq!(desk.wm.toast(), Some("Pinned Text Editor"));
+    assert_eq!(desk.wm.taskbar_pin_mark(), None);
+    assert_eq!(desk.wm.desktop_items()[1].name, "editor.desktop");
+
+    // Over the tray, nothing is pinned.
+    let audio = layout.audio.expect("the audio button");
+    let tray = (audio.x() + 2, audio.y() + 2);
+    desk.click(desk.icon(1));
+    desk.drag_to(desk.icon(1), tray);
+    assert_eq!(desk.wm.taskbar_pin_mark(), None);
+    assert_eq!(desk.wm.cursor(), "no-drop");
+    assert_eq!(desk.release(tray), None);
+
+    // A file, a shortcut carried with another icon, or one to an app not
+    // installed, isn't pinned.
+    desk.click(desk.icon(2));
+    desk.drag_to(desk.icon(2), on_bar);
+    assert_eq!(desk.wm.taskbar_pin_mark(), None);
+    assert_eq!(desk.release(on_bar), None);
+    desk.click(desk.icon(1));
+    desk.click_with("ControlLeft", desk.icon(2));
+    desk.drag_to(desk.icon(1), on_bar);
+    assert_eq!(desk.wm.taskbar_pin_mark(), None);
+    assert_eq!(desk.release(on_bar), None);
+    desk.wm.set_apps(vec![app("calc", "Calculator")]);
+    desk.click(desk.icon(1));
+    desk.drag_to(desk.icon(1), on_bar);
+    assert_eq!(desk.wm.taskbar_pin_mark(), None);
+    assert_eq!(desk.release(on_bar), None);
+    assert_eq!(desk.wm.pinned_apps(), ["editor"]);
 }
 
 #[test]

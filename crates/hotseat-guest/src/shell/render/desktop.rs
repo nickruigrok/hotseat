@@ -22,7 +22,7 @@ use crate::ui::widgets::{MENU_SHADOW_EXTENT, Ui};
 const LABEL_INSET: i32 = 5;
 const BLACK: tiny_skia::ColorU8 = rgb(0, 0, 0);
 /// How an icon a drag carries shows where it was.
-const DRAGGED_OPACITY: f32 = 0.4;
+pub(super) const DRAGGED_OPACITY: f32 = 0.4;
 /// Padding around the icon for its hover/selection plate.
 const ICON_PLATE_PAD: i32 = 5;
 /// Padding around a selected label's accent pill.

@@ -493,6 +493,34 @@ impl Label {
         pixmap_height(&self.pixmap).saturating_add(self.scale - 1) / self.scale
     }
 
+    /// The middle of its ink, the box of its pixels at least half as
+    /// opaque as its most, in its own pixels from its top-left corner:
+    /// where a shape behind it centers on what the eye sees, whatever its
+    /// glyphs' side bearings and its line's room for descenders. `None`
+    /// when it shows nothing.
+    #[must_use]
+    pub fn ink_center(&self) -> Option<(f32, f32)> {
+        let width = pixmap_width(&self.pixmap).max(1);
+        let pixels = self.pixmap.pixels();
+        let most = pixels
+            .iter()
+            .map(|pixel| pixel.alpha())
+            .max()
+            .filter(|&a| a > 0)?;
+        let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for (index, pixel) in (0..).zip(pixels) {
+            if u16::from(pixel.alpha()) * 2 >= u16::from(most) {
+                let (x, y) = (index % width, index / width);
+                (left, top) = (left.min(x), top.min(y));
+                (right, bottom) = (right.max(x), bottom.max(y));
+            }
+        }
+        Some((
+            to_f32(left + right + 1) / 2.0,
+            to_f32(top + bottom + 1) / 2.0,
+        ))
+    }
+
     /// Draws it over `pixmap`, whose pixels are at the label's scale, with
     /// its top-left corner at screen point `x`, `y`.
     pub fn draw(&self, pixmap: &mut Pixmap, x: i32, y: i32) {

@@ -9,8 +9,10 @@
 //! taskbar's pinned apps, its menus and `Show desktop` in [`taskbar`]; the
 //! clock's popover in [`control_center`]; screenshots in [`screenshot`].
 
+mod audio_popover;
 mod control_center;
 mod desktop;
+mod popover;
 mod screenshot;
 mod taskbar;
 
@@ -25,6 +27,9 @@ use hotseat_proto::{
 };
 use tiny_skia::Pixmap;
 
+pub use self::audio_popover::{
+    VOLUME_BUTTON, VOLUME_SIZE, VOLUME_THUMB, VOLUME_TRACK, VolumeLayout, VolumePart, VolumePopover,
+};
 pub use self::control_center::{
     CONTROL_CENTER_SIZE, CalendarLayout, ControlCenter, ControlCenterLayout, ControlPart, DAY_CELL,
 };
@@ -33,6 +38,8 @@ pub use self::desktop::{
     DESKTOP_LINE, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, DesktopDrop, DragGhost, DropMark,
     GHOST_EXTENT, MenuCommand, MenuLine, RENAME_PADDING, SortKey, Submenu,
 };
+pub use self::popover::{POPOVER_RISE, rise_area, rise_offset};
+use self::popover::{POPOVER_SHADOW, Popover, Rise};
 pub use self::screenshot::{MIN_REGION, REGION_BADGE_HEIGHT, REGION_BADGE_MAX_WIDTH, REGION_EDGE};
 use super::text::clip_label;
 use super::theme::ShellStyle;
@@ -114,8 +121,10 @@ pub const MODE_HEIGHT: i32 = 26;
 const MODE_WIDTH: i32 = 76;
 pub const MODE_DOT: i32 = 7;
 pub const MODE_DOT_GAP: i32 = 6;
-/// The gap between the mode pill and the clock.
+/// The gap between the mode pill and the audio button, and between the
+/// audio button and the clock.
 const TRAY_GAP: i32 = 8;
+const AUDIO_GAP: i32 = 2;
 /// The clock's hover surface, and its inset from the bar's end, which
 /// sets the digits about 12 pixels in.
 const CLOCK_WIDTH: i32 = 44;
@@ -138,8 +147,6 @@ const MENU_SEARCH_HEIGHT: i32 = 38;
 /// starts, from the card's top.
 pub const MENU_HEADER_Y: i32 = 78;
 const MENU_BODY_Y: i32 = 94;
-/// How far below its place the Start menu starts rising from.
-pub const MENU_RISE: i32 = 8;
 /// The apps grid: its columns, a tile's height, the gaps between columns
 /// and rows, and how many rows it shows, as the apps need.
 const MENU_COLUMNS: usize = 4;
@@ -152,12 +159,9 @@ const MENU_MAX_ROWS: i32 = 3;
 const RESULT_HEIGHT: i32 = 38;
 /// The longest search, in characters.
 const MAX_QUERY_CHARS: usize = 64;
-/// How long the taskbar takes to turn its buttons compact or labeled, the
-/// Start menu to rise and to fade out, and the active window's mark to
-/// glide.
+/// How long the taskbar takes to turn its buttons compact or labeled, and
+/// the active window's mark to glide.
 const COMPACT_GLIDE: Duration = Duration::from_millis(160);
-const MENU_GLIDE: Duration = Duration::from_millis(150);
-const MENU_FADE: Duration = Duration::from_millis(120);
 const MARK_GLIDE: Duration = Duration::from_millis(140);
 /// How long a window button takes to glide into its new place when a
 /// dragged one passes it, and the dragged one to settle when let go.
@@ -231,6 +235,8 @@ pub enum Hover {
     Launcher,
     /// The taskbar's mode pill.
     Mode,
+    /// The taskbar's audio button.
+    Audio,
     /// The taskbar's clock.
     Clock,
     /// A desktop icon, by its place in the grid.
@@ -346,8 +352,8 @@ pub enum ShellAction {
     PasteIntoRename,
     /// Switch the desktop to this scheme, as choosing it in Settings does.
     SetColorScheme(ColorScheme),
-    /// Mute the Seat's sound, or turn it back on.
-    SetMuted(bool),
+    /// Play the Seat's sound at this volume, from 0 to 100, or mute it.
+    SetAudio { muted: bool, volume: u8 },
     /// Save a screenshot of this part of the screen, or of all of it, to
     /// the desktop and copy it.
     Screenshot(Option<Rect>),
@@ -376,10 +382,23 @@ pub struct Window {
     /// Whether the shell draws its frame: titlebar, buttons and border.
     /// An app that draws its own frame fills the whole window.
     decorated: bool,
+    /// Where it is stacked: among the windows, or floating over them.
+    layer: Layer,
     /// Where its frame is drawn while it glides to `rect` after being
     /// maximized, restored or snapped; a pointer moving or resizing it
     /// settles it at once, so the frame follows the pointer exactly.
     bounds: Option<RectTween>,
+}
+
+/// Where a window is stacked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    /// Among the other windows.
+    Window,
+    /// The Quick Look panel: it floats over the windows, centered in the
+    /// work area and frameless, with no taskbar button and no place in
+    /// `Alt+Tab`; a press anywhere off it closes it.
+    Panel,
 }
 
 /// How a window is drawn while it opens, minimizes or is restored: scaled
@@ -443,13 +462,23 @@ impl Window {
     /// own.
     #[must_use]
     pub const fn is_decorated(&self) -> bool {
-        self.decorated
+        self.decorated && !self.is_panel()
+    }
+
+    /// Whether it is the Quick Look panel, floating over the windows.
+    #[must_use]
+    pub const fn is_panel(&self) -> bool {
+        matches!(self.layer, Layer::Panel)
     }
 
     /// How tall the shell's titlebar on it is: none when the app draws
     /// its own frame.
     const fn titlebar_height(&self) -> i32 {
-        if self.decorated { TITLEBAR_HEIGHT } else { 0 }
+        if self.is_decorated() {
+            TITLEBAR_HEIGHT
+        } else {
+            0
+        }
     }
 
     /// The shortest its frame may be: the titlebar and a usable client
@@ -512,8 +541,25 @@ pub struct TaskbarLayout {
     pub pills: Vec<(WindowId, Rect)>,
     /// The mode pill, when shown: the mode's dot and name.
     pub mode: Option<Rect>,
+    /// The audio button, between the mode pill and the clock.
+    pub audio: Option<Rect>,
     /// The clock at the bar's end, when shown.
     pub clock: Option<Rect>,
+}
+
+/// The tray's parts, each when shown.
+#[derive(Debug, Clone, Copy)]
+struct Tray {
+    mode: Option<Rect>,
+    audio: Option<Rect>,
+    clock: Option<Rect>,
+}
+
+impl Tray {
+    /// Its leftmost part, where the room for the taskbar's buttons ends.
+    fn left(self) -> Option<Rect> {
+        self.mode.or(self.audio).or(self.clock)
+    }
 }
 
 /// The open Start menu.
@@ -759,6 +805,7 @@ enum Part {
 enum Hit {
     ContextMenu,
     ControlCenter,
+    Volume,
     Menu,
     Overlay(WindowId),
     /// The open switcher's card, and the window of its tile there.
@@ -767,6 +814,7 @@ enum Hit {
     Pill(WindowId),
     Pinned(usize),
     Mode,
+    Audio,
     Clock,
     Taskbar,
     Window(WindowId, Part),
@@ -810,6 +858,15 @@ enum Drag {
     /// A Start menu app carried to the desktop: dropped there, it gets a
     /// shortcut in the cell under the pointer.
     LauncherApp { app: AppEntry },
+    /// The `index`th pinned app's icon is held down: it starts on release
+    /// unmoved, and `dragging` past [`DRAG_THRESHOLD`] it is carried along
+    /// the taskbar, to move there when dropped; dropped off it, it stays.
+    PinnedApp {
+        index: usize,
+        app: AppEntry,
+        start: (i32, i32),
+        dragging: bool,
+    },
     /// A press on the desktop around its icons: dragged past
     /// [`DRAG_THRESHOLD`], a marquee from `start` to `current` that selects
     /// the icons it touches besides those in `base`.
@@ -840,6 +897,8 @@ enum Drag {
     /// A part of the Control Center is held down; it acts on release over
     /// it.
     Control(ControlPart),
+    /// The volume slider follows the pointer until it is let go.
+    VolumeSlider,
 }
 
 impl Drag {
@@ -852,9 +911,11 @@ impl Drag {
             | Self::Client { id, .. } => Some(id),
             Self::Tile { .. }
             | Self::LauncherApp { .. }
+            | Self::PinnedApp { .. }
             | Self::Marquee { .. }
             | Self::DesktopItems { .. }
-            | Self::Control(_) => None,
+            | Self::Control(_)
+            | Self::VolumeSlider => None,
         }
     }
 }
@@ -1030,7 +1091,7 @@ pub struct WindowManager {
     /// The taskbar's window buttons, from 0 labeled to 1 compact.
     compact: Tween,
     /// The Start menu, from 0 closed to 1 open in place.
-    menu_rise: Tween,
+    menu_rise: Rise,
     /// The active window's mark, from 0 on the window focused before to 1
     /// on the one focused now, as `(before, now)`.
     mark: Tween,
@@ -1048,12 +1109,18 @@ pub struct WindowManager {
     pin_drop: Option<(usize, Rect)>,
     /// The windows `Show desktop` minimized, to show again.
     shown_desktop: Option<taskbar::ShownDesktop>,
-    /// The clock's popover, when open.
-    control_center: Option<ControlCenter>,
+    /// The clock's popover.
+    control_center: Popover<ControlCenter>,
+    /// The audio button's volume popover.
+    volume_popover: Popover<VolumePopover>,
     /// The day it is, counted from 1 January 1970, in UTC.
     today: i64,
-    /// Whether the Seat's sound is muted.
+    /// Whether the Seat's sound is muted, its volume from 0 to 100, kept
+    /// while muted, and the one unmuting at zero restores: the last above
+    /// zero.
     muted: bool,
+    volume: u8,
+    restore_volume: u8,
     /// The region screenshot under way.
     region: Option<screenshot::RegionSelect>,
 }
@@ -1105,7 +1172,7 @@ impl WindowManager {
             closing_menu: None,
             now: Instant::now(),
             compact: Tween::settled(0.0),
-            menu_rise: Tween::settled(0.0),
+            menu_rise: Rise::default(),
             mark: Tween::settled(1.0),
             mark_windows: (None, None),
             animating: false,
@@ -1114,9 +1181,12 @@ impl WindowManager {
             pins_changed: false,
             pin_drop: None,
             shown_desktop: None,
-            control_center: None,
+            control_center: Popover::default(),
+            volume_popover: Popover::default(),
             today: 0,
             muted: false,
+            volume: crate::audio::MAX_VOLUME,
+            restore_volume: audio_popover::RESTORED_VOLUME,
             region: None,
         }
     }
@@ -1451,12 +1521,14 @@ impl WindowManager {
     /// opened or faded out, to 1 in place.
     #[must_use]
     pub fn menu_rise(&self) -> f32 {
-        let target = if self.launcher_menu.is_some() {
-            1.0
-        } else {
-            0.0
-        };
-        self.menu_rise.toward(target, self.now)
+        self.menu_rise.value(self.launcher_menu.is_some(), self.now)
+    }
+
+    /// Whether the shell's popovers rise from above, off a taskbar at the
+    /// screen's top, rather than from below.
+    #[must_use]
+    pub fn popovers_from_above(&self) -> bool {
+        self.style.taskbar == TaskbarPosition::Top
     }
 
     /// Whether an animation is running, so frames should keep coming.
@@ -1477,12 +1549,10 @@ impl WindowManager {
         let before = std::mem::replace(&mut self.now, now);
         let compact = self.compact_target();
         self.compact.retarget(compact, now, COMPACT_GLIDE);
-        let (rise, glide) = if self.launcher_menu.is_some() {
-            (1.0, MENU_GLIDE)
-        } else {
-            (0.0, MENU_FADE)
-        };
-        self.menu_rise.retarget(rise, now, glide);
+        let (menu_rising, _) = self
+            .menu_rise
+            .tick(self.launcher_menu.is_some(), now, before);
+        let popovers = self.tick_popovers(now, before);
         let focused = self.focused();
         if focused != self.mark_windows.1 {
             self.mark_windows = (self.mark_windows.1, focused);
@@ -1546,7 +1616,8 @@ impl WindowManager {
         }
         let active = self.compact.is_active(now)
             || self.mark.is_active(now)
-            || self.menu_rise.is_active(now)
+            || menu_rising
+            || popovers
             || self.snap_shown.is_active(now)
             || self.switcher_shown.is_active(now)
             || !self.pill_glides.is_empty()
@@ -1559,7 +1630,7 @@ impl WindowManager {
             self.damage_taskbar();
             self.damage_menu_card();
         }
-        if self.launcher_menu.is_none() && !self.menu_rise.is_active(now) {
+        if self.launcher_menu.is_none() && !menu_rising {
             self.closing_menu = None;
         }
         self.animating = active;
@@ -1571,7 +1642,9 @@ impl WindowManager {
     /// desktop: settled. All of it is redrawn.
     pub fn finish_animations(&mut self) {
         self.compact.finish();
-        self.menu_rise.finish();
+        self.menu_rise.finish(self.launcher_menu.is_some());
+        self.control_center.finish();
+        self.volume_popover.finish();
         self.mark.finish();
         self.snap_shown.finish();
         self.switcher_shown.finish();
@@ -1600,6 +1673,38 @@ impl WindowManager {
             }
         }
         self.damage.add_all();
+    }
+
+    /// Moves the Control Center's and the volume popover's rise or fade on
+    /// to `now` from the tick `before`, redrawing each while it moves and
+    /// on the frame it ends, where it was drawn; whether either still
+    /// moves.
+    fn tick_popovers(&mut self, now: Instant, before: Instant) -> bool {
+        let from_above = self.popovers_from_above();
+        let center = self
+            .control_center
+            .drawn()
+            .map(|_| rise_area(self.control_center_card().card, POPOVER_SHADOW, from_above));
+        let volume = self
+            .volume_card()
+            .map(|layout| layout.area(from_above))
+            .filter(|_| self.volume_popover.drawn().is_some());
+        let (center_moving, center_moved) = self.control_center.tick(now, before);
+        let (volume_moving, volume_moved) = self.volume_popover.tick(now, before);
+        for (area, moving) in [
+            (center, center_moving || center_moved),
+            (volume, volume_moving || volume_moved),
+        ] {
+            if let Some(area) = area.filter(|_| moving) {
+                self.popup_damage.add(area);
+                if let Some(bar) = self.taskbar_bar()
+                    && area.intersect(bar).is_some()
+                {
+                    self.popup_damage.add(bar);
+                }
+            }
+        }
+        center_moving || volume_moving
     }
 
     /// Moves the snap preview's fade on to `now` from the tick `before`,
@@ -1801,8 +1906,9 @@ impl WindowManager {
     }
 
     /// The tray at the bar's end, each part when shown: the mode pill,
-    /// and right of it the clock. Whichever is last keeps to the bar's end.
-    fn tray(&self, bar: Rect) -> (Option<Rect>, Option<Rect>) {
+    /// right of it the audio button, and right of that the clock. Whichever
+    /// is last keeps to the bar's end.
+    fn tray(&self, bar: Rect) -> Tray {
         let clock = self.style.clock.then(|| {
             Rect::new_clamped(
                 bar.right() - CLOCK_INSET - CLOCK_WIDTH,
@@ -1811,16 +1917,26 @@ impl WindowManager {
                 BAR.item,
             )
         });
+        let audio_right = clock.map_or(bar.right() - BAR.edge, |clock| clock.x() - AUDIO_GAP);
+        let audio = Rect::new_clamped(
+            audio_right - audio_popover::AUDIO_WIDTH,
+            item_y(bar, BAR.item),
+            audio_popover::AUDIO_WIDTH,
+            BAR.item,
+        );
         let mode = self.style.mode_indicator.then(|| {
-            let right = clock.map_or(bar.right() - BAR.edge, |clock| clock.x() - TRAY_GAP);
             Rect::new_clamped(
-                right - MODE_WIDTH,
+                audio.x() - TRAY_GAP - MODE_WIDTH,
                 item_y(bar, MODE_HEIGHT),
                 MODE_WIDTH,
                 MODE_HEIGHT,
             )
         });
-        (mode, clock)
+        Tray {
+            mode,
+            audio: Some(audio),
+            clock,
+        }
     }
 
     /// The launcher, the icons of the pinned apps with no window open
@@ -1833,10 +1949,9 @@ impl WindowManager {
             BarAlign::Start => bar.x() + BAR.edge,
         };
         let launcher = Rect::new_clamped(start, y, BAR.item, BAR.item);
-        let (mode, clock) = self.tray(bar);
-        let right = mode.or(clock).map_or(bar.right(), Rect::x) - BAR.edge;
+        let right = self.tray(bar).left().map_or(bar.right(), Rect::x) - BAR.edge;
         let buttons = (BAR.item + BAR.gap)
-            .saturating_mul(i32::try_from(self.windows.len()).unwrap_or(i32::MAX));
+            .saturating_mul(i32::try_from(self.taskbar_order.len()).unwrap_or(i32::MAX));
         let mut left = launcher.right() + BAR.edge;
         let mut pinned = Vec::new();
         for index in self.pinned_shown() {
@@ -1858,10 +1973,14 @@ impl WindowManager {
         let (_, _, left, right) = self.launcher_and_room(bar);
         let gaps = BAR
             .gap
-            .saturating_mul(i32::try_from(self.windows.len()).unwrap_or(i32::MAX));
-        let wanted = self.windows.iter().fold(0_i32, |sum, window| {
-            sum.saturating_add(pill_width(&window.title))
-        });
+            .saturating_mul(i32::try_from(self.taskbar_order.len()).unwrap_or(i32::MAX));
+        let wanted = self
+            .taskbar_order
+            .iter()
+            .filter_map(|&id| self.window(id))
+            .fold(0_i32, |sum, window| {
+                sum.saturating_add(pill_width(&window.title))
+            });
         if wanted.saturating_add(gaps) - BAR.gap <= right - left {
             0.0
         } else {
@@ -1885,7 +2004,7 @@ impl WindowManager {
     #[must_use]
     pub fn taskbar_layout(&self) -> Option<TaskbarLayout> {
         let bar = self.taskbar_bar()?;
-        let (mode, clock) = self.tray(bar);
+        let Tray { mode, audio, clock } = self.tray(bar);
         let (launcher, pinned, left, right) = self.launcher_and_room(bar);
         let compact = self.taskbar_compact();
         let mut x = left;
@@ -1908,6 +2027,7 @@ impl WindowManager {
             pinned,
             pills,
             mode,
+            audio,
             clock,
         })
     }
@@ -2094,7 +2214,7 @@ impl WindowManager {
             width,
             height,
         );
-        self.windows.push(Window {
+        let window = Window {
             id,
             title: label(title),
             app_id: String::new(),
@@ -2108,8 +2228,10 @@ impl WindowManager {
             shown: Tween::settled(0.0),
             opening: true,
             decorated: true,
+            layer: Layer::Window,
             bounds: None,
-        });
+        };
+        self.stack(window);
         self.taskbar_order.push(id);
         // A new window's button appears already marked: the mark glides
         // only when focus moves between open windows.
@@ -2250,6 +2372,12 @@ impl WindowManager {
             return;
         }
         app_id.clone_into(&mut window.app_id);
+        if app_id == crate::preview_app::APP_ID && !window.is_panel() {
+            self.make_panel(id);
+        }
+        let Some(window) = self.window(id) else {
+            return;
+        };
         let (rect, minimized) = (window.rect, window.minimized);
         if !minimized && !self.is_borderless() {
             self.damage.add(Rect::new_clamped(
@@ -2486,7 +2614,7 @@ impl WindowManager {
     /// own titlebar was pressed: as dragging the shell's titlebar does,
     /// tearing it off a maximized or snapped place and snapping it where
     /// it is released. `false`, changing nothing, in borderless chrome or
-    /// for a window that isn't shown.
+    /// for a window that isn't shown or is the Quick Look panel.
     pub fn begin_move(&mut self, id: WindowId) -> bool {
         let Some(rect) = self.shown_window(id).map(|window| window.rect) else {
             return false;
@@ -2506,7 +2634,7 @@ impl WindowManager {
     /// Starts resizing a floating window's `edges` with the pointer, as
     /// its app asked when its own frame's edge was pressed. `false`,
     /// changing nothing, in borderless chrome or for a window that isn't
-    /// shown or floating.
+    /// shown or floating, or is the Quick Look panel.
     pub fn begin_resize(&mut self, id: WindowId, edges: ResizeEdges) -> bool {
         let Some(rect) = self
             .shown_window(id)
@@ -2528,12 +2656,13 @@ impl WindowManager {
     }
 
     /// A window not minimized, outside borderless chrome: one the pointer
-    /// can move.
+    /// can move. Never the Quick Look panel, which stays centered.
     fn shown_window(&self, id: WindowId) -> Option<&Window> {
         if self.is_borderless() {
             return None;
         }
-        self.window(id).filter(|window| !window.minimized)
+        self.window(id)
+            .filter(|window| !window.minimized && !window.is_panel())
     }
 
     /// Sets what the Start menu offers, in its order: the apps but those
@@ -2563,6 +2692,7 @@ impl WindowManager {
         self.dismiss_switcher();
         self.close_launcher_menu();
         self.close_control_center();
+        self.close_volume_popover();
         self.reset_desktop_input();
         match self.drag {
             Some(Drag::Button(id, button)) => self.damage_button(id, button),
@@ -2621,10 +2751,11 @@ impl WindowManager {
         self.closing_switcher = None;
         self.launcher_menu = None;
         self.closing_menu = None;
-        self.control_center = None;
+        self.control_center.reset();
+        self.volume_popover.reset();
         self.region = None;
         self.desktop.menu_closed();
-        self.menu_rise = Tween::settled(0.0);
+        self.menu_rise = Rise::default();
         self.switcher_shown = Tween::settled(0.0);
         self.snap_preview = None;
         self.snap_drawn = None;
@@ -2646,7 +2777,11 @@ impl WindowManager {
             .map(|(_, layout)| layout.card)
             .into_iter()
             .chain(self.switcher_layout().map(|(card, _)| card))
-            .chain(self.control_center_layout().map(|layout| layout.card))
+            .chain(
+                self.drawn_control_center()
+                    .map(|(_, layout, _)| layout.card),
+            )
+            .chain(self.drawn_volume().map(|(_, layout, _)| layout.card))
             .collect();
         let behind_a_card = self
             .damage
@@ -2753,9 +2888,11 @@ impl WindowManager {
                 None
             }
             Some(Drag::Button(..) | Drag::Control(_)) => None,
+            Some(Drag::VolumeSlider) => self.slide_volume(x),
             Some(
                 Drag::Tile { .. }
                 | Drag::LauncherApp { .. }
+                | Drag::PinnedApp { .. }
                 | Drag::Marquee { .. }
                 | Drag::DesktopItems { .. },
             ) => {
@@ -2778,6 +2915,7 @@ impl WindowManager {
                     self.hover_menu_row(x, y);
                 }
                 self.hover_control_center(x, y);
+                self.hover_volume_popover(x, y);
                 self.hover_context_menu(x, y, now);
                 match hit {
                     Hit::Window(id, Part::Client) | Hit::Overlay(id) => {
@@ -2786,6 +2924,42 @@ impl WindowManager {
                     _ => None,
                 }
             }
+        }
+    }
+
+    /// A primary press on the taskbar's `hit` at `x`, `y`: the launcher,
+    /// the clock and the audio button open and close their popovers; a
+    /// pinned app's icon or a window's button is held, to act on release
+    /// or be dragged along the bar.
+    fn press_taskbar(&mut self, hit: Hit, (x, y): (i32, i32)) {
+        match hit {
+            Hit::Launcher => self.toggle_launcher_menu(),
+            Hit::Clock => self.toggle_control_center(),
+            Hit::Audio => self.toggle_volume_popover(),
+            Hit::Pinned(index) => {
+                if let Some(app) = self.pinned_app(index).cloned() {
+                    self.drag = Some(Drag::PinnedApp {
+                        index,
+                        app,
+                        start: (x, y),
+                        dragging: false,
+                    });
+                }
+            }
+            Hit::Pill(id) => {
+                let Some((_, pill)) = self.pill_slot(id) else {
+                    return;
+                };
+                self.drag = Some(Drag::Pill {
+                    id,
+                    start_x: x,
+                    grab_x: x - pill.x(),
+                    current_x: x,
+                    dragging: false,
+                });
+                self.damage.add(pill);
+            }
+            _ => {}
         }
     }
 
@@ -2807,6 +2981,9 @@ impl WindowManager {
             None => {}
         }
         let hit = self.hit_test(x, y);
+        if !matches!(hit, Hit::Window(id, _) if self.window(id).is_some_and(Window::is_panel)) {
+            self.dismiss_panel();
+        }
         if let Hit::Switcher(tile) = hit {
             self.press_switcher(tile, button);
             return None;
@@ -2816,6 +2993,9 @@ impl WindowManager {
         }
         if self.press_control_center(hit, (x, y), button).is_break() {
             return None;
+        }
+        if let ControlFlow::Break(action) = self.press_volume_popover(hit, (x, y), button) {
+            return action;
         }
         if self.launcher_menu.is_some() {
             match hit {
@@ -2850,29 +3030,13 @@ impl WindowManager {
             return None;
         }
         match hit {
-            Hit::Launcher => {
-                self.toggle_launcher_menu();
-                None
-            }
-            Hit::Pinned(index) => self.pinned_app(index).cloned().map(ShellAction::LaunchApp),
-            Hit::Clock => {
-                self.toggle_control_center();
-                None
-            }
-            Hit::Pill(id) => {
-                let (_, pill) = self.pill_slot(id)?;
-                self.drag = Some(Drag::Pill {
-                    id,
-                    start_x: x,
-                    grab_x: x - pill.x(),
-                    current_x: x,
-                    dragging: false,
-                });
-                self.damage.add(pill);
+            Hit::Launcher | Hit::Pinned(_) | Hit::Clock | Hit::Audio | Hit::Pill(_) => {
+                self.press_taskbar(hit, (x, y));
                 None
             }
             Hit::ContextMenu
             | Hit::ControlCenter
+            | Hit::Volume
             | Hit::Menu
             | Hit::Switcher(_)
             | Hit::Mode
@@ -2966,8 +3130,12 @@ impl WindowManager {
         if button != MouseButton::Left {
             return None;
         }
-        if let Some(Drag::LauncherApp { .. } | Drag::Marquee { .. } | Drag::DesktopItems { .. }) =
-            self.drag
+        if let Some(
+            Drag::LauncherApp { .. }
+            | Drag::PinnedApp { .. }
+            | Drag::Marquee { .. }
+            | Drag::DesktopItems { .. },
+        ) = self.drag
         {
             let action = self.drop_desktop(x, y, now);
             let hit = self.hit_test(x, y);
@@ -2987,10 +3155,17 @@ impl WindowManager {
                 Drag::Resize { .. }
                 | Drag::Client { .. }
                 | Drag::LauncherApp { .. }
+                | Drag::PinnedApp { .. }
                 | Drag::Marquee { .. }
                 | Drag::DesktopItems { .. },
             )
             | None => None,
+            Some(Drag::VolumeSlider) => {
+                // The thumb settles, and loses its light let go off it.
+                self.damage_volume();
+                self.hover_volume_popover(x, y);
+                None
+            }
             Some(Drag::Control(part)) => self.release_control(part, x, y),
             Some(Drag::Pill {
                 id,
@@ -3058,6 +3233,11 @@ impl WindowManager {
                         self.scroll_menu(step_y > 0);
                     }
                     return None;
+                }
+                Hit::Audio | Hit::Volume => {
+                    // Up, away from the user, is louder.
+                    let (_, steps) = self.scroll_steps((dx, dy), continuous);
+                    return self.nudge_volume(-steps);
                 }
                 Hit::Desktop | Hit::DesktopIcon(_) => {
                     let (step_x, step_y) = self.scroll_steps((dx, dy), continuous);
@@ -3133,7 +3313,12 @@ impl WindowManager {
         if code == "Escape"
             && matches!(
                 self.drag,
-                Some(Drag::DesktopItems { .. } | Drag::Marquee { .. } | Drag::LauncherApp { .. })
+                Some(
+                    Drag::DesktopItems { .. }
+                        | Drag::Marquee { .. }
+                        | Drag::LauncherApp { .. }
+                        | Drag::PinnedApp { .. }
+                )
             )
         {
             self.end_desktop_drag();
@@ -3163,7 +3348,12 @@ impl WindowManager {
         if self.context_menu().is_some() {
             return self.context_menu_key(code, now);
         }
-        if code == "Escape" && self.control_center.is_some() {
+        if self.volume_popover.is_open()
+            && let ControlFlow::Break(action) = self.volume_key(code)
+        {
+            return action;
+        }
+        if code == "Escape" && self.control_center.is_open() {
             self.close_control_center();
             return None;
         }
@@ -3256,6 +3446,12 @@ impl WindowManager {
             return Hit::ControlCenter;
         }
         if self
+            .volume_layout()
+            .is_some_and(|layout| layout.card.contains(x, y))
+        {
+            return Hit::Volume;
+        }
+        if self
             .launcher_menu_layout()
             .is_some_and(|layout| layout.card.contains(x, y))
         {
@@ -3277,6 +3473,9 @@ impl WindowManager {
             }
             if layout.mode.is_some_and(|mode| mode.contains(x, y)) {
                 return Hit::Mode;
+            }
+            if layout.audio.is_some_and(|audio| audio.contains(x, y)) {
+                return Hit::Audio;
             }
             if layout.clock.is_some_and(|clock| clock.contains(x, y)) {
                 return Hit::Clock;
@@ -3306,6 +3505,7 @@ impl WindowManager {
             return rect.contains(x, y).then_some(Part::Client);
         }
         if window.placement == Placement::Normal
+            && !window.is_panel()
             && rect.outset(RESIZE_OUTSIDE).contains(x, y)
             && let Some(edges) = resize_edges(rect, x, y)
         {
@@ -3339,6 +3539,7 @@ impl WindowManager {
             Hit::Pill(id) => Some(Hover::Pill(id)),
             Hit::Pinned(index) => Some(Hover::Pinned(index)),
             Hit::Mode => Some(Hover::Mode),
+            Hit::Audio => Some(Hover::Audio),
             Hit::Clock => Some(Hover::Clock),
             Hit::Window(id, Part::Button(button)) => Some(Hover::Button(id, button)),
             Hit::DesktopIcon(index) => Some(Hover::DesktopIcon(index)),
@@ -3373,12 +3574,20 @@ impl WindowManager {
             Hit::Launcher
             | Hit::Pill(_)
             | Hit::Pinned(_)
+            | Hit::Audio
             | Hit::Clock
             | Hit::Switcher(Some(_))
             | Hit::Window(_, Part::Button(_)) => POINTER_CURSOR,
             Hit::ControlCenter
                 if self
                     .control_center_layout()
+                    .is_some_and(|layout| layout.part_at(x, y).is_some()) =>
+            {
+                POINTER_CURSOR
+            }
+            Hit::Volume
+                if self
+                    .volume_layout()
                     .is_some_and(|layout| layout.part_at(x, y).is_some()) =>
             {
                 POINTER_CURSOR
@@ -3401,6 +3610,7 @@ impl WindowManager {
         match hover {
             Hover::Launcher => self.taskbar_layout().map(|layout| layout.launcher),
             Hover::Mode => self.taskbar_layout()?.mode,
+            Hover::Audio => self.taskbar_layout()?.audio,
             Hover::Clock => self.taskbar_layout()?.clock,
             Hover::Pill(id) => self
                 .taskbar_layout()?
@@ -3462,6 +3672,7 @@ impl WindowManager {
     fn open_launcher_menu(&mut self) {
         self.dismiss_switcher();
         self.close_control_center();
+        self.close_volume_popover();
         // One fading out gives way, and the new one rises from where it
         // had faded to.
         self.damage_menu_card();
@@ -3482,7 +3693,7 @@ impl WindowManager {
             let menu = self.launcher_menu.take();
             self.closing_menu = menu
                 .zip(layout)
-                .filter(|_| self.menu_rise.value(self.now) > 0.0);
+                .filter(|_| self.menu_rise.is_shown(self.now));
             self.damage_launcher();
         }
     }
@@ -3539,9 +3750,8 @@ impl WindowManager {
     /// way up, which reaches onto the taskbar: with the whole bar when it
     /// touches it, as a damage edge across the launcher's and buttons'
     /// rounded corners would draw them a shade off.
-    fn damage_card(&mut self, card: Rect) {
-        let area = card.outset(SHADOW_EXTENT);
-        let area = Rect::new_clamped(area.x(), area.y(), area.width(), area.height() + MENU_RISE);
+    pub(super) fn damage_card(&mut self, card: Rect) {
+        let area = rise_area(card, POPOVER_SHADOW, self.popovers_from_above());
         self.popup_damage.add(area);
         if let Some(bar) = self.taskbar_bar()
             && area.intersect(bar).is_some()
@@ -4014,6 +4224,7 @@ impl WindowManager {
             Hover::Pill(id) => self.window(id)?.title(),
             Hover::Pinned(index) => &self.pinned_app(index)?.name,
             Hover::Mode => mode_tooltip(self.mode),
+            Hover::Audio => "Volume",
             Hover::Clock => &self.date,
             Hover::Button(..) | Hover::Launcher | Hover::DesktopIcon(_) => return None,
         };
@@ -4025,7 +4236,8 @@ impl WindowManager {
     fn tooltip_target(&self) -> Option<Hover> {
         self.hover.filter(|&hover| {
             self.drag.is_none()
-                && self.control_center.is_none()
+                && !self.control_center.is_open()
+                && !self.volume_popover.is_open()
                 && self.desktop_properties().is_none()
                 && self.tooltip_text(hover).is_some()
         })
@@ -4099,7 +4311,11 @@ impl WindowManager {
     }
 
     fn logo_arrow(&mut self, id: WindowId, code: &str) {
-        let Some(current) = self.window(id).map(|window| window.placement) else {
+        let Some(current) = self
+            .window(id)
+            .filter(|window| !window.is_panel())
+            .map(|window| window.placement)
+        else {
             return;
         };
         let next = match (code, current) {
@@ -4119,9 +4335,13 @@ impl WindowManager {
     }
 
     /// Moves a window to `placement`, remembering its floating frame: its
-    /// frame glides there from where it is drawn, from the next tick.
+    /// frame glides there from where it is drawn, from the next tick. The
+    /// Quick Look panel stays centered where it floats.
     fn place(&mut self, id: WindowId, placement: Placement) {
-        let Some(index) = self.index(id) else {
+        let Some(index) = self
+            .index(id)
+            .filter(|&index| !self.windows[index].is_panel())
+        else {
             return;
         };
         let drawn = self.frame_rect(&self.windows[index]);
@@ -4178,8 +4398,13 @@ impl WindowManager {
         }
     }
 
+    /// Minimizes a window to the taskbar; never the Quick Look panel,
+    /// which has no button there to come back from.
     fn minimize(&mut self, id: WindowId) {
-        let Some(index) = self.index(id) else {
+        let Some(index) = self
+            .index(id)
+            .filter(|&index| !self.windows[index].is_panel())
+        else {
             return;
         };
         self.cancel_drag_of(id);
@@ -4211,7 +4436,7 @@ impl WindowManager {
         let mut window = self.windows.remove(index);
         window.minimized = false;
         let rect = window.rect;
-        self.windows.push(window);
+        self.stack(window);
         self.damage_frame(rect);
         if let Some(previous) = was_focused.and_then(|previous| self.window(previous)) {
             let previous = previous.rect;
@@ -4235,11 +4460,21 @@ impl WindowManager {
     fn cycle_switcher(&mut self) {
         let backwards = self.modifiers.shift.held();
         if self.switcher.is_none() {
-            let order: Vec<WindowId> = self.windows.iter().rev().map(|window| window.id).collect();
+            let order: Vec<WindowId> = self
+                .windows
+                .iter()
+                .rev()
+                .filter(|window| !window.is_panel())
+                .map(|window| window.id)
+                .collect();
             if order.is_empty() {
                 return;
             }
             self.close_control_center();
+            self.close_volume_popover();
+            // Quick Look floats over every window: it closes, so the
+            // window switched to takes the focus.
+            self.dismiss_panel();
             // Opening already takes the first step away from the focused
             // window; one still fading out gives way.
             self.damage_switcher();
@@ -4272,6 +4507,7 @@ impl WindowManager {
         for index in 0..self.windows.len() {
             let window = &self.windows[index];
             let rect = match window.placement {
+                _ if window.is_panel() => self.panel_rect(),
                 Placement::Normal if !borderless => {
                     let normal = window.normal;
                     let width = normal
@@ -4315,6 +4551,89 @@ impl WindowManager {
 
     fn index(&self, id: WindowId) -> Option<usize> {
         self.windows.iter().position(|window| window.id == id)
+    }
+
+    /// Puts `window` on top of the others, and under the Quick Look panel
+    /// unless it is it: the panel floats over every window.
+    fn stack(&mut self, window: Window) {
+        let top = if window.is_panel() {
+            self.windows.len()
+        } else {
+            self.windows
+                .iter()
+                .position(Window::is_panel)
+                .unwrap_or(self.windows.len())
+        };
+        self.windows.insert(top, window);
+    }
+
+    /// Where the Quick Look panel floats: its size, within the work area,
+    /// centered in it.
+    fn panel_rect(&self) -> Rect {
+        let work = self.work_area();
+        let (width, height) = crate::preview_app::WINDOW_SIZE;
+        let width = i32::try_from(width).unwrap_or(i32::MAX).min(work.width());
+        let height = i32::try_from(height).unwrap_or(i32::MAX).min(work.height());
+        Rect::new_clamped(
+            work.x() + (work.width() - width) / 2,
+            work.y() + (work.height() - height) / 2,
+            width,
+            height,
+        )
+    }
+
+    /// Makes a window the Quick Look panel: frameless, centered over the
+    /// windows, its button gone from the taskbar. Only one is ever open:
+    /// one already open is closed.
+    fn make_panel(&mut self, id: WindowId) {
+        let open: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|window| window.is_panel())
+            .map(Window::id)
+            .collect();
+        for other in open {
+            self.defer_action(Some(ShellAction::Close(other)));
+        }
+        let Some(index) = self.index(id) else {
+            return;
+        };
+        let mut window = self.windows.remove(index);
+        let old = window.rect;
+        let rect = self.panel_rect();
+        window.layer = Layer::Panel;
+        window.placement = Placement::Normal;
+        window.rect = rect;
+        window.normal = rect;
+        window.bounds = None;
+        let minimized = window.minimized;
+        self.windows.push(window);
+        self.taskbar_order.retain(|&other| other != id);
+        self.pill_glides.retain(|glide| glide.id != id);
+        if matches!(self.hover, Some(Hover::Pill(_) | Hover::Button(..))) {
+            self.clear_hover();
+        }
+        if !minimized {
+            self.damage_frame(old);
+            self.damage_frame(rect);
+        }
+        self.taskbar_moved();
+        self.damage_focus_and_taskbar();
+    }
+
+    /// Closes the Quick Look panel, as a press off it does, once the press
+    /// settles: every one, as one replacing another may still be open
+    /// while the other closes.
+    pub(super) fn dismiss_panel(&mut self) {
+        let panels: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|window| window.is_panel())
+            .map(Window::id)
+            .collect();
+        for panel in panels {
+            self.defer_action(Some(ShellAction::Close(panel)));
+        }
     }
 
     fn damage_frame(&mut self, rect: Rect) {
@@ -4479,6 +4798,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    use super::popover::{POPOVER_CLOSE, POPOVER_OPEN};
     use super::*;
     use crate::shell::desktop::{DesktopLayout, MAX_PINNED_APPS};
     use crate::ui::widgets::{MENU_MARGIN, MenuEntry, TOOLTIP_DWELL};
@@ -5049,11 +5369,12 @@ mod tests {
         );
     }
 
-    /// The mode pill and the clock stand apart in the tray, each hovered on
-    /// its own; whichever is shown last keeps to the bar's end, and the
-    /// window buttons get the room either leaves.
+    /// The mode pill, the audio button and the clock stand apart in the
+    /// tray, in that order, each hovered on its own; whichever is shown
+    /// last keeps to the bar's end, and the window buttons get the room
+    /// they leave.
     #[test]
-    fn the_tray_lays_out_the_mode_pill_and_the_clock_apart() {
+    fn the_tray_lays_out_the_mode_pill_the_audio_button_and_the_clock_apart() {
         let width = i32::from(WIDTH);
         for (mode_indicator, clock) in [(true, true), (true, false), (false, true), (false, false)]
         {
@@ -5070,18 +5391,24 @@ mod tests {
                 assert_eq!(clock.right(), width - CLOCK_INSET);
                 assert_eq!((clock.y(), clock.height()), (bar.y() + 7, BAR.item));
             }
+            let audio = layout.audio.expect("the audio button");
+            let right = layout
+                .clock
+                .map_or(width - BAR.edge, |clock| clock.x() - AUDIO_GAP);
+            assert_eq!(audio.right(), right, "{shown:?}");
+            assert_eq!(
+                (audio.y(), audio.width(), audio.height()),
+                (bar.y() + 7, BAR.item, BAR.item)
+            );
             if let Some(mode) = layout.mode {
-                let right = layout
-                    .clock
-                    .map_or(width - BAR.edge, |clock| clock.x() - TRAY_GAP);
-                assert_eq!(mode.right(), right, "{shown:?}");
+                assert_eq!(mode.right(), audio.x() - TRAY_GAP, "{shown:?}");
                 assert_eq!((mode.y(), mode.height()), (bar.y() + 12, MODE_HEIGHT));
             }
             for _ in 0..60 {
                 desk.wm.add_window("Window");
             }
             let layout = desk.wm.taskbar_layout().expect("taskbar");
-            let tray = layout.mode.or(layout.clock).map_or(width, Rect::x);
+            let tray = layout.mode.or(layout.audio).map_or(width, Rect::x);
             let last = layout.pills.last().expect("a button").1;
             assert!(last.right() <= tray - BAR.edge, "{last:?} reaches {tray}");
             assert!(
@@ -5089,7 +5416,11 @@ mod tests {
                 "no gap left"
             );
 
-            for (part, hover) in [(layout.mode, Hover::Mode), (layout.clock, Hover::Clock)] {
+            for (part, hover) in [
+                (layout.mode, Hover::Mode),
+                (layout.audio, Hover::Audio),
+                (layout.clock, Hover::Clock),
+            ] {
                 let Some(part) = part else { continue };
                 desk.move_to(tray - 2, bar.y() + 20);
                 assert_eq!(desk.wm.hover(), None, "the bar between the parts");
@@ -6682,7 +7013,7 @@ mod tests {
         let start = desk.now;
         desk.open_menu();
         desk.wm.tick(start);
-        desk.wm.tick(start + MENU_GLIDE);
+        desk.wm.tick(start + POPOVER_OPEN);
         assert!((desk.wm.menu_rise() - 1.0).abs() < f32::EPSILON);
         let card = desk.menu().card;
         // A press on it elsewhere closes it, and reaches the window under
@@ -6700,7 +7031,7 @@ mod tests {
         let start = start + Duration::from_secs(1);
         desk.wm.take_damage();
         assert!(desk.wm.tick(start), "it fades");
-        desk.wm.tick(start + MENU_FADE / 2);
+        desk.wm.tick(start + POPOVER_CLOSE / 2);
         let midway = desk.wm.menu_rise();
         assert!(midway > 0.0 && midway < 1.0, "{midway}");
         assert!(
@@ -6711,9 +7042,9 @@ mod tests {
         );
         // Reopened midway, it rises from where it had faded to.
         desk.open_menu();
-        desk.wm.tick(start + MENU_FADE / 2);
+        desk.wm.tick(start + POPOVER_CLOSE / 2);
         assert!((desk.wm.menu_rise() - midway).abs() < f32::EPSILON);
-        desk.wm.tick(start + MENU_FADE / 2 + MENU_GLIDE);
+        desk.wm.tick(start + POPOVER_CLOSE / 2 + POPOVER_OPEN);
         assert!((desk.wm.menu_rise() - 1.0).abs() < f32::EPSILON);
 
         // Faded out, it is let go, its last frame drawn.
@@ -6721,7 +7052,7 @@ mod tests {
         desk.tap("Escape");
         desk.wm.tick(start);
         desk.wm.take_damage();
-        assert!(!desk.wm.tick(start + MENU_FADE));
+        assert!(!desk.wm.tick(start + POPOVER_CLOSE));
         assert!(desk.wm.drawn_launcher_menu().is_none());
         assert!(
             desk.wm
@@ -6730,7 +7061,7 @@ mod tests {
                 .any(|rect| rect.contains(card.x(), card.y())),
             "where it was"
         );
-        assert!(!desk.wm.tick(start + MENU_FADE));
+        assert!(!desk.wm.tick(start + POPOVER_CLOSE));
         assert_eq!(desk.wm.take_damage(), []);
     }
 
@@ -7312,8 +7643,8 @@ mod tests {
         assert_eq!(desk.wm.hover(), Some(Hover::Pinned(2)));
         desk.wm.tick(desk.now + TOOLTIP_DWELL);
         assert_eq!(desk.wm.tooltip(), Some(("Calculator", icon)));
-        assert!(launched("Calculator")(&desk.down(x, y)));
-        desk.up(x, y);
+        assert_eq!(desk.down(x, y), None, "a press alone starts nothing");
+        assert!(launched("Calculator")(&desk.up(x, y)));
         assert_idle(&mut desk);
     }
 
@@ -7858,7 +8189,7 @@ mod tests {
     }
 
     #[test]
-    fn the_quick_controls_switch_the_scheme_and_the_sound_live() {
+    fn the_quick_controls_sit_side_by_side_and_switch_the_scheme_live() {
         let mut desk = calendar_desk(Theme::Mode(ColorScheme::Light));
         desk.open_control_center();
         assert_eq!(
@@ -7875,25 +8206,15 @@ mod tests {
             Some(ShellAction::SetColorScheme(ColorScheme::Light))
         );
 
-        assert!(!desk.wm.is_muted());
-        desk.wm.take_damage();
-        assert_eq!(
-            desk.click_control(ControlPart::Audio),
-            Some(ShellAction::SetMuted(true))
+        // Two equal buttons in one row, a gap between them.
+        let layout = desk.wm.control_center_layout().expect("open");
+        let (scheme, shot) = (
+            layout.part(ControlPart::Appearance),
+            layout.part(ControlPart::Screenshot),
         );
-        assert!(desk.wm.is_muted());
-        let card = desk.wm.control_center_layout().expect("open").card;
-        assert!(
-            desk.wm
-                .take_damage()
-                .iter()
-                .any(|rect| rect.contains(card.x(), card.y()))
-        );
-        assert_eq!(
-            desk.click_control(ControlPart::Audio),
-            Some(ShellAction::SetMuted(false))
-        );
-        assert!(!desk.wm.is_muted());
+        let size = |rect: Rect| (rect.y(), rect.width(), rect.height());
+        assert_eq!(size(scheme), size(shot));
+        assert!(shot.x() > scheme.right());
     }
 
     #[test]
@@ -8068,12 +8389,9 @@ mod tests {
         let mut desk = calendar_desk(Theme::default());
         desk.open_control_center();
         let layout = desk.wm.control_center_layout().expect("open");
-        let audio = layout.part(ControlPart::Audio);
+        let shot = layout.part(ControlPart::Screenshot);
         let appearance = layout.part(ControlPart::Appearance);
-        let (ax, ay) = (
-            audio.x() + audio.width() / 2,
-            audio.y() + audio.height() / 2,
-        );
+        let (ax, ay) = (shot.x() + shot.width() / 2, shot.y() + shot.height() / 2);
         let (tx, ty) = (
             appearance.x() + appearance.width() / 2,
             appearance.y() + appearance.height() / 2,
@@ -8081,7 +8399,7 @@ mod tests {
 
         desk.move_to(ax, ay);
         desk.down(ax, ay);
-        assert_eq!(desk.wm.pressed_control(), Some(ControlPart::Audio));
+        assert_eq!(desk.wm.pressed_control(), Some(ControlPart::Screenshot));
         let _ = desk.wm.take_damage();
 
         // Sliding off the held button clears pressed state and queues popup damage.
@@ -8092,7 +8410,8 @@ mod tests {
             "sliding off a held control button must redraw it"
         );
 
-        // Releasing over another button does not trigger Audio and refreshes hover.
+        // Releasing over another button takes no screenshot and refreshes
+        // hover.
         assert_eq!(desk.up(tx, ty), None);
         assert_eq!(
             desk.wm.control_center().and_then(ControlCenter::hovered),
@@ -8117,11 +8436,7 @@ mod tests {
         assert_eq!(layout.card.intersect(work), Some(layout.card));
         let cal = layout.calendar.expect("calendar still fits compressed");
         assert!(cal.day_height < DAY_CELL.1);
-        for part in [
-            ControlPart::Appearance,
-            ControlPart::Audio,
-            ControlPart::Screenshot,
-        ] {
+        for part in [ControlPart::Appearance, ControlPart::Screenshot] {
             let rect = layout.part(part);
             assert_eq!(rect.intersect(work), Some(rect), "{part:?} on screen");
         }
@@ -8133,17 +8448,627 @@ mod tests {
         let work = short.wm.work_area();
         assert_eq!(layout.card.intersect(work), Some(layout.card));
         assert!(layout.calendar.is_none());
-        for part in [
-            ControlPart::Appearance,
-            ControlPart::Audio,
-            ControlPart::Screenshot,
-        ] {
+        for part in [ControlPart::Appearance, ControlPart::Screenshot] {
             let rect = layout.part(part);
             assert_eq!(rect.intersect(work), Some(rect), "{part:?} on screen");
         }
+        assert!(matches!(
+            short.click_control(ControlPart::Appearance),
+            Some(ShellAction::SetColorScheme(_))
+        ));
+    }
+
+    // ---- Audio -------------------------------------------------------------
+
+    /// A turn of the wheel at `x`, `y`: down for a positive `dy`.
+    fn wheel_at(desk: &mut Desk, (x, y): (i32, i32), dy: i32) -> Option<ShellAction> {
+        let (x, y) = Desk::point(x, y);
+        desk.input(&InputEvent::Wheel {
+            x,
+            y,
+            dx: 0,
+            dy,
+            continuous: false,
+        })
+    }
+
+    #[test]
+    fn the_audio_buttons_popover_sets_the_volume_with_its_slider_mute_button_and_keys() {
+        use crate::ui::icons::Glyph;
+        let mut desk = desk_with_apps(Theme::default());
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let audio = middle(layout.audio.expect("the audio button"));
+        assert_eq!((desk.wm.volume(), desk.wm.is_muted()), (100, false));
+        assert_eq!(desk.wm.audio_glyph(), Glyph::VolumeHigh);
+
+        // Just above the taskbar, within the work area.
+        desk.click(audio.0, audio.1);
+        let popover = desk.wm.volume_layout().expect("open");
+        let (card, work) = (popover.card, desk.wm.work_area());
+        assert_eq!(card.bottom(), layout.bar.y() - MENU_MARGIN);
+        assert_eq!((card.width(), card.height()), VOLUME_SIZE);
+        assert_eq!(card.intersect(work), Some(card));
         assert_eq!(
-            short.click_control(ControlPart::Audio),
-            Some(ShellAction::SetMuted(true))
+            popover.part_at(middle(popover.mute).0, middle(popover.mute).1),
+            Some(VolumePart::Mute)
         );
+
+        // A press on the track jumps there, and the slider follows the
+        // pointer, off the card too, until let go.
+        let track = popover.track;
+        let y = middle(track).1;
+        assert_eq!(
+            desk.down(track.x() + track.width() / 2, y),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 50
+            })
+        );
+        assert!(desk.wm.is_dragging_volume());
+        assert_eq!(
+            desk.move_to(track.x() + track.width() / 4, y),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 25
+            })
+        );
+        assert_eq!(
+            desk.move_to(track.x() - 60, y - 100),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 0
+            })
+        );
+        assert_eq!(desk.wm.audio_glyph(), Glyph::VolumeMuted, "silent at zero");
+        assert_eq!(desk.up(track.x() - 60, y - 100), None);
+        assert!(!desk.wm.is_dragging_volume());
+        assert!(desk.wm.volume_popover().is_some(), "still open");
+
+        // Turned back on at zero, it is heard at the last volume chosen.
+        let mute = middle(popover.mute);
+        let press = |desk: &mut Desk| {
+            let action = desk.down(mute.0, mute.1);
+            desk.up(mute.0, mute.1);
+            action
+        };
+        assert_eq!(
+            press(&mut desk),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 25
+            })
+        );
+        assert_eq!(desk.wm.audio_glyph(), Glyph::VolumeLow);
+        assert_eq!(
+            press(&mut desk),
+            Some(ShellAction::SetAudio {
+                muted: true,
+                volume: 25
+            })
+        );
+        assert_eq!(desk.wm.audio_glyph(), Glyph::VolumeMuted);
+    }
+
+    #[test]
+    fn the_volume_thumb_lifts_as_it_is_held_and_settles_let_go_off_the_card() {
+        let mut desk = desk_with_apps(Theme::default());
+        let audio = middle(
+            desk.wm
+                .taskbar_layout()
+                .expect("taskbar")
+                .audio
+                .expect("audio"),
+        );
+        desk.click(audio.0, audio.1);
+        settle(&mut desk);
+        let popover = desk.wm.volume_layout().expect("open");
+        let hovered = |desk: &Desk| desk.wm.volume_popover().and_then(VolumePopover::hovered);
+
+        // Pressed where the volume already is, nothing changes but the
+        // thumb, drawn lifted at once.
+        let (x, y) = (popover.thumb_x(desk.wm.volume()), middle(popover.track).1);
+        desk.move_to(x, y);
+        assert_eq!(hovered(&desk), Some(VolumePart::Slider));
+        desk.wm.take_damage();
+        assert_eq!(desk.down(x, y), None);
+        assert!(redraws(&desk.wm.take_damage(), popover.card));
+
+        // Let go off the card, it is no longer lit, and drawn so.
+        desk.move_to(x, popover.card.y() - 100);
+        desk.wm.take_damage();
+        assert_eq!(desk.up(x, popover.card.y() - 100), None);
+        assert!(!desk.wm.is_dragging_volume());
+        assert_eq!(hovered(&desk), None);
+        assert!(redraws(&desk.wm.take_damage(), popover.card));
+    }
+
+    #[test]
+    fn keys_nudge_and_mute_the_open_volume_popover_and_escape_or_a_press_off_it_closes_it() {
+        use crate::ui::icons::Glyph;
+        let mut desk = desk_with_apps(Theme::default());
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let audio = middle(layout.audio.expect("the audio button"));
+        desk.click(audio.0, audio.1);
+        for _ in 0..15 {
+            desk.tap("ArrowLeft");
+        }
+        assert_eq!(
+            desk.tap("KeyM"),
+            Some(ShellAction::SetAudio {
+                muted: true,
+                volume: 25
+            })
+        );
+
+        // The arrows nudge it, up turning it back on; M mutes.
+        assert_eq!(
+            desk.tap("ArrowRight"),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 30
+            })
+        );
+        assert_eq!(
+            desk.tap("ArrowLeft"),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 25
+            })
+        );
+        assert_eq!(
+            desk.tap("KeyM"),
+            Some(ShellAction::SetAudio {
+                muted: true,
+                volume: 25
+            })
+        );
+        assert_eq!(
+            desk.tap("KeyM"),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 25
+            })
+        );
+        for _ in 0..20 {
+            desk.tap("ArrowUp");
+        }
+        assert_eq!(
+            (desk.wm.volume(), desk.wm.audio_glyph()),
+            (100, Glyph::VolumeHigh)
+        );
+        assert_eq!(desk.tap("ArrowUp"), None, "no louder than full");
+
+        // Escape closes it, and so does a press off it.
+        assert_eq!(desk.tap("Escape"), None);
+        assert!(desk.wm.volume_popover().is_none());
+        desk.click(audio.0, audio.1);
+        assert!(desk.wm.volume_popover().is_some());
+        desk.click(audio.0, audio.1);
+        assert!(desk.wm.volume_popover().is_none(), "the button closes it");
+        desk.click(audio.0, audio.1);
+        desk.click(400, 300);
+        assert!(desk.wm.volume_popover().is_none());
+    }
+
+    #[test]
+    fn the_wheel_and_the_audio_buttons_menu_change_the_sound_from_the_taskbar() {
+        let mut desk = desk_with_apps(Theme::default());
+        let audio = middle(
+            desk.wm
+                .taskbar_layout()
+                .expect("taskbar")
+                .audio
+                .expect("audio"),
+        );
+        assert_eq!(
+            wheel_at(&mut desk, audio, 120),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 95
+            })
+        );
+        assert_eq!(
+            wheel_at(&mut desk, audio, -120),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 100
+            })
+        );
+
+        assert_eq!(desk.right_click(audio), None);
+        assert_eq!(desk.menu_lines(), [MenuLine::Item(MenuCommand::Mute)]);
+        assert_eq!(
+            desk.pick(MenuCommand::Mute),
+            Some(ShellAction::SetAudio {
+                muted: true,
+                volume: 100
+            })
+        );
+        desk.right_click(audio);
+        assert_eq!(desk.menu_lines(), [MenuLine::Item(MenuCommand::Unmute)]);
+        // Scrolling down keeps it muted; up turns it back on.
+        assert_eq!(desk.tap("Escape"), None);
+        assert_eq!(
+            wheel_at(&mut desk, audio, 120),
+            Some(ShellAction::SetAudio {
+                muted: true,
+                volume: 95
+            })
+        );
+        assert_eq!(
+            wheel_at(&mut desk, audio, -120),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 100
+            })
+        );
+        desk.right_click(audio);
+        assert_eq!(
+            desk.pick(MenuCommand::Mute),
+            Some(ShellAction::SetAudio {
+                muted: true,
+                volume: 100
+            })
+        );
+        desk.right_click(audio);
+        assert_eq!(
+            desk.pick(MenuCommand::Unmute),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 100
+            })
+        );
+
+        // Over the open popover, the wheel nudges it too.
+        desk.click(audio.0, audio.1);
+        let card = desk.wm.volume_layout().expect("open").card;
+        assert_eq!(
+            wheel_at(&mut desk, middle(card), 120),
+            Some(ShellAction::SetAudio {
+                muted: false,
+                volume: 95
+            })
+        );
+    }
+
+    #[test]
+    fn under_a_taskbar_at_the_top_the_volume_popover_hangs_below_it() {
+        let mut desk = Desk::new(Theme::Config(Box::new(ThemeConfig {
+            taskbar: Some(TaskbarPosition::Top),
+            ..ThemeConfig::default()
+        })));
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let audio = middle(layout.audio.expect("audio"));
+        desk.click(audio.0, audio.1);
+        let card = desk.wm.volume_layout().expect("open").card;
+        assert_eq!(card.y(), layout.bar.bottom() + MENU_MARGIN);
+        assert!(desk.wm.popovers_from_above());
+        assert!(rise_offset(0.5, true) < 0, "it falls into place");
+    }
+
+    #[test]
+    fn only_one_of_the_taskbars_popovers_is_ever_open() {
+        let mut desk = calendar_desk(Theme::default());
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let (audio, clock) = (
+            middle(layout.audio.expect("audio")),
+            middle(layout.clock.expect("clock")),
+        );
+        desk.click(audio.0, audio.1);
+        desk.click(clock.0, clock.1);
+        assert!(desk.wm.control_center().is_some() && desk.wm.volume_popover().is_none());
+        desk.click(audio.0, audio.1);
+        assert!(desk.wm.control_center().is_none() && desk.wm.volume_popover().is_some());
+        let (x, y) = desk.launcher();
+        desk.click(x, y);
+        assert!(desk.wm.launcher_menu().is_some() && desk.wm.volume_popover().is_none());
+    }
+
+    #[test]
+    fn popovers_rise_and_fade_in_sink_and_fade_out_and_let_presses_through_once_closed() {
+        let mut desk = calendar_desk(Theme::default());
+        let window = desk.wm.add_window("Doc");
+        desk.wm.place(window, Placement::Maximized);
+        settle(&mut desk);
+        let audio = middle(
+            desk.wm
+                .taskbar_layout()
+                .expect("taskbar")
+                .audio
+                .expect("audio"),
+        );
+        let rise = |desk: &Desk| desk.wm.drawn_volume().map_or(0.0, |(_, _, rise)| rise);
+
+        desk.click(audio.0, audio.1);
+        let card = desk.wm.volume_layout().expect("open").card;
+        let start = desk.now;
+        assert!(desk.wm.tick(start), "it rises");
+        desk.wm.tick(start + POPOVER_OPEN / 2);
+        let midway = rise(&desk);
+        assert!(midway > 0.0 && midway < 1.0, "{midway}");
+        let offset = rise_offset(midway, desk.wm.popovers_from_above());
+        assert!(
+            offset > 0 && offset < POPOVER_RISE,
+            "below its place: {offset}"
+        );
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.contains(card.x(), card.bottom() + POPOVER_RISE - 1)),
+            "the room it rises through"
+        );
+        desk.wm.tick(start + POPOVER_OPEN);
+        assert!((rise(&desk) - 1.0).abs() < f32::EPSILON);
+        assert!(
+            !desk
+                .wm
+                .tick(start + POPOVER_OPEN + Duration::from_millis(1)),
+            "at rest"
+        );
+
+        // Closed, a press where it was reaches the window under it at once,
+        // while it sinks and fades out.
+        desk.now = start + Duration::from_secs(1);
+        assert_eq!(desk.tap("Escape"), None);
+        let (x, y) = middle(card);
+        assert_eq!(desk.down(x, y), Some(desk.to_app(window, x, y)));
+        desk.up(x, y);
+        let start = desk.now;
+        assert!(desk.wm.tick(start), "it fades");
+        desk.wm.tick(start + POPOVER_CLOSE / 2);
+        let fading = rise(&desk);
+        assert!(fading > 0.0 && fading < 1.0, "{fading}");
+        desk.wm.take_damage();
+        desk.wm.tick(start + POPOVER_CLOSE);
+        assert!(desk.wm.drawn_volume().is_none(), "let go");
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.contains(card.x(), card.y())),
+            "where it was"
+        );
+
+        // The Control Center comes and goes the same way.
+        desk.open_control_center();
+        let start = desk.now;
+        desk.wm.tick(start);
+        desk.wm.tick(start + POPOVER_OPEN / 2);
+        let (_, _, center) = desk.wm.drawn_control_center().expect("drawn");
+        assert!(center > 0.0 && center < 1.0, "{center}");
+        assert_idle(&mut desk);
+    }
+
+    // ---- Quick Look ----------------------------------------------------------
+
+    /// A window that becomes Quick Look as its app names itself.
+    fn quick_look(desk: &mut Desk, title: &str) -> WindowId {
+        let id = desk.wm.add_window(title);
+        desk.wm.set_app_id(id, crate::preview_app::APP_ID);
+        id
+    }
+
+    #[test]
+    fn quick_look_floats_centered_over_the_windows_with_no_button_or_switcher_tile() {
+        let mut desk = desk_with_apps(Theme::default());
+        let doc = desk.wm.add_window("Doc");
+        let look = quick_look(&mut desk, "photo.png");
+        let panel = desk.wm.window(look).expect("panel");
+        assert!(panel.is_panel() && !panel.is_decorated(), "frameless");
+        let (rect, work) = (panel.rect(), desk.wm.work_area());
+        let (width, height) = crate::preview_app::WINDOW_SIZE;
+        assert_eq!(
+            (u32::try_from(rect.width()), u32::try_from(rect.height())),
+            (Ok(width), Ok(height))
+        );
+        assert!((rect.x() - work.x() - (work.right() - rect.right())).abs() <= 1);
+        assert!((rect.y() - work.y() - (work.bottom() - rect.bottom())).abs() <= 1);
+        let pills: Vec<WindowId> = desk
+            .wm
+            .taskbar_layout()
+            .expect("taskbar")
+            .pills
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(pills, [doc], "no taskbar button");
+
+        // A window opened or raised later stays under it.
+        let later = desk.wm.add_window("Later");
+        assert_eq!(desk.wm.windows().last().map(Window::id), Some(look));
+        assert_eq!(desk.wm.focused(), Some(look), "it takes Space and Escape");
+        desk.click(titlebar(desk.rect(doc)).0 - 200, titlebar(desk.rect(doc)).1);
+        assert_eq!(desk.wm.windows().last().map(Window::id), Some(look));
+
+        // Alt+Tab passes it by; the logo arrows don't move it.
+        desk.key("AltLeft", true);
+        desk.tap("Tab");
+        let (_, tiles) = desk.wm.switcher_layout().expect("switcher");
+        let ids: Vec<WindowId> = tiles.into_iter().map(|(id, _)| id).collect();
+        assert!(!ids.contains(&look) && ids.contains(&later) && ids.contains(&doc));
+        desk.key("AltLeft", false);
+        desk.wm.focus_window(look);
+        desk.logo("ArrowUp");
+        desk.logo("ArrowDown");
+        let panel = desk.wm.window(look).expect("panel");
+        assert_eq!((panel.rect(), panel.is_minimized()), (rect, false));
+        // No resize edges either.
+        desk.move_to(rect.x() - 2, rect.y() + rect.height() / 2);
+        assert_eq!(desk.wm.cursor(), "default");
+    }
+
+    #[test]
+    fn a_press_off_quick_look_closes_it_and_a_new_one_replaces_it() {
+        let mut desk = Desk::new(Theme::default());
+        let doc = desk.wm.add_window("Doc");
+        let look = quick_look(&mut desk, "a.png");
+        assert_eq!(desk.wm.take_deferred_action(), None);
+
+        // A press on it is its app's.
+        let (x, y) = middle(desk.rect(look));
+        assert_eq!(desk.down(x, y), Some(desk.to_app(look, x, y)));
+        desk.up(x, y);
+        assert_eq!(desk.wm.take_deferred_action(), None);
+
+        // A press off it closes it, and does what it does.
+        let doc_rect = desk.rect(doc);
+        let (x, y) = (doc_rect.x() + 20, doc_rect.y() + TITLEBAR_HEIGHT / 2);
+        assert!(!desk.rect(look).contains(x, y));
+        desk.click(x, y);
+        assert_eq!(
+            desk.wm.take_deferred_action(),
+            Some(ShellAction::Close(look))
+        );
+        assert_eq!(desk.wm.take_deferred_action(), None);
+
+        // Another Quick Look closes the one open.
+        let next = quick_look(&mut desk, "b.png");
+        assert_eq!(
+            desk.wm.take_deferred_action(),
+            Some(ShellAction::Close(look))
+        );
+        assert!(desk.wm.remove_window(look));
+        assert_eq!(desk.wm.focused(), Some(next));
+
+        // A press on the taskbar closes it too, as does Show desktop.
+        let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
+        desk.click(bar.x() + 600, bar.y() + bar.height() / 2);
+        assert_eq!(
+            desk.wm.take_deferred_action(),
+            Some(ShellAction::Close(next))
+        );
+        desk.logo("KeyD");
+        assert_eq!(
+            desk.wm.take_deferred_action(),
+            Some(ShellAction::Close(next))
+        );
+        assert!(!desk.wm.window(next).expect("still open").is_minimized());
+    }
+
+    #[test]
+    fn alt_tab_closes_quick_look_so_the_window_switched_to_takes_the_focus() {
+        let mut desk = Desk::new(Theme::default());
+        let doc = desk.wm.add_window("Doc");
+        desk.wm.add_window("Later");
+        let look = quick_look(&mut desk, "a.png");
+        assert_eq!(desk.wm.take_deferred_action(), None);
+
+        desk.key("AltLeft", true);
+        desk.tap("Tab");
+        assert_eq!(
+            desk.wm.take_deferred_action(),
+            Some(ShellAction::Close(look))
+        );
+        desk.key("AltLeft", false);
+        assert!(desk.wm.remove_window(look));
+        assert_eq!(desk.wm.focused(), Some(doc));
+    }
+
+    #[test]
+    fn a_press_off_quick_look_closes_one_still_closing_as_another_replaced_it() {
+        let mut desk = Desk::new(Theme::default());
+        let doc = desk.wm.add_window("Doc");
+        let look = quick_look(&mut desk, "a.png");
+        let next = quick_look(&mut desk, "b.png");
+        assert_eq!(
+            desk.wm.take_deferred_action(),
+            Some(ShellAction::Close(look))
+        );
+
+        // The first hasn't gone yet when the press comes: both close.
+        let doc_rect = desk.rect(doc);
+        let (x, y) = (doc_rect.x() + 20, doc_rect.y() + TITLEBAR_HEIGHT / 2);
+        assert!(!desk.rect(next).contains(x, y));
+        desk.click(x, y);
+        let closed: Vec<ShellAction> =
+            std::iter::from_fn(|| desk.wm.take_deferred_action()).collect();
+        assert_eq!(closed, [ShellAction::Close(look), ShellAction::Close(next)]);
+    }
+
+    #[test]
+    fn quick_looks_app_can_neither_maximize_move_nor_resize_it() {
+        let mut desk = Desk::new(Theme::default());
+        desk.wm.add_window("Doc");
+        let look = quick_look(&mut desk, "a.png");
+        let rect = desk.rect(look);
+
+        desk.wm.set_maximized(look, true);
+        assert_eq!(
+            (desk.rect(look), desk.placement(look)),
+            (rect, Placement::Normal)
+        );
+
+        let (x, y) = middle(rect);
+        desk.move_to(x, y);
+        assert!(!desk.wm.begin_move(look));
+        let corner =
+            ResizeEdges::new(Some(Horizontal::Right), Some(Vertical::Bottom)).expect("a corner");
+        assert!(!desk.wm.begin_resize(look, corner));
+        desk.move_to(x + 120, y + 80);
+        assert_eq!(desk.rect(look), rect, "still centered");
+    }
+
+    // ---- Pinned apps -----------------------------------------------------------
+
+    #[test]
+    fn a_pinned_icon_dragged_along_the_taskbar_moves_there_and_dropped_off_it_stays() {
+        let mut desk = desk_with_desktop();
+        desk.wm
+            .set_desktop_layout(pinned_layout(&["calc", "editor", "files"]));
+        settle(&mut desk);
+        let pinned = desk.pinned();
+        let (calc, files) = (pinned[0].1, pinned[2].1);
+        let (x, y) = middle(calc);
+
+        // Held but not moved past the threshold, nothing is carried.
+        assert_eq!(desk.down(x, y), None);
+        desk.move_to(x + DRAG_THRESHOLD - 1, y);
+        assert_eq!(desk.wm.drag_ghost(), None);
+        assert!(!desk.wm.pinned_dragged(0));
+
+        desk.wm.take_damage();
+        desk.move_to(files.right() - 4, y);
+        let mark = desk.wm.taskbar_pin_mark().expect("marked");
+        assert!(mark.x() > files.right(), "after Files");
+        assert!(desk.wm.drag_ghost().is_some() && desk.wm.pinned_dragged(0));
+        assert_eq!(desk.wm.cursor(), "grabbing");
+        assert!(
+            redraws(&desk.wm.take_damage(), calc),
+            "it fades where it was"
+        );
+        assert_eq!(desk.up(files.right() - 4, y), None, "moved, not started");
+        assert_eq!(desk.wm.pinned_apps(), ["editor", "files", "calc"]);
+        assert_eq!(desk.wm.toast(), None, "moved, not pinned");
+        assert!(!desk.wm.pinned_dragged(0) && desk.wm.taskbar_pin_mark().is_none());
+        assert!(redraws(&desk.wm.take_damage(), calc));
+
+        // Dropped off the taskbar or on its tray, it stays where it was.
+        let first = middle(desk.pinned()[0].1);
+        let audio = desk
+            .wm
+            .taskbar_layout()
+            .expect("taskbar")
+            .audio
+            .expect("audio");
+        for off in [
+            (first.0 + 40, first.1 - 200),
+            (audio.x() + 2, audio.y() + 2),
+        ] {
+            desk.down(first.0, first.1);
+            desk.move_to(off.0, off.1);
+            assert_eq!(desk.wm.taskbar_pin_mark(), None, "{off:?}");
+            assert_eq!(desk.wm.cursor(), "no-drop");
+            assert_eq!(desk.up(off.0, off.1), None);
+            assert_eq!(desk.wm.pinned_apps(), ["editor", "files", "calc"]);
+        }
+        // Escape lets it go where it was.
+        desk.down(first.0, first.1);
+        desk.move_to(first.0 + 60, first.1);
+        assert_eq!(desk.tap("Escape"), None);
+        assert_eq!(desk.wm.drag_ghost(), None);
+        assert_eq!(desk.up(first.0 + 60, first.1), None);
+        assert_eq!(desk.wm.pinned_apps(), ["editor", "files", "calc"]);
+        assert_idle(&mut desk);
     }
 }

@@ -395,12 +395,8 @@ fn delete_and_f2_act_on_the_selected_icon_and_a_rename_commits_with_enter() {
     assert!(desk.wm.context_menu().is_none());
     assert_eq!(
         desk.chord(&["ShiftLeft"], "Delete"),
-        None,
-        "Shift+Delete asks first"
-    );
-    assert_eq!(
-        desk.key("Enter"),
-        Some(ShellAction::DesktopDelete(vec!["notes.md".to_owned()]))
+        Some(ShellAction::DesktopDelete(vec!["notes.md".to_owned()])),
+        "Shift+Delete deletes it for good at once"
     );
     assert!(desk.wm.context_menu().is_none());
 
@@ -980,70 +976,25 @@ fn menus_are_as_wide_as_their_text_within_the_menus_widths() {
         desktop > widest && desktop > icon,
         "New folder and its shortcut: {desktop}"
     );
-    desk.key("Escape");
-    // A confirmation is as wide as its question, up to the widest.
-    let named = |name: &str| vec![item(name, DesktopKind::File(Glyph::Text))];
-    let mut short = Desk::new(Theme::default(), named("a.md"));
-    short.click(short.icon(0));
-    short.chord(&["ShiftLeft"], "Delete");
-    assert!(width(&short) > icon, "as wide as its question");
-    let mut huge = Desk::new(Theme::default(), named(&"x".repeat(120)));
-    huge.click(huge.icon(0));
-    huge.chord(&["ShiftLeft"], "Delete");
-    assert_eq!(width(&huge), MENU_WIDTH.1);
 }
 
 #[test]
-fn shift_delete_asks_first_with_delete_lit_and_cancel_or_escape_keep_the_icon() {
+fn shift_delete_deletes_for_good_at_once_and_delete_moves_to_the_trash() {
     let mut desk = Desk::new(Theme::default(), items());
     desk.click(desk.icon(3));
-    assert_eq!(desk.chord(&["ShiftLeft"], "Delete"), None);
     assert_eq!(
-        desk.lines(),
-        [
-            MenuLine::Caption("Permanently delete \"photo.png\"?".to_owned()),
-            MenuLine::Divider,
-            MenuLine::Item(MenuCommand::ConfirmDelete),
-            MenuLine::Item(MenuCommand::Cancel),
-        ]
+        desk.chord(&["ShiftLeft"], "Delete"),
+        Some(ShellAction::DesktopDelete(vec!["photo.png".to_owned()]))
     );
-    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::ConfirmDelete)));
-    assert!(MenuCommand::ConfirmDelete.danger() && !MenuCommand::MoveToTrash.danger());
+    assert!(desk.wm.context_menu().is_none(), "no question");
+    assert_eq!(
+        desk.key("Delete"),
+        Some(ShellAction::DesktopTrash(vec!["photo.png".to_owned()]))
+    );
+    assert!(MenuCommand::EmptyTrash.danger() && !MenuCommand::MoveToTrash.danger());
     assert!(!MenuCommand::Cancel.danger());
-    assert_eq!(MenuCommand::ConfirmDelete.shortcut(), Some("Enter"));
+    assert_eq!(MenuCommand::ConfirmEmptyTrash.shortcut(), Some("Enter"));
     assert_eq!(MenuCommand::Cancel.shortcut(), Some("Esc"));
-    // A click on the question does nothing; Cancel keeps the icon.
-    let caption = desk
-        .wm
-        .context_menu()
-        .and_then(|menu| menu.row(0))
-        .expect("a caption");
-    assert_eq!(desk.click((caption.x() + 10, caption.y() + 10)), None);
-    assert!(desk.wm.context_menu().is_some());
-    assert_eq!(desk.pick(MenuCommand::Cancel), None);
-    assert!(desk.wm.context_menu().is_none());
-
-    // The arrows stay on the question's items.
-    desk.click(desk.icon(2));
-    assert_eq!(desk.chord(&["ShiftLeft"], "Delete"), None);
-    let tile = desk.wm.desktop_tile(2).expect("a tile");
-    let question = desk.wm.context_menu().expect("asks").rect;
-    assert!(question.x() >= tile.right(), "beside the tile");
-    desk.key("ArrowUp");
-    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::ConfirmDelete)));
-    desk.key("ArrowDown");
-    desk.key("ArrowDown");
-    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::Cancel)));
-    assert_eq!(desk.key("Enter"), None, "Cancel");
-    assert!(desk.wm.context_menu().is_none());
-    desk.chord(&["ShiftLeft"], "Delete");
-    assert_eq!(desk.key("Escape"), None);
-    assert!(desk.wm.context_menu().is_none());
-    assert_eq!(desk.selected(), Some("notes.md"), "still there");
-    // A click outside closes it too.
-    desk.chord(&["ShiftLeft"], "Delete");
-    assert_eq!(desk.click(EMPTY), None);
-    assert!(desk.wm.context_menu().is_none());
 }
 
 #[test]
@@ -1090,7 +1041,7 @@ fn the_desktops_keys_make_folders_and_refresh_as_its_menu_shows() {
 }
 
 #[test]
-fn a_start_menu_apps_context_menu_adds_it_to_the_desktop() {
+fn a_start_menu_apps_context_menu_opens_pins_and_adds_it_to_the_desktop() {
     let mut desk = Desk::new(Theme::default(), items());
     let calculator = app("calc", "Calculator");
     desk.wm
@@ -1105,7 +1056,15 @@ fn a_start_menu_apps_context_menu_adds_it_to_the_desktop() {
         .expect("a tile");
     let at = (tile.x() + 10, tile.y() + 10);
     assert_eq!(desk.right_click(at), None, "nothing starts");
-    assert_eq!(desk.lines(), [MenuLine::Item(MenuCommand::AddToDesktop)]);
+    assert_eq!(
+        desk.lines(),
+        [
+            MenuLine::Item(MenuCommand::Open),
+            MenuLine::Item(MenuCommand::PinToTaskbar),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::AddToDesktop),
+        ]
+    );
     let label = MenuCommand::AddToDesktop.label();
     let set = TextRenderer::bitmap().label_width(label, BODY);
     let width = desk.wm.context_menu().expect("open").rect.width();
@@ -1120,6 +1079,26 @@ fn a_start_menu_apps_context_menu_adds_it_to_the_desktop() {
     );
     assert!(desk.wm.context_menu().is_none());
     assert!(desk.wm.launcher_menu().is_some());
+
+    // Pinned from it, it offers to unpin.
+    desk.right_click(at);
+    assert_eq!(desk.pick(MenuCommand::PinToTaskbar), None);
+    assert_eq!(desk.wm.pinned_apps(), ["calc"]);
+    desk.right_click(at);
+    assert!(
+        desk.lines()
+            .contains(&MenuLine::Item(MenuCommand::UnpinFromTaskbar))
+    );
+    assert_eq!(desk.pick(MenuCommand::UnpinFromTaskbar), None);
+    assert_eq!(desk.wm.pinned_apps(), Vec::<String>::new());
+
+    // Open starts it, and the Start menu closes.
+    desk.right_click(at);
+    assert_eq!(
+        desk.pick(MenuCommand::Open),
+        Some(ShellAction::LaunchApp(app("calc", "Calculator")))
+    );
+    assert!(desk.wm.launcher_menu().is_none());
 }
 
 #[test]
