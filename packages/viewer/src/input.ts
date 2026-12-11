@@ -361,8 +361,10 @@ export const forwardInput = (
     options
   );
   // Keys and buttons released outside the canvas, or in another window,
-  // would otherwise stay down.
+  // would otherwise stay down, and a queued scroll would wait until the
+  // tab resumes animation frames.
   const releaseAll = (): void => {
+    flush();
     for (const code of held.keys()) {
       release(code);
     }

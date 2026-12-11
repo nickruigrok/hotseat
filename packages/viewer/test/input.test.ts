@@ -450,6 +450,33 @@ describe("input from a viewer", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("flushes a queued scroll when the page loses focus or hides", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY: 10 }));
+    canvas.dispatchEvent(new Event("blur"));
+    expect(vi.getTimerCount()).toBe(0);
+
+    canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY: 5 }));
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: true,
+    });
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        value: false,
+      });
+    }
+    expect(vi.getTimerCount()).toBe(0);
+
+    expect(inputs()).toStrictEqual([
+      { continuous: true, dx: 0, dy: 20, kind: "wheel", x: 640, y: 400 },
+      { continuous: true, dx: 0, dy: 10, kind: "wheel", x: 640, y: 400 },
+    ]);
+  });
+
   it("stops listening to a canvas once the viewer moves on", () => {
     const { canvas, viewer } = seatOnPage("human");
     const { socket: next } = connectedSeat(
