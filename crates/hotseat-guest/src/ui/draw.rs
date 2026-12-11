@@ -189,6 +189,35 @@ pub fn stroke_rounded(
     }
 }
 
+/// How far a focused text field's soft halo reaches past its edge, and
+/// how strongly it shows the accent.
+pub const FOCUS_HALO: i32 = 3;
+const FOCUS_HALO_ALPHA: u8 = 36;
+
+/// A focused text field's frame, the one look every search and rename box
+/// shares: `fill` with a 2 pixel `accent` ring just inside its edge, and a
+/// soft halo of the accent [`FOCUS_HALO`] pixels past it, its corners
+/// concentric with the field's `radius`.
+pub fn focused_field(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    radius: f32,
+    (fill, accent): (ColorU8, ColorU8),
+    transform: Transform,
+) {
+    let halo = to_f32(FOCUS_HALO);
+    stroke_rounded(
+        pixmap,
+        rect.outset(FOCUS_HALO),
+        [radius + halo; 4],
+        halo,
+        with_alpha(accent, FOCUS_HALO_ALPHA),
+        transform,
+    );
+    fill_rounded(pixmap, rect, [radius; 4], fill, transform);
+    stroke_rounded(pixmap, rect, [radius; 4], 2.0, accent, transform);
+}
+
 /// Fills `rect`.
 pub fn fill_rect(pixmap: &mut Pixmap, rect: Rect, color: ColorU8, transform: Transform) {
     fill_rounded(pixmap, rect, [0.0; 4], color, transform);
@@ -248,6 +277,15 @@ pub fn blit(pixmap: &mut Pixmap, image: &Pixmap, x: i32, y: i32) {
         Transform::identity(),
         None,
     );
+}
+
+/// Draws `image` over `pixmap` as [`blit`] does, at `opacity`.
+pub fn blit_faded(pixmap: &mut Pixmap, image: &Pixmap, (x, y): (i32, i32), opacity: f32) {
+    let paint = PixmapPaint {
+        opacity,
+        ..PixmapPaint::default()
+    };
+    pixmap.draw_pixmap(x, y, image.as_ref(), &paint, Transform::identity(), None);
 }
 
 /// Draws `image`, whose pixels are at `transform`'s scale, with its

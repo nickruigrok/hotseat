@@ -33,6 +33,8 @@ export class Painter {
   readonly #canvas: HTMLCanvasElement;
   #context: CanvasRenderingContext2D | null = null;
   #line: Place[] = [];
+  /** Whether anything was painted, so resizing has a picture to keep. */
+  #painted = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.#canvas = canvas;
@@ -50,6 +52,30 @@ export class Painter {
       place.picture = picture;
       this.#paint();
     };
+  }
+
+  /**
+   * Gives the canvas `width` by `height` pixels. Sizing a canvas blanks it,
+   * so what it showed is stretched over the new size until the new screen's
+   * first picture paints over it, rather than flashing empty.
+   */
+  resize(width: number, height: number): void {
+    const canvas = this.#canvas;
+    const context = this.#painted ? this.#context2d() : null;
+    const before = context && width > 0 && height > 0 ? snapshot(canvas) : null;
+    canvas.width = width;
+    canvas.height = height;
+    if (!(context && before)) {
+      return;
+    }
+    try {
+      context.drawImage(before, 0, 0, width, height);
+    } catch {
+      // A copy that can't be painted leaves the canvas blank until the new
+      // screen's first picture paints it.
+    } finally {
+      release(before);
+    }
   }
 
   /** Drops every picture waiting, as for a new screen. */
@@ -85,6 +111,7 @@ export class Painter {
       try {
         if (picture && context) {
           picture.draw(context);
+          this.#painted = true;
         }
       } catch {
         // A picture that fails to paint is skipped; the next one over its
@@ -106,3 +133,37 @@ export class Painter {
     return this.#context;
   }
 }
+
+/**
+ * Lets go of `canvas`'s pixels at once, rather than when it is collected:
+ * resizing step by step, as a window is dragged, would otherwise hold a
+ * screen's worth for each step.
+ */
+const release = (canvas: HTMLCanvasElement): void => {
+  canvas.width = 0;
+  canvas.height = 0;
+};
+
+/**
+ * A copy of what `canvas` shows, or `null` when it shows nothing or can't
+ * be read.
+ */
+const snapshot = (canvas: HTMLCanvasElement): HTMLCanvasElement | null => {
+  if (canvas.width === 0 || canvas.height === 0) {
+    return null;
+  }
+  const copy = canvas.ownerDocument.createElement("canvas");
+  copy.width = canvas.width;
+  copy.height = canvas.height;
+  try {
+    const context = copy.getContext("2d");
+    if (context) {
+      context.drawImage(canvas, 0, 0);
+      return copy;
+    }
+  } catch {
+    // A canvas that can't be read has nothing to keep.
+  }
+  release(copy);
+  return null;
+};

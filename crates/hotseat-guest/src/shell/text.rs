@@ -241,6 +241,14 @@ impl TextRenderer {
         }
     }
 
+    /// The width, in screen pixels, a label of all of `text` in `style`
+    /// takes, as [`Self::rasterize`] draws it at one pixel to each.
+    #[must_use]
+    pub fn label_width(&mut self, text: &str, style: TextStyle) -> i32 {
+        self.rasterize(text, style, ColorU8::from_rgba(0, 0, 0, 255), i32::MAX, 1)
+            .map_or(0, |label| i32::try_from(label.width()).unwrap_or(i32::MAX))
+    }
+
     /// `text` set in `style` in `color`, cut with an ellipsis to fit
     /// `max_width`, drawn `scale` pixels to each of the style's pixels:
     /// `style` and `max_width` are in screen pixels, the pixmap in buffer

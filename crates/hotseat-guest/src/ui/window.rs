@@ -27,6 +27,9 @@ use wayland_client::{
     ConnectError, Connection, Dispatch, DispatchError, Proxy, QueueHandle, WEnum, delegate_noop,
     event_created_child,
 };
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
@@ -35,6 +38,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use super::draw::LabelCache;
 use crate::file_uri;
 use crate::shell::TextRenderer;
+use crate::wayland::cursor_shape::shape_value;
 use crate::wayland::keys::{CAPS_LOCK, CONTROL, KEY_V};
 
 /// The left and right mouse buttons' Linux input codes.
@@ -126,11 +130,20 @@ pub trait AppView {
     fn on_configure(&mut self) -> bool {
         false
     }
+    /// The CSS name of the cursor to show where the pointer last moved,
+    /// such as `"pointer"` over something to click or `"text"` over a
+    /// field.
+    fn cursor(&self) -> &'static str {
+        "default"
+    }
     /// Whether something is moving, so the window draws again on the
     /// compositor's next frame; when nothing is, it draws only on events.
     fn animating(&self) -> bool {
         false
     }
+    /// Ends every animation where it is heading, as a still picture of
+    /// the window shows it: settled.
+    fn finish_animations(&mut self) {}
     /// Text to put on the clipboard, asked for after every key and pointer
     /// event.
     fn take_clipboard(&mut self) -> Option<String> {
@@ -189,8 +202,13 @@ pub fn run_on<V: AppView + 'static>(
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=3, ())?;
     let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=8, ())?;
-    seat.get_pointer(&qh, ());
+    let pointer = seat.get_pointer(&qh, ());
     seat.get_keyboard(&qh, ());
+    // Standard cursors by name: a compositor without them shows its own.
+    let cursor_shape = globals
+        .bind::<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ())
+        .ok()
+        .map(|manager| manager.get_pointer(&pointer, &qh, ()));
     // The clipboard and drops: a compositor without them still shows the
     // window.
     let data = globals
@@ -236,6 +254,7 @@ pub fn run_on<V: AppView + 'static>(
         frame_callback: None,
         closed: false,
         pointer: Pointer::default(),
+        cursor_shape,
         modifiers: 0,
         serial: 0,
         data,
@@ -278,6 +297,11 @@ impl Drop for Buffers {
 #[derive(Default)]
 struct Pointer {
     at: (i32, i32),
+    /// The serial of its entering the window, while it is over it, which
+    /// setting the cursor names.
+    entered: Option<u32>,
+    /// The cursor last set since it entered.
+    cursor: Option<&'static str>,
     /// Whether this frame scrolled by wheel notches, which set how far it
     /// scrolls in place of its axis event.
     notched: bool,
@@ -304,6 +328,8 @@ struct State<V> {
     frame_callback: Option<wl_callback::WlCallback>,
     closed: bool,
     pointer: Pointer,
+    /// Sets the cursor by name, when the compositor offers it.
+    cursor_shape: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     modifiers: u32,
     /// The last input event's serial, which a copy must name.
     serial: u32,
@@ -388,7 +414,27 @@ impl<V: AppView + 'static> State<V> {
         self.surface.commit();
         buffers.busy[free] = true;
         self.dirty = false;
+        // What is under a pointer that stayed put may have changed with
+        // the frame, as a key or a scroll changes what shows.
+        self.update_cursor();
         Ok(())
+    }
+
+    /// Shows the cursor the view asks for, when it changed since it was
+    /// last set and the pointer is over the window.
+    fn update_cursor(&mut self) {
+        let (Some(device), Some(serial)) = (&self.cursor_shape, self.pointer.entered) else {
+            return;
+        };
+        let name = self.view.cursor();
+        if self.pointer.cursor == Some(name) {
+            return;
+        }
+        self.pointer.cursor = Some(name);
+        let shape = shape_value(name)
+            .and_then(|value| wp_cursor_shape_device_v1::Shape::try_from(value).ok())
+            .unwrap_or(wp_cursor_shape_device_v1::Shape::Default);
+        device.set_shape(serial, shape);
     }
 
     /// Puts what the view copied, if anything, on the clipboard.
@@ -738,6 +784,10 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
         qh: &QueueHandle<Self>,
     ) {
         let (x, y) = state.pointer.at;
+        if let wl_pointer::Event::Enter { serial, .. } = event {
+            state.pointer.entered = Some(serial);
+            state.pointer.cursor = None;
+        }
         let redraw = match event {
             wl_pointer::Event::Enter {
                 surface_x,
@@ -753,7 +803,10 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
                 state.pointer.at = (x, y);
                 state.view.on_pointer(PointerEvent::Motion { x, y })
             }
-            wl_pointer::Event::Leave { .. } => state.view.on_pointer(PointerEvent::Leave),
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer.entered = None;
+                state.view.on_pointer(PointerEvent::Leave)
+            }
             wl_pointer::Event::Button {
                 serial,
                 button,
@@ -804,6 +857,7 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
             _ => false,
         };
         state.dirty |= redraw;
+        state.update_cursor();
         state.copy(qh);
     }
 }
@@ -982,6 +1036,8 @@ delegate_noop!(@<V: AppView + 'static> State<V>: ignore wl_seat::WlSeat);
 delegate_noop!(@<V: AppView + 'static> State<V>: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(@<V: AppView + 'static> State<V>: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(@<V: AppView + 'static> State<V>: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
+delegate_noop!(@<V: AppView + 'static> State<V>: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(@<V: AppView + 'static> State<V>: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
 #[cfg(test)]
 mod tests {

@@ -1880,6 +1880,119 @@ fn an_apps_cursor_reaches_viewers_and_follows_its_buffer() {
     assert_eq!(cursor_pixels(&seat), Some([0, 0, 255, 255].repeat(4)));
 }
 
+#[test]
+fn an_app_names_a_standard_cursor_and_viewers_get_its_css_name() {
+    use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
+    use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let window = only_window(&seat);
+    let (x, y) = at(&window, 30, 30);
+    seat.input(InputEvent::PointerMove { x, y });
+    client.roundtrip();
+
+    let qh = client.queue.handle();
+    let manager: WpCursorShapeManagerV1 = client
+        .globals
+        .bind(&qh, 1..=1, ())
+        .expect("wp_cursor_shape_manager_v1");
+    let pointer = client.seat.get_pointer(&qh, ());
+    let device = manager.get_pointer(&pointer, &qh, ());
+    let css_cursors = |seat: &Seat| {
+        seat.with(|_| ());
+        seat.messages
+            .try_iter()
+            .filter_map(|message| match message {
+                GuestMessage::Stream(StreamFrame::Cursor {
+                    image: CursorImage::Css(name),
+                    ..
+                }) => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    css_cursors(&seat);
+    device.set_shape(client.app.enter_serial, Shape::Pointer);
+    client.roundtrip();
+    assert_eq!(css_cursors(&seat), ["pointer"]);
+    device.set_shape(client.app.enter_serial, Shape::Text);
+    client.roundtrip();
+    assert_eq!(css_cursors(&seat), ["text"]);
+    // The same shape again sends nothing.
+    device.set_shape(client.app.enter_serial, Shape::Text);
+    client.roundtrip();
+    assert_eq!(css_cursors(&seat), Vec::<String>::new());
+    // Off the app, the shell's cursor shows again.
+    seat.input(InputEvent::PointerMove { x: 1, y: 1 });
+    assert_eq!(css_cursors(&seat), ["default"]);
+}
+
+#[test]
+fn only_the_live_pointer_naming_its_enter_sets_a_shape_and_it_goes_with_its_surface() {
+    use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
+    use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let parent = open_red_window(&mut client);
+    let window = only_window(&seat);
+    // The pointer over a subsurface in the window's corner.
+    let child = mapped_subsurface(
+        &mut client,
+        &parent,
+        (40, 40, &[0, 255, 0, 255].repeat(40 * 40)),
+        1,
+        wl_output::Transform::Normal,
+    );
+    let (x, y) = at(&window, 10, 10);
+    seat.input(InputEvent::PointerMove { x, y });
+    client.roundtrip();
+    assert_eq!(client.app.entered.as_ref(), Some(&child));
+    let serial = client.app.enter_serial;
+
+    let qh = client.queue.handle();
+    let manager: WpCursorShapeManagerV1 = client
+        .globals
+        .bind(&qh, 1..=1, ())
+        .expect("wp_cursor_shape_manager_v1");
+    let pointer = client.seat.get_pointer(&qh, ());
+    let device = manager.get_pointer(&pointer, &qh, ());
+    let released = client.seat.get_pointer(&qh, ());
+    let inert = manager.get_pointer(&released, &qh, ());
+    released.release();
+    let css_cursors = |seat: &Seat| {
+        seat.with(|_| ());
+        seat.messages
+            .try_iter()
+            .filter_map(|message| match message {
+                GuestMessage::Stream(StreamFrame::Cursor {
+                    image: CursorImage::Css(name),
+                    ..
+                }) => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    css_cursors(&seat);
+
+    // A stale serial, or a device whose pointer is released, sets nothing.
+    device.set_shape(serial.wrapping_sub(1), Shape::Wait);
+    inert.set_shape(serial, Shape::Wait);
+    client.roundtrip();
+    assert_eq!(css_cursors(&seat), Vec::<String>::new());
+    // The pointer seen, with its enter, does.
+    device.set_shape(serial, Shape::Pointer);
+    client.roundtrip();
+    assert_eq!(css_cursors(&seat), ["pointer"]);
+
+    // The surface under the pointer goes: its shape goes with it.
+    child.destroy();
+    client.roundtrip();
+    assert_eq!(css_cursors(&seat), ["default"]);
+}
+
 /// A built-in app opens a decorated window, draws it, redraws it when
 /// clicked, and exits when the window is closed.
 #[test]

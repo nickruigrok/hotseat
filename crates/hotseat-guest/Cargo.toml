@@ -32,6 +32,8 @@ wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = [
   "client",
   "server",
+  # `staging` for `wp_cursor_shape_v1`.
+  "staging",
   "unstable",
 ] }
 wayland-server.workspace = true

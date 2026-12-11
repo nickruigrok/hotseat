@@ -8,11 +8,96 @@
 //! choosing a line does.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::widgets::{
     MENU_PADDING, MenuEntry, MenuItem, menu_content_height, menu_heights, menu_step,
 };
+use crate::damage::Rect;
 use crate::mime::FileHandler;
+
+/// How soon after its last move the pointer must move again to still be on
+/// its way to an open submenu.
+const AIM_GRACE: Duration = Duration::from_millis(180);
+
+/// The pointer on its way from a menu to its open submenu: while it moves
+/// toward the submenu, diagonally across other items, they don't shut it.
+/// If the pointer pauses over another item instead of reaching the submenu,
+/// [`Self::take_expired`] releases that held point once [`AIM_GRACE`] elapses.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubmenuAim {
+    /// Where the pointer last moved over the menu, and when.
+    last: Option<((i32, i32), Instant)>,
+    /// A held pointer position waiting for [`AIM_GRACE`] to expire if the
+    /// pointer stops moving before reaching the submenu.
+    held: Option<((i32, i32), Instant)>,
+}
+
+impl SubmenuAim {
+    /// Whether the pointer moving to `to` at `now` is on its way from where
+    /// it last moved to `submenu`: within the triangle from there to the
+    /// submenu's near edge, and within [`AIM_GRACE`] of that move. It
+    /// remembers `to` either way.
+    pub fn heads_for(&mut self, to: (i32, i32), submenu: Rect, now: Instant) -> bool {
+        let Some((from, at)) = self.last.replace((to, now)) else {
+            self.held = None;
+            return false;
+        };
+        if now.saturating_duration_since(at) > AIM_GRACE {
+            self.held = None;
+            return false;
+        }
+        let edge = if submenu.x() >= from.0 {
+            submenu.x()
+        } else {
+            submenu.right()
+        };
+        let heading = in_triangle(to, [from, (edge, submenu.y()), (edge, submenu.bottom())]);
+        self.held = heading.then_some((to, now + AIM_GRACE));
+        heading
+    }
+
+    /// Whether a hover update is held waiting for [`AIM_GRACE`] to elapse.
+    #[must_use]
+    pub const fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Returns and clears the held pointer position once [`AIM_GRACE`] has
+    /// elapsed without the pointer reaching the submenu.
+    pub fn take_expired(&mut self, now: Instant) -> Option<(i32, i32)> {
+        let (point, deadline) = self.held?;
+        if now < deadline {
+            return None;
+        }
+        self.reset();
+        Some(point)
+    }
+
+    /// Remembers that the pointer stood at `at` at `now`, where a move
+    /// toward the submenu just opened starts.
+    pub fn start(&mut self, at: (i32, i32), now: Instant) {
+        self.last = Some((at, now));
+        self.held = None;
+    }
+
+    /// Forgets where the pointer was, as the submenu shut.
+    pub fn reset(&mut self) {
+        self.last = None;
+        self.held = None;
+    }
+}
+
+/// Whether `point` is inside the triangle `corners`, or on its edge.
+fn in_triangle(point: (i32, i32), corners: [(i32, i32); 3]) -> bool {
+    let side = |(ax, ay): (i32, i32), (bx, by): (i32, i32)| {
+        (i64::from(bx) - i64::from(ax)) * (i64::from(point.1) - i64::from(ay))
+            - (i64::from(by) - i64::from(ay)) * (i64::from(point.0) - i64::from(ax))
+    };
+    let [a, b, c] = corners;
+    let sides = [side(a, b), side(b, c), side(c, a)];
+    !(sides.iter().any(|&side| side < 0) && sides.iter().any(|&side| side > 0))
+}
 
 /// What the menu item that opens the submenu says.
 pub const OPEN_WITH: &str = "Open with";
@@ -395,5 +480,39 @@ mod tests {
         assert_eq!(open_with.choose(change_default), None);
         assert!(open_with.is_picking());
         assert_eq!(open_with.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn a_pointer_heading_for_the_submenu_keeps_it_until_it_pauses() {
+        let start = Instant::now();
+        // A submenu to the right of a menu whose `Open with` row is at
+        // y 40.
+        let submenu = Rect::new_clamped(200, 30, 160, 200);
+        let mut aim = SubmenuAim::default();
+        assert!(!aim.heads_for((150, 40), submenu, start), "no move yet");
+        let step = Duration::from_millis(16);
+        // Down and to the right, toward its lower items.
+        assert!(aim.heads_for((160, 60), submenu, start + step));
+        assert!(aim.is_holding());
+        assert_eq!(aim.take_expired(start + step * 2), None);
+        assert!(aim.heads_for((175, 90), submenu, start + step * 2));
+        // Pausing without another move expires the held point after AIM_GRACE.
+        assert_eq!(
+            aim.take_expired(start + step * 2 + AIM_GRACE),
+            Some((175, 90))
+        );
+        assert!(!aim.is_holding());
+        aim.start((175, 90), start + step * 2);
+        // Straight down, away from it.
+        assert!(!aim.heads_for((175, 140), submenu, start + step * 3));
+        // Toward it again, but after a pause.
+        let late = start + step * 3 + AIM_GRACE + step;
+        assert!(!aim.heads_for((185, 145), submenu, late));
+        // A submenu to the left is aimed at through its right edge.
+        let left = Rect::new_clamped(0, 30, 100, 200);
+        aim.reset();
+        assert!(!aim.heads_for((150, 40), left, start));
+        assert!(aim.heads_for((130, 70), left, start + step));
+        assert!(!aim.heads_for((160, 70), left, start + step * 2));
     }
 }

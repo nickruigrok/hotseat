@@ -80,13 +80,19 @@ impl Pane {
     /// Finishes the frame over the page drawn with `ui`, `content` pixels
     /// tall and scrolled down by `scroll`: its scrollbar, and the sheet's
     /// hairline edge over cards scrolled under its top.
-    pub fn end<A: Copy>(&self, ui: &mut Ui<'_, A>, scroll: i32, content: i32) {
+    pub fn end<A: Copy + PartialEq>(&self, ui: &mut Ui<'_, A>, scroll: i32, content: i32) {
         self.end_in(ui, self.sheet, scroll, content);
     }
 
     /// [`Pane::end`], over a page whose scrolling part is only `area` of
     /// the sheet, such as a list under fixed bars.
-    pub fn end_in<A: Copy>(&self, ui: &mut Ui<'_, A>, area: Rect, scroll: i32, content: i32) {
+    pub fn end_in<A: Copy + PartialEq>(
+        &self,
+        ui: &mut Ui<'_, A>,
+        area: Rect,
+        scroll: i32,
+        content: i32,
+    ) {
         ui.scrollbar(area, scroll, content);
         // Only the top edge, and the left one beside a sidebar: the rest
         // lies just outside the window.

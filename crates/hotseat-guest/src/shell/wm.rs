@@ -28,10 +28,10 @@ use super::{to_f32, to_i32};
 use crate::apps::{self, AppEntry};
 use crate::damage::{DamageTracker, Rect};
 use crate::ui::icons::AppIcon;
-use crate::ui::motion::Tween;
+use crate::ui::motion::{FAST, NORMAL, RectTween, Tween};
 use crate::ui::tokens::{
-    BarAlign, BarSpec, TITLEBAR_BUTTON, TITLEBAR_BUTTON_INSET, TITLEBAR_HEIGHT, TITLEBAR_ICON_GAP,
-    TITLEBAR_ICON_INSET,
+    BarAlign, BarSpec, DOUBLE_CLICK, DOUBLE_CLICK_SLOP, TITLEBAR_BUTTON, TITLEBAR_BUTTON_INSET,
+    TITLEBAR_HEIGHT, TITLEBAR_ICON_GAP, TITLEBAR_ICON_INSET,
 };
 
 /// The taskbar's shape.
@@ -76,8 +76,6 @@ const SNAP_EDGE: i32 = 8;
 /// A titlebar press becomes a drag after the pointer moves this far, and
 /// a taskbar button press once it travels this far sideways.
 const DRAG_THRESHOLD: i32 = 4;
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
-const DOUBLE_CLICK_SLOP: i32 = 4;
 const CASCADE_STEP: i32 = 32;
 const CASCADE_SLOTS: i32 = 8;
 const DEFAULT_WIDTH: i32 = 960;
@@ -160,6 +158,8 @@ const OPEN_DROP: f32 = 8.0;
 const WINDOW_MINIMIZE: Duration = Duration::from_millis(160);
 const MINIMIZE_SCALE: f32 = 0.94;
 const MINIMIZE_DROP: i32 = 24;
+/// How a closed window shrinks about its center as it fades out.
+const CLOSE_SCALE: f32 = 0.96;
 /// A window button's mark: the active window's, a resting open one's.
 const ACTIVE_MARK: f32 = 16.0;
 const RESTING_MARK: f32 = 5.0;
@@ -307,6 +307,10 @@ pub struct Window {
     /// Whether the shell draws its frame: titlebar, buttons and border.
     /// An app that draws its own frame fills the whole window.
     decorated: bool,
+    /// Where its frame is drawn while it glides to `rect` after being
+    /// maximized, restored or snapped; a pointer moving or resizing it
+    /// settles it at once, so the frame follows the pointer exactly.
+    bounds: Option<RectTween>,
 }
 
 /// How a window is drawn while it opens, minimizes or is restored: scaled
@@ -665,6 +669,11 @@ impl ResizeEdges {
 }
 
 const DEFAULT_CURSOR: &str = "default";
+/// Over what a click acts on, over what is typed into, and while
+/// something is dragged.
+const POINTER_CURSOR: &str = "pointer";
+const TEXT_CURSOR: &str = "text";
+const GRABBING_CURSOR: &str = "grabbing";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -719,6 +728,8 @@ enum Drag {
         current_x: i32,
         dragging: bool,
     },
+    /// A Start menu app is held down: it starts on release over it.
+    Tile(usize),
     /// A press in a window's client area: the app keeps the pointer, and
     /// gets every other press and release, until all its buttons are up,
     /// wherever the pointer goes.
@@ -730,13 +741,14 @@ enum Drag {
 }
 
 impl Drag {
-    const fn window(self) -> WindowId {
+    const fn window(self) -> Option<WindowId> {
         match self {
             Self::Move { id, .. }
             | Self::Resize { id, .. }
             | Self::Button(id, _)
             | Self::Pill { id, .. }
-            | Self::Client { id, .. } => id,
+            | Self::Client { id, .. } => Some(id),
+            Self::Tile(_) => None,
         }
     }
 }
@@ -817,6 +829,13 @@ pub struct WindowManager {
     overlays: Vec<Overlay>,
     next_id: u32,
     damage: DamageTracker,
+    /// What the Start menu and the switcher redrew of themselves: unlike
+    /// [`Self::damage`], it leaves what is behind them, and so their
+    /// frosted glass, as it was.
+    popup_damage: DamageTracker,
+    /// Counts the changes behind an open popup's card, whose frosted glass
+    /// is then blurred again.
+    backdrop_revision: u64,
     pointer: (i32, i32),
     /// The pixels a touchpad scrolled the shell short of a step, signed,
     /// across and down.
@@ -825,7 +844,18 @@ pub struct WindowManager {
     hover: Option<Hover>,
     cursor: &'static str,
     snap_preview: Option<Rect>,
+    /// The snap preview drawn, kept while it fades out, and how shown it
+    /// is, from 0 to 1.
+    snap_drawn: Option<Rect>,
+    snap_shown: Tween,
     switcher: Option<Switcher>,
+    /// The switcher just dismissed, kept only while it fades out, and how
+    /// shown the switcher is, from 0 to 1.
+    closing_switcher: Option<Switcher>,
+    switcher_shown: Tween,
+    /// Windows just closed, fading out where they were, each with whether
+    /// it had the focus.
+    closing: Vec<(Window, bool)>,
     modifiers: Modifiers,
     /// Keys whose press was forwarded to an app, paired with the receiving window.
     forwarded_keys: Vec<(String, WindowId)>,
@@ -873,6 +903,8 @@ impl WindowManager {
             pill_glides: Vec::new(),
             overlays: Vec::new(),
             next_id: 1,
+            popup_damage: DamageTracker::new(width, height),
+            backdrop_revision: 0,
             damage,
             pointer: (0, 0),
             scrolled: (0, 0),
@@ -880,7 +912,12 @@ impl WindowManager {
             hover: None,
             cursor: DEFAULT_CURSOR,
             snap_preview: None,
+            snap_drawn: None,
+            snap_shown: Tween::settled(0.0),
             switcher: None,
+            closing_switcher: None,
+            switcher_shown: Tween::settled(0.0),
+            closing: Vec::new(),
             modifiers: Modifiers::default(),
             forwarded_keys: Vec::new(),
             last_click: None,
@@ -968,22 +1005,58 @@ impl WindowManager {
     }
 
     /// The windows to draw, bottom to top: the visible ones, then over
-    /// them those still easing out as they minimize, which nothing else
-    /// sees.
+    /// them those still easing out as they minimize or close, which
+    /// nothing else sees.
     pub fn drawn_windows(&self) -> impl Iterator<Item = &Window> {
         let borderless = self.is_borderless();
         let minimizing = self.windows.iter().filter(move |window| {
             window.minimized && !borderless && window.shown.toward(0.0, self.now) > 0.0
         });
-        self.visible_windows().chain(minimizing)
+        let closing = self.closing.iter().map(|(window, _)| window);
+        self.visible_windows().chain(minimizing).chain(closing)
+    }
+
+    /// Whether `window` is drawn as the focused one: it has the focus, or
+    /// had it when it closed.
+    #[must_use]
+    pub fn is_drawn_focused(&self, window: &Window) -> bool {
+        self.closed(window)
+            .unwrap_or_else(|| self.focused() == Some(window.id))
+    }
+
+    /// Whether `window` is closed, fading out where it was, and if so
+    /// whether it had the focus.
+    fn closed(&self, window: &Window) -> Option<bool> {
+        self.closing
+            .iter()
+            .find(|(closed, _)| closed.id == window.id)
+            .map(|&(_, focused)| focused)
+    }
+
+    /// Where `window`'s frame is drawn now: gliding to its place after a
+    /// maximize, restore or snap, else in it. A glide no tick has started
+    /// yet shows its end, so what is drawn without a clock is settled.
+    #[must_use]
+    pub fn frame_rect(&self, window: &Window) -> Rect {
+        match window.bounds {
+            Some(bounds) if bounds.target() == window.rect => bounds.current(self.now),
+            _ => window.rect,
+        }
     }
 
     /// How `window` is drawn now: at rest, or on its way in or out.
     #[must_use]
     pub fn window_motion(&self, window: &Window) -> WindowMotion {
-        let target = if window.minimized { 0.0 } else { 1.0 };
+        let closing = self.closed(window).is_some();
+        let target = if window.minimized || closing {
+            0.0
+        } else {
+            1.0
+        };
         let shown = window.shown.toward(target, self.now);
-        let (scale, drop) = if window.opening {
+        let (scale, drop) = if closing {
+            (CLOSE_SCALE, 0.0)
+        } else if window.opening {
             (OPEN_SCALE, OPEN_DROP)
         } else {
             (MINIMIZE_SCALE, to_f32(MINIMIZE_DROP))
@@ -1030,6 +1103,33 @@ impl WindowManager {
         }
     }
 
+    /// The taskbar button held down and not yet dragged, while the
+    /// pointer is on it: slid off, it no longer looks pressed.
+    #[must_use]
+    pub fn pressed_pill(&self) -> Option<WindowId> {
+        let Some(Drag::Pill {
+            id,
+            dragging: false,
+            ..
+        }) = self.drag
+        else {
+            return None;
+        };
+        let (x, y) = self.pointer;
+        (self.hit_test(x, y) == Hit::Pill(id)).then_some(id)
+    }
+
+    /// The Start menu app held down, by its index among the matches, while
+    /// the pointer is on it: slid off, it no longer looks pressed.
+    #[must_use]
+    pub fn pressed_tile(&self) -> Option<usize> {
+        let Some(Drag::Tile(index)) = self.drag else {
+            return None;
+        };
+        let (x, y) = self.pointer;
+        (self.launcher_menu_layout()?.item_at(x, y) == Some(index)).then_some(index)
+    }
+
     /// The CSS cursor the viewer should show.
     #[must_use]
     pub const fn cursor(&self) -> &'static str {
@@ -1042,10 +1142,42 @@ impl WindowManager {
         self.snap_preview
     }
 
+    /// The snap preview to draw and its opacity: shown while a dragged
+    /// window would snap, fading in and out.
+    #[must_use]
+    pub fn drawn_snap_preview(&self) -> Option<(Rect, f32)> {
+        let target = if self.snap_preview.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let opacity = self.snap_shown.toward(target, self.now);
+        self.snap_drawn
+            .filter(|_| opacity > 0.0)
+            .map(|rect| (rect, opacity))
+    }
+
     /// The open `Alt+Tab` switcher.
     #[must_use]
     pub const fn switcher(&self) -> Option<&Switcher> {
         self.switcher.as_ref()
+    }
+
+    /// The switcher to draw: the open one, or the one just dismissed while
+    /// it fades out.
+    #[must_use]
+    pub const fn drawn_switcher(&self) -> Option<&Switcher> {
+        match &self.switcher {
+            Some(switcher) => Some(switcher),
+            None => self.closing_switcher.as_ref(),
+        }
+    }
+
+    /// How shown the switcher is, from 0 to 1, as it fades in or out.
+    #[must_use]
+    pub fn switcher_opacity(&self) -> f32 {
+        let target = if self.switcher.is_some() { 1.0 } else { 0.0 };
+        self.switcher_shown.toward(target, self.now)
     }
 
     /// The clock's text.
@@ -1134,7 +1266,22 @@ impl WindowManager {
             if window.shown.is_active(now) || window.shown.is_active(before) {
                 moving.push(window.rect);
             }
+            if let Some(bounds) = &mut window.bounds {
+                if bounds.target() != window.rect {
+                    bounds.retarget(window.rect, now, NORMAL);
+                }
+                moving.push(bounds.extent());
+                if !bounds.is_active(now) {
+                    window.bounds = None;
+                }
+            }
         }
+        for (window, _) in &mut self.closing {
+            window.shown.retarget(0.0, now, FAST);
+            moving.push(window.rect);
+        }
+        self.closing
+            .retain(|(window, _)| window.shown.is_active(now));
         for rect in moving {
             let area = rect.outset(SHADOW_EXTENT);
             let area = Rect::new_clamped(
@@ -1145,14 +1292,40 @@ impl WindowManager {
             );
             self.damage.add(area);
         }
+        let desktop = self.tick_desktop(now, before);
+        let shown = if self.snap_preview.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        self.snap_shown.retarget(shown, now, FAST);
+        if (self.snap_shown.is_active(now) || self.snap_shown.is_active(before))
+            && let Some(drawn) = self.snap_drawn
+        {
+            self.damage.add(drawn);
+        }
+        if self.snap_preview.is_none() && !self.snap_shown.is_active(now) {
+            self.snap_drawn = None;
+        }
+        let shown = if self.switcher.is_some() { 1.0 } else { 0.0 };
+        self.switcher_shown.retarget(shown, now, FAST);
+        if self.switcher_shown.is_active(now) || self.switcher_shown.is_active(before) {
+            self.damage_switcher();
+        }
+        if self.switcher.is_none() && !self.switcher_shown.is_active(now) {
+            self.closing_switcher = None;
+        }
         let active = self.compact.is_active(now)
             || self.mark.is_active(now)
             || self.menu_rise.is_active(now)
+            || self.snap_shown.is_active(now)
+            || self.switcher_shown.is_active(now)
             || !self.pill_glides.is_empty()
-            || self
-                .windows
-                .iter()
-                .any(|window| window.shown.is_active(now));
+            || !self.closing.is_empty()
+            || self.windows.iter().any(|window| {
+                window.shown.is_active(now) || window.bounds.is_some_and(|b| b.is_active(now))
+            })
+            || desktop;
         if active || self.animating {
             self.damage_taskbar();
             self.damage_menu_card();
@@ -1170,13 +1343,24 @@ impl WindowManager {
         self.compact.finish();
         self.menu_rise.finish();
         self.mark.finish();
+        self.snap_shown.finish();
+        self.switcher_shown.finish();
         self.pill_glides.clear();
+        self.closing.clear();
         for window in &mut self.windows {
             window.shown.finish();
+            window.bounds = None;
         }
         if self.launcher_menu.is_none() {
             self.closing_menu = None;
         }
+        if self.snap_preview.is_none() {
+            self.snap_drawn = None;
+        }
+        if self.switcher.is_none() {
+            self.closing_switcher = None;
+        }
+        self.finish_desktop_animations();
         self.damage.add_all();
     }
 
@@ -1236,10 +1420,22 @@ impl WindowManager {
     /// The area a window's app draws in.
     #[must_use]
     pub fn client_rect(&self, window: &Window) -> Rect {
+        self.client_in(window, window.rect)
+    }
+
+    /// The area a window's app is drawn in now, inside
+    /// [`Self::frame_rect`].
+    #[must_use]
+    pub fn drawn_client_rect(&self, window: &Window) -> Rect {
+        self.client_in(window, self.frame_rect(window))
+    }
+
+    /// The area a window's app draws in when its frame is `rect`.
+    fn client_in(&self, window: &Window, rect: Rect) -> Rect {
         if self.is_borderless() {
-            return window.rect;
+            return rect;
         }
-        let (rect, titlebar) = (window.rect, window.titlebar_height());
+        let titlebar = window.titlebar_height();
         Rect::new_clamped(
             rect.x(),
             rect.y() + titlebar,
@@ -1544,7 +1740,7 @@ impl WindowManager {
     /// The `Alt+Tab` card and one tile per window, or `None` when closed.
     #[must_use]
     pub fn switcher_layout(&self) -> Option<(Rect, Vec<(WindowId, Rect)>)> {
-        let switcher = self.switcher.as_ref()?;
+        let switcher = self.drawn_switcher()?;
         let count = i32::try_from(switcher.order.len()).ok()?.max(1);
         let max_card = self.width - 64;
         let tile_width =
@@ -1609,6 +1805,7 @@ impl WindowManager {
             shown: Tween::settled(0.0),
             opening: true,
             decorated: true,
+            bounds: None,
         });
         self.taskbar_order.push(id);
         // A new window's button appears already marked: the mark glides
@@ -1695,7 +1892,8 @@ impl WindowManager {
         };
         // The taskbar's pills move, so no hover stays where it was.
         self.clear_hover();
-        let window = self.windows.remove(index);
+        let focused = self.focused() == Some(id);
+        let mut window = self.windows.remove(index);
         self.taskbar_order.retain(|&other| other != id);
         self.pill_glides.retain(|glide| glide.id != id);
         if window.minimized {
@@ -1707,7 +1905,20 @@ impl WindowManager {
                 area.height() + MINIMIZE_DROP,
             ));
         } else {
+            if let Some(bounds) = window.bounds.take() {
+                self.damage_frame(bounds.extent());
+            }
             self.damage_frame(window.rect);
+            // It fades out where it was, drawn from its last pixels, unless
+            // it fills the screen alone.
+            if !self.is_borderless() {
+                window.shown = Tween::settled(window.shown.toward(1.0, self.now));
+                window.opening = false;
+                self.closing.push((window, focused));
+            }
+        }
+        if self.switcher.is_some() {
+            self.damage_switcher();
         }
         if let Some(switcher) = &mut self.switcher {
             switcher.order.retain(|&other| other != id);
@@ -1715,9 +1926,9 @@ impl WindowManager {
                 .selected
                 .min(switcher.order.len().saturating_sub(1));
             if switcher.order.is_empty() {
-                self.switcher = None;
+                self.closing_switcher = self.switcher.take();
             }
-            self.damage.add_all();
+            self.damage_switcher();
         }
         self.cancel_drag_of(id);
         self.forwarded_keys.retain(|(_, owner)| *owner != id);
@@ -2033,14 +2244,13 @@ impl WindowManager {
     /// Forgets held buttons, keys, drags, the switcher and the Start menu,
     /// when someone else takes over the Seat mid-gesture.
     pub fn reset_input(&mut self) {
-        if self.switcher.take().is_some() {
-            self.damage.add_all();
-        }
+        self.dismiss_switcher();
         self.close_launcher_menu();
         self.reset_desktop_input();
         match self.drag {
             Some(Drag::Button(id, button)) => self.damage_button(id, button),
-            Some(Drag::Pill { dragging: true, .. }) => self.damage_taskbar(),
+            Some(Drag::Pill { .. }) => self.damage_taskbar(),
+            Some(Drag::Tile(index)) => self.damage_menu_item(index),
             _ => {}
         }
         self.drag = None;
@@ -2070,6 +2280,7 @@ impl WindowManager {
         self.height = i32::from(height).max(1);
         self.clear_chrome_interaction();
         self.damage.resize(width, height);
+        self.popup_damage.resize(width, height);
         self.relayout();
     }
 
@@ -2077,12 +2288,16 @@ impl WindowManager {
         // What the pointer, a drag, the switcher or the Start menu pointed
         // at moved or is gone. An app keeps the pointer it holds.
         self.switcher = None;
+        self.closing_switcher = None;
         self.launcher_menu = None;
         self.closing_menu = None;
         self.desktop.menu_closed();
         self.clamp_desktop_scroll();
         self.menu_rise = Tween::settled(0.0);
+        self.switcher_shown = Tween::settled(0.0);
         self.snap_preview = None;
+        self.snap_drawn = None;
+        self.snap_shown = Tween::settled(0.0);
         self.hover = None;
         self.cursor = DEFAULT_CURSOR;
         if !matches!(self.drag, Some(Drag::Client { .. })) {
@@ -2092,7 +2307,32 @@ impl WindowManager {
 
     /// Returns what changed since the last call: empty when idle.
     pub fn take_damage(&mut self) -> Vec<Rect> {
+        let cards: Vec<Rect> = self
+            .drawn_launcher_menu()
+            .map(|(_, layout)| layout.card)
+            .into_iter()
+            .chain(self.switcher_layout().map(|(card, _)| card))
+            .collect();
+        let behind_a_card = self
+            .damage
+            .rects()
+            .iter()
+            .any(|rect| cards.iter().any(|card| rect.intersect(*card).is_some()));
+        if behind_a_card {
+            self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
+        }
+        for rect in self.popup_damage.take() {
+            self.damage.add(rect);
+        }
         self.damage.take()
+    }
+
+    /// Changes each time what is behind an open Start menu's or switcher's
+    /// card changes, as [`Self::take_damage`] hands it out: their frosted
+    /// glass is kept only while it stays the same.
+    #[must_use]
+    pub const fn backdrop_revision(&self) -> u64 {
+        self.backdrop_revision
     }
 
     // ---- Input -----------------------------------------------------------
@@ -2100,7 +2340,9 @@ impl WindowManager {
     /// Handles one viewer or agent input event at `now`.
     pub fn handle_input(&mut self, event: &InputEvent, now: Instant) -> Option<ShellAction> {
         match event {
-            InputEvent::PointerMove { x, y } => self.pointer_move(i32::from(*x), i32::from(*y)),
+            InputEvent::PointerMove { x, y } => {
+                self.pointer_move(i32::from(*x), i32::from(*y), now)
+            }
             InputEvent::PointerDown { x, y, button } => {
                 self.pointer_down(i32::from(*x), i32::from(*y), *button, now)
             }
@@ -2119,8 +2361,14 @@ impl WindowManager {
         }
     }
 
-    fn pointer_move(&mut self, x: i32, y: i32) -> Option<ShellAction> {
+    fn pointer_move(&mut self, x: i32, y: i32, now: Instant) -> Option<ShellAction> {
+        let pressed = (self.pressed_pill(), self.pressed_tile());
         self.pointer = (x, y);
+        // A taskbar button or Start menu app held looks let go while the
+        // pointer is off it, and pressed again back on it.
+        if (self.pressed_pill(), self.pressed_tile()) != pressed {
+            self.damage_held();
+        }
         match self.drag {
             Some(Drag::Move { .. }) => {
                 self.drag_move(x, y);
@@ -2135,7 +2383,7 @@ impl WindowManager {
                 self.drag_resize(id, edges, from, (x - start.0, y - start.1));
                 None
             }
-            Some(Drag::Button(..)) => None,
+            Some(Drag::Button(..) | Drag::Tile(_)) => None,
             Some(Drag::Pill { .. }) => {
                 self.drag_pill(x);
                 None
@@ -2147,7 +2395,7 @@ impl WindowManager {
                 if hit != Hit::ContextMenu {
                     self.hover_menu_row(x, y);
                 }
-                self.hover_context_menu(x, y);
+                self.hover_context_menu(x, y, now);
                 match hit {
                     Hit::Window(id, Part::Client) | Hit::Overlay(id) => {
                         self.pointer_action(id, x, y)
@@ -2221,6 +2469,7 @@ impl WindowManager {
                     current_x: x,
                     dragging: false,
                 });
+                self.damage.add(pill);
                 None
             }
             Hit::ContextMenu
@@ -2311,12 +2560,24 @@ impl WindowManager {
                 dragging,
                 ..
             }) => {
+                self.damage_taskbar();
                 if dragging {
                     self.settle_pill(id, grab_x, current_x);
-                } else {
+                } else if self.hit_test(x, y) == Hit::Pill(id) {
+                    // Pressed and released over it: a click. Slid off, it
+                    // is let go.
                     self.click_pill(id);
                 }
                 None
+            }
+            Some(Drag::Tile(index)) => {
+                self.damage_menu_item(index);
+                let layout = self.launcher_menu_layout();
+                if layout.and_then(|layout| layout.item_at(x, y)) == Some(index) {
+                    self.launch_match(index)
+                } else {
+                    None
+                }
             }
             Some(Drag::Button(id, button)) => {
                 self.damage_button(id, button);
@@ -2397,6 +2658,15 @@ impl WindowManager {
         }
     }
 
+    /// Where a window's or an overlay's app is drawn now, during a glide
+    /// too: used for hit-testing and pointer coordinates so clicks match
+    /// what the person sees on screen.
+    fn drawn_client_area(&self, id: WindowId) -> Option<Rect> {
+        self.window(id)
+            .map(|window| self.drawn_client_rect(window))
+            .or_else(|| self.overlay(id).map(Overlay::rect))
+    }
+
     /// The window or overlay whose app draws at screen point `x`, `y`, with
     /// the point in its client area: where something dropped there lands.
     #[must_use]
@@ -2404,12 +2674,12 @@ impl WindowManager {
         let (Hit::Window(id, Part::Client) | Hit::Overlay(id)) = self.hit_test(x, y) else {
             return None;
         };
-        let client = self.client_area(id)?;
+        let client = self.drawn_client_area(id)?;
         Some((id, x - client.x(), y - client.y()))
     }
 
     fn pointer_action(&self, id: WindowId, x: i32, y: i32) -> Option<ShellAction> {
-        let client = self.client_area(id)?;
+        let client = self.drawn_client_area(id)?;
         Some(ShellAction::Pointer {
             window: id,
             x: x - client.x(),
@@ -2437,8 +2707,7 @@ impl WindowManager {
                 None
             }
             "Escape" if self.switcher.is_some() => {
-                self.switcher = None;
-                self.damage.add_all();
+                self.dismiss_switcher();
                 None
             }
             _ if self.switcher.is_some() => None,
@@ -2472,11 +2741,8 @@ impl WindowManager {
     fn key_up(&mut self, code: &str) -> Option<ShellAction> {
         self.modifiers.update(code, false);
         let alt_released = matches!(code, "AltLeft" | "AltRight") && !self.modifiers.alt.held();
-        if alt_released && let Some(switcher) = self.switcher.take() {
-            self.damage.add_all();
-            if let Some(&id) = switcher.order.get(switcher.selected) {
-                self.raise(id);
-            }
+        if alt_released && let Some(id) = self.dismiss_switcher() {
+            self.raise(id);
         }
         // A release pairs with its press and returns to the same window.
         let index = self
@@ -2538,7 +2804,7 @@ impl WindowManager {
     }
 
     fn window_part(&self, window: &Window, x: i32, y: i32) -> Option<Part> {
-        let rect = window.rect;
+        let rect = self.frame_rect(window);
         if self.is_borderless() {
             return rect.contains(x, y).then_some(Part::Client);
         }
@@ -2572,10 +2838,7 @@ impl WindowManager {
             Hit::DesktopIcon(index) => Some(Hover::DesktopIcon(index)),
             _ => None,
         };
-        self.cursor = match hit {
-            Hit::Window(_, Part::Resize(edges)) => edges.cursor(),
-            _ => DEFAULT_CURSOR,
-        };
+        self.cursor = self.cursor_over(hit);
         if hover != self.hover {
             for old_or_new in [self.hover, hover].into_iter().flatten() {
                 if let Some(rect) = self.hover_rect(old_or_new) {
@@ -2583,6 +2846,32 @@ impl WindowManager {
                 }
             }
             self.hover = hover;
+        }
+    }
+
+    /// The cursor over `hit`, at the pointer: a resize edge's arrows, a
+    /// hand over what a click acts on, and a text beam over what is typed
+    /// into.
+    fn cursor_over(&self, hit: Hit) -> &'static str {
+        let (x, y) = self.pointer;
+        let in_layout = |part: fn(&LauncherMenuLayout, i32, i32) -> bool| {
+            self.launcher_menu_layout()
+                .is_some_and(|layout| part(&layout, x, y))
+        };
+        match hit {
+            Hit::Window(_, Part::Resize(edges)) => edges.cursor(),
+            Hit::Launcher | Hit::Pill(_) | Hit::Window(_, Part::Button(_)) => POINTER_CURSOR,
+            Hit::Menu if in_layout(|layout, x, y| layout.search.contains(x, y)) => TEXT_CURSOR,
+            Hit::Menu if in_layout(|layout, x, y| layout.item_at(x, y).is_some()) => POINTER_CURSOR,
+            Hit::ContextMenu if self.context_menu_item_at(x, y) => POINTER_CURSOR,
+            Hit::DesktopIcon(index)
+                if self.desktop_rename().is_some_and(|(renamed, field, _)| {
+                    renamed == index && field.contains(x, y)
+                }) =>
+            {
+                TEXT_CURSOR
+            }
+            _ => DEFAULT_CURSOR,
         }
     }
 
@@ -2643,10 +2932,7 @@ impl WindowManager {
     /// Opens the Start menu, and closes the `Alt+Tab` switcher: only one
     /// of them is ever open.
     fn open_launcher_menu(&mut self) {
-        if self.switcher.is_some() {
-            self.damage_switcher();
-            self.switcher = None;
-        }
+        self.dismiss_switcher();
         // One fading out gives way, and the new one rises from where it
         // had faded to.
         self.damage_menu_card();
@@ -2660,6 +2946,7 @@ impl WindowManager {
     /// Closes the Start menu: at once for everything but drawing, which
     /// fades it out from the next tick, if it had risen at all.
     fn close_launcher_menu(&mut self) {
+        self.let_go_of_tile();
         if self.launcher_menu.is_some() {
             self.damage_menu_card();
             let layout = self.launcher_menu_layout();
@@ -2726,11 +3013,11 @@ impl WindowManager {
     fn damage_card(&mut self, card: Rect) {
         let area = card.outset(SHADOW_EXTENT);
         let area = Rect::new_clamped(area.x(), area.y(), area.width(), area.height() + MENU_RISE);
-        self.damage.add(area);
+        self.popup_damage.add(area);
         if let Some(bar) = self.taskbar_bar()
             && area.intersect(bar).is_some()
         {
-            self.damage.add(bar);
+            self.popup_damage.add(bar);
         }
     }
 
@@ -2738,6 +3025,16 @@ impl WindowManager {
     fn damage_launcher(&mut self) {
         if let Some(launcher) = self.launcher_rect() {
             self.damage.add(launcher);
+        }
+    }
+
+    /// Redraws the open Start menu's `index`th match.
+    fn damage_menu_item(&mut self, index: usize) {
+        if let Some(item) = self
+            .launcher_menu_layout()
+            .and_then(|layout| layout.item(index))
+        {
+            self.popup_damage.add(item);
         }
     }
 
@@ -2755,7 +3052,7 @@ impl WindowManager {
         let old = std::mem::replace(&mut menu.hovered, hovered);
         for index in [old, hovered].into_iter().flatten() {
             if let Some(item) = layout.item(index) {
-                self.damage.add(item);
+                self.popup_damage.add(item);
             }
         }
     }
@@ -2766,7 +3063,11 @@ impl WindowManager {
     fn press_menu(&mut self, x: i32, y: i32, button: MouseButton) -> Option<ShellAction> {
         let index = self.launcher_menu_layout()?.item_at(x, y)?;
         match button {
-            MouseButton::Left => self.launch_match(index),
+            MouseButton::Left => {
+                self.drag = Some(Drag::Tile(index));
+                self.damage_menu_item(index);
+                None
+            }
             MouseButton::Right => {
                 let app = self.launcher_match(index)?.clone();
                 self.open_app_menu((x, y), app);
@@ -2801,11 +3102,11 @@ impl WindowManager {
         if self.launcher_menu.as_ref().map(|menu| menu.first) == Some(first) {
             for index in [old, Some(next)].into_iter().flatten() {
                 if let Some(item) = layout.item(index) {
-                    self.damage.add(item);
+                    self.popup_damage.add(item);
                 }
             }
         } else {
-            self.damage.add(layout.body);
+            self.popup_damage.add(layout.body);
         }
     }
 
@@ -2861,7 +3162,7 @@ impl WindowManager {
         }
         menu.first = first;
         menu.hovered = None;
-        self.damage.add(layout.body);
+        self.popup_damage.add(layout.body);
         let (x, y) = self.pointer;
         self.hover_menu_row(x, y);
     }
@@ -2908,13 +3209,36 @@ impl WindowManager {
         }
         menu.first = 0;
         menu.hovered = None;
+        // The app held may be gone from the matches, or moved.
+        self.let_go_of_tile();
         self.find_matches();
         let Some(menu) = &mut self.launcher_menu else {
             return;
         };
         menu.selected = (!menu.query.is_empty() && !menu.matches.is_empty()).then_some(0);
         if let Some(layout) = self.launcher_menu_layout() {
-            self.damage.add(layout.card);
+            self.popup_damage.add(layout.card);
+        }
+    }
+
+    /// Lets go of a Start menu app held, which then doesn't start.
+    fn let_go_of_tile(&mut self) {
+        if let Some(Drag::Tile(index)) = self.drag {
+            self.damage_menu_item(index);
+            self.drag = None;
+        }
+    }
+
+    /// Redraws the taskbar button or Start menu app held.
+    fn damage_held(&mut self) {
+        match self.drag {
+            Some(Drag::Pill { id, .. }) => {
+                if let Some((_, pill)) = self.pill_slot(id) {
+                    self.damage.add(pill);
+                }
+            }
+            Some(Drag::Tile(index)) => self.damage_menu_item(index),
+            _ => {}
         }
     }
 
@@ -2963,6 +3287,7 @@ impl WindowManager {
         if !dragging {
             return;
         }
+        self.cursor = GRABBING_CURSOR;
         // It follows the pointer from where it is now. Where it trades
         // places goes by the pointer, unlike where it is drawn, which
         // stops at the track's ends.
@@ -3053,6 +3378,7 @@ impl WindowManager {
         }
         // A drag, not the first click of a double click.
         self.last_click = None;
+        self.cursor = GRABBING_CURSOR;
         let Some(index) = self.index(id) else {
             return;
         };
@@ -3124,7 +3450,7 @@ impl WindowManager {
 
     /// Ends a drag of `id`, which is going away from under the pointer.
     fn cancel_drag_of(&mut self, id: WindowId) {
-        if self.drag.is_some_and(|drag| drag.window() == id) {
+        if self.drag.is_some_and(|drag| drag.window() == Some(id)) {
             self.drag = None;
             self.set_snap_preview(None);
         }
@@ -3141,10 +3467,14 @@ impl WindowManager {
 
     fn set_snap_preview(&mut self, preview: Option<Rect>) {
         if preview != self.snap_preview {
-            for rect in [self.snap_preview, preview].into_iter().flatten() {
+            for rect in [self.snap_drawn, preview].into_iter().flatten() {
                 self.damage.add(rect);
             }
             self.snap_preview = preview;
+            // A preview going away fades out where it was.
+            if preview.is_some() {
+                self.snap_drawn = preview;
+            }
         }
     }
 
@@ -3189,17 +3519,26 @@ impl WindowManager {
         self.place(id, next);
     }
 
-    /// Moves a window to `placement`, remembering its floating frame.
+    /// Moves a window to `placement`, remembering its floating frame: its
+    /// frame glides there from where it is drawn, from the next tick.
     fn place(&mut self, id: WindowId, placement: Placement) {
         let Some(index) = self.index(id) else {
             return;
         };
+        let drawn = self.frame_rect(&self.windows[index]);
+        let bounds = self.windows[index].bounds;
+        let glides = !self.is_borderless();
         let window = &mut self.windows[index];
         if window.placement == Placement::Normal {
             window.normal = window.rect;
         }
         let rect = self.placement_rect(placement, self.windows[index].normal);
         self.set_rect(index, rect, placement);
+        let window = &mut self.windows[index];
+        if glides && !window.minimized && drawn != rect {
+            // One already gliding carries on from where it is drawn.
+            window.bounds = Some(bounds.unwrap_or_else(|| RectTween::settled(drawn)));
+        }
     }
 
     fn placement_rect(&self, placement: Placement, normal: Rect) -> Rect {
@@ -3221,10 +3560,14 @@ impl WindowManager {
         }
     }
 
-    /// Sets a window's frame and placement, damaging both frames.
+    /// Sets a window's frame and placement at once, damaging both frames.
     fn set_rect(&mut self, index: usize, rect: Rect, placement: Placement) {
         let window = &mut self.windows[index];
         let old = window.rect;
+        if let Some(bounds) = window.bounds.take() {
+            self.damage_frame(bounds.extent());
+        }
+        let window = &mut self.windows[index];
         window.rect = rect;
         window.placement = placement;
         if placement == Placement::Normal {
@@ -3276,6 +3619,16 @@ impl WindowManager {
         self.damage_focus_and_taskbar();
     }
 
+    /// Closes the `Alt+Tab` switcher, which fades out from the next tick;
+    /// returns the window it had highlighted.
+    fn dismiss_switcher(&mut self) -> Option<WindowId> {
+        let switcher = self.switcher.take()?;
+        let selected = switcher.order.get(switcher.selected).copied();
+        self.closing_switcher = Some(switcher);
+        self.damage_switcher();
+        selected
+    }
+
     fn cycle_switcher(&mut self) {
         let backwards = self.modifiers.shift.held();
         let step = |selected: usize, count: usize| {
@@ -3293,7 +3646,9 @@ impl WindowManager {
                 return;
             }
             // Opening already takes the first step away from the focused
-            // window.
+            // window; one still fading out gives way.
+            self.damage_switcher();
+            self.closing_switcher = None;
             let selected = step(0, order.len());
             self.switcher = Some(Switcher { order, selected });
         }
@@ -3333,6 +3688,10 @@ impl WindowManager {
             };
             let window = &mut self.windows[index];
             let old = std::mem::replace(&mut window.rect, rect);
+            if let Some(bounds) = window.bounds.take() {
+                self.damage.add(bounds.extent().outset(SHADOW_EXTENT));
+            }
+            let window = &mut self.windows[index];
             if window.placement == Placement::Normal && !borderless {
                 window.normal = rect;
             }
@@ -3359,7 +3718,7 @@ impl WindowManager {
 
     fn damage_switcher(&mut self) {
         if let Some((card, _)) = self.switcher_layout() {
-            self.damage.add(card.outset(SHADOW_EXTENT));
+            self.popup_damage.add(card.outset(SHADOW_EXTENT));
         }
     }
 
@@ -3513,7 +3872,11 @@ mod tests {
     impl Desk {
         fn new(theme: Theme) -> Self {
             Self {
-                wm: WindowManager::new(WIDTH, HEIGHT, theme, SeatMode::Agent),
+                wm: {
+                    let mut wm = WindowManager::new(WIDTH, HEIGHT, theme, SeatMode::Agent);
+                    wm.measure_menus_with(crate::shell::text::TextRenderer::bitmap());
+                    wm
+                },
                 now: Instant::now(),
             }
         }
@@ -4351,10 +4714,45 @@ mod tests {
         desk.move_to(x, y);
         let menu = desk.wm.launcher_menu().expect("open");
         assert_eq!((menu.hovered, menu.selected), (Some(2), None));
-        let pressed = desk.down(x, y);
-        assert!(launched("Text Editor")(&pressed), "{pressed:?}");
-        assert_eq!(desk.up(x, y), None);
+        // It starts on release over it, not on the press.
+        assert_eq!(desk.down(x, y), None);
+        assert_eq!(desk.wm.pressed_tile(), Some(2));
+        let released = desk.up(x, y);
+        assert!(launched("Text Editor")(&released), "{released:?}");
         assert!(desk.wm.launcher_menu().is_none());
+        assert_eq!(desk.wm.pressed_tile(), None);
+
+        // Pressed, then slid off before the release, it is let go.
+        desk.open_menu();
+        let (other_x, other_y) = desk.item(3);
+        assert_eq!(desk.down(x, y), None);
+        desk.move_to(other_x, other_y);
+        assert_eq!(desk.wm.pressed_tile(), None, "off it, it looks let go");
+        desk.wm.take_damage();
+        desk.move_to(x, y);
+        assert_eq!(desk.wm.pressed_tile(), Some(2), "back on it, pressed");
+        let tile = desk.menu().item(2).expect("tile");
+        let damage = desk.wm.take_damage();
+        assert!(damage.iter().any(|rect| rect.intersect(tile) == Some(tile)));
+        desk.move_to(other_x, other_y);
+        assert_eq!(desk.up(other_x, other_y), None);
+        assert!(desk.wm.launcher_menu().is_some(), "still open");
+        assert_eq!(desk.wm.pressed_tile(), None);
+
+        // Typing while it is held lets it go: the release starts nothing.
+        assert_eq!(desk.down(x, y), None);
+        desk.type_keysyms("e");
+        assert_eq!(desk.wm.pressed_tile(), None);
+        assert_eq!(desk.up(x, y), None);
+        assert!(desk.wm.launcher_menu().is_some(), "still open");
+        // As does closing the menu.
+        desk.tap("Backspace");
+        assert_eq!(desk.down(x, y), None);
+        desk.tap("Escape");
+        assert!(desk.wm.launcher_menu().is_none());
+        desk.open_menu();
+        assert_eq!(desk.up(x, y), None);
+        assert!(desk.wm.launcher_menu().is_some(), "still open");
     }
 
     #[test]
@@ -4477,7 +4875,7 @@ mod tests {
         let shown: Vec<usize> = desk.menu().items().map(|(index, _)| index).collect();
         assert_eq!(shown, (4..16).collect::<Vec<_>>());
         let (x, y) = desk.item(11);
-        assert!(launched("App 15")(&desk.down(x, y)));
+        assert!(launched("App 15")(&desk.click(x, y)));
 
         // The wheel scrolls by rows, as far as the last.
         desk.open_menu();
@@ -4755,6 +5153,261 @@ mod tests {
         desk.key("AltLeft", true);
         assert_eq!(desk.key("F4", true), Some(ShellAction::Close(b)));
         desk.key("AltLeft", false);
+    }
+
+    /// The window's frame as drawn after a tick at `at`.
+    fn frame_at(desk: &mut Desk, id: WindowId, at: Instant) -> Rect {
+        desk.wm.tick(at);
+        desk.wm.frame_rect(desk.wm.window(id).expect("window"))
+    }
+
+    #[test]
+    fn maximizing_glides_the_frame_and_a_drag_settles_it_at_once() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("App");
+        desk.wm.finish_animations();
+        let floating = desk.rect(id);
+        let work = desk.wm.work_area();
+        desk.key("MetaLeft", true);
+        desk.key("ArrowUp", true);
+        desk.key("MetaLeft", false);
+        assert_eq!(desk.rect(id), work, "it is maximized at once");
+        let window = desk.wm.window(id).expect("window");
+        assert_eq!(desk.wm.frame_rect(window), work, "drawn settled untimed");
+        desk.wm.take_damage();
+
+        let start = Instant::now();
+        assert_eq!(
+            frame_at(&mut desk, id, start),
+            floating,
+            "from where it was"
+        );
+        let midway = frame_at(&mut desk, id, start + NORMAL / 2);
+        assert!(
+            midway.x() < floating.x() && midway.x() > work.x(),
+            "{midway:?}"
+        );
+        assert!(midway.width() > floating.width() && midway.width() < work.width());
+        let all = desk.wm.take_damage();
+        assert!(
+            all.iter()
+                .any(|rect| rect.contains(floating.x(), floating.y())
+                    && rect.contains(work.right() - 1, work.bottom() - 1)),
+            "{all:?}"
+        );
+        assert_eq!(frame_at(&mut desk, id, start + NORMAL), work);
+        assert!(!desk.wm.has_active_animations());
+        assert!(!desk.wm.take_damage().is_empty(), "its last frame is drawn");
+        desk.wm.tick(start + NORMAL);
+        assert_eq!(desk.wm.take_damage(), [], "then nothing");
+
+        // Restored mid-glide, a drag follows the pointer exactly at once.
+        desk.key("MetaLeft", true);
+        desk.key("ArrowDown", true);
+        desk.key("MetaLeft", false);
+        let later = start + Duration::from_secs(1);
+        desk.wm.tick(later);
+        assert_ne!(frame_at(&mut desk, id, later + NORMAL / 2), floating);
+        let grab = titlebar(floating);
+        desk.drag(grab, (grab.0 + 30, grab.1 + 30));
+        let window = desk.wm.window(id).expect("window");
+        assert_eq!(desk.wm.frame_rect(window), window.rect());
+        assert_eq!(window.rect().x(), floating.x() + 30);
+
+        // A screenshot settles a glide.
+        desk.key("MetaLeft", true);
+        desk.key("ArrowRight", true);
+        desk.key("MetaLeft", false);
+        desk.wm.tick(later + NORMAL);
+        desk.wm.finish_animations();
+        let window = desk.wm.window(id).expect("window");
+        assert_eq!(desk.wm.frame_rect(window), window.rect());
+    }
+
+    #[test]
+    fn a_closed_window_fades_out_where_it_was_then_is_gone() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("App");
+        desk.wm.finish_animations();
+        let rect = desk.rect(id);
+        desk.wm.take_damage();
+        assert!(desk.wm.remove_window(id));
+        assert!(desk.wm.window(id).is_none());
+        assert_eq!(desk.wm.focused(), None);
+        let (x, y) = (rect.x() + 100, rect.y() + 100);
+        assert_eq!(desk.wm.client_at(x, y), None, "nothing sees it");
+
+        let start = Instant::now();
+        assert!(desk.wm.tick(start));
+        let motion = |desk: &Desk| {
+            let closing: Vec<&Window> = desk.wm.drawn_windows().collect();
+            assert_eq!(closing.len(), 1);
+            assert!(desk.wm.is_drawn_focused(closing[0]), "drawn as it was");
+            desk.wm.window_motion(closing[0])
+        };
+        assert!(motion(&desk).opacity > 0.99);
+        desk.wm.take_damage();
+        desk.wm.tick(start + FAST / 2);
+        let midway = motion(&desk);
+        assert!(midway.opacity > 0.0 && midway.opacity < 1.0, "{midway:?}");
+        assert!(midway.scale < 1.0 && midway.scale > CLOSE_SCALE);
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|area| area.contains(rect.x(), rect.y()))
+        );
+        desk.wm.tick(start + FAST);
+        assert_eq!(desk.wm.drawn_windows().count(), 0);
+
+        // A screenshot shows it gone at once.
+        let id = desk.wm.add_window("App");
+        desk.wm.finish_animations();
+        desk.wm.remove_window(id);
+        desk.wm.finish_animations();
+        assert_eq!(desk.wm.drawn_windows().count(), 0);
+    }
+
+    #[test]
+    fn the_snap_preview_fades_in_and_out_and_the_window_glides_into_it() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Browser");
+        desk.wm.finish_animations();
+        let grab = titlebar(desk.rect(id));
+        desk.down(grab.0, grab.1);
+        desk.move_to(grab.0 - 40, grab.1);
+        desk.move_to(0, grab.1);
+        let preview = desk.wm.snap_preview().expect("snap preview");
+        let start = Instant::now();
+        desk.wm.tick(start);
+        let opacity = |desk: &Desk| desk.wm.drawn_snap_preview().map(|(_, opacity)| opacity);
+        desk.wm.tick(start + FAST / 2);
+        let midway = opacity(&desk).expect("fading in");
+        assert!(midway > 0.0 && midway < 1.0, "{midway}");
+        desk.wm.tick(start + FAST);
+        assert_eq!(desk.wm.drawn_snap_preview(), Some((preview, 1.0)));
+
+        let dragged = desk.rect(id);
+        desk.up(0, grab.1);
+        assert_eq!(desk.rect(id), preview);
+        let later = start + Duration::from_secs(1);
+        assert_eq!(frame_at(&mut desk, id, later), dragged);
+        desk.wm.tick(later + FAST / 2);
+        let (rect, fading) = desk.wm.drawn_snap_preview().expect("fading out");
+        assert_eq!(rect, preview, "where it was");
+        assert!(fading > 0.0 && fading < 1.0);
+        desk.wm.tick(later + NORMAL);
+        assert_eq!(desk.wm.drawn_snap_preview(), None);
+        assert_eq!(frame_at(&mut desk, id, later + NORMAL), preview);
+    }
+
+    #[test]
+    fn the_switcher_fades_and_dismissing_it_redraws_only_it() {
+        let mut desk = Desk::new(Theme::default());
+        let a = desk.wm.add_window("A");
+        desk.wm.add_window("B");
+        desk.wm.finish_animations();
+        let start = Instant::now();
+        desk.wm.tick(start);
+        desk.key("AltLeft", true);
+        desk.key("Tab", true);
+        let (card, _) = desk.wm.switcher_layout().expect("open");
+        desk.wm.tick(start);
+        desk.wm.tick(start + FAST / 2);
+        let midway = desk.wm.switcher_opacity();
+        assert!(midway > 0.0 && midway < 1.0, "{midway}");
+        desk.wm.tick(start + FAST);
+        desk.wm.take_damage();
+
+        desk.key("AltLeft", false);
+        assert_eq!(desk.wm.focused(), Some(a));
+        assert_eq!(desk.wm.switcher(), None);
+        let screen = Rect::new_clamped(0, 0, i32::from(WIDTH), i32::from(HEIGHT));
+        let damage = desk.wm.take_damage();
+        assert!(!damage.contains(&screen), "{damage:?}");
+        assert!(damage.iter().any(|rect| rect.contains(card.x(), card.y())));
+        let later = start + Duration::from_secs(1);
+        desk.wm.tick(later);
+        assert!(desk.wm.drawn_switcher().is_some(), "it fades out");
+        desk.wm.tick(later + FAST / 2);
+        let fading = desk.wm.switcher_opacity();
+        assert!(fading > 0.0 && fading < 1.0, "{fading}");
+        desk.wm.tick(later + FAST);
+        assert!(desk.wm.drawn_switcher().is_none());
+        let settled = later + Duration::from_secs(1);
+        desk.wm.tick(settled);
+        desk.wm.take_damage();
+        desk.wm.tick(settled);
+        assert_eq!(desk.wm.take_damage(), [], "then nothing");
+    }
+
+    #[test]
+    fn a_taskbar_button_acts_on_release_over_it_and_slid_off_is_let_go() {
+        let mut desk = Desk::new(Theme::default());
+        let a = desk.wm.add_window("A");
+        let b = desk.wm.add_window("B");
+        let pill = |desk: &Desk| {
+            let layout = desk.wm.taskbar_layout().expect("taskbar");
+            let (_, rect) = layout
+                .pills
+                .into_iter()
+                .find(|&(id, _)| id == a)
+                .expect("pill");
+            (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2)
+        };
+        let (x, y) = pill(&desk);
+        desk.down(x, y);
+        assert_eq!(desk.wm.pressed_pill(), Some(a));
+        assert_eq!(desk.wm.focused(), Some(b), "not on the press");
+        desk.move_to(x, y - 200);
+        assert_eq!(desk.wm.pressed_pill(), None, "off it, it looks let go");
+        desk.wm.take_damage();
+        desk.move_to(x, y);
+        assert_eq!(desk.wm.pressed_pill(), Some(a), "back on it, pressed");
+        assert!(desk.wm.take_damage().iter().any(|rect| rect.contains(x, y)));
+        desk.move_to(x, y - 200);
+        desk.up(x, y - 200);
+        assert_eq!(desk.wm.pressed_pill(), None);
+        assert_eq!(desk.wm.focused(), Some(b), "slid off, it is let go");
+        desk.click(x, y);
+        assert_eq!(desk.wm.focused(), Some(a));
+    }
+
+    #[test]
+    fn the_cursor_shows_what_the_pointer_can_do() {
+        let mut desk = desk_with_apps(Theme::default());
+        let id = desk.wm.add_window("App");
+        desk.wm.finish_animations();
+        let rect = desk.rect(id);
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let center = |rect: Rect| (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2);
+        let cursor_at = |desk: &mut Desk, (x, y): (i32, i32)| {
+            desk.move_to(x, y);
+            desk.wm.cursor()
+        };
+        assert_eq!(cursor_at(&mut desk, center(layout.launcher)), "pointer");
+        assert_eq!(cursor_at(&mut desk, center(layout.pills[0].1)), "pointer");
+        let (_, close) = desk
+            .wm
+            .title_buttons(rect)
+            .expect("buttons")
+            .into_iter()
+            .find(|&(button, _)| button == TitleButton::Close)
+            .expect("close");
+        assert_eq!(cursor_at(&mut desk, center(close)), "pointer");
+        let grab = (rect.x() + 200, rect.y() + TITLEBAR_HEIGHT / 2);
+        assert_eq!(cursor_at(&mut desk, grab), "default");
+        desk.down(grab.0, grab.1);
+        desk.move_to(grab.0 + 40, grab.1 + 40);
+        assert_eq!(desk.wm.cursor(), "grabbing");
+        desk.up(grab.0 + 40, grab.1 + 40);
+        assert_eq!(desk.wm.cursor(), "default");
+
+        desk.open_menu();
+        let menu = desk.menu();
+        assert_eq!(cursor_at(&mut desk, center(menu.search)), "text");
+        let item = desk.item(1);
+        assert_eq!(cursor_at(&mut desk, item), "pointer");
     }
 
     #[test]

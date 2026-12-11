@@ -16,7 +16,7 @@ use super::tokens::{
     SEGMENT_THUMB_RADIUS, TALL_ROW_HEIGHT,
 };
 use crate::damage::Rect;
-use crate::shell::{Palette, TextStyle, to_f32};
+use crate::shell::{Palette, TextStyle, to_f32, to_i32};
 
 /// A toggle switch's size.
 pub const TOGGLE_SIZE: (i32, i32) = (38, 22);
@@ -284,6 +284,24 @@ pub fn menu_row_rect_scrolled(
     row.intersect(viewport)
 }
 
+/// A segmented control's thumb at `selected` among `segments`: on one, or
+/// between the two it slides between.
+fn thumb_rect(segments: &[Option<Rect>], selected: f32) -> Option<Rect> {
+    let last = segments.len().checked_sub(1)?;
+    let selected = selected.clamp(0.0, to_f32(i32::try_from(last).unwrap_or(i32::MAX)));
+    let from = usize::try_from(to_i32(selected.floor())).unwrap_or(0);
+    let to = usize::try_from(to_i32(selected.ceil())).unwrap_or(0);
+    let (from, to) = (segments.get(from).copied()??, segments.get(to).copied()??);
+    let t = selected.fract();
+    let lerp = |a: i32, b: i32| a + to_i32((to_f32(b - a) * t).round());
+    Some(Rect::new_clamped(
+        lerp(from.x(), to.x()),
+        from.y(),
+        lerp(from.width(), to.width()),
+        from.height(),
+    ))
+}
+
 /// A faint shadow line under raised controls, and a toggle's knob shadow.
 const RAISED_EDGE: ColorU8 = ColorU8::from_rgba(0, 0, 0, 31);
 /// The hairline around raised parts in the light scheme.
@@ -302,10 +320,13 @@ pub struct Ui<'a, A> {
     clip: Rect,
     /// The pointer, in window coordinates.
     pointer: Option<(i32, i32)>,
+    /// The target the button went down on, which looks pressed while the
+    /// pointer stays on it and acts if it is let go there.
+    pressed: Option<A>,
     hits: &'a mut Vec<(Rect, A)>,
 }
 
-impl<'a, A: Copy> Ui<'a, A> {
+impl<'a, A: Copy + PartialEq> Ui<'a, A> {
     /// Draws into `pixmap`, shown at `origin` in the window and visible
     /// within `clip`; click targets go to `hits`, in window coordinates.
     pub fn new(
@@ -324,8 +345,16 @@ impl<'a, A: Copy> Ui<'a, A> {
             origin,
             clip,
             pointer,
+            pressed: None,
             hits,
         }
+    }
+
+    /// Draws the target for `pressed` pressed while the pointer is on it.
+    #[must_use]
+    pub fn with_pressed(mut self, pressed: Option<A>) -> Self {
+        self.pressed = pressed;
+        self
     }
 
     /// The pixmap being drawn, at [`Ui::scale`] pixels to a screen pixel.
@@ -363,6 +392,13 @@ impl<'a, A: Copy> Ui<'a, A> {
         };
         self.hits.push((visible, action));
         self.pointer.is_some_and(|(x, y)| visible.contains(x, y))
+    }
+
+    /// Records `rect` as a click target for `action`, as [`Ui::hit`] does,
+    /// and whether the pointer is over it and whether it is pressed on it.
+    fn press(&mut self, rect: Rect, action: A) -> (bool, bool) {
+        let hovered = self.hit(rect, action);
+        (hovered, hovered && self.pressed == Some(action))
     }
 
     /// Fills `rect` with rounded corners.
@@ -449,10 +485,13 @@ impl<'a, A: Copy> Ui<'a, A> {
     /// starts 40 pixels in; returns the color to draw its icon in, 20
     /// pixels in.
     pub fn nav_item(&mut self, rect: Rect, text: &str, selected: bool, action: A) -> ColorU8 {
-        let hovered = self.hit(rect, action);
+        let (hovered, pressed) = self.press(rect, action);
         let palette = self.palette;
         let center_y = rect.y() + rect.height() / 2;
         let radius = to_f32(PILL_RADIUS);
+        if pressed {
+            self.fill(rect, radius, palette.pressed);
+        }
         if selected {
             self.fill(rect, radius, palette.hover);
             self.fill(
@@ -675,16 +714,17 @@ impl<'a, A: Copy> Ui<'a, A> {
 
     /// A segmented control in `rect`, from its left edge: a track with one
     /// segment per option, each as wide as its label and led by its glyph
-    /// in `glyphs` when there are any, the `selected` one a raised thumb
-    /// [`SEGMENT_INSET`] inside the track. When `rect` is narrower than
-    /// that, the segments shrink alike to fit it, their labels cut short.
-    /// Clicking option `i` runs `action(i)`.
+    /// in `glyphs` when there are any, the `selected` one under a raised
+    /// thumb [`SEGMENT_INSET`] inside the track. `selected` is fractional
+    /// while the thumb slides from one option to another. When `rect` is
+    /// narrower than that, the segments shrink alike to fit it, their
+    /// labels cut short. Clicking option `i` runs `action(i)`.
     pub fn segmented(
         &mut self,
         rect: Rect,
         options: &[&str],
         glyphs: &[Glyph],
-        selected: usize,
+        selected: f32,
         action: impl Fn(usize) -> A,
     ) {
         let palette = self.palette;
@@ -706,38 +746,59 @@ impl<'a, A: Copy> Ui<'a, A> {
         };
         let thumb = to_f32(SEGMENT_THUMB_RADIUS);
         let mut end = 0;
-        for (position, (option, width)) in options.iter().zip(widths).enumerate() {
-            let left = fit(end);
-            end += width;
-            let Some(segment) = Rect::new(
-                rect.x() + SEGMENT_INSET + left,
-                rect.y() + SEGMENT_INSET,
-                fit(end) - left,
-                rect.height() - 2 * SEGMENT_INSET,
-            ) else {
+        let segments: Vec<Option<Rect>> = widths
+            .iter()
+            .map(|width| {
+                let left = fit(end);
+                end += width;
+                Rect::new(
+                    rect.x() + SEGMENT_INSET + left,
+                    rect.y() + SEGMENT_INSET,
+                    fit(end) - left,
+                    rect.height() - 2 * SEGMENT_INSET,
+                )
+            })
+            .collect();
+        let states: Vec<(bool, bool)> = (0..)
+            .zip(&segments)
+            .map(|(position, segment)| {
+                segment.map_or((false, false), |segment| {
+                    self.press(segment, action(position))
+                })
+            })
+            .collect();
+        let chosen = to_i32(selected.round());
+        for ((position, segment), &(_, pressed)) in (0..).zip(&segments).zip(&states) {
+            if let Some(segment) = segment.filter(|_| pressed && position != chosen) {
+                self.fill(segment, thumb, palette.pressed);
+            }
+        }
+        if let Some(segment) = thumb_rect(&segments, selected) {
+            if palette.dark {
+                self.fill(segment, thumb, ColorU8::from_rgba(255, 255, 255, 26));
+            } else {
+                self.fill(segment.translate(0, 1), thumb, LIGHT_EDGE);
+                self.fill(segment, thumb, palette.card);
+                self.outline(segment, thumb, LIGHT_EDGE);
+            }
+        }
+        for (((position, option), segment), &(hovered, _)) in
+            (0..).zip(options).zip(&segments).zip(&states)
+        {
+            let Some(segment) = *segment else {
                 continue;
             };
-            let hovered = self.hit(segment, action(position));
-            let (style, color) = if position == selected {
-                if palette.dark {
-                    self.fill(segment, thumb, ColorU8::from_rgba(255, 255, 255, 26));
-                } else {
-                    self.fill(segment.translate(0, 1), thumb, LIGHT_EDGE);
-                    self.fill(segment, thumb, palette.card);
-                    self.outline(segment, thumb, LIGHT_EDGE);
-                }
-                (STRONG, palette.text)
+            let color = if position == chosen {
+                palette.text
             } else if hovered {
-                (STRONG, with_alpha(palette.text, 217))
+                with_alpha(palette.text, 217)
             } else {
-                (STRONG, palette.text_muted)
+                palette.text_muted
             };
-            self.segment_content(
-                segment,
-                option,
-                glyphs.get(position).copied(),
-                (style, color),
-            );
+            let glyph = usize::try_from(position)
+                .ok()
+                .and_then(|position| glyphs.get(position).copied());
+            self.segment_content(segment, option, glyph, (STRONG, color));
         }
     }
 
@@ -781,18 +842,20 @@ impl<'a, A: Copy> Ui<'a, A> {
             2 * radius + 8,
             2 * radius + 8,
         );
-        let hovered = self.hit(rect, action);
+        let (hovered, pressed) = self.press(rect, action);
         let (x, y) = (to_f32(center.0), to_f32(center.1));
         let transform = self.transform();
-        let radius = to_f32(radius);
         let ring = match (selected, hovered) {
             (true, _) => Some(color),
             (false, true) => Some(with_alpha(self.palette.text, 38)),
             (false, false) => None,
         };
         if let Some(ring) = ring {
-            draw::stroke_circle(self.pixmap, (x, y), radius + 4.0, 2.0, ring, transform);
+            let reach = to_f32(radius) + 4.0;
+            draw::stroke_circle(self.pixmap, (x, y), reach, 2.0, ring, transform);
         }
+        // Pressed, it sinks a pixel into its ring.
+        let radius = to_f32(radius - i32::from(pressed));
         draw::fill_circle(self.pixmap, (x, y), radius, color, transform);
         let edge = ColorU8::from_rgba(0, 0, 0, 31);
         draw::stroke_circle(self.pixmap, (x, y), radius - 0.5, 1.0, edge, transform);
@@ -854,42 +917,51 @@ impl<'a, A: Copy> Ui<'a, A> {
 
     /// A raised button filling `rect`.
     pub fn button(&mut self, rect: Rect, text: &str, action: A) {
-        let hovered = self.hit(rect, action);
+        let (hovered, pressed) = self.press(rect, action);
         let palette = self.palette;
         let radius = to_f32(CONTROL_RADIUS);
         self.fill(rect.translate(0, 1), radius, RAISED_EDGE);
         self.fill(rect, radius, palette.card);
-        if hovered {
+        if pressed {
+            self.fill(rect, radius, palette.pressed);
+        } else if hovered {
             self.fill(rect, radius, palette.hover);
         }
         self.outline(rect, radius, palette.border);
         self.label_in(text, rect, STRONG, palette.text, true);
     }
 
+    /// The width a [`Ui::pill`] of `text` takes.
+    pub fn pill_width(&mut self, text: &str) -> i32 {
+        self.text_width(text, BADGE) + 16
+    }
+
     /// A small rounded badge from `x`, centered on `center_y` and tinted
     /// with `color`; returns its width.
     pub fn pill(&mut self, text: &str, (x, center_y): (i32, i32), color: ColorU8) -> i32 {
-        let width = self.text_width(text, BADGE) + 16;
+        let width = self.pill_width(text);
         let rect = Rect::new_clamped(x, center_y - 10, width, 20);
         self.fill(rect, 10.0, with_alpha(color, 36));
         self.label_in(text, rect, BADGE, color, true);
         width
     }
 
-    /// A flat square button showing `glyph`: lit when hovered, tinted in
-    /// the accent when `on`. Without an action it is disabled: faint, and
-    /// never hit.
+    /// A flat square button showing `glyph`: lit when hovered, darker
+    /// while pressed, tinted in the accent when `on`. Without an action it
+    /// is disabled: faint, and never hit.
     pub fn tool_button(&mut self, rect: Rect, glyph: Glyph, on: bool, action: Option<A>) {
         let palette = self.palette;
-        let hovered = match action {
-            Some(action) => self.hit(rect, action),
-            None => false,
+        let (hovered, pressed) = match action {
+            Some(action) => self.press(rect, action),
+            None => (false, false),
         };
         let radius = to_f32(CONTROL_RADIUS);
         if on {
             self.fill(rect, radius, with_alpha(palette.accent, 34));
         }
-        if hovered {
+        if pressed {
+            self.fill(rect, radius, palette.pressed);
+        } else if hovered {
             self.fill(rect, radius, palette.hover);
         }
         let color = match (action.is_some(), on) {
@@ -901,22 +973,15 @@ impl<'a, A: Copy> Ui<'a, A> {
         self.glyph(glyph, center, color);
     }
 
-    /// A text field's frame: a quiet well at rest, and when `focused` a
-    /// card with a 2 pixel accent ring inside its edge.
+    /// A text field's frame: a quiet well at rest, and when `focused`
+    /// [`draw::focused_field`]'s ring.
     pub fn field(&mut self, rect: Rect, radius: i32, focused: bool) {
         let transform = self.transform();
         let palette = self.palette;
         let radius = to_f32(radius);
         if focused {
-            self.fill(rect, radius, palette.card);
-            draw::stroke_rounded(
-                self.pixmap,
-                rect,
-                [radius; 4],
-                2.0,
-                palette.accent,
-                transform,
-            );
+            let colors = (palette.card, palette.accent);
+            draw::focused_field(self.pixmap, rect, radius, colors, transform);
         } else {
             self.fill(rect, radius, palette.hover);
         }
@@ -1400,6 +1465,58 @@ mod tests {
         }
     }
 
+    /// A button held down looks pressed while the pointer is on it, and
+    /// only hovered once it slides off and back over another.
+    #[test]
+    fn a_held_button_looks_pressed_only_while_the_pointer_is_on_it() {
+        let rect = Rect::new_clamped(10, 10, 80, 28);
+        let draw = |pointer: (i32, i32), pressed: Option<u8>| {
+            let mut pixmap = Pixmap::new(100, 48).expect("pixmap");
+            let mut labels = LabelCache::new(TextRenderer::bitmap());
+            let mut hits = Vec::new();
+            let palette = ShellStyle::default().palette;
+            let window = Rect::new_clamped(0, 0, 100, 48);
+            Ui::new(
+                &mut pixmap,
+                &mut labels,
+                palette,
+                (0, 0),
+                window,
+                Some(pointer),
+                &mut hits,
+            )
+            .with_pressed(pressed)
+            .button(rect, "", 1);
+            pixmap.pixel(14, 24).expect("pixel")
+        };
+        let (on, off) = ((50, 24), (95, 45));
+        let resting = draw(off, None);
+        let hovered = draw(on, None);
+        let pressed = draw(on, Some(1));
+        assert_ne!(hovered, resting);
+        assert_ne!(pressed, hovered, "pressed is darker than hovered");
+        assert_eq!(draw(off, Some(1)), resting, "slid off, it looks let go");
+        assert_eq!(draw(on, Some(2)), hovered, "another held");
+    }
+
+    /// The thumb slides between two options through the space between
+    /// them, and rests on one.
+    #[test]
+    fn a_segmented_thumb_slides_between_options() {
+        let segments = [
+            Some(Rect::new_clamped(0, 0, 40, 20)),
+            Some(Rect::new_clamped(40, 0, 60, 20)),
+        ];
+        assert_eq!(thumb_rect(&segments, 0.0), segments[0]);
+        assert_eq!(thumb_rect(&segments, 1.0), segments[1]);
+        assert_eq!(
+            thumb_rect(&segments, 0.5),
+            Some(Rect::new_clamped(20, 0, 50, 20))
+        );
+        assert_eq!(thumb_rect(&segments, 7.0), segments[1], "kept to the last");
+        assert_eq!(thumb_rect(&[], 0.0), None);
+    }
+
     #[test]
     fn a_segmented_control_stays_inside_a_narrow_rect() {
         let mut pixmap = Pixmap::new(240, 48).expect("pixmap");
@@ -1423,7 +1540,7 @@ mod tests {
                 ui.segmented_width(&options, &[]) > rect.width(),
                 "too narrow"
             );
-            ui.segmented(rect, &options, &[], 2, |index| index);
+            ui.segmented(rect, &options, &[], 2.0, |index| index);
         }
         let targets: Vec<usize> = hits.iter().map(|&(_, index)| index).collect();
         assert_eq!(targets, [0, 1, 2, 3], "every option can be clicked");

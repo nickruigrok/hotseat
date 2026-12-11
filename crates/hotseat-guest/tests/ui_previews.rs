@@ -366,6 +366,7 @@ fn files(
     if scene != FilesScene::Menu {
         view.on_pointer(PointerEvent::Leave);
     }
+    view.finish_animations();
     draw(&mut view);
     pixmap
 }
@@ -411,6 +412,7 @@ fn desktop_files(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
 fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
+    wm.measure_menus_with(text());
     wm.set_clock("09:41");
     wm.set_apps(vec![
         app("chromium", "Chromium", "Browse the web"),

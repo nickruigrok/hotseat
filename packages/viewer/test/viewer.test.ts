@@ -208,6 +208,47 @@ describe(HotseatViewer, () => {
     }
   });
 
+  it("keeps showing the painted picture, stretched, when the screen resizes", async () => {
+    const canvas2d = stub2dContext();
+    const bitmap = { close: vi.fn<() => void>() };
+    vi.stubGlobal(
+      "createImageBitmap",
+      async () => await Promise.resolve(bitmap)
+    );
+    try {
+      const { canvas, socket } = connected();
+      socket.receive(
+        encodeFrame(config("agent", { dpr: 1, height: 600, width: 800 }))
+      );
+      socket.receive(
+        encodeFrame({
+          height: 1,
+          type: "tile",
+          webp: new Uint8Array([1]),
+          width: 1,
+          x: 0,
+          y: 0,
+        })
+      );
+      await vi.waitFor(() => {
+        expect(bitmap.close).toHaveBeenCalledOnce();
+      });
+      socket.receive(
+        encodeFrame(config("agent", { dpr: 2, height: 600, width: 800 }))
+      );
+
+      expect([canvas.width, canvas.height]).toStrictEqual([1600, 1200]);
+      const [copied, resized] = canvas2d.drawImage.mock.calls.slice(1);
+      expect(copied).toStrictEqual([canvas, 0, 0]);
+      expect(resized?.slice(1)).toStrictEqual([0, 0, 1600, 1200]);
+      expect(resized?.[0]).toBeInstanceOf(HTMLCanvasElement);
+      // A copy, whose pixels are let go once it is painted.
+      expect(resized?.[0]).toMatchObject({ height: 0, width: 0 });
+    } finally {
+      canvas2d.restore();
+    }
+  });
+
   it("paints tiles in the order they arrived, though they decode out of order", async () => {
     const canvas2d = stub2dContext();
     const bitmaps = [

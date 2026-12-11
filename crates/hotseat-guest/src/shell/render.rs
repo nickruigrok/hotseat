@@ -46,13 +46,13 @@ use super::text::{TextRenderer, TextStyle};
 use super::theme::{Palette, ShellStyle};
 use super::wm::{
     BAR, Hover, LauncherMenu, LauncherMenuLayout, MENU_HEADER_Y, MENU_RISE, MODE_DOT, MODE_DOT_GAP,
-    MODE_HEIGHT, PILL_ICON, PILL_ICON_GAP, PILL_PADDING, Placement, SHADOW_EXTENT, TitleButton,
-    Window, WindowManager, WindowMotion, pill_label_room,
+    MODE_HEIGHT, PILL_ICON, PILL_ICON_GAP, PILL_PADDING, Placement, SHADOW_EXTENT, Switcher,
+    TitleButton, Window, WindowId, WindowManager, WindowMotion, pill_label_room,
 };
 use super::{to_f32, to_i32, to_u8};
 use crate::damage::Rect;
 use crate::ui::draw::{
-    self, BADGE, BODY, CAPTION, CAPTION_STRONG, Label, LabelCache, WHITE, pixmap_height,
+    self, BADGE, BODY, CAPTION, CAPTION_STRONG, Label, LabelCache, WHITE, mix, pixmap_height,
     pixmap_width, with_alpha,
 };
 use crate::ui::icons::{self, AppIcon, Glyph};
@@ -99,6 +99,11 @@ const MICA_SATURATION: f32 = 1.35;
 const POPUP_SATURATION: f32 = 1.25;
 /// The mode pill's dot.
 const MODE_DOT_RADIUS: f32 = 3.25;
+/// How strongly an app icon shows on a window without the focus and on a
+/// minimized window's taskbar button, which step back.
+const INACTIVE_ICON: f32 = 0.6;
+/// A resting taskbar mark's ink.
+const RESTING_MARK_ALPHA: u8 = 89;
 /// The mode pill's name, and the alpha of the mode's color in its tint
 /// (light, dark) and in its hairline.
 const MODE_LABEL: TextStyle = TextStyle::new(11.0, 500);
@@ -152,6 +157,52 @@ pub struct ShellRenderer {
     animating: bool,
     /// The shadows blurred once for the theme.
     shadows: Option<Shadows>,
+    /// The open popups' frosted backdrops.
+    glass: PopupGlass,
+}
+
+/// The frosted glass behind each open popup, blurred once when it opens
+/// where it rests and kept while it stays open there, so a popup fading,
+/// rising or redrawn on hover blurs nothing again: the blur is the frame's
+/// costliest step. Kept per place, scale and tint, and let go once the
+/// popup closes or moves, or the wallpaper or anything behind a card
+/// changes.
+#[derive(Debug, Default)]
+struct PopupGlass {
+    /// Each backdrop, in buffer pixels, with where it is on the screen and
+    /// the tint it was made with.
+    frosted: Vec<((Pixmap, Rect), ColorU8)>,
+    /// The window manager's [`WindowManager::backdrop_revision`] they
+    /// were blurred from.
+    backdrop: u64,
+}
+
+impl PopupGlass {
+    /// The frosted glass for a popup resting at `rect`, as
+    /// [`Canvas::vibrancy`] makes it from what `canvas` has drawn, reused
+    /// while the popup stays there.
+    fn get(&mut self, canvas: &Canvas<'_>, rect: Rect) -> Option<&(Pixmap, Rect)> {
+        let tint = canvas.palette.popup_glass;
+        let kept = self
+            .frosted
+            .iter()
+            .position(|((_, at), kept_tint)| *at == rect && *kept_tint == tint);
+        let index = if let Some(index) = kept {
+            index
+        } else {
+            // A canvas over part of `rect` makes part of a backdrop, which
+            // no later lookup matches: it is let go after this frame.
+            let made = canvas.vibrancy(rect)?;
+            self.frosted.push((made, tint));
+            self.frosted.len() - 1
+        };
+        self.frosted.get(index).map(|(frosted, _)| frosted)
+    }
+
+    /// Lets go of every backdrop but those of popups resting at `open`.
+    fn keep(&mut self, open: &[Rect]) {
+        self.frosted.retain(|((_, at), _)| open.contains(at));
+    }
 }
 
 /// What a wallpaper is drawn for: the frame's size, the scheme, the
@@ -315,6 +366,7 @@ impl ShellRenderer {
             now: Instant::now(),
             animating: false,
             shadows: None,
+            glass: PopupGlass::default(),
         })
     }
 
@@ -328,6 +380,7 @@ impl ShellRenderer {
             self.desktop_labels.clear();
             self.spares.clear();
             self.prev_wallpaper = None;
+            self.glass = PopupGlass::default();
         }
     }
 
@@ -393,6 +446,10 @@ impl ShellRenderer {
         let active = self.prev_wallpaper.is_some() || self.accent.is_active(now);
         let redraw = active || self.animating;
         self.animating = active;
+        if redraw {
+            // Behind the popups, every pixel changes: their glass with it.
+            self.glass = PopupGlass::default();
+        }
         let (width, height) = wm.size();
         redraw.then(|| Rect::new_clamped(0, 0, width, height))
     }
@@ -447,7 +504,19 @@ impl ShellRenderer {
             self.desktop_labels.clear();
         }
         self.own_frame();
+        // The key drawn last, read before the wallpaper is taken for this
+        // frame.
+        let drawn = self.wallpaper.as_ref().map(|cached| cached.key.clone());
         let wallpaper = self.wallpaper(wm.style());
+        if resized
+            || drawn.as_ref() != Some(&wallpaper.key)
+            || self.glass.backdrop != wm.backdrop_revision()
+        {
+            self.glass = PopupGlass {
+                backdrop: wm.backdrop_revision(),
+                ..PopupGlass::default()
+            };
+        }
         let shadows = self.shadows(wm.style());
         let palette = wm.style().palette;
         let palette = palette.with_accent(self.accent.toward(palette.accent, self.now));
@@ -495,6 +564,7 @@ impl ShellRenderer {
                 &mut canvas,
                 wm,
                 &shadows,
+                &mut self.glass,
                 &mut self.labels,
                 &mut self.desktop_labels,
             );
@@ -510,6 +580,13 @@ impl ShellRenderer {
         }
         self.wallpaper = Some(wallpaper);
         self.shadows = Some(shadows);
+        let open: Vec<Rect> = wm
+            .drawn_launcher_menu()
+            .map(|(_, layout)| layout.card)
+            .into_iter()
+            .chain(wm.switcher_layout().map(|(card, _)| card))
+            .collect();
+        self.glass.keep(&open);
         rects
     }
 
@@ -856,6 +933,27 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draws `icon` filling the square `rect` at `opacity`.
+    fn icon_faded(
+        &mut self,
+        icon: &AppIcon,
+        rect: Rect,
+        dark: bool,
+        labels: &mut LabelCache,
+        opacity: f32,
+    ) {
+        if opacity >= 1.0 {
+            return self.icon(icon, rect, dark, labels);
+        }
+        if !self.visible(rect) {
+            return;
+        }
+        if let Some(mut layer) = self.layer(rect) {
+            layer.icon(icon, rect, dark, labels);
+            self.composite(&layer, opacity, Transform::identity());
+        }
+    }
+
     /// Draws `kind` centered at `center` on the screen.
     fn glyph(&mut self, kind: Glyph, center: (i32, i32), color: ColorU8) {
         let at = (center.0 - self.area.x(), center.1 - self.area.y());
@@ -1043,23 +1141,32 @@ impl<'a> Canvas<'a> {
 
     /// A frame's restrained glass edge: a dark hairline outside, or the
     /// host's border, and just inside it a light rim, brightest along the
-    /// top.
-    fn edges(&mut self, rect: Rect, radii: [f32; 4], palette: &Palette) {
+    /// top, and softer on a window without the focus, which steps back.
+    fn edges(&mut self, rect: Rect, radii: [f32; 4], palette: &Palette, focused: bool) {
         if !self.visible(rect.outset(1)) {
             return;
         }
-        let (shade, top, bottom) = if palette.dark {
-            (
+        let (shade, top, bottom) = match (palette.dark, focused) {
+            (true, true) => (
                 ColorU8::from_rgba(0, 0, 0, 166),
                 with_alpha(WHITE, 31),
                 with_alpha(WHITE, 10),
-            )
-        } else {
-            (
+            ),
+            (true, false) => (
+                ColorU8::from_rgba(0, 0, 0, 166),
+                with_alpha(WHITE, 16),
+                with_alpha(WHITE, 6),
+            ),
+            (false, true) => (
                 ColorU8::from_rgba(0, 0, 0, 31),
                 with_alpha(WHITE, 179),
                 with_alpha(WHITE, 0),
-            )
+            ),
+            (false, false) => (
+                ColorU8::from_rgba(0, 0, 0, 31),
+                with_alpha(WHITE, 102),
+                with_alpha(WHITE, 0),
+            ),
         };
         let border = palette.host_border.unwrap_or(shade);
         self.outline(rect, radii, 1.0, border);
@@ -1280,6 +1387,7 @@ fn draw_scene(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     shadows: &Shadows,
+    glass: &mut PopupGlass,
     labels: &mut LabelCache,
     desktop_labels: &mut desktop::DesktopLabels,
 ) {
@@ -1306,13 +1414,13 @@ fn draw_scene(
         canvas.wallpaper();
         desktop::draw_desktop(canvas, wm, labels, desktop_labels);
     }
-    let focused = wm.focused();
     for &window in windows.iter().skip(hidden.unwrap_or(0)) {
-        let focused = Some(window.id()) == focused;
+        let focused = wm.is_drawn_focused(window);
         // The snap preview sits under the window being dragged, which is
-        // always the focused one.
+        // always the focused one, fading in and out.
         if focused
-            && let Some(preview) = wm.snap_preview()
+            && Some(window.id()) == wm.focused()
+            && let Some((preview, opacity)) = wm.drawn_snap_preview()
             && let Some(inner) = Rect::new(
                 preview.x() + 8,
                 preview.y() + 8,
@@ -1321,8 +1429,9 @@ fn draw_scene(
             )
         {
             let radii = [to_f32(WINDOW_RADIUS); 4];
-            canvas.fill_round(inner, radii, with_alpha(palette.accent, 56));
-            canvas.outline(inner, radii, 1.0, with_alpha(palette.accent, 160));
+            let faded = |alpha: f32| with_alpha(palette.accent, to_u8(alpha * opacity));
+            canvas.fill_round(inner, radii, faded(56.0));
+            canvas.outline(inner, radii, 1.0, faded(160.0));
         }
         let shadow = if window.placement() != Placement::Normal {
             None
@@ -1341,10 +1450,10 @@ fn draw_scene(
     draw_taskbar(canvas, wm, labels);
     draw_overlays(canvas, wm);
     if wm.drawn_launcher_menu().is_some() {
-        draw_launcher_menu(canvas, wm, shadows.popup(), labels);
+        draw_launcher_menu(canvas, wm, shadows.popup(), glass, labels);
     }
-    if wm.switcher().is_some() {
-        draw_switcher(canvas, wm, shadows.popup(), labels);
+    if wm.drawn_switcher().is_some() {
+        draw_switcher(canvas, wm, shadows.popup(), glass, labels);
     }
     desktop::draw_context_menu(canvas, wm, labels);
 }
@@ -1354,7 +1463,7 @@ fn draw_scene(
 /// client area, square of the frame's rounded corners, and every pixel of
 /// it there is opaque.
 fn covers(canvas: &Canvas<'_>, wm: &WindowManager, window: &Window) -> bool {
-    let client = wm.client_rect(window);
+    let client = wm.drawn_client_rect(window);
     let Some(buffer) = window.buffer() else {
         return false;
     };
@@ -1414,7 +1523,7 @@ fn draw_moving_window(
     shadow: Option<&Shadow>,
     labels: &mut LabelCache,
 ) {
-    let rect = window.rect();
+    let rect = wm.frame_rect(window);
     let (cx, cy) = (
         to_f32(rect.x()) + to_f32(rect.width()) / 2.0,
         to_f32(rect.y()) + to_f32(rect.height()) / 2.0,
@@ -1465,7 +1574,7 @@ fn draw_window(
     shadow: Option<&Shadow>,
     labels: &mut LabelCache,
 ) {
-    let rect = window.rect();
+    let rect = wm.frame_rect(window);
     if !canvas.visible(rect.outset(SHADOW_EXTENT)) {
         return;
     }
@@ -1499,7 +1608,7 @@ fn draw_window(
         canvas.fill_round(rect, [radius; 4], palette.surface);
     }
     draw_client(canvas, wm, window, 0.0, radius);
-    canvas.edges(rect, [radius; 4], &palette);
+    canvas.edges(rect, [radius; 4], &palette, focused);
 
     let ink =
         |strong: u8, faint: u8| with_alpha(palette.text, if focused { strong } else { faint });
@@ -1565,7 +1674,8 @@ fn draw_title(
         TITLEBAR_ICON,
     );
     if icon.right() <= area.right() {
-        canvas.icon(&wm.window_icon(window), icon, palette.dark, labels);
+        let opacity = if focused { 1.0 } else { INACTIVE_ICON };
+        canvas.icon_faded(&wm.window_icon(window), icon, palette.dark, labels, opacity);
     }
     if let Some(title) = labels.get(window.title(), CAPTION_STRONG, color, room) {
         canvas.label_centered(title, x + lead, center_y);
@@ -1634,7 +1744,7 @@ fn draw_client(
     top: f32,
     bottom: f32,
 ) {
-    let client = wm.client_rect(window);
+    let client = wm.drawn_client_rect(window);
     if wm.is_borderless() {
         canvas.fill_rect(client, canvas.palette.window);
     }
@@ -1759,7 +1869,7 @@ fn draw_mode(canvas: &mut Canvas<'_>, wm: &WindowManager, pill: Rect, labels: &m
     }
     canvas.outline(pill, radii, 1.0, with_alpha(color, MODE_EDGE));
     let room = pill.width() - MODE_DOT - MODE_DOT_GAP;
-    let ink = draw::mix(palette.text, color, 0.3);
+    let ink = mix(palette.text, color, 0.3);
     let label = labels.get(mode_name(wm.mode()), MODE_LABEL, ink, room);
     let content = MODE_DOT + MODE_DOT_GAP + label.map_or(0, Label::width);
     let x = pill.x() + (pill.width() - content) / 2;
@@ -1805,13 +1915,21 @@ fn draw_pill(
     } else if wm.hover() == Some(Hover::Pill(window.id())) {
         canvas.fill_round(pill, radii, palette.hover);
     }
+    if wm.pressed_pill() == Some(window.id()) {
+        canvas.fill_round(pill, radii, palette.pressed);
+    }
     let compact = wm.taskbar_compact();
     let center_y = pill.y() + pill.height() / 2;
     let labeled_x = to_f32(pill.x() + PILL_PADDING);
     let centered_x = to_f32(pill.x() + (pill.width() - PILL_ICON) / 2);
     let icon_x = to_i32((labeled_x + (centered_x - labeled_x) * compact).round());
     let icon = Rect::new_clamped(icon_x, center_y - PILL_ICON / 2, PILL_ICON, PILL_ICON);
-    canvas.icon(&wm.window_icon(window), icon, palette.dark, labels);
+    let dimmed = if window.is_minimized() {
+        INACTIVE_ICON
+    } else {
+        1.0
+    };
+    canvas.icon_faded(&wm.window_icon(window), icon, palette.dark, labels, dimmed);
     let opacity = (1.0 - compact * 2.0).clamp(0.0, 1.0);
     if opacity > 0.0 {
         let (style, color) = match (active, window.is_minimized()) {
@@ -1844,11 +1962,12 @@ fn draw_pill(
             [1.0; 4],
         )
     {
-        let color = if accent >= 0.5 {
-            palette.accent
-        } else {
-            with_alpha(palette.text, 89)
-        };
+        // From a resting mark's quiet ink to the accent, as it glides.
+        let alpha = f32::from(RESTING_MARK_ALPHA);
+        let color = with_alpha(
+            mix(palette.text, palette.accent, accent),
+            to_u8(alpha + (255.0 - alpha) * accent),
+        );
         draw::fill_path(&mut canvas.pixmap, &mark, color, canvas.transform);
     }
 }
@@ -1877,7 +1996,7 @@ fn draw_popup(
         ),
         _ => canvas.fill_round(card, radii, palette.surface),
     }
-    canvas.edges(card, radii, palette);
+    canvas.edges(card, radii, palette, true);
     let shine = with_alpha(WHITE, if palette.dark { 34 } else { 190 });
     let rim = Rect::new_clamped(
         card.x() + radius,
@@ -1894,6 +2013,7 @@ fn draw_launcher_menu(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     shadow: Option<&Shadow>,
+    glass: &mut PopupGlass,
     labels: &mut LabelCache,
 ) {
     let Some((menu, layout)) = wm.drawn_launcher_menu() else {
@@ -1908,23 +2028,15 @@ fn draw_launcher_menu(
     if !canvas.visible(menu_area(layout.card)) {
         return;
     }
-    // Blurred from where the card is on the screen, before it is drawn:
-    // `offset` lower while it rises.
-    let behind = canvas.vibrancy(layout.card.translate(0, offset));
+    // Blurred from where the card rests on the screen, before it is
+    // drawn, once while it is open there: the few pixels lower it is while
+    // it rises don't show through the blur.
+    let behind = glass.get(canvas, layout.card);
     if rise >= 1.0 {
-        return draw_menu_card(canvas, wm, menu, &layout, shadow, behind.as_ref(), labels);
+        return draw_menu_card(canvas, wm, menu, &layout, shadow, behind, labels);
     }
     if let Some(mut layer) = canvas.layer(canvas.area.translate(0, -offset)) {
-        let behind = behind.map(|(glass, at)| (glass, at.translate(0, -offset)));
-        draw_menu_card(
-            &mut layer,
-            wm,
-            menu,
-            &layout,
-            shadow,
-            behind.as_ref(),
-            labels,
-        );
+        draw_menu_card(&mut layer, wm, menu, &layout, shadow, behind, labels);
         canvas.composite(&layer, rise, Transform::from_translate(0.0, to_f32(offset)));
     }
 }
@@ -1970,17 +2082,9 @@ fn draw_menu_search(canvas: &mut Canvas<'_>, query: &str, search: Rect, labels: 
         return;
     }
     let palette = canvas.palette;
-    // Focused: an accent edge, and a soft ring 3 pixels out around it,
-    // its corners concentric.
+    let colors = (palette.card, palette.accent);
     let radius = to_f32(PILL_RADIUS);
-    canvas.outline(
-        search.outset(3),
-        [radius + 3.0; 4],
-        3.0,
-        with_alpha(palette.accent, ACCENT_SOFT),
-    );
-    canvas.fill_round(search, [radius; 4], palette.card);
-    canvas.outline(search, [radius; 4], 1.0, palette.accent);
+    draw::focused_field(&mut canvas.pixmap, search, radius, colors, canvas.transform);
     // On a screen too narrow for its parts, the box stays empty.
     if search.width() < SEARCH_MIN_WIDTH {
         return;
@@ -2054,7 +2158,7 @@ fn draw_menu_apps(
             continue;
         }
         let radii = [to_f32(CARD_RADIUS); 4];
-        if menu.selected == Some(index) {
+        if menu.selected == Some(index) || wm.pressed_tile() == Some(index) {
             canvas.fill_round(item, radii, palette.pressed);
         } else if menu.hovered == Some(index) {
             canvas.fill_round(item, radii, palette.hover);
@@ -2105,21 +2209,52 @@ fn draw_menu_apps(
     }
 }
 
+/// The `Alt+Tab` switcher, open or fading out, over everything.
 fn draw_switcher(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     shadow: Option<&Shadow>,
+    glass: &mut PopupGlass,
     labels: &mut LabelCache,
 ) {
-    let (Some(switcher), Some((card, tiles))) = (wm.switcher(), wm.switcher_layout()) else {
+    let (Some(switcher), Some((card, tiles))) = (wm.drawn_switcher(), wm.switcher_layout()) else {
         return;
     };
-    if !canvas.visible(card.outset(SHADOW_EXTENT)) {
+    let opacity = wm.switcher_opacity();
+    if opacity <= 0.0 || !canvas.visible(card.outset(SHADOW_EXTENT)) {
         return;
     }
+    let behind = glass.get(canvas, card);
+    if opacity >= 1.0 {
+        return draw_switcher_card(canvas, wm, switcher, (card, &tiles), shadow, behind, labels);
+    }
+    if let Some(mut layer) = canvas.layer(canvas.area) {
+        let card_and_tiles = (card, &tiles[..]);
+        draw_switcher_card(
+            &mut layer,
+            wm,
+            switcher,
+            card_and_tiles,
+            shadow,
+            behind,
+            labels,
+        );
+        canvas.composite(&layer, opacity, Transform::identity());
+    }
+}
+
+/// The switcher's card and its tiles, a preview of each window.
+fn draw_switcher_card(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    switcher: &Switcher,
+    (card, tiles): (Rect, &[(WindowId, Rect)]),
+    shadow: Option<&Shadow>,
+    behind: Option<&(Pixmap, Rect)>,
+    labels: &mut LabelCache,
+) {
     let palette = canvas.palette;
-    let behind = canvas.vibrancy(card);
-    draw_popup(canvas, &palette, card, shadow, behind.as_ref());
+    draw_popup(canvas, &palette, card, shadow, behind);
 
     for (index, (id, tile)) in tiles.iter().enumerate() {
         let Some(window) = wm.window(*id) else {
@@ -2355,7 +2490,7 @@ mod tests {
             && a.blue().abs_diff(b.blue()) <= tolerance
     }
 
-    fn window_rect(wm: &WindowManager, id: super::super::wm::WindowId) -> Rect {
+    fn window_rect(wm: &WindowManager, id: WindowId) -> Rect {
         wm.window(id).expect("window").rect()
     }
 
@@ -2432,7 +2567,7 @@ mod tests {
 
     /// The scene of a window, the desktop's icons and the Start menu, its
     /// window drawn by an app at the renderer's `scale`.
-    fn scene(scale: i32) -> (WindowManager, ShellRenderer, super::super::wm::WindowId) {
+    fn scene(scale: i32) -> (WindowManager, ShellRenderer, WindowId) {
         use crate::shell::{DesktopItem, DesktopKind};
         let mut wm = WindowManager::new(800, 600, Theme::default(), SeatMode::Human);
         let id = wm.add_window("Files");
@@ -2579,6 +2714,53 @@ mod tests {
                 assert!(near(dot, palette.accent, 16), "{scheme:?}: {dot:?}");
             }
         }
+    }
+
+    /// The Start menu's frosted glass is blurred again when the window
+    /// behind it changes, and kept while only the menu redraws itself.
+    #[test]
+    fn the_start_menus_glass_follows_the_window_behind_it() {
+        let mut wm = WindowManager::new(800, 600, Theme::default(), SeatMode::Agent);
+        let id = wm.add_window("Behind");
+        let red = ColorU8::from_rgba(220, 20, 20, 255);
+        wm.commit_client_buffer(id, solid_buffer(2000, 2000, red), &[]);
+        wm.set_apps(vec![app("Chromium", None), app("Files", None)]);
+        let mut incremental = renderer(&wm);
+        open_menu(&mut wm);
+        let damage = wm.take_damage();
+        incremental.render(&wm, &damage);
+        let card = wm.launcher_menu_layout().expect("open").card;
+        let (x, y) = (card.right() - 4, card.y() + card.height() / 2);
+        let glass = pixel(incremental.frame(), x, y).demultiply();
+        assert!(glass.red() > glass.green() + 40, "red behind: {glass:?}");
+
+        // Hovering a tile redraws only the menu: the glass is kept.
+        let revision = wm.backdrop_revision();
+        let (_, tile) = wm
+            .launcher_menu_layout()
+            .expect("open")
+            .items()
+            .nth(1)
+            .expect("a tile");
+        press(
+            &mut wm,
+            &InputEvent::PointerMove {
+                x: u16::try_from(tile.x() + 20).expect("x"),
+                y: u16::try_from(tile.y() + 4).expect("y"),
+            },
+        );
+        let damage = wm.take_damage();
+        incremental.render(&wm, &damage);
+        assert_eq!(wm.backdrop_revision(), revision);
+
+        // The window behind turns green: so does the glass.
+        let green = ColorU8::from_rgba(20, 200, 20, 255);
+        wm.commit_client_buffer(id, solid_buffer(2000, 2000, green), &[]);
+        let damage = wm.take_damage();
+        incremental.render(&wm, &damage);
+        let glass = pixel(incremental.frame(), x, y).demultiply();
+        assert!(glass.green() > glass.red() + 40, "green behind: {glass:?}");
+        assert_matches_full_redraw(&wm, &incremental);
     }
 
     /// The Start menu draws over the windows in light and dark, its

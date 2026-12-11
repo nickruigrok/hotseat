@@ -30,8 +30,9 @@ use wayland_server::{
 use super::mapping::Mapping;
 use super::shm::{BufferSpec, PixelFormat, Pool};
 use super::{
-    BufferChange, MAX_FRAME_CALLBACKS, MAX_PENDING_DAMAGE, MAX_PENDING_FRAMES, MAX_SURFACE_BYTES,
-    MAX_SURFACES, MAX_SURFACES_PER_CLIENT, Pending, Role, State, Subsurface, Surface, Xdg, keys,
+    AppCursor, BufferChange, MAX_FRAME_CALLBACKS, MAX_PENDING_DAMAGE, MAX_PENDING_FRAMES,
+    MAX_SURFACE_BYTES, MAX_SURFACES, MAX_SURFACES_PER_CLIENT, Pending, Role, State, Subsurface,
+    Surface, Xdg, keys,
 };
 use crate::damage::Rect;
 
@@ -76,6 +77,7 @@ pub(super) fn create_globals(dh: &DisplayHandle) {
     dh.create_global::<State, WlOutput, ()>(4, ());
     // 8 for `wl_pointer.axis_value120`: wheel notches apart from pixels.
     dh.create_global::<State, WlSeat, ()>(8, ());
+    super::cursor_shape::create_globals(dh);
     super::data::create_globals(dh);
     super::xdg::create_globals(dh);
 }
@@ -608,6 +610,10 @@ impl State {
         }
         if self.pointer.focus.as_ref() == Some(resource) {
             self.pointer.focus = None;
+            // The look the app set goes with it, as on leaving it.
+            if self.pointer.cursor.take().is_some() {
+                self.cursor_dirty = true;
+            }
         }
         if self.pointer.grab.as_ref() == Some(resource) {
             self.pointer.grab = None;
@@ -1026,20 +1032,13 @@ impl Dispatch<WlPointer, ()> for State {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         if let wl_pointer::Request::SetCursor {
-            serial: _,
+            serial,
             surface,
             hotspot_x,
             hotspot_y,
         } = request
         {
-            // Only the app under the pointer sets its look.
-            let focused = state
-                .pointer
-                .focus
-                .as_ref()
-                .and_then(Resource::client)
-                .is_some_and(|focus| focus == *client);
-            if !focused {
+            if !state.may_set_cursor(client, serial) {
                 return;
             }
             if let Some(surface) = &surface
@@ -1053,8 +1052,11 @@ impl Dispatch<WlPointer, ()> for State {
                     }
                 }
             }
-            state.pointer.cursor =
-                Some((surface.map(|surface| surface.id()), hotspot_x, hotspot_y));
+            state.pointer.cursor = Some(AppCursor::Surface(
+                surface.map(|surface| surface.id()),
+                hotspot_x,
+                hotspot_y,
+            ));
             state.cursor_dirty = true;
         }
     }
