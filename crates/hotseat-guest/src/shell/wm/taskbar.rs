@@ -896,14 +896,17 @@ impl WindowManager {
             (MenuCommand::UnpinFromTaskbar, MenuTarget::Pinned(id)) => self.unpin_app(&id),
             (MenuCommand::Open, MenuTarget::App(app)) => {
                 self.close_launcher_menu();
-                return Some(ShellAction::LaunchApp(app));
+                return Some(ShellAction::LaunchApp(*app));
             }
             (MenuCommand::PinToTaskbar, MenuTarget::App(app)) => {
                 self.pin_app(&app, self.pinned_apps.len(), now);
             }
             (MenuCommand::UnpinFromTaskbar, MenuTarget::App(app)) => self.unpin_app(&app.id),
             (MenuCommand::AddToDesktop, MenuTarget::App(app)) => {
-                return Some(ShellAction::AddToDesktop { app, at: None });
+                return Some(ShellAction::AddToDesktop {
+                    app: *app,
+                    at: None,
+                });
             }
             (MenuCommand::ShowDesktop, _) => self.toggle_show_desktop(),
             (MenuCommand::Settings, _) => return Some(ShellAction::OpenSettings),

@@ -17,6 +17,10 @@
 //! - **Exhausting memory or hanging**: what the programs write is kept to
 //!   [`MAX_OUTPUT`] bytes, and reading a package gives up after
 //!   [`READ_TIMEOUT`].
+//! - **Uninstalling what the Seat needs** ([`uninstall`]): only the one
+//!   package `dpkg` says owns an app's entry, checked to be a package's
+//!   name, and never one marked essential or of required or important
+//!   priority.
 
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
@@ -282,6 +286,71 @@ pub fn install(
     apt_get(&install_args(path, action))
 }
 
+/// Uninstalls, with what it brought in that nothing else needs, the one
+/// package that owns the app's entry at `entry`, as the app container
+/// sees it; its name.
+///
+/// # Errors
+///
+/// Why: no package or several own the entry, the package is one the
+/// system needs, or `apt-get` failed, as it said.
+pub fn uninstall(entry: &Path) -> Result<String, String> {
+    let owners = output(
+        Command::new("dpkg-query")
+            .arg("--search")
+            .arg("--")
+            .arg(entry),
+    )
+    .map_err(|_| "no package owns it".to_owned())?;
+    let package = owning_package(&owners, entry)?;
+    let fields = output(
+        Command::new("dpkg-query")
+            .args(["--show", "--showformat=${Essential}\n${Priority}\n", "--"])
+            .arg(&package),
+    )
+    .map_err(|error| format!("its package couldn't be read: {error}"))?;
+    if needed_by_system(&fields) {
+        return Err("it is part of the system".to_owned());
+    }
+    apt_get(&["purge", "-y", "--", &package].map(OsStr::new))?;
+    if let Err(error) = apt_get(&["autoremove", "-y"].map(OsStr::new)) {
+        tracing::warn!(%error, package, "autoremove after uninstall failed");
+    }
+    Ok(package)
+}
+
+/// The one package `dpkg-query --search` says, in `owners`, owns the file
+/// at `path`, by its name without its architecture.
+///
+/// # Errors
+///
+/// When it names none, several, or no package's name.
+pub fn owning_package(owners: &str, path: &Path) -> Result<String, String> {
+    let mut lines = owners.lines().filter(|line| !line.trim().is_empty());
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return Err("no single package owns it".to_owned());
+    };
+    let packages = line
+        .split_once(": ")
+        .filter(|(_, owned)| Path::new(owned) == path)
+        .map_or("", |(packages, _)| packages);
+    let package = packages.split(':').next().unwrap_or_default();
+    if packages.contains(", ") || !is_package_name(package) {
+        return Err("no single package owns it".to_owned());
+    }
+    Ok(package.to_owned())
+}
+
+/// Whether the package whose `${Essential}` and `${Priority}` fields are
+/// `fields`, one a line, is one the system needs.
+#[must_use]
+pub fn needed_by_system(fields: &str) -> bool {
+    let mut lines = fields.lines().map(str::trim);
+    let essential = lines.next() == Some("yes");
+    let priority = lines.next().unwrap_or_default();
+    essential || matches!(priority, "required" | "important")
+}
+
 /// `apt-get`'s arguments installing the package file at `path` as
 /// `action` has it: the same version again, or an older one, only when
 /// asked. A configuration file changed here is kept, never asked about.
@@ -322,7 +391,14 @@ fn apt_get(args: &[&OsStr]) -> Result<(), String> {
         let (mut reader, writer) = io::pipe()?;
         let mut command = Command::new("sudo");
         command
-            .args(["-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get"])
+            .args([
+                "-n",
+                "env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "apt-get",
+                "-o",
+                "DPkg::Lock::Timeout=120",
+            ])
             .args(args)
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)

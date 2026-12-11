@@ -9,9 +9,11 @@
 //!
 //! Files a viewer drops on the screen reach the app under the point as a
 //! drag that enters and drops at once: the app is offered the files'
-//! `text/uri-list` for copying, and the drop follows its answer, or a short
-//! wait for apps that take drops without one. Only one such drag runs at a
-//! time; a new one ends the last.
+//! `text/uri-list` to move or copy, and the drop follows its answer, the
+//! action it prefers, or a short wait for apps that take drops without
+//! one, which copy. The files are staged for the drop, so an app that moves
+//! them takes them out whole, and one that copies reads them where they
+//! wait. Only one such drag runs at a time; a new one ends the last.
 //!
 //! An app may drag from its own press of the primary button
 //! (`wl_data_device.start_drag`): the compositor then holds the pointer,
@@ -321,10 +323,10 @@ pub(super) struct DropOffer {
 }
 
 impl DropOffer {
-    /// Drops the offer on the app, to copy, and waits for it to finish.
-    fn release(&mut self) {
+    /// Drops the offer on the app, to `action`, and waits for it to finish.
+    fn release(&mut self, action: DndAction) {
         if self.offer.version() >= 3 {
-            self.offer.action(DndAction::Copy);
+            self.offer.action(action);
         }
         self.device.drop();
         self.dropped = true;
@@ -538,7 +540,7 @@ impl State {
         device.data_offer(&offer);
         offer.offer(URI_LIST.to_owned());
         if offer.version() >= 3 {
-            offer.source_actions(DndAction::Copy);
+            offer.source_actions(DndAction::Copy | DndAction::Move);
         }
         let serial = self.next_serial();
         device.enter(serial, &surface, sx, sy, Some(&offer));
@@ -559,7 +561,7 @@ impl State {
     /// Drops, or ends, a drag whose app took longer than it may to answer.
     pub(super) fn pump_drop(&mut self, now: Instant) {
         match &mut self.drop {
-            Some(drop) if drop.deadline <= now && !drop.dropped => drop.release(),
+            Some(drop) if drop.deadline <= now && !drop.dropped => drop.release(DndAction::Copy),
             Some(drop) if drop.deadline <= now => self.end_drop(),
             _ => {}
         }
@@ -1041,24 +1043,36 @@ impl Dispatch<WlDataOffer, Clip> for State {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            // The app takes the drop: it lands now.
+            // The app takes the drop: it lands now, to copy, when the
+            // offer is too old to agree on an action; a newer one waits for
+            // the app's actions.
             wl_data_offer::Request::Accept {
                 mime_type: Some(_), ..
-            } => {
+            } if resource.version() < 3 => {
                 if let Some(drop) = state.drop.as_mut().filter(|drop| drop.offer == *resource)
                     && !drop.dropped
                 {
-                    drop.release();
+                    drop.release(DndAction::Copy);
                 }
             }
+            // The app says what it does with the drop: it lands now, moved
+            // when the app prefers that or only moves, else copied.
             wl_data_offer::Request::SetActions {
                 dnd_actions: WEnum::Value(actions),
-                ..
-            } if actions.contains(DndAction::Copy) => {
+                preferred_action,
+            } if actions.intersects(DndAction::Copy | DndAction::Move) => {
+                let moves = actions.contains(DndAction::Move)
+                    && (!actions.contains(DndAction::Copy)
+                        || preferred_action == WEnum::Value(DndAction::Move));
+                let action = if moves {
+                    DndAction::Move
+                } else {
+                    DndAction::Copy
+                };
                 if let Some(drop) = state.drop.as_mut().filter(|drop| drop.offer == *resource)
                     && !drop.dropped
                 {
-                    drop.release();
+                    drop.release(action);
                 }
             }
             wl_data_offer::Request::Finish => {

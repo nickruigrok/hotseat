@@ -216,6 +216,9 @@ describe(Seat, () => {
     "a\nb",
     "a\u001Fb",
     "a\u007Fb",
+    ".bashrc",
+    ".ssh/id_ed25519",
+    "Documents/.hidden",
   ])("refuses the file path %j, sending nothing", async (path) => {
     const { opened, sent } = await seatOn();
     await expect(opened.files.get(path)).rejects.toThrow(RangeError);

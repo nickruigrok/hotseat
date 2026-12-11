@@ -794,6 +794,7 @@ impl<S: SystemSource> ActivityMonitor<S> {
                     checked: None,
                     danger: *command == Command::ForceQuit,
                     submenu: false,
+                    icon: None,
                     action: Action::Menu(*command),
                 }),
                 None => MenuEntry::Divider,

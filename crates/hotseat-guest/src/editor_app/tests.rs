@@ -151,21 +151,68 @@ fn ctrl_s_saves_and_the_dot_and_status_follow() {
 }
 
 #[test]
-fn an_untitled_text_is_saved_into_files_under_a_free_name() {
+fn an_untitled_text_is_saved_into_documents_under_a_free_name() {
     let folder = Folder::new("untitled");
-    std::fs::write(folder.0.join(UNTITLED), "taken").expect("writes");
+    let documents = folder.0.join("Documents");
+    std::fs::create_dir_all(&documents).expect("documents");
+    std::fs::write(documents.join(UNTITLED), "taken").expect("writes");
     let mut editor = open(None, &folder.0);
     assert_eq!(editor.title(), UNTITLED);
     type_keys(&mut editor, &[KEY_A]);
     assert!(editor.save());
     let path = editor.path().expect("has a file now").to_path_buf();
-    assert_eq!(path.parent(), Some(folder.0.as_path()));
+    assert_eq!(path.parent(), Some(documents.as_path()));
     assert_ne!(label(&path), UNTITLED, "the taken name is left alone");
     assert_eq!(editor.title(), label(&path));
     assert_eq!(std::fs::read_to_string(&path).expect("reads"), "a");
     assert_eq!(
-        std::fs::read_to_string(folder.0.join(UNTITLED)).expect("reads"),
+        std::fs::read_to_string(documents.join(UNTITLED)).expect("reads"),
         "taken"
+    );
+}
+
+#[test]
+fn a_dropped_file_opens_in_place_after_unsaved_changes_are_answered() {
+    let folder = Folder::new("dropped");
+    let notes = folder.0.join("notes.txt");
+    let dropped = folder.0.join("dropped.md");
+    std::fs::write(&notes, "text").expect("writes");
+    std::fs::write(&dropped, "# dropped").expect("writes");
+    let mut editor = open(Some(notes.clone()), &folder.0);
+    const { assert!(!TextEditor::TAKES_MOVES, "a drop is only ever copied") };
+
+    assert!(editor.on_drop(0, 0, vec![dropped.clone()], DropAction::Copy));
+    assert_eq!(
+        editor.path(),
+        Some(dropped.as_path()),
+        "clean, it opens at once"
+    );
+    assert_eq!(editor.title(), "dropped.md");
+
+    type_keys(&mut editor, &[KEY_A]);
+    assert!(editor.on_drop(0, 0, vec![notes.clone()], DropAction::Copy));
+    assert!(
+        editor.asks_to_save(),
+        "unsaved changes are asked about first"
+    );
+    assert_eq!(editor.path(), Some(dropped.as_path()));
+    assert!(editor.on_key(KEY_ESC, true, 0), "Escape keeps the text");
+    assert_eq!(editor.path(), Some(dropped.as_path()));
+    assert!(editor.dirty());
+
+    assert!(editor.on_drop(0, 0, vec![notes.clone()], DropAction::Copy));
+    editor.act(Action::GuardDiscard, (0, 0));
+    assert_eq!(
+        editor.path(),
+        Some(notes.as_path()),
+        "let go, the drop opens"
+    );
+    assert!(!editor.dirty());
+    assert_eq!(editor.take_request(), None, "and the window stays");
+    assert_eq!(
+        std::fs::read_to_string(&dropped).expect("reads"),
+        "# dropped",
+        "not saved"
     );
 }
 
@@ -212,6 +259,8 @@ fn closing_unsaved_changes_asks_first() {
 #[test]
 fn a_failed_save_keeps_the_window_open() {
     let folder = Folder::new("failed");
+    // A file where the home's Documents would be made: nowhere to save.
+    std::fs::write(folder.0.join("gone"), "").expect("writes");
     let mut editor = open(None, &folder.0.join("gone"));
     type_keys(&mut editor, &[KEY_A]);
     editor.on_close();
@@ -243,4 +292,30 @@ fn a_file_that_isnt_text_isnt_edited() {
         Ok(String::new())
     );
     assert_eq!(editor.title(), "new.md");
+}
+
+#[test]
+fn saving_a_dropped_staged_file_writes_durably_to_documents() {
+    let folder = Folder::new("staged-drop");
+    let drops = folder.0.join(".cache/hotseat-drops");
+    std::fs::create_dir_all(&drops).expect("drops");
+    let staged = drops.join("notes.txt");
+    std::fs::write(&staged, "draft").expect("writes");
+
+    let mut editor = open(None, &folder.0);
+    assert!(editor.on_drop(40, 80, vec![staged.clone()], DropAction::Copy));
+    assert_eq!(editor.title(), "notes.txt");
+    type_keys(&mut editor, &[KEY_A]);
+    assert!(editor.save());
+
+    let durable = folder.0.join("Documents/notes.txt");
+    assert_eq!(editor.path(), Some(durable.as_path()));
+    assert_eq!(
+        std::fs::read_to_string(&durable).expect("durable"),
+        "adraft"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&staged).expect("staged left untouched"),
+        "draft"
+    );
 }

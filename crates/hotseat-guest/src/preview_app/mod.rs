@@ -39,7 +39,7 @@ use crate::wayland::keys::{CONTROL, KEY_ESC, KEY_SPACE, KEY_W};
 
 pub use folder::FolderLook;
 use folder::Pick;
-pub use socket::{Ask, Listener, SOCKET, notify_selection, send, toggle};
+pub use socket::{Ask, Listener, Notifier, SOCKET, notify_selection, send, send_verified, toggle};
 
 /// The window's size when it opens.
 pub const WINDOW_SIZE: (u32, u32) = (760, 540);
@@ -66,7 +66,7 @@ pub enum Body {
     /// Text, only to read.
     Text(Box<TextView>),
     /// A folder, in Files' table.
-    Folder(FolderLook),
+    Folder(Box<FolderLook>),
     /// Its details, or none when it can't be read.
     Other(Option<Properties>),
 }
@@ -132,7 +132,7 @@ pub fn run(path: PathBuf) -> Result<(), AppError> {
 /// details are its own ([`FolderLook::summary`]).
 fn load(path: &Path, home: &Path) -> (String, Body) {
     if let Ok(folder) = FolderLook::read(path, home) {
-        return (String::new(), Body::Folder(folder));
+        return (String::new(), Body::Folder(Box::new(folder)));
     }
     let properties = properties(path);
     let details = properties
@@ -561,8 +561,8 @@ impl AppView for QuickLook {
 
     fn watch_fds(&self) -> Vec<BorrowedFd<'_>> {
         let counting = match &self.body {
-            Body::Folder(folder) => folder.wake_fd(),
-            _ => None,
+            Body::Folder(folder) => folder.wake_fds(),
+            _ => Vec::new(),
         };
         self.socket
             .iter()

@@ -130,6 +130,10 @@ in_root() {
 }
 in_root apt-get update
 in_root apt-get install --yes --no-install-recommends "${PACKAGES[@]}"
+# The folders every home keeps: the Seat's home starts with them, the guest
+# makes them in a home without them, and Files never lets them go.
+install -d -m 0755 "$root/etc/skel/Desktop" "$root/etc/skel/Documents" \
+  "$root/etc/skel/Downloads"
 in_root useradd --uid "$SEAT_UID" --user-group --create-home \
   --home-dir /home/seat --shell /usr/sbin/nologin seat
 

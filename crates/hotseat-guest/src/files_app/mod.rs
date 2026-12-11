@@ -93,7 +93,7 @@ pub enum FilesError {
 }
 
 /// Opens the Files window on `dir`, the Trash when `trash`, or else the
-/// files folder, and runs it until it is closed.
+/// Documents, and runs it until it is closed.
 ///
 /// # Errors
 ///
@@ -112,6 +112,72 @@ pub fn run(dir: Option<PathBuf>, trash: bool) -> Result<(), FilesError> {
     let view = view.with_client(client).with_quick_look(socket);
     window::run(view, WINDOW_SIZE)?;
     Ok(())
+}
+
+/// Where the image keeps what every new home starts with: building the
+/// image copies it into the Seat's home (`useradd --create-home`).
+pub const HOME_SKELETON: &str = "/etc/skel";
+
+/// The home's folder Files opens at and new text is saved in.
+pub(crate) const DOCUMENTS: &str = "Documents";
+
+/// The folders every home keeps, by name, in order: the folders the
+/// image's home skeleton at `skel` holds ([`HOME_SKELETON`]), as the
+/// image's own apps are those its own folders hold. The guest makes them
+/// in a home without them, they lead the sidebar, and they are never
+/// deleted, moved to the Trash, cut or renamed from Files, so nothing that
+/// leads to them ever breaks. Hidden folders and links are none of them.
+pub(crate) fn home_folders(skel: &Path) -> Vec<OsString> {
+    const MAX_SKEL_ENTRIES: usize = 64;
+    let Ok(dir) = open_dir(CWD, skel) else {
+        return Vec::new();
+    };
+    let Ok(listed) = Dir::read_from(&dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<OsString> = listed
+        .flatten()
+        .take(MAX_SKEL_ENTRIES)
+        .filter_map(|entry| {
+            let raw = entry.file_name();
+            let bytes = raw.to_bytes();
+            if bytes.is_empty() || bytes.starts_with(b".") {
+                return None;
+            }
+            let stat = statat(&dir, raw, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            (FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+                .then(|| OsString::from_vec(bytes.to_vec()))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Which of the home's own folders, `folders` in `home`, `path` is.
+pub(crate) fn home_folder<'a>(
+    home: &Path,
+    folders: &'a [OsString],
+    path: &Path,
+) -> Option<&'a OsStr> {
+    let name = path.file_name()?;
+    if path.parent() != Some(home) {
+        return None;
+    }
+    folders
+        .iter()
+        .find(|folder| *folder == name)
+        .map(OsString::as_os_str)
+}
+
+/// The glyph the sidebar draws the home's own folder `name` with: its own
+/// for the ones it knows, else a folder's.
+pub(crate) fn home_folder_glyph(name: &OsStr) -> Glyph {
+    match name.to_str() {
+        Some("Desktop") => Glyph::Desktop,
+        Some("Documents") => Glyph::Documents,
+        Some("Downloads") => Glyph::Download,
+        _ => Glyph::Folder,
+    }
 }
 
 /// What a listed item is, by its type or its name's extension: the
@@ -863,10 +929,10 @@ fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     })
 }
 
-/// Makes a new empty text file in `dir`, numbered if "Untitled.txt" is
-/// taken: never over anything, a link included.
-pub(crate) fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
-    claim(dir, OsStr::new(UNTITLED), false, |path| {
+/// Makes a new empty file in `dir`, numbered if `name` is taken: never
+/// over anything, a link included.
+pub(crate) fn new_file_named(dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    claim(dir, name, false, |path| {
         rustix::fs::open(
             path,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -875,6 +941,12 @@ pub(crate) fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
         .map(drop)
         .map_err(io::Error::from)
     })
+}
+
+/// Makes a new empty text file in `dir`, numbered if "Untitled.txt" is
+/// taken: never over anything, a link included.
+pub(crate) fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
+    new_file_named(dir, OsStr::new(UNTITLED))
 }
 
 /// Whether `dir` is `from` itself or inside it, resolving symlinks so an

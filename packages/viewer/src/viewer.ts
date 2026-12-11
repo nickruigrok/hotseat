@@ -417,7 +417,7 @@ export class HotseatViewer extends EventTarget {
   }
 
   /**
-   * Saves the file at `path` in the Seat's files directory to the person's
+   * Saves the file at `path` in the Seat user's home to the person's
    * computer. Rejects when not connected or the host refuses the file.
    */
   async downloadFile(path: string): Promise<void> {

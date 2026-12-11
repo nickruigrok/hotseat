@@ -1,8 +1,10 @@
 //! The built-in Text Editor (`hotseat-guest edit [path]`): a file's text
 //! in an editable [`TextView`], saved whole with `Ctrl+S` ([`save`]), and
 //! a question before unsaved changes are closed away. With no file it
-//! starts an untitled one, saved into the Seat's Files folder. It runs as
-//! the apps' user, so it can reach only what that user can.
+//! starts an untitled one, saved into the home's Documents. A file dropped
+//! on it opens in its place, after the same question when the text has
+//! unsaved changes. It runs as the apps' user, so it can reach only what
+//! that user can.
 
 mod save;
 
@@ -15,7 +17,7 @@ use tiny_skia::Pixmap;
 pub use save::save;
 
 use crate::damage::Rect;
-use crate::files_app::{UNTITLED, label, new_text_file};
+use crate::files_app::{DOCUMENTS, UNTITLED, label, new_file_named};
 use crate::mime::TEXT_EDITOR;
 use crate::ui::draw::{CAPTION, LabelCache, STRONG, with_alpha};
 use crate::ui::pane;
@@ -24,7 +26,7 @@ use crate::ui::targets::Targets;
 use crate::ui::text_view::{self, TextAction, TextError, TextView};
 use crate::ui::tokens::{TOOL_BUTTON, TOOLBAR_HEIGHT, TOOLBAR_INSET};
 use crate::ui::widgets::Ui;
-use crate::ui::window::{AppView, PointerEvent, Request};
+use crate::ui::window::{AppView, DropAction, PointerEvent, Request};
 use crate::wayland::keys::{ALT, CONTROL, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_S, KEY_W};
 
 /// The window's size when it opens.
@@ -75,8 +77,13 @@ pub struct TextEditor {
     /// The text, or why the file can't be edited.
     document: Result<TextView, TextError>,
     status: Option<Status>,
-    /// Whether it asks to save before closing.
+    /// Whether it asks to save before closing, or before opening `opening`.
     guard: bool,
+    /// A file dropped on it, opened once the question about unsaved
+    /// changes is answered.
+    opening: Option<PathBuf>,
+    /// Whether files are dragged over it, which lights it.
+    drop_over: bool,
     size: (i32, i32),
     targets: Targets<Action>,
     requests: VecDeque<Request>,
@@ -97,20 +104,15 @@ impl TextEditor {
     /// empty and is made when saved; with none, an untitled one.
     #[must_use]
     pub fn new(link: ShellLink, path: Option<PathBuf>) -> Self {
-        let document = match &path {
-            Some(path) if path.symlink_metadata().is_ok() => {
-                text_view::load(path, MAX_BYTES, false)
-                    .map(|loaded| TextView::new(loaded.text, true))
-            }
-            _ => Ok(TextView::new(String::new(), true)),
-        };
         Self {
             link,
             title: path.as_deref().map_or_else(|| UNTITLED.to_owned(), label),
+            document: load(path.as_deref()),
             path,
-            document,
             status: None,
             guard: false,
+            opening: None,
+            drop_over: false,
             size: (1, 1),
             targets: Targets::default(),
             requests: VecDeque::new(),
@@ -164,16 +166,25 @@ impl TextEditor {
         ))
     }
 
-    /// Saves the text: to its file, or else to a new untitled one in the
-    /// Files folder. Returns whether it was saved; why not shows in the
+    /// Saves the text: to its file, or else to a new untitled one in
+    /// Documents. Returns whether it was saved; why not shows in the
     /// status bar.
     pub fn save(&mut self) -> bool {
         let Ok(view) = &mut self.document else {
             return false;
         };
+        let home = &self.link.info().files_dir;
         let (path, created) = match &self.path {
-            Some(path) => (Ok(path.clone()), false),
-            None => (new_text_file(&self.link.info().files_dir), true),
+            Some(path) if !crate::files::is_staged_drop(home, path) => (Ok(path.clone()), false),
+            staged => {
+                let documents = home.join(DOCUMENTS);
+                let name = staged
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .unwrap_or_else(|| std::ffi::OsStr::new(UNTITLED));
+                let made = std::fs::create_dir_all(&documents);
+                (made.and_then(|()| new_file_named(&documents, name)), true)
+            }
         };
         let saved = path.and_then(|path| {
             if let Err(error) = save(&path, view.buffer().text().as_bytes()) {
@@ -201,10 +212,37 @@ impl TextEditor {
 
     /// Closes the window, or first asks to save unsaved changes.
     fn close(&mut self) {
+        self.opening = None;
         if self.dirty() {
             self.guard = true;
         } else {
             self.requests.push_back(Request::Close);
+        }
+    }
+
+    /// Opens the file at `path` in place of the text, or first asks to
+    /// save unsaved changes.
+    fn open(&mut self, path: PathBuf) {
+        if self.dirty() {
+            self.opening = Some(path);
+            self.guard = true;
+            return;
+        }
+        self.title = label(&path);
+        self.document = load(Some(&path));
+        self.path = Some(path);
+        self.status = None;
+    }
+
+    /// What follows the question about unsaved changes once they are
+    /// saved or let go: the dropped file opens, or else the window closes.
+    fn after_guard(&mut self) {
+        match self.opening.take() {
+            Some(path) => {
+                self.guard = false;
+                self.open(path);
+            }
+            None => self.requests.push_back(Request::Close),
         }
     }
 
@@ -226,14 +264,20 @@ impl TextEditor {
             Action::GuardSave => {
                 self.guard = false;
                 if self.save() {
-                    self.requests.push_back(Request::Close);
+                    self.after_guard();
                 }
             }
             Action::GuardDiscard => {
                 self.guard = false;
-                self.requests.push_back(Request::Close);
+                if let Ok(view) = &mut self.document {
+                    view.mark_saved();
+                }
+                self.after_guard();
             }
-            Action::GuardCancel => self.guard = false,
+            Action::GuardCancel => {
+                self.guard = false;
+                self.opening = None;
+            }
         }
     }
 
@@ -326,7 +370,22 @@ impl TextEditor {
     }
 }
 
+/// The text of the file at `path` to edit: a file not there yet, or none,
+/// starts empty and is made when saved.
+fn load(path: Option<&Path>) -> Result<TextView, TextError> {
+    match path {
+        Some(path) if path.symlink_metadata().is_ok() => {
+            text_view::load(path, MAX_BYTES, false).map(|loaded| TextView::new(loaded.text, true))
+        }
+        _ => Ok(TextView::new(String::new(), true)),
+    }
+}
+
 impl AppView for TextEditor {
+    /// It only opens what is dropped: a move would have the dragging app
+    /// delete the file being edited.
+    const TAKES_MOVES: bool = false;
+
     fn title(&self) -> &str {
         &self.title
     }
@@ -371,6 +430,12 @@ impl AppView for TextEditor {
                     ui.label_in(&message, body, STRONG, palette.text_muted, true);
                 }
             }
+            if self.drop_over {
+                let accent = ui.palette.accent;
+                let lit = body.inset(GAP);
+                ui.fill(lit, 12.0, with_alpha(accent, 20));
+                ui.outline(lit, 12.0, accent);
+            }
             self.status_bar(&mut ui, bar);
         }
         self.targets.end(hits);
@@ -413,7 +478,7 @@ impl AppView for TextEditor {
         if self.guard {
             match key {
                 KEY_ENTER | KEY_KPENTER => self.act(Action::GuardSave, (0, 0)),
-                KEY_ESC => self.guard = false,
+                KEY_ESC => self.act(Action::GuardCancel, (0, 0)),
                 _ => return false,
             }
             return true;
@@ -445,6 +510,7 @@ impl AppView for TextEditor {
     }
 
     fn on_close(&mut self) -> bool {
+        self.opening = None;
         if self.dirty() {
             self.guard = true;
             return false;
@@ -506,6 +572,24 @@ impl AppView for TextEditor {
             }
             _ => false,
         }
+    }
+
+    fn on_drag_motion(&mut self, _x: i32, _y: i32, _paths: &[PathBuf]) -> bool {
+        !std::mem::replace(&mut self.drop_over, true)
+    }
+
+    fn on_drag_leave(&mut self) -> bool {
+        std::mem::take(&mut self.drop_over)
+    }
+
+    /// Opens the first file dropped in place of the text, asking first to
+    /// save unsaved changes.
+    fn on_drop(&mut self, _x: i32, _y: i32, paths: Vec<PathBuf>, _action: DropAction) -> bool {
+        let Some(path) = paths.into_iter().next() else {
+            return false;
+        };
+        self.open(path);
+        true
     }
 
     fn take_request(&mut self) -> Option<Request> {

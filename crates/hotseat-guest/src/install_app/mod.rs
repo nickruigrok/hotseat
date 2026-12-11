@@ -6,6 +6,10 @@
 //! it goes ([`AppView::watch_fd`]), so the window answers meanwhile and
 //! sleeps while nothing happens. Once installed, the desktop's watch on
 //! the apps' folders shows a new app in the Start menu.
+//!
+//! It also uninstalls the package an app came in, once the person deletes
+//! the app from the Trash ([`run_uninstall`]), with no window: the desktop
+//! tells how it went.
 
 pub mod package;
 
@@ -22,6 +26,7 @@ use self::package::{Package, Step};
 use crate::damage::Rect;
 use crate::files_app::{label, size_label};
 use crate::shell::{TextStyle, to_f32};
+use crate::shell_ipc::ShellRequest;
 use crate::ui::draw::{
     BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache, STRONG, with_alpha, wrap_lines,
 };
@@ -34,6 +39,8 @@ use crate::ui::widgets::{PROGRESS_HEIGHT, Ui, progress_phase};
 use crate::ui::window::{AppView, Copied, PointerEvent, Request, read_wakes};
 use crate::wayland::keys::{CONTROL, KEY_C, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_W};
 
+/// The largest app entry read for its name.
+const MAX_ENTRY: u64 = 64 * 1024;
 /// The window's size when it opens.
 pub const WINDOW_SIZE: (u32, u32) = (460, 290);
 /// The window's app id, its desktop entry's.
@@ -117,6 +124,74 @@ pub struct Installer {
 /// When the desktop or its compositor can't be reached.
 pub fn run(path: &Path) -> Result<(), AppError> {
     shell_link::run(|link| Installer::new(link, path), WINDOW_SIZE)
+}
+
+/// Uninstalls the package that owns the app `id`'s entry at `entry`, as
+/// the app container sees it ([`package::uninstall`]), clears the app's
+/// folders in the home, and shows the app again
+/// ([`crate::app_trash::unhide`]): gone, or still installed when that
+/// failed. The desktop tells how it went.
+///
+/// # Errors
+///
+/// Why it wasn't uninstalled.
+pub fn run_uninstall(id: &str, entry: Option<&Path>) -> Result<(), String> {
+    let home = crate::init::seat_home(None);
+    let _lock = acquire_uninstall_lock(&home);
+    let Some(entry) = entry else {
+        crate::app_trash::sweep_data(&home, &[id]);
+        if let Err(error) = crate::app_trash::unhide(&home, id) {
+            tracing::warn!(%error, "the app's hiding entry stays");
+        }
+        return Ok(());
+    };
+    let name = crate::ui::read_file::read_regular(entry, MAX_ENTRY)
+        .ok()
+        .and_then(|read| String::from_utf8(read.bytes).ok())
+        .and_then(|text| {
+            crate::apps::parse_untrusted_entry(id, &text, &[], std::ffi::OsStr::new(""), None)
+        })
+        .map_or_else(|| id.to_owned(), |app| app.name);
+    let uninstalled = package::uninstall(entry);
+    if let Ok(package) = &uninstalled {
+        crate::app_trash::sweep_data(&home, &[id, package]);
+    }
+    if let Err(error) = crate::app_trash::unhide(&home, id) {
+        tracing::warn!(%error, "the app's hiding entry stays");
+    }
+    let message = match &uninstalled {
+        Ok(_) => format!("Uninstalled {name}"),
+        Err(reason) => format!("Couldn't uninstall {name}: {reason}"),
+    };
+    match ShellLink::connect() {
+        Ok(mut link) => {
+            let note = ShellRequest::Notify {
+                message,
+                refresh: false,
+            };
+            if let Err(error) = link.request(&note) {
+                tracing::debug!(%error, "the desktop wasn't told");
+            }
+        }
+        Err(error) => tracing::debug!(%error, "no desktop to tell"),
+    }
+    uninstalled.map(drop)
+}
+
+/// Serializes concurrent uninstalls (for example when emptying Trash with
+/// multiple package apps) so they never collide on the apt/dpkg lock.
+fn acquire_uninstall_lock(home: &Path) -> Option<std::fs::File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map_or_else(|| home.join(".cache"), std::path::PathBuf::from);
+    let _ = std::fs::create_dir_all(&dir);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("hotseat-uninstall.lock"))
+        .ok()?;
+    let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive);
+    Some(file)
 }
 
 impl Installer {

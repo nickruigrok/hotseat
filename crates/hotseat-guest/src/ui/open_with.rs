@@ -1,5 +1,5 @@
 //! A file's `Open with` submenu, the same on the desktop and in Files: the
-//! apps that open the file, its default first and marked, and, when there
+//! apps that open the file, each with its icon, its default first and marked, and, when there
 //! is a choice, `Change default…`, which turns the submenu in place into a
 //! pick of the file's default app, the current one checked.
 //!
@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use super::icons::AppIcon;
 use super::widgets::{
     MENU_PADDING, MenuEntry, MenuItem, menu_content_height, menu_heights, menu_step,
 };
@@ -116,10 +117,10 @@ pub enum Choice {
 
 /// A file's `Open with` submenu, shut until its menu's item is pointed at
 /// or chosen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpenWith {
-    /// The apps that open the file, its default first.
-    apps: Vec<FileHandler>,
+    /// The apps that open the file, its default first, and their icons.
+    apps: Vec<(FileHandler, AppIcon)>,
     /// What the pick of a new default says above the apps.
     caption: String,
     open: bool,
@@ -132,10 +133,10 @@ pub struct OpenWith {
 }
 
 impl OpenWith {
-    /// The submenu for the file at `path`, which `apps` open, its default
-    /// first; none when no app does.
+    /// The submenu for the file at `path`, which `apps` open, each with its
+    /// icon, its default first; none when no app does.
     #[must_use]
-    pub fn new(path: &Path, apps: Vec<FileHandler>) -> Option<Self> {
+    pub fn new(path: &Path, apps: Vec<(FileHandler, AppIcon)>) -> Option<Self> {
         let caption = path
             .extension()
             .and_then(|extension| extension.to_str())
@@ -257,10 +258,10 @@ impl OpenWith {
     /// instead, its current default lit, and chooses nothing.
     pub fn choose(&mut self, index: usize) -> Option<Choice> {
         if self.picking {
-            let app = self.apps.get(index.checked_sub(1)?)?;
+            let (app, _) = self.apps.get(index.checked_sub(1)?)?;
             return Some(Choice::SetDefault(app.id.clone()));
         }
-        if let Some(app) = self.apps.get(index) {
+        if let Some((app, _)) = self.apps.get(index) {
             return Some(Choice::Open(app.id.clone()));
         }
         if self.apps.len() >= 2 && index == self.apps.len() + 1 {
@@ -279,18 +280,26 @@ impl OpenWith {
         let mut entries = Vec::new();
         if self.picking {
             entries.push(MenuEntry::Caption(self.caption.as_str()));
-            for (index, app) in self.apps.iter().enumerate() {
-                entries.push(item(&app.name, None, Some(index == 0), action(index + 1)));
+            for (index, (app, icon)) in self.apps.iter().enumerate() {
+                let checked = Some(index == 0);
+                entries.push(item(
+                    &app.name,
+                    None,
+                    checked,
+                    Some(icon),
+                    action(index + 1),
+                ));
             }
         } else {
-            for (index, app) in self.apps.iter().enumerate() {
+            for (index, (app, icon)) in self.apps.iter().enumerate() {
                 let default = (index == 0).then_some(DEFAULT);
-                entries.push(item(&app.name, default, None, action(index)));
+                entries.push(item(&app.name, default, None, Some(icon), action(index)));
             }
             if self.apps.len() >= 2 {
                 entries.push(MenuEntry::Divider);
                 entries.push(item(
                     CHANGE_DEFAULT,
+                    None,
                     None,
                     None,
                     action(self.apps.len() + 1),
@@ -318,11 +327,12 @@ impl OpenWith {
     }
 }
 
-/// A plain item of the submenu.
+/// An item of the submenu, an app's with its icon.
 const fn item<'a, A>(
     label: &'a str,
     shortcut: Option<&'a str>,
     checked: Option<bool>,
+    icon: Option<&'a AppIcon>,
     action: A,
 ) -> MenuEntry<'a, A> {
     MenuEntry::Item(MenuItem {
@@ -331,6 +341,7 @@ const fn item<'a, A>(
         checked,
         danger: false,
         submenu: false,
+        icon,
         action,
     })
 }
@@ -339,12 +350,15 @@ const fn item<'a, A>(
 mod tests {
     use super::*;
 
-    fn apps(names: &[&str]) -> Vec<FileHandler> {
+    fn apps(names: &[&str]) -> Vec<(FileHandler, AppIcon)> {
         names
             .iter()
-            .map(|name| FileHandler {
-                id: name.to_lowercase(),
-                name: (*name).to_owned(),
+            .map(|name| {
+                let handler = FileHandler {
+                    id: name.to_lowercase(),
+                    name: (*name).to_owned(),
+                };
+                (handler, AppIcon::TextEditor)
             })
             .collect()
     }
@@ -387,6 +401,16 @@ mod tests {
                 "---",
                 "Change default…"
             ]
+        );
+        let icons: Vec<bool> = open_with
+            .entries(|index| index)
+            .iter()
+            .map(|entry| matches!(entry, MenuEntry::Item(MenuItem { icon: Some(_), .. })))
+            .collect();
+        assert_eq!(
+            icons,
+            [true, true, true, false, false],
+            "each app with its icon"
         );
         assert_eq!(open_with.heights().len(), 5);
         assert_eq!(open_with.choose(1), Some(Choice::Open("viewer".to_owned())));

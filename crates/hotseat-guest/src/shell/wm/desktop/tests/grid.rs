@@ -772,6 +772,28 @@ fn a_marquee_selection_supports_enter_and_f2() {
 }
 
 #[test]
+fn an_open_quick_look_follows_the_desktops_selection() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.click(desk.icon(3));
+    assert_eq!(desk.wm.take_deferred_action(), None, "none open");
+    let look = desk.wm.add_window("photo.png");
+    desk.wm.set_app_id(look, crate::preview_app::APP_ID);
+    let follows = |name: &str| Some(ShellAction::FollowSelection(super::path(name)));
+    desk.click(desk.icon(2));
+    assert_eq!(desk.wm.take_deferred_action(), follows("notes.md"));
+    desk.key("Home");
+    assert_eq!(desk.wm.take_deferred_action(), follows("Projects"));
+    desk.key("End");
+    assert_eq!(desk.wm.take_deferred_action(), follows("photo.png"));
+    desk.key("End");
+    assert_eq!(desk.wm.take_deferred_action(), None, "nothing moved");
+    // Not a shortcut, or two files at once.
+    desk.click(desk.icon(1));
+    desk.chord(&["ControlLeft"], "KeyA");
+    assert_eq!(desk.wm.take_deferred_action(), None);
+}
+
+#[test]
 fn space_shows_the_one_file_or_folder_selected_in_quick_look() {
     let mut desk = Desk::new(Theme::default(), items());
     desk.click(desk.icon(3));

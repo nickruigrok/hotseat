@@ -89,15 +89,15 @@ impl SampleHome {
     /// The person's folders and files: reports, a launch to look at,
     /// scripts, packages, archives and links.
     fn make_files(home: &Path) {
-        let files = home.join("Files");
+        let files = home.join("Documents");
         for folder in [
             "Desktop",
             "Downloads",
-            "Files/Projects/hotseat",
-            "Files/Reports/2026/Q3",
-            "Files/Reports/2026/Q4",
-            "Files/Reports/Archive",
-            "Files/Exports",
+            "Documents/Projects/hotseat",
+            "Documents/Reports/2026/Q3",
+            "Documents/Reports/2026/Q4",
+            "Documents/Reports/Archive",
+            "Documents/Exports",
         ] {
             std::fs::create_dir_all(home.join(folder)).expect("folder");
         }
@@ -160,7 +160,7 @@ impl SampleHome {
     /// an SVG, a shortcut and a file in the Trash, the sidebar's Favorites
     /// and the apps installed.
     fn make_desktop(home: &Path) {
-        let files = home.join("Files");
+        let files = home.join("Documents");
         let icons = home.join(".local/share/icons/hicolor");
         std::fs::create_dir_all(icons.join("128x128/apps")).expect("folder");
         std::fs::create_dir_all(icons.join("scalable/apps")).expect("folder");
@@ -189,8 +189,8 @@ impl SampleHome {
         std::fs::write(
             bookmarks.join("bookmarks"),
             format!(
-                "file://{home}/Desktop\nfile://{home}/Downloads\nfile://{home}/Files\n\
-                 file://{home}/Files/Projects/hotseat Hotseat\napplications:///\n",
+                "file://{home}/Desktop\nfile://{home}/Downloads\nfile://{home}/Documents\n\
+                 file://{home}/Documents/Projects/hotseat Hotseat\napplications:///\n",
                 home = home.display()
             ),
         )
@@ -227,7 +227,7 @@ impl SampleHome {
             scheme,
             viewport: Viewport::default(),
             xwayland_active: false,
-            files_dir: self.0.join("Files"),
+            files_dir: self.0.clone(),
             apps_count: 6,
             browser: "/usr/bin/chromium".to_owned(),
             version: "0.0.0".to_owned(),
@@ -276,17 +276,30 @@ const GIMP_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 <path d="M14 36 C22 26 30 30 36 14" stroke="#F7F3E8" stroke-width="4" fill="none" stroke-linecap="round"/>
 </svg>"##;
 
+impl SampleHome {
+    /// The home skeleton beside it, holding the folders every home keeps.
+    fn skeleton(&self) -> PathBuf {
+        let skel = self.0.with_extension("skel");
+        for folder in ["Desktop", "Documents", "Downloads"] {
+            std::fs::create_dir_all(skel.join(folder)).expect("skeleton");
+        }
+        skel
+    }
+}
+
 impl Drop for SampleHome {
     fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.with_extension("skel"));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-/// Files on the files folder, its reports opened in place two deep and a
+/// Files on Documents, its reports opened in place two deep and a
 /// file in them chosen, tall enough to show every kind of file below:
 /// a picture, code, a script, a link, a package and an archive.
 fn files_tree(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
     let mut view = FilesView::new(home.info(scheme), home.0.clone())
+        .with_home_skeleton(&home.skeleton())
         .with_apps_dirs(vec![home.path("apps")])
         .expand(Path::new("Reports"))
         .expand(Path::new("Reports/2026"));
@@ -307,6 +320,7 @@ fn files_tree(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
 /// Files on the Applications view.
 fn files_applications(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
     let mut view = FilesView::new(home.info(scheme), home.0.clone())
+        .with_home_skeleton(&home.skeleton())
         .with_apps_dirs(vec![home.path("apps")])
         .applications();
     view.on_focus(true);
@@ -316,7 +330,9 @@ fn files_applications(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
 
 /// Files on the Trash: a shortcut shown as its app, and a file.
 fn files_trash(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
-    let mut view = FilesView::new(home.info(scheme), home.0.clone()).trash();
+    let mut view = FilesView::new(home.info(scheme), home.0.clone())
+        .with_home_skeleton(&home.skeleton())
+        .trash();
     view.on_focus(true);
     view.finish_animations();
     app_window(scheme, &mut view, files_app::WINDOW_SIZE)
@@ -333,7 +349,7 @@ fn quick_look(
 ) -> Pixmap {
     let link = ShellLink::offline(home.info(scheme));
     let mut look =
-        QuickLook::new(link, home.path("Files/Reports/2026/Q4")).with_home(home.0.clone());
+        QuickLook::new(link, home.path("Documents/Reports/2026/Q4")).with_home(home.0.clone());
     look.show(home.path(rel));
     look.on_focus(true);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -372,7 +388,7 @@ fn click(view: &mut impl AppView, (x, y): (i32, i32)) {
 /// the header and the columns' header: Archive 2025, Brand, brief.md,
 /// logo-dark.svg.
 fn quick_look_folder(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
-    quick_look(home, scheme, "Files/Launch", |look| {
+    quick_look(home, scheme, "Documents/Launch", |look| {
         let row = |index: i32| 52 + 32 + 4 + 36 * index + 18;
         click(look, (26, row(1)));
         click(look, (320, row(3)));
@@ -382,7 +398,7 @@ fn quick_look_folder(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
 /// Quick Look on a short Markdown file and on a picture, as the folder's
 /// header frames them too.
 fn quick_look_file(home: &SampleHome, scheme: ColorScheme, name: &str) -> Pixmap {
-    let rel = format!("Files/Launch/Brand/{name}");
+    let rel = format!("Documents/Launch/Brand/{name}");
     quick_look(home, scheme, &rel, |_| {})
 }
 
@@ -449,7 +465,7 @@ fn monitor(scheme: ColorScheme) -> ActivityMonitor<Steady> {
         scheme,
         viewport: Viewport::default(),
         xwayland_active: false,
-        files_dir: PathBuf::from("/home/seat/Files"),
+        files_dir: PathBuf::from("/home/seat"),
         apps_count: 6,
         browser: "/usr/bin/chromium".to_owned(),
         version: "0.0.0".to_owned(),
@@ -499,7 +515,7 @@ fn image_viewer_empty(scheme: ColorScheme) -> Pixmap {
         scheme,
         viewport: Viewport::default(),
         xwayland_active: false,
-        files_dir: PathBuf::from("/home/seat/Files"),
+        files_dir: PathBuf::from("/home/seat"),
         apps_count: 6,
         browser: "/usr/bin/chromium".to_owned(),
         version: "0.0.0".to_owned(),
@@ -535,7 +551,7 @@ fn render_apps_previews() {
             ),
             (
                 format!("quicklook-folder-empty-{name}.png"),
-                quick_look(&home, scheme, "Files/Launch/Archive 2025", |_| {}),
+                quick_look(&home, scheme, "Documents/Launch/Archive 2025", |_| {}),
             ),
             (
                 format!("quicklook-text-{name}.png"),

@@ -290,10 +290,10 @@ fn a_folder_sorts_and_opens_its_folders_in_place_under_the_same_header() {
     let right = i32::try_from(width).expect("fits");
     assert!(click(&mut look, (right - 20, HEADER / 2)));
     assert_eq!(look.take_request(), Some(Request::Close));
-    // Under it, the table: the first row's chevron, under the columns'
-    // header, opens Sub in place.
+    // Under it, the table: the first row's chevron, in the left margin beside
+    // the icon, opens Sub in place.
     let first_row = HEADER + 32 + 4 + 18;
-    assert!(click(&mut look, (26, first_row)));
+    assert!(click(&mut look, (16, first_row)));
     assert_eq!(names(&look), ["Sub", "inner.txt", "a.txt", "b.txt"]);
     // The Name column's header sorts the other way, folders still first.
     assert!(click(&mut look, (40, HEADER + 16)));

@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, oneshot, watch};
 
+use crate::apps::Removal;
 use crate::init::SeatUser;
 pub use crate::mime::FileHandler;
 use crate::open::WebUrl;
@@ -166,6 +167,17 @@ pub enum ShellRequest {
         /// The app's desktop file id.
         app_id: String,
     },
+    /// How an installed app may be removed, by where its entry is.
+    AppRemoval {
+        /// The app's desktop file id.
+        app_id: String,
+    },
+    /// Uninstalls the package an app the app container's root installed
+    /// came in, as deleting the app from the Trash does.
+    UninstallApp {
+        /// The app's desktop file id.
+        app_id: String,
+    },
     /// Shows a short note, such as how an archive's extraction went, and
     /// lists the desktop's folder again for what it made.
     Notify {
@@ -203,6 +215,8 @@ pub enum ShellResponse {
     Info(ShellInfo),
     /// The apps that open a file, its default first.
     Handlers(Vec<FileHandler>),
+    /// How an app may be removed; none for one of the Seat image's own.
+    Removal(Option<Removal>),
     /// Why the request failed.
     Error(String),
 }
@@ -219,7 +233,7 @@ pub struct ShellInfo {
     pub viewport: Viewport,
     /// Whether an X server runs for X11 apps right now.
     pub xwayland_active: bool,
-    /// Where files put on the Seat go.
+    /// Where files put on the Seat go: the apps' home.
     pub files_dir: PathBuf,
     /// How many apps the Start menu offers.
     pub apps_count: usize,
@@ -607,7 +621,7 @@ impl ShellClient {
     pub fn request(&mut self, request: &ShellRequest) -> io::Result<ShellInfo> {
         match self.ask(request)? {
             ShellResponse::Info(info) => Ok(info),
-            ShellResponse::Handlers(_) => Err(unexpected()),
+            ShellResponse::Handlers(_) | ShellResponse::Removal(_) => Err(unexpected()),
             ShellResponse::Error(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
         }
     }
@@ -637,7 +651,23 @@ impl ShellClient {
         };
         match self.ask(&request)? {
             ShellResponse::Handlers(handlers) => Ok(handlers),
-            ShellResponse::Info(_) => Err(unexpected()),
+            ShellResponse::Info(_) | ShellResponse::Removal(_) => Err(unexpected()),
+            ShellResponse::Error(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        }
+    }
+
+    /// How the installed app `app_id` names may be removed.
+    ///
+    /// # Errors
+    ///
+    /// As [`ShellClient::request`].
+    pub fn removal(&mut self, app_id: &str) -> io::Result<Option<Removal>> {
+        let request = ShellRequest::AppRemoval {
+            app_id: app_id.to_owned(),
+        };
+        match self.ask(&request)? {
+            ShellResponse::Removal(removal) => Ok(removal),
+            ShellResponse::Info(_) | ShellResponse::Handlers(_) => Err(unexpected()),
             ShellResponse::Error(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
         }
     }
@@ -1069,7 +1099,7 @@ mod tests {
             scheme: ColorScheme::Light,
             viewport: Viewport::default(),
             xwayland_active: false,
-            files_dir: PathBuf::from("/home/seat/Files"),
+            files_dir: PathBuf::from("/home/seat"),
             apps_count: 0,
             browser: String::new(),
             version: "0.0.0".to_owned(),

@@ -40,12 +40,17 @@
 //! - [`egress`]: the apps' way out, through the host's egress proxy.
 //! - [`watch`]: folders watched for changes made anywhere, with
 //!   `inotify`.
-//! - [`install_app`]: the Package Installer, for `.deb` packages.
+//! - [`install_app`]: the Package Installer, for `.deb` packages, which
+//!   also uninstalls a package whose app was deleted from the Trash.
+//! - [`app_trash`]: apps moved to the Trash from Files, and what deleting
+//!   them removes.
 //! - [`init`]: PID 1's duties and starting apps.
 //! - [`xwayland`]: X11 apps, through Xwayland started when one connects.
 
 #[cfg(unix)]
 pub mod a11y;
+#[cfg(unix)]
+pub mod app_trash;
 pub mod apps;
 pub mod arbiter;
 #[cfg(unix)]

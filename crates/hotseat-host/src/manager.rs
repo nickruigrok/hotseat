@@ -493,9 +493,10 @@ impl SeatManager {
         })
     }
 
-    /// Writes `data` to `path` under the running Seat's files directory,
-    /// in any mode, never over a file already there when `no_replace`; the
-    /// bytes written.
+    /// Writes `data` to `path` under the running Seat user's home, in any
+    /// mode, never over a file already there when `no_replace`, and staged
+    /// for a drop on the screen rather than put in the home when `drop`;
+    /// the bytes written.
     ///
     /// # Errors
     ///
@@ -508,11 +509,12 @@ impl SeatManager {
         path: &str,
         data: Vec<u8>,
         no_replace: bool,
+        drop: bool,
     ) -> Result<u64> {
         check_file_path(path)?;
         match self
             .guest(id)?
-            .put_file(path.to_owned(), data, no_replace)
+            .put_file(path.to_owned(), data, no_replace, drop)
             .await?
         {
             FileOutcome::PutOk { bytes } => Ok(bytes),
@@ -523,7 +525,7 @@ impl SeatManager {
         }
     }
 
-    /// Reads `path` under the running Seat's files directory, in any mode.
+    /// Reads `path` under the running Seat user's home, in any mode.
     ///
     /// # Errors
     ///
@@ -793,7 +795,7 @@ async fn boot(
     Ok(conn)
 }
 
-/// Refuses a file path that would leave the Seat's files directory before
+/// Refuses a file path that would leave the Seat user's home, or reach a hidden file in it, before
 /// it reaches the guest, which checks it again.
 fn check_file_path(path: &str) -> Result<()> {
     file_path_segments(path)

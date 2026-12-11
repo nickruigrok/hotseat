@@ -190,9 +190,10 @@ mod tests {
 
     #[test]
     fn paths_round_trip_through_file_uris() {
-        let odd = OsString::from_vec(b"/home/seat/Files/q1 report%/\xC3\xBC\xFF #?.pdf".to_vec());
+        let odd =
+            OsString::from_vec(b"/home/seat/Documents/q1 report%/\xC3\xBC\xFF #?.pdf".to_vec());
         for path in [
-            PathBuf::from("/home/seat/Files/notes.md"),
+            PathBuf::from("/home/seat/Documents/notes.md"),
             PathBuf::from(odd),
         ] {
             let uri = encode(&path);
@@ -208,9 +209,9 @@ mod tests {
     #[test]
     fn uri_lists_read_as_rfc_2483_says() {
         let list = b"# dropped from the viewer\r\n\
-            file:///home/seat/Files/a.txt\r\n\
+            file:///home/seat/Documents/a.txt\r\n\
             \r\n\
-            FILE://localhost/home/seat/Files/b%20c.txt\n\
+            FILE://localhost/home/seat/Documents/b%20c.txt\n\
             file://elsewhere/etc/passwd\n\
             https://example.test/x\n\
             file:///bad%2escape%zz\n\
@@ -221,8 +222,8 @@ mod tests {
         assert_eq!(
             paths(list),
             [
-                PathBuf::from("/home/seat/Files/a.txt"),
-                PathBuf::from("/home/seat/Files/b c.txt"),
+                PathBuf::from("/home/seat/Documents/a.txt"),
+                PathBuf::from("/home/seat/Documents/b c.txt"),
                 PathBuf::from("/last"),
             ]
         );

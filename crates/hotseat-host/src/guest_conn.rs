@@ -614,8 +614,9 @@ impl GuestConn {
         }
     }
 
-    /// Writes the file at `path` under the Seat's files directory, never
-    /// over one already there when `no_replace`.
+    /// Writes the file at `path` under the Seat user's home, never over
+    /// one already there when `no_replace`, or stages it for a drop when
+    /// `drop`.
     ///
     /// # Errors
     ///
@@ -625,6 +626,7 @@ impl GuestConn {
         path: String,
         data: Vec<u8>,
         no_replace: bool,
+        drop: bool,
     ) -> Result<FileOutcome> {
         match self
             .request(|id| HostMessage::FilePut {
@@ -632,6 +634,7 @@ impl GuestConn {
                 path,
                 data,
                 no_replace,
+                drop,
             })
             .await?
         {
@@ -640,7 +643,7 @@ impl GuestConn {
         }
     }
 
-    /// Reads the file at `path` under the Seat's files directory.
+    /// Reads the file at `path` under the Seat user's home.
     ///
     /// # Errors
     ///

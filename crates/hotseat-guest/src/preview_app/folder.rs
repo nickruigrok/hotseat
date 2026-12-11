@@ -36,6 +36,7 @@ use crate::shell::{Palette, to_f32};
 use crate::ui::draw::LabelCache;
 use crate::ui::icons::Glyph;
 use crate::ui::motion::SmoothScroll;
+use crate::ui::thumbnails::Thumbnails;
 use crate::ui::widgets::Ui;
 use crate::wayland::keys::{
     CONTROL, KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_PAGEDOWN, KEY_PAGEUP, KEY_RIGHT, KEY_UP,
@@ -52,8 +53,13 @@ pub struct FolderLook {
     /// The pinned folder descriptor, opened without following links so a
     /// later path swap can never redirect refreshes outside the folder.
     root: OwnedFd,
+    /// Where it was read from, which its pictures' thumbnails are read
+    /// below, as the person's own.
+    path: PathBuf,
     /// Where shortcuts' icons are found.
     icon_dirs: Vec<PathBuf>,
+    /// The pictures' thumbnails its rows show.
+    thumbnails: Thumbnails,
     /// What it holds, arranged as Files arranges it, each folder opened in
     /// place followed by what it holds, hidden items left out as Files
     /// leaves them.
@@ -137,7 +143,9 @@ impl FolderLook {
         let counter_fd = open_dir(&root, ".").ok();
         let mut look = Self {
             root,
+            path: path.to_owned(),
             icon_dirs: apps::default_icon_dirs(home),
+            thumbnails: Thumbnails::default(),
             entries: Vec::new(),
             expanded: HashSet::new(),
             sort: (Column::Name, false),
@@ -216,36 +224,42 @@ impl FolderLook {
             .collect()
     }
 
-    /// The pipe its size's count wakes the window through, while it
-    /// counts.
+    /// The pipes its size's count, while it counts, and its thumbnails'
+    /// worker wake the window through.
     #[must_use]
-    pub fn wake_fd(&self) -> Option<BorrowedFd<'_>> {
-        match &self.size {
+    pub fn wake_fds(&self) -> Vec<BorrowedFd<'_>> {
+        let counting = match &self.size {
             Size::Counting(counter) => Some(counter.wake.as_fd()),
             Size::Known { .. } | Size::Unknown => None,
-        }
+        };
+        counting
+            .into_iter()
+            .chain(self.thumbnails.wake_fd())
+            .collect()
     }
 
-    /// Takes its size once counted; returns whether it changed. Never
-    /// waits: until the count is done, nothing changes.
+    /// Takes its size once counted and the thumbnails made since; returns
+    /// whether anything changed. Never waits: until the count is done,
+    /// its size doesn't change.
     pub fn on_counted(&mut self) -> bool {
+        let made = self.thumbnails.take_ready();
         let Size::Counting(counter) = &self.size else {
-            return false;
+            return made;
         };
         self.size = match counter.tally.try_recv() {
             Ok(tally) => Size::Known {
                 bytes: tally.bytes,
                 partial: tally.partial,
             },
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return made,
             Err(TryRecvError::Disconnected) => Size::Unknown,
         };
         true
     }
 
-    /// The table filling `area`, its folders opening in place.
+    /// The table filling `area`, matching Files' layout.
     fn table(area: Rect) -> Table {
-        Table::new(area, true)
+        Table::new(area)
     }
 
     /// The `position`th row's name.
@@ -432,6 +446,7 @@ impl FolderLook {
                     return;
                 }
                 let now = SystemTime::now();
+                self.thumbnails.begin_pass();
                 for position in table.visible(scroll, rows) {
                     let Some(entry) = self.entries.get(position) else {
                         continue;
@@ -454,8 +469,10 @@ impl FolderLook {
                         ring: selected && self.keyboard,
                         named: true,
                     };
-                    table.draw_row(ui, entry, &look, now);
+                    let thumb = table::thumb(&self.thumbnails, &self.path, entry, ui.scale());
+                    table.draw_row(ui, (entry, thumb.as_ref()), &look, now);
                 }
+                self.thumbnails.end_pass();
             },
         );
         self.layer = layer;
@@ -575,14 +592,20 @@ mod tests {
     /// through its pipe.
     fn counted(look: &mut FolderLook) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while let Some(fd) = look.wake_fd() {
+        while matches!(look.size, Size::Counting(_)) {
             assert!(Instant::now() < deadline, "the count ends");
             let timeout = Timespec {
                 tv_sec: 1,
                 tv_nsec: 0,
             };
-            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-            poll(&mut fds, Some(&timeout)).expect("polls");
+            {
+                let wakes = look.wake_fds();
+                let mut fds: Vec<PollFd<'_>> = wakes
+                    .iter()
+                    .map(|fd| PollFd::new(fd, PollFlags::IN))
+                    .collect();
+                poll(&mut fds, Some(&timeout)).expect("polls");
+            }
             look.on_counted();
         }
     }

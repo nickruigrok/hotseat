@@ -14,6 +14,15 @@ const REVOKE_DELAY_MS = 60_000;
 const MAX_NAME_ATTEMPTS = 64;
 /** What the host answers a PUT whose name is taken (`If-None-Match: *`). */
 const PRECONDITION_FAILED = 412;
+/**
+ * The header that stages an upload for a drop: it goes to a hidden folder of
+ * the Seat's own, never among the person's files, and lands only where it is
+ * dropped.
+ */
+const DROP_HEADER = "x-hotseat-drop";
+/** How many random bytes name a drop's own folder. */
+const DROP_ID_BYTES = 12;
+const HEX = 16;
 const PNG = "image/png";
 const TEXT_MIME = "text/plain;charset=utf-8";
 const CONTROL_LEFT = 0xff_e3;
@@ -43,7 +52,10 @@ const truncateUtf8 = (text: string, maxBytes: number): string => {
   return out;
 };
 
-/** Whether `path` is a valid relative file path under the Seat's files folder. */
+/**
+ * Whether `path` is a valid relative file path under the Seat user's home: no
+ * segment empty or starting with `.`, so no hidden file is ever reached.
+ */
 const isValidSeatPath = (path: string): boolean => {
   const totalBytes = utf8.encode(path).length;
   if (totalBytes === 0 || totalBytes > MAX_PATH_BYTES) {
@@ -54,8 +66,7 @@ const isValidSeatPath = (path: string): boolean => {
     return (
       len > 0 &&
       len <= MAX_NAME_BYTES &&
-      segment !== "." &&
-      segment !== ".." &&
+      !segment.startsWith(".") &&
       !FORBIDDEN_PATH_CHAR.test(segment)
     );
   });
@@ -82,12 +93,20 @@ export const filesUrl = (streamUrl: string): string => {
 
 /**
  * A file's name as one segment of a path on the Seat: separators and control
- * characters as `_`, at most 255 bytes, and never empty, `.` or `..`.
+ * characters as `_`, leading dots dropped so it is never hidden, `.` or `..`,
+ * at most 255 bytes, and never empty.
  */
 export const safeName = (name: string): string => {
-  const safe = truncateUtf8(name.replaceAll(UNSAFE, "_"), MAX_NAME_BYTES);
-  return safe === "" || safe === "." || safe === ".." ? "file" : safe;
+  const shown = name.replaceAll(UNSAFE, "_").replace(/^\.+/u, "");
+  const safe = truncateUtf8(shown, MAX_NAME_BYTES);
+  return safe === "" ? "file" : safe;
 };
+
+/** A fresh folder name for one drop's files, so drops never meet. */
+const dropFolder = (): string =>
+  [...globalThis.crypto.getRandomValues(new Uint8Array(DROP_ID_BYTES))]
+    .map((byte) => byte.toString(HEX).padStart(2, "0"))
+    .join("");
 
 /**
  * `name` numbered `count`: ` (2)`, ` (3)`… before its extension, kept
@@ -132,21 +151,31 @@ const bearer = (token: string): Record<string, string> => ({
 });
 
 /**
- * Uploads `file` as `name` numbered from `first`, never over a file already
- * there: a taken name moves on to the next number. Returns the name it took.
+ * Stages `file` for a drop as `name` numbered from `first` in the drop's own
+ * `folder`, never over a file already there: a taken name moves on to the
+ * next number. Returns the path it took, under the drop folder.
  */
 const uploadFile = async (
   base: string,
   token: string,
   file: File,
-  { name, first, signal }: { name: string; first: number; signal: AbortSignal }
+  {
+    folder,
+    name,
+    first,
+    signal,
+  }: { folder: string; name: string; first: number; signal: AbortSignal }
 ): Promise<string | null> => {
   for (let count = first; count < first + MAX_NAME_ATTEMPTS; count += 1) {
-    const candidate = numbered(name, count);
+    const candidate = `${folder}/${numbered(name, count)}`;
     // oxlint-disable-next-line no-await-in-loop -- each name waits on the last
     const response = await fetch(`${base}/${urlPath(candidate)}`, {
       body: file,
-      headers: { ...bearer(token), "if-none-match": "*" },
+      headers: {
+        ...bearer(token),
+        "if-none-match": "*",
+        [DROP_HEADER]: "1",
+      },
       method: "PUT",
       signal,
     });
@@ -158,10 +187,10 @@ const uploadFile = async (
 };
 
 /**
- * Uploads `files` to the Seat's files at `base`, each under a safe name
- * unique among them and never over a file already there, and returns the
- * paths uploaded: none over {@link MAX_FILE_BYTES}, and no more than one
- * drop carries.
+ * Stages `files` for one drop on the Seat at `base`, in a folder of the drop's
+ * own, each under a safe name unique among them, and returns the paths staged:
+ * none over {@link MAX_FILE_BYTES}, and no more than one drop carries. They
+ * land only where they are dropped, never among the person's files first.
  */
 export const uploadFiles = async (
   base: string,
@@ -174,12 +203,18 @@ export const uploadFiles = async (
     .slice(0, MAX_DROP_PATHS);
   const names = fitting.map((file) => safeName(file.name));
   const counts = firstCounts(names);
+  const folder = dropFolder();
   const uploaded = await Promise.all(
     fitting.map(async (file, index) => {
       try {
         const name = names[index] ?? "file";
         const first = counts[index] ?? 1;
-        return await uploadFile(base, token, file, { first, name, signal });
+        return await uploadFile(base, token, file, {
+          first,
+          folder,
+          name,
+          signal,
+        });
       } catch {
         return null;
       }

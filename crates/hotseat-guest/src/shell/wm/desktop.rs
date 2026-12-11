@@ -12,7 +12,7 @@ mod grid;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use hotseat_proto::{MouseButton, TaskbarPosition};
 
@@ -370,6 +370,7 @@ impl MenuLine {
                 checked: None,
                 danger: command.danger(),
                 submenu: command.opens_submenu(),
+                icon: None,
                 action: index,
             }),
             Self::Caption(text) => MenuEntry::Caption(text),
@@ -421,7 +422,7 @@ impl MenuText {
 pub(super) enum MenuTarget {
     Desktop,
     Item(String),
-    App(AppEntry),
+    App(Box<AppEntry>),
     Window(WindowId),
     Pinned(String),
     Taskbar,
@@ -454,6 +455,7 @@ fn choice_entries<A>(
                 checked: checked(index),
                 danger: false,
                 submenu: false,
+                icon: None,
                 action: action(index),
             })
         })
@@ -472,7 +474,7 @@ const fn position_label(position: TaskbarPosition) -> &'static str {
 /// The submenu beside a context menu: a file's `Open with`, the desktop's
 /// `Sort by`, or the taskbar's `Taskbar position` with the edge it is
 /// along checked, shut until its item is pointed at or chosen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Submenu {
     OpenWith(OpenWith),
     SortBy(Choices),
@@ -847,6 +849,23 @@ impl WindowManager {
     pub fn desktop_handler_icon(&self, index: usize) -> Option<&AppIcon> {
         self.desktop_items().get(index)?;
         self.desktop.handler_icons.get(index)?.as_ref()
+    }
+
+    /// The `index`th icon's file, which a thumbnail shows when it is a
+    /// picture: its path, when it last changed and its length. None for
+    /// anything but a file, or for a link.
+    #[must_use]
+    pub fn desktop_file(&self, index: usize) -> Option<(PathBuf, (SystemTime, u64))> {
+        let item = self.desktop_items().get(index)?;
+        if item.link || !matches!(item.kind, DesktopKind::File(_)) {
+            return None;
+        }
+        let seconds = Duration::from_secs(u64::try_from(item.modified).ok()?);
+        let modified = SystemTime::UNIX_EPOCH.checked_add(seconds)?;
+        Some((
+            self.desktop.dir.as_ref()?.join(&item.name),
+            (modified, item.size),
+        ))
     }
 
     /// The icon the `index`th item is drawn with: a shortcut's app's, a
@@ -1247,8 +1266,11 @@ impl WindowManager {
                 {
                     let path = dir.join(&item.name);
                     let apps = self.file_handlers(&path);
-                    open_with =
-                        OpenWith::new(&path, apps.into_iter().map(FileHandler::from).collect());
+                    let apps = apps
+                        .into_iter()
+                        .map(|app| (FileHandler::from(app), AppIcon::for_app(app)))
+                        .collect();
+                    open_with = OpenWith::new(&path, apps);
                 }
                 if open_with.is_some() {
                     open.push(MenuLine::Item(MenuCommand::OpenWith));
@@ -1386,7 +1408,8 @@ impl WindowManager {
     }
 
     /// A key while the desktop has the keyboard: the arrows move the
-    /// selection through the grid, `Enter` opens it, `Alt+Enter` shows its
+    /// selection through the grid and `Home` and `End` to its ends, which
+    /// an open Quick Look follows, `Enter` opens it, `Alt+Enter` shows its
     /// Properties card, `F2` renames it,
     /// `Ctrl+A` selects every icon, `Delete` moves the selection to the
     /// Trash, `Shift+Delete` asks to delete it for good and `Escape` clears
@@ -1430,6 +1453,10 @@ impl WindowManager {
         match code {
             "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
                 self.move_desktop_selection(code);
+                None
+            }
+            "Home" | "End" => {
+                self.select_desktop_end(code == "Home");
                 None
             }
             "Enter" | "NumpadEnter" => self
@@ -1632,8 +1659,39 @@ impl WindowManager {
             })
             .collect();
         self.desktop.selected = selected;
+        if !changed.is_empty() {
+            let follow = self.quick_look_follows();
+            self.defer_action(follow);
+        }
         for index in changed {
             self.damage_desktop_item(index);
+        }
+    }
+
+    /// While Quick Look is open, the one file or folder now selected for it
+    /// to show in place, as it follows Files' selection too.
+    fn quick_look_follows(&self) -> Option<ShellAction> {
+        if !self.windows.iter().any(super::Window::is_panel) {
+            return None;
+        }
+        let [name] = self.desktop_selection()[..] else {
+            return None;
+        };
+        let item = &self.desktop_items()[self.desktop_index(name)?];
+        let path = self.desktop.dir.as_ref()?.join(&item.name);
+        matches!(item.kind, DesktopKind::File(_) | DesktopKind::Folder)
+            .then_some(ShellAction::FollowSelection(path))
+    }
+
+    /// Selects the first or, when not `first`, the last icon on the grid.
+    fn select_desktop_end(&mut self, first: bool) {
+        let order = self.desktop_grid_order();
+        let end = if first { order.first() } else { order.last() };
+        let name = end
+            .and_then(|&index| self.desktop.items.get(index))
+            .map(|item| item.name.clone());
+        if name.is_some() {
+            self.select_desktop(name);
         }
     }
 
@@ -1756,7 +1814,7 @@ impl WindowManager {
         if self.desktop.dir.is_some() {
             groups.push(vec![MenuLine::Item(MenuCommand::AddToDesktop)]);
         }
-        self.open_context_menu((x, y), groups, MenuTarget::App(app), None, false);
+        self.open_context_menu((x, y), groups, MenuTarget::App(Box::new(app)), None, false);
     }
 
     pub(super) fn close_context_menu(&mut self) {
@@ -2180,8 +2238,9 @@ impl WindowManager {
         }
     }
 
-    /// Redraws every visible icon, each on its own.
-    fn damage_desktop(&mut self) {
+    /// Redraws every visible icon, each on its own, as when their
+    /// pictures' thumbnails are made.
+    pub fn damage_desktop(&mut self) {
         for index in 0..self.desktop_items().len() {
             self.damage_desktop_item(index);
         }

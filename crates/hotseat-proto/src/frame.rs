@@ -245,9 +245,9 @@ pub enum StreamFrame {
         /// The Opus packet.
         opus: Vec<u8>,
     },
-    /// A file under the Seat's files directory for the viewer to save.
+    /// A file under the Seat user's home for the viewer to save.
     FileDownload {
-        /// Its path under the files directory, as
+        /// Its path under the home, as
         /// [`crate::file_path_segments`] checks it.
         path: String,
     },
@@ -255,15 +255,17 @@ pub enum StreamFrame {
     Input(InputEvent),
     /// The viewer's new size.
     Resize(Viewport),
-    /// Files the viewer uploaded to the files directory, dropped at a point
-    /// on the screen: `[u16 x][u16 y][u16 count][string path]...`, 1 to
-    /// [`MAX_DROP_PATHS`] paths.
+    /// Files the viewer staged for a drop (`PUT` with `x-hotseat-drop: 1`),
+    /// dropped at a point on the screen: `[u16 x][u16 y][u16 count][string
+    /// path]...`, 1 to [`MAX_DROP_PATHS`] paths. They land only where they
+    /// are dropped: moved onto the desktop or into the folder Files shows
+    /// there, or read in place by an app that only opens them.
     FileDrop {
         /// From the left edge.
         x: u16,
         /// From the top edge.
         y: u16,
-        /// Paths under the files directory.
+        /// Paths under the drop folder, as staged.
         paths: Vec<String>,
     },
     /// A mode request (client to server) or confirmation (server to client).

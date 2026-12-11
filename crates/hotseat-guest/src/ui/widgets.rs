@@ -52,6 +52,9 @@ const MENU_CAPTION: i32 = 28;
 const MENU_DIVIDER: i32 = 9;
 const MENU_LEAD: i32 = 10;
 const MENU_CHECK_LEAD: i32 = 28;
+/// An item's icon's side, and the gap after it before the label.
+const MENU_ICON: i32 = 16;
+const MENU_ICON_GAP: i32 = 8;
 const MENU_SHORTCUT_GAP: i32 = 24;
 const MENU_CHEVRON: i32 = 18;
 /// How far a submenu overlaps its menu's edge, so the pointer never
@@ -178,6 +181,8 @@ pub struct MenuItem<'a, A> {
     pub danger: bool,
     /// Whether it opens a submenu: a chevron on the right says so.
     pub submenu: bool,
+    /// The icon drawn before its label, such as an app's.
+    pub icon: Option<&'a AppIcon>,
     /// What clicking it does.
     pub action: A,
 }
@@ -230,11 +235,7 @@ pub fn menu_width_by<A>(
     entries: &[MenuEntry<'_, A>],
     mut measure: impl FnMut(&str, TextStyle) -> i32,
 ) -> i32 {
-    let lead = if menu_checks(entries) {
-        MENU_CHECK_LEAD
-    } else {
-        MENU_LEAD
-    };
+    let (_, lead) = menu_leads(entries);
     let widest = entries
         .iter()
         .map(|entry| match entry {
@@ -1692,11 +1693,7 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         (scroll, dimmed): (i32, &[usize]),
     ) {
         let palette = self.palette;
-        let lead = if menu_checks(entries) {
-            MENU_CHECK_LEAD
-        } else {
-            MENU_LEAD
-        };
+        let (icon_at, lead) = menu_leads(entries);
         let mut above = 0;
         for (index, (entry, &height)) in entries.iter().zip(heights).enumerate() {
             let row = Rect::new_clamped(
@@ -1752,6 +1749,16 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
                         (false, true) => palette.close,
                         (false, false) => palette.text,
                     };
+                    if let Some(icon) = item.icon {
+                        let at = (row.x() + icon_at, center_y - MENU_ICON / 2);
+                        let square = Rect::new_clamped(at.0, at.1, MENU_ICON, MENU_ICON);
+                        let opacity = if dim {
+                            f32::from(DIMMED_ALPHA) / 255.0
+                        } else {
+                            1.0
+                        };
+                        self.app_icon_faded(icon, square, opacity);
+                    }
                     let room = row.width() - lead - MENU_LEAD - chevron - shortcut;
                     self.label_centered(item.label, (row.x() + lead, center_y), BODY, color, room);
                     if item.checked == Some(true) {
@@ -1851,6 +1858,25 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
 }
 
 /// Whether any of a menu's `entries` is a setting, shown with a check mark.
+/// Where a menu's items' icons start, and their labels: after the check
+/// marks' room when any item has one, and after an icon's when any has one.
+fn menu_leads<A>(entries: &[MenuEntry<'_, A>]) -> (i32, i32) {
+    let icon_at = if menu_checks(entries) {
+        MENU_CHECK_LEAD
+    } else {
+        MENU_LEAD
+    };
+    let icons = entries
+        .iter()
+        .any(|entry| matches!(entry, MenuEntry::Item(MenuItem { icon: Some(_), .. })));
+    let lead = if icons {
+        icon_at + MENU_ICON + MENU_ICON_GAP
+    } else {
+        icon_at
+    };
+    (icon_at, lead)
+}
+
 fn menu_checks<A>(entries: &[MenuEntry<'_, A>]) -> bool {
     entries.iter().any(|entry| {
         matches!(
@@ -2011,6 +2037,7 @@ mod tests {
                     checked: None,
                     danger: false,
                     submenu: false,
+                    icon: None,
                     action: index,
                 })
             })

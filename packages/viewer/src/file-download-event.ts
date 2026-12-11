@@ -4,7 +4,7 @@
  * `preventDefault()`, to save it with `HotseatViewer.downloadFile` itself.
  */
 export class SeatFileDownloadEvent extends Event {
-  /** The file's path in the Seat's files directory. */
+  /** The file's path in the Seat user's home. */
   readonly path: string;
 
   constructor(path: string) {
