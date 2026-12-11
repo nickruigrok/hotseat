@@ -1,0 +1,417 @@
+//! The Control Center: the taskbar clock's popover, with a month's
+//! calendar in UTC and quick controls for the desktop's look, the Seat's
+//! sound and a screenshot. A click on the clock opens and closes it; a
+//! press off it, `Escape`, the Start menu, a context menu or the switcher
+//! closes it, as only one of the shell's popovers is ever open. It runs
+//! nothing by itself: it changes on input, and when the clock turns a day.
+
+use std::ops::ControlFlow;
+
+use hotseat_proto::{ColorScheme, MouseButton, TaskbarPosition};
+
+use super::{Drag, Hit, SHADOW_EXTENT, ShellAction, WindowManager};
+use crate::calendar::Month;
+use crate::damage::Rect;
+use crate::ui::tokens::{CARD_INSET, CONTROL_HEIGHT};
+use crate::ui::widgets::{MENU_MARGIN, MENU_SHADOW_EXTENT};
+
+/// A day's cell in the calendar.
+pub const DAY_CELL: (i32, i32) = (38, 32);
+/// The calendar's header: the month's name, `Today`, and the arrows to
+/// the months either side, square buttons of its height.
+const HEADER: i32 = 28;
+const TODAY_WIDTH: i32 = 60;
+const HEADER_GAP: i32 = 4;
+/// The weekdays' names over the days.
+const WEEKDAYS: i32 = 22;
+/// The gap between the header and the weekdays.
+const BELOW_HEADER: i32 = 8;
+/// The gap either side of the hairline between the calendar and the
+/// controls, and above the footer.
+const SECTION_GAP: i32 = 12;
+/// The quick controls' height and the gap between them.
+const CONTROL: i32 = CONTROL_HEIGHT + 4;
+const CONTROL_GAP: i32 = 8;
+/// The footer: the mode and the screen's size.
+const FOOTER: i32 = 16;
+/// The weeks the calendar shows.
+const WEEKS: i32 = 6;
+
+/// The Control Center's width and height.
+pub const CONTROL_CENTER_SIZE: (i32, i32) = (
+    2 * CARD_INSET + 7 * DAY_CELL.0,
+    2 * CARD_INSET
+        + HEADER
+        + BELOW_HEADER
+        + WEEKDAYS
+        + WEEKS * DAY_CELL.1
+        + 2 * SECTION_GAP
+        + 1
+        + CONTROL
+        + SECTION_GAP
+        + FOOTER,
+);
+
+/// What a click on the Control Center acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlPart {
+    /// Shows the month before.
+    PreviousMonth,
+    /// Shows the month after.
+    NextMonth,
+    /// Shows this month.
+    Today,
+    /// Switches the desktop between light and dark.
+    Appearance,
+    /// Mutes the Seat's sound, or turns it back on.
+    Audio,
+    /// Closes the Control Center and starts a region screenshot.
+    Screenshot,
+}
+
+/// The open Control Center: the month its calendar shows, and the part
+/// the pointer is over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlCenter {
+    month: Month,
+    hovered: Option<ControlPart>,
+}
+
+impl ControlCenter {
+    /// The month the calendar shows.
+    #[must_use]
+    pub const fn month(&self) -> Month {
+        self.month
+    }
+
+    /// The part the pointer is over.
+    #[must_use]
+    pub const fn hovered(&self) -> Option<ControlPart> {
+        self.hovered
+    }
+}
+
+/// The Control Center's parts on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlCenterLayout {
+    /// The whole card.
+    pub card: Rect,
+    /// The month's name and year.
+    pub title: Rect,
+    pub today: Rect,
+    pub previous: Rect,
+    pub next: Rect,
+    /// The weekdays' names, Monday first.
+    pub weekdays: Rect,
+    /// The days, six weeks of [`DAY_CELL`]s.
+    pub days: Rect,
+    /// The hairline's top edge.
+    pub divider: i32,
+    pub appearance: Rect,
+    pub audio: Rect,
+    pub screenshot: Rect,
+    /// The mode and the screen's size.
+    pub footer: Rect,
+}
+
+impl ControlCenterLayout {
+    /// The `layout`'s parts a click acts on.
+    #[must_use]
+    pub const fn parts(&self) -> [(ControlPart, Rect); 6] {
+        [
+            (ControlPart::PreviousMonth, self.previous),
+            (ControlPart::NextMonth, self.next),
+            (ControlPart::Today, self.today),
+            (ControlPart::Appearance, self.appearance),
+            (ControlPart::Audio, self.audio),
+            (ControlPart::Screenshot, self.screenshot),
+        ]
+    }
+
+    /// The part at `x`, `y`.
+    #[must_use]
+    pub fn part_at(&self, x: i32, y: i32) -> Option<ControlPart> {
+        self.parts()
+            .into_iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(part, _)| part)
+    }
+
+    /// Where the part `part` is.
+    #[must_use]
+    pub fn part(&self, part: ControlPart) -> Rect {
+        self.parts()
+            .into_iter()
+            .find(|&(other, _)| other == part)
+            .map_or(self.card, |(_, rect)| rect)
+    }
+
+    /// The `cell`th day of the calendar's grid, week by week.
+    #[must_use]
+    pub fn day(&self, cell: usize) -> Rect {
+        let cell = i32::try_from(cell).unwrap_or(0);
+        Rect::new_clamped(
+            self.days.x() + cell % 7 * DAY_CELL.0,
+            self.days.y() + cell / 7 * DAY_CELL.1,
+            DAY_CELL.0,
+            DAY_CELL.1,
+        )
+    }
+
+    /// Where it draws, its shadow included.
+    #[must_use]
+    pub fn area(&self) -> Rect {
+        self.card.outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT))
+    }
+}
+
+impl WindowManager {
+    /// The open Control Center.
+    #[must_use]
+    pub const fn control_center(&self) -> Option<&ControlCenter> {
+        self.control_center.as_ref()
+    }
+
+    /// The open Control Center's parts: at the screen's right, just off
+    /// the taskbar, above it at the foot and under it at the top.
+    #[must_use]
+    pub fn control_center_layout(&self) -> Option<ControlCenterLayout> {
+        self.control_center.as_ref()?;
+        let work = self.work_area();
+        let (width, height) = CONTROL_CENTER_SIZE;
+        let x = (work.right() - MENU_MARGIN - width).max(work.x() + MENU_MARGIN);
+        let y = if self.style.taskbar == TaskbarPosition::Top {
+            work.y() + MENU_MARGIN
+        } else {
+            (work.bottom() - MENU_MARGIN - height).max(work.y())
+        };
+        let left = x + CARD_INSET;
+        let inner = width - 2 * CARD_INSET;
+        let mut top = y + CARD_INSET;
+        let next = Rect::new_clamped(left + inner - HEADER, top, HEADER, HEADER);
+        let previous = next.translate(-HEADER - HEADER_GAP, 0);
+        let today = Rect::new_clamped(
+            previous.x() - HEADER_GAP - TODAY_WIDTH,
+            top,
+            TODAY_WIDTH,
+            HEADER,
+        );
+        let title = Rect::new_clamped(left, top, today.x() - HEADER_GAP - left, HEADER);
+        top += HEADER + BELOW_HEADER;
+        let weekdays = Rect::new_clamped(left, top, inner, WEEKDAYS);
+        top += WEEKDAYS;
+        let days = Rect::new_clamped(left, top, inner, WEEKS * DAY_CELL.1);
+        top += days.height() + SECTION_GAP;
+        let divider = top;
+        top += 1 + SECTION_GAP;
+        let control = (inner - 2 * CONTROL_GAP) / 3;
+        let appearance = Rect::new_clamped(left, top, control, CONTROL);
+        let audio = appearance.translate(control + CONTROL_GAP, 0);
+        let screenshot = Rect::new_clamped(
+            audio.right() + CONTROL_GAP,
+            top,
+            left + inner - audio.right() - CONTROL_GAP,
+            CONTROL,
+        );
+        top += CONTROL + SECTION_GAP;
+        let footer = Rect::new_clamped(left, top, inner, FOOTER);
+        Some(ControlCenterLayout {
+            card: Rect::new_clamped(x, y, width, height),
+            title,
+            today,
+            previous,
+            next,
+            weekdays,
+            days,
+            divider,
+            appearance,
+            audio,
+            screenshot,
+            footer,
+        })
+    }
+
+    /// The day it is, counted from 1 January 1970, in UTC.
+    #[must_use]
+    pub const fn today(&self) -> i64 {
+        self.today
+    }
+
+    /// Whether the Seat's sound is muted.
+    #[must_use]
+    pub const fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// Shows the Seat's sound as `muted`, or on.
+    pub fn set_muted(&mut self, muted: bool) {
+        if self.muted != muted {
+            self.muted = muted;
+            self.damage_control_center();
+        }
+    }
+
+    /// The Control Center's part held down while the pointer is on it,
+    /// which looks pressed.
+    #[must_use]
+    pub fn pressed_control(&self) -> Option<ControlPart> {
+        let Some(Drag::Control(part)) = self.drag else {
+            return None;
+        };
+        let (x, y) = self.pointer;
+        (self.control_center_layout()?.part_at(x, y) == Some(part)).then_some(part)
+    }
+
+    /// A click on the clock: opens the Control Center at this month, or
+    /// closes it.
+    pub(super) fn toggle_control_center(&mut self) {
+        if self.control_center.is_some() {
+            self.close_control_center();
+            return;
+        }
+        self.dismiss_switcher();
+        self.close_launcher_menu();
+        self.close_context_menu();
+        self.control_center = Some(ControlCenter {
+            month: Month::of(self.today),
+            hovered: None,
+        });
+        self.damage_control_center();
+        self.damage_clock();
+    }
+
+    /// Closes the Control Center.
+    pub(super) fn close_control_center(&mut self) {
+        if self.control_center.is_some() {
+            self.damage_control_center();
+            self.control_center = None;
+            if matches!(self.drag, Some(Drag::Control(_))) {
+                self.drag = None;
+            }
+            self.damage_clock();
+        }
+    }
+
+    /// Lights the part under `x`, `y`.
+    pub(super) fn hover_control_center(&mut self, x: i32, y: i32) {
+        let hovered = self
+            .control_center_layout()
+            .and_then(|layout| layout.part_at(x, y));
+        if let Some(center) = &mut self.control_center
+            && center.hovered != hovered
+        {
+            center.hovered = hovered;
+            self.damage_control_center();
+        }
+    }
+
+    /// A press on `hit` while the Control Center is open: on it, it takes
+    /// the press, and a part pressed with the primary button acts on
+    /// release over it; a click on the clock leaves it for the clock to
+    /// close; anywhere else, it closes, and the press goes on to do what
+    /// it does.
+    pub(super) fn press_control_center(
+        &mut self,
+        hit: Hit,
+        (x, y): (i32, i32),
+        button: MouseButton,
+    ) -> ControlFlow<()> {
+        let Some(layout) = self.control_center_layout() else {
+            return ControlFlow::Continue(());
+        };
+        match hit {
+            Hit::ControlCenter => {
+                if button == MouseButton::Left
+                    && let Some(part) = layout.part_at(x, y)
+                {
+                    self.drag = Some(Drag::Control(part));
+                    self.damage_control_center();
+                }
+                ControlFlow::Break(())
+            }
+            Hit::Clock if button == MouseButton::Left => ControlFlow::Continue(()),
+            _ => {
+                self.close_control_center();
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    /// Lets go of `part`, held down: released over it, it acts.
+    pub(super) fn release_control(
+        &mut self,
+        part: ControlPart,
+        x: i32,
+        y: i32,
+    ) -> Option<ShellAction> {
+        self.damage_control_center();
+        self.hover_control_center(x, y);
+        let layout = self.control_center_layout()?;
+        if layout.part_at(x, y) != Some(part) {
+            return None;
+        }
+        match part {
+            ControlPart::PreviousMonth | ControlPart::NextMonth | ControlPart::Today => {
+                let today = Month::of(self.today);
+                if let Some(center) = &mut self.control_center {
+                    center.month = match part {
+                        ControlPart::PreviousMonth => center.month.previous(),
+                        ControlPart::NextMonth => center.month.next(),
+                        _ => today,
+                    };
+                }
+                None
+            }
+            ControlPart::Appearance => Some(ShellAction::SetColorScheme(match self.theme.mode() {
+                ColorScheme::Light => ColorScheme::Dark,
+                ColorScheme::Dark => ColorScheme::Light,
+            })),
+            ControlPart::Audio => {
+                self.set_muted(!self.muted);
+                Some(ShellAction::SetMuted(self.muted))
+            }
+            ControlPart::Screenshot => {
+                self.begin_region_screenshot();
+                None
+            }
+        }
+    }
+
+    /// The clock turned to the day `today`: an open calendar marks it, and
+    /// shows its month if it showed the one before.
+    pub(super) fn set_today(&mut self, today: i64) {
+        if self.today == today {
+            return;
+        }
+        let before = Month::of(self.today);
+        self.today = today;
+        if let Some(center) = &mut self.control_center {
+            if center.month == before {
+                center.month = Month::of(today);
+            }
+            self.damage_control_center();
+        }
+    }
+
+    /// Redraws the Control Center, its shadow included, leaving its frosted
+    /// glass as it was: with the whole taskbar when it reaches onto it, as
+    /// for the Start menu.
+    pub(super) fn damage_control_center(&mut self) {
+        if let Some(layout) = self.control_center_layout() {
+            let area = layout.area();
+            self.popup_damage.add(area);
+            if let Some(bar) = self.taskbar_bar()
+                && area.intersect(bar).is_some()
+            {
+                self.popup_damage.add(bar);
+            }
+        }
+    }
+
+    /// Redraws the clock, whose look follows the Control Center.
+    fn damage_clock(&mut self) {
+        if let Some(clock) = self.taskbar_layout().and_then(|layout| layout.clock) {
+            self.damage.add(clock);
+        }
+    }
+}

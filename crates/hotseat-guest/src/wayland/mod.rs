@@ -35,6 +35,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -44,7 +45,7 @@ use hotseat_proto::{
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use thiserror::Error;
-use tiny_skia::Pixmap;
+use tiny_skia::{IntRect, Pixmap};
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::{
     self, ZxdgToplevelDecorationV1,
 };
@@ -69,11 +70,12 @@ pub(crate) use self::x11::MAX_X11_WINDOWS;
 pub(crate) use self::x11::{X11Properties, X11Request};
 use crate::a11y::A11yWindow;
 use crate::apps::{AppEntry, AppSources, SourcesStamp};
+use crate::calendar;
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
 use crate::file_uri;
 use crate::files::FilesRoot;
-use crate::files_app::{Properties, civil_from_days};
+use crate::files_app::Properties;
 use crate::mime;
 use crate::shell::desktop::{Pasted, Stamp};
 use crate::shell::theme::ShellStyle;
@@ -137,6 +139,8 @@ const BTN_MIDDLE: u32 = 0x112;
 /// The video codec of the Seat's stream: H.264 Constrained Baseline,
 /// level 5.2, which covers every screen the encoder takes.
 pub const VIDEO_CODEC: &str = "avc1.42E034";
+/// What a toast says when a screenshot couldn't be taken or saved.
+const SCREENSHOT_FAILED: &str = "Couldn't save the screenshot";
 /// The audio codec of the Seat's stream.
 pub const AUDIO_CODEC: &str = "opus";
 
@@ -267,6 +271,9 @@ enum DesktopWork {
     Paste { cut: bool, paths: Vec<PathBuf> },
     /// Moves or copies the files an app dragged onto the desktop.
     Drop(DesktopFiles),
+    /// Saves a screenshot, `image`, as a PNG named `name` and numbered
+    /// when taken.
+    Screenshot { name: String, image: Pixmap },
 }
 
 /// What a [`DesktopJob`] did, for the compositor to show.
@@ -286,6 +293,8 @@ enum Done {
     },
     /// The files an app dropped.
     Dropped { files: DesktopFiles, pasted: Pasted },
+    /// The screenshot's PNG, saved, or why it wasn't.
+    Screenshot(io::Result<Vec<u8>>),
 }
 
 impl DesktopJob {
@@ -316,6 +325,12 @@ impl DesktopJob {
                 };
                 Done::Dropped { files, pasted }
             }
+            DesktopWork::Screenshot { name, image } => Done::Screenshot(
+                image
+                    .encode_png()
+                    .map_err(io::Error::other)
+                    .and_then(|png| desktop.save_png(&name, &png).map(|_| png)),
+            ),
         })
     }
 }
@@ -364,6 +379,8 @@ pub struct Compositor {
     /// The cut being pasted on the desktop, until it is: pasting it again
     /// meanwhile would find its files gone.
     pasting_cut: Option<Vec<PathBuf>>,
+    /// Whether the Seat's sound is muted, as the speaker reads it.
+    muted: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for Compositor {
@@ -429,6 +446,7 @@ impl Compositor {
             theme_choice: None,
             desktop_jobs: None,
             pasting_cut: None,
+            muted: Arc::new(AtomicBool::new(false)),
         };
         compositor.tick_clock();
         Ok(compositor)
@@ -437,8 +455,8 @@ impl Compositor {
     /// Shows the time on the taskbar clock and the date in its tooltip,
     /// and when it next turns.
     fn tick_clock(&mut self) {
-        let (text, date, next) = wall_clock(SystemTime::now());
-        self.state.wm.set_clock(text, date);
+        let (text, date, today, next) = wall_clock(SystemTime::now());
+        self.state.wm.set_clock(text, date, today);
         self.clock_due = Instant::now() + next;
     }
 
@@ -698,6 +716,13 @@ impl Compositor {
             .map(|(properties, _)| properties)
     }
 
+    /// Whether the Seat's sound is muted, which the Control Center
+    /// switches: for the speaker to read.
+    #[must_use]
+    pub fn mute_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.muted)
+    }
+
     /// What a person last chose of the desktop's look on the desktop
     /// itself, such as the taskbar's edge from its menu, once: only what
     /// they chose, as Settings sends it, for the session to add to their
@@ -798,6 +823,16 @@ impl Compositor {
                     }
                 });
             }
+            Done::Screenshot(Ok(png)) => {
+                // Too large for the clipboard, it is on the desktop alone.
+                if let Some(clip) = Clip::new("image/png", &png) {
+                    self.state.copy(clip);
+                }
+                self.show_toast("Saved screenshot to Desktop");
+            }
+            Done::Screenshot(Err(error)) => {
+                self.report_failure(&error, SCREENSHOT_FAILED.to_owned());
+            }
         }
     }
 
@@ -850,19 +885,7 @@ impl Compositor {
             }
             ShellAction::OpenTerminal(path) => self.open_terminal_from_desktop(&path),
             ShellAction::DesktopProperties(name) => self.show_desktop_properties(&name),
-            ShellAction::DesktopRename { from, to } => {
-                let keep_selected = self.state.wm.desktop_selected_name() == Some(from.as_str());
-                let failed = format!("Couldn't rename {}", quoted(&from));
-                if self
-                    .change_desktop(failed, |desktop| desktop.rename(&from, &to))
-                    .is_some()
-                {
-                    self.state.wm.rename_desktop_slot(&from, &to);
-                    if keep_selected {
-                        self.state.wm.select_desktop_item(&to);
-                    }
-                }
-            }
+            ShellAction::DesktopRename { from, to } => self.rename_on_desktop(&from, &to),
             ShellAction::DesktopDelete(names) => {
                 let failed = format!("Couldn't delete {}", items(&names));
                 self.change_desktop(failed, |desktop| each(&names, |name| desktop.delete(name)));
@@ -909,10 +932,59 @@ impl Compositor {
                     ..ThemeConfig::default()
                 })));
             }
+            ShellAction::SetColorScheme(scheme) => self.theme_choice = Some(Theme::Mode(scheme)),
+            ShellAction::SetMuted(muted) => self.muted.store(muted, Ordering::Release),
+            ShellAction::Screenshot(area) => self.take_screenshot(area),
             ShellAction::Pointer { .. }
             | ShellAction::Key { .. }
             | ShellAction::Close(_)
             | ShellAction::LaunchApp(_) => {}
+        }
+    }
+
+    /// Takes a screenshot of `area` of the screen, or all of it, as the
+    /// screen settles, without the region screenshot's scrim, at the
+    /// screen's scale; saves it to the desktop as a PNG and copies it, off
+    /// the compositor's thread.
+    fn take_screenshot(&mut self, area: Option<Rect>) {
+        if self.desktop.is_none() {
+            self.show_toast(SCREENSHOT_FAILED);
+            return;
+        }
+        let name = screenshot_name(SystemTime::now());
+        self.settle_frame();
+        let (width, height) = self.state.wm.size();
+        let area = area
+            .unwrap_or_else(|| Rect::new_clamped(0, 0, width, height))
+            .scale(self.state.scale());
+        let image = IntRect::from_xywh(
+            area.x(),
+            area.y(),
+            area.width().unsigned_abs(),
+            area.height().unsigned_abs(),
+        )
+        .and_then(|area| self.renderer.frame().clone_rect(area));
+        let Some(image) = image else {
+            self.show_toast(SCREENSHOT_FAILED);
+            return;
+        };
+        // Refused when too many wait, which a toast says.
+        let _ = self.run_desktop_job(DesktopWork::Screenshot { name, image });
+    }
+
+    /// Renames the desktop's `from` to `to`, keeping its place and, when
+    /// it was, its selection; when that fails, a toast says so.
+    fn rename_on_desktop(&mut self, from: &str, to: &str) {
+        let keep_selected = self.state.wm.desktop_selected_name() == Some(from);
+        let failed = format!("Couldn't rename {}", quoted(from));
+        if self
+            .change_desktop(failed, |desktop| desktop.rename(from, to))
+            .is_some()
+        {
+            self.state.wm.rename_desktop_slot(from, to);
+            if keep_selected {
+                self.state.wm.select_desktop_item(to);
+            }
         }
     }
 
@@ -1519,6 +1591,8 @@ impl Compositor {
         if self.state.drag_input(event) {
             return;
         }
+        // A region screenshot takes the input: apps' popups stay open.
+        let selecting = self.state.wm.is_selecting_region();
         // The shell records what the input changed as its own damage.
         let action = self.state.wm.handle_input(event, Instant::now());
         match action {
@@ -1527,6 +1601,8 @@ impl Compositor {
             }
             Some(ShellAction::Key { window }) => self.state.key_to_window(window, event),
             Some(ShellAction::Close(window)) => self.state.close_window(window),
+            // A screenshot shows the screen as it is, apps' popups open.
+            Some(ShellAction::Screenshot(area)) => self.take_screenshot(area),
             Some(ShellAction::LaunchApp(app)) => {
                 // The menu took the input: open popups close and the
                 // pointer leaves the window under it, as for any shell click.
@@ -1540,10 +1616,12 @@ impl Compositor {
                 self.desktop_action(action);
             }
             None => {
-                if let InputEvent::PointerDown { .. } = event {
+                if !selecting && let InputEvent::PointerDown { .. } = event {
                     self.state.dismiss_popups_outside(None);
                 }
-                if !matches!(event, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. }) {
+                if self.state.wm.is_selecting_region()
+                    || !matches!(event, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. })
+                {
                     self.state.pointer_leave();
                 }
             }
@@ -1741,18 +1819,7 @@ impl Compositor {
     ///
     /// When the WebP encoder fails.
     pub fn screenshot(&mut self) -> Result<ActionData, EncodeError> {
-        self.state.sync_windows();
-        self.damage.extend(self.state.wm.take_damage());
-        if !self.damage.is_empty() {
-            self.draw(Instant::now());
-        }
-        // Drawing sets off what changed since the last frame, so this
-        // follows it.
-        if self.state.wm.has_active_animations() || self.renderer.has_active_animations() {
-            self.state.wm.finish_animations();
-            self.renderer.finish_animations();
-            self.draw(Instant::now());
-        }
+        self.settle_frame();
         let viewport = self.state.viewport;
         let frame = self.renderer.frame();
         // Halved, each pixel blends the four drawn for it.
@@ -1776,6 +1843,23 @@ impl Compositor {
             mime: "image/webp".to_owned(),
             data: encode_webp(frame)?,
         })
+    }
+
+    /// Draws what changed, and every animation at its end, so the frame
+    /// shows the screen as it settles.
+    fn settle_frame(&mut self) {
+        self.state.sync_windows();
+        self.damage.extend(self.state.wm.take_damage());
+        if !self.damage.is_empty() {
+            self.draw(Instant::now());
+        }
+        // Drawing sets off what changed since the last frame, so this
+        // follows it.
+        if self.state.wm.has_active_animations() || self.renderer.has_active_animations() {
+            self.state.wm.finish_animations();
+            self.renderer.finish_animations();
+            self.draw(Instant::now());
+        }
     }
 
     /// The clipboard's text, or file list, as the last app or host set it;
@@ -2976,65 +3060,40 @@ fn each(names: &[String], mut change: impl FnMut(&str) -> io::Result<()>) -> io:
         .fold(Ok(()), Result::and)
 }
 
-/// The taskbar clock at `now` in UTC: its hours and minutes, such as
-/// `14:05`, the full date its tooltip shows, such as `Friday, 11 December
-/// 2026`, and how long until the next minute.
-fn wall_clock(now: SystemTime) -> (String, String, Duration) {
-    const MINUTE: u64 = 60;
-    const DAY: u64 = 24 * 60 * MINUTE;
-    let since = now
+/// The taskbar clock at `now`, in UTC: its time, such as `14:05`, the full
+/// date its tooltip shows, such as `Friday, 11 December 2026`, the day,
+/// counted from 1 January 1970, and how long until the next minute.
+fn wall_clock(now: SystemTime) -> (String, String, i64, Duration) {
+    let (days, second) = calendar::day_and_second(now);
+    let text = format!("{:02}:{:02}", second / 3600, second / 60 % 60);
+    let nanos = now
         .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let seconds = since.as_secs() % DAY;
-    let text = format!("{:02}:{:02}", seconds / 3600, seconds / MINUTE % 60);
-    let into_minute = Duration::new(seconds % MINUTE, since.subsec_nanos());
+        .map_or(0, |since| since.subsec_nanos());
+    let into_minute = Duration::new(u64::try_from(second % 60).unwrap_or(0), nanos);
     (
         text,
-        civil_date(since.as_secs() / DAY),
-        Duration::from_secs(MINUTE).saturating_sub(into_minute),
+        civil_date(days),
+        days,
+        Duration::from_secs(60).saturating_sub(into_minute),
     )
 }
 
+/// A screenshot's name at `now`, in UTC: `Screenshot 2026-12-11 at
+/// 14.05.09`.
+fn screenshot_name(now: SystemTime) -> String {
+    let (date, [hours, minutes, seconds]) = calendar::utc_stamp(now);
+    format!("Screenshot {date} at {hours}.{minutes}.{seconds}")
+}
+
 /// The date `days` after 1 January 1970, such as `Friday, 11 December
-/// 2026`, by the proleptic Gregorian calendar.
-fn civil_date(days: u64) -> String {
-    const WEEKDAYS: [&str; 7] = [
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-    ];
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let days = i64::try_from(days).unwrap_or(i64::MAX);
-    let (year, month, day) = civil_from_days(days);
-    let name = |names: &[&'static str], index: i64| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|index| names.get(index))
-            .copied()
-            .unwrap_or_default()
-    };
-    format!(
-        "{}, {day} {} {year}",
-        name(&WEEKDAYS, days % 7),
-        name(&MONTHS, month - 1)
-    )
+/// 2026`.
+fn civil_date(days: i64) -> String {
+    let (year, month, day) = calendar::civil_from_days(days);
+    let weekday = calendar::WEEKDAY_NAMES
+        .get(calendar::weekday(days))
+        .copied()
+        .unwrap_or_default();
+    format!("{weekday}, {day} {} {year}", calendar::month_name(month))
 }
 
 /// A point relative to an origin, without overflowing however far apart
@@ -3134,22 +3193,29 @@ mod tests {
             (
                 "14:05".to_owned(),
                 date.clone(),
+                20_000,
                 Duration::from_millis(29_750)
             )
         );
         assert_eq!(
             wall_clock(at(afternoon, 0)),
-            ("14:05".to_owned(), date.clone(), Duration::from_secs(60))
+            (
+                "14:05".to_owned(),
+                date.clone(),
+                20_000,
+                Duration::from_secs(60)
+            )
         );
         assert_eq!(
             wall_clock(at(afternoon + 9 * 3600 + 54 * 60 + 59, 0)),
-            ("23:59".to_owned(), date, Duration::from_secs(1))
+            ("23:59".to_owned(), date, 20_000, Duration::from_secs(1))
         );
         assert_eq!(
             wall_clock(at(0, 0)),
             (
                 "00:00".to_owned(),
                 "Thursday, 1 January 1970".to_owned(),
+                0,
                 Duration::from_secs(60)
             )
         );
@@ -3158,5 +3224,12 @@ mod tests {
         assert_eq!(civil_date(789), "Tuesday, 29 February 1972");
         assert_eq!(civil_date(47_541), "Monday, 1 March 2100");
         assert_eq!(civil_date(20_798), "Friday, 11 December 2026");
+    }
+
+    #[test]
+    fn a_screenshot_is_named_for_when_it_was_taken_in_utc() {
+        let at =
+            SystemTime::UNIX_EPOCH + Duration::from_secs(20_798 * 86_400 + 14 * 3600 + 5 * 60 + 9);
+        assert_eq!(screenshot_name(at), "Screenshot 2026-12-11 at 14.05.09");
     }
 }

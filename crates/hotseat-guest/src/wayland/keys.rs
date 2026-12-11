@@ -184,6 +184,7 @@ const NAMES: &[(&str, &str)] = &[
     ("insert", "Insert"),
     ("capslock", "CapsLock"),
     ("printscreen", "PrintScreen"),
+    ("print", "PrintScreen"),
     ("menu", "ContextMenu"),
     ("contextmenu", "ContextMenu"),
     ("f1", "F1"),
@@ -512,6 +513,12 @@ mod tests {
             ["+AltLeft", "+F4", "-F4", "-AltLeft"]
         );
         assert_eq!(codes(&chord("Enter").expect("chord")), ["+Enter", "-Enter"]);
+        for print in ["Print", "PrintScreen"] {
+            assert_eq!(
+                codes(&chord(print).expect("chord")),
+                ["+PrintScreen", "-PrintScreen"]
+            );
+        }
         assert_eq!(
             codes(&chord("Ctrl++").expect("chord")),
             [

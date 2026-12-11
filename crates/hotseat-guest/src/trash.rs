@@ -17,7 +17,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::fchown;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use hotseat_proto::MAX_FILE_SEGMENT_LEN;
 use rustix::fs::{
@@ -26,9 +26,10 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
+use crate::calendar::utc_stamp;
 use crate::file_uri;
 use crate::files::open_dir;
-use crate::files_app::{MAX_NAME_ATTEMPTS, civil_from_days, nth_name};
+use crate::files_app::{MAX_NAME_ATTEMPTS, nth_name};
 
 /// The Trash in the home, and its folders.
 const TRASH: [&str; 3] = [".local", "share", "Trash"];
@@ -689,17 +690,8 @@ fn info_name(name: &OsStr) -> OsString {
 
 /// `now` as a `.trashinfo`'s `DeletionDate`, in UTC.
 fn deletion_date(now: SystemTime) -> String {
-    let seconds = now
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let (days, time) = (seconds / 86_400, seconds % 86_400);
-    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(0));
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
-        time / 3600,
-        time / 60 % 60,
-        time % 60
-    )
+    let (date, [hours, minutes, seconds]) = utc_stamp(now);
+    format!("{date}T{hours}:{minutes}:{seconds}")
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -710,7 +702,7 @@ fn invalid(message: &str) -> io::Error {
 mod tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
 

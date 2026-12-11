@@ -5,6 +5,7 @@
 //! - [`mime`]: which apps open a file, by its MIME type and
 //!   `mimeapps.list`.
 //! - [`arbiter`]: who drives the Seat, enforced atomically.
+//! - [`calendar`]: dates in UTC, for the clock, files and screenshots.
 //! - [`damage`]: screen geometry and changed regions.
 //! - [`shell`]: the desktop and its software renderer.
 //! - [`ui`]: drawing, wallpapers, widgets and windows the shell and the
@@ -37,6 +38,7 @@ pub mod apps;
 pub mod arbiter;
 #[cfg(unix)]
 pub mod audio;
+pub mod calendar;
 #[cfg(unix)]
 pub mod cdp;
 #[cfg(unix)]

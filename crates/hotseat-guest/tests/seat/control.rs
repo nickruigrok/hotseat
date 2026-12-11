@@ -14,7 +14,7 @@ use hotseat_guest::apps::{Trust, discover_apps};
 use hotseat_guest::control::{self, Endpoint, GuestConfig, GuestError};
 use hotseat_guest::damage::Rect;
 use hotseat_guest::egress::Upstream;
-use hotseat_guest::shell::wm::WindowManager;
+use hotseat_guest::shell::wm::{ControlPart, WindowManager};
 use hotseat_guest::shell_ipc::{self, ShellClient, ShellRequest};
 use hotseat_guest::ui::tokens::TITLEBAR_HEIGHT;
 use hotseat_guest::xwayland::XWaylandConfig;
@@ -2343,6 +2343,52 @@ fn the_hosts_live_update_holds_over_the_choices_it_overlaps() {
     saved_choices(&home, |saved| {
         saved.contains("clock") && !saved.contains("taskbar")
     });
+    drop(app);
+    assert!(guest.shut_down().is_ok());
+    std::fs::remove_dir_all(&home).expect("cleans up");
+}
+
+/// Switching to dark in the clock's Control Center is a choice as
+/// Settings makes it: shown at once, and saved for the next boot.
+#[test]
+fn the_control_centers_appearance_switch_is_saved_as_settings_saves_it() {
+    let (mut guest, mut app, home) = personalized(Theme::default());
+    let viewport = Viewport::default();
+    let mut desk = WindowManager::new(
+        viewport.width,
+        viewport.height,
+        Theme::default(),
+        SeatMode::Agent,
+    );
+    let clock = desk
+        .taskbar_layout()
+        .and_then(|layout| layout.clock)
+        .expect("clock");
+    let middle = |rect: Rect| Point {
+        x: u16::try_from(rect.x() + rect.width() / 2).expect("x"),
+        y: u16::try_from(rect.y() + rect.height() / 2).expect("y"),
+    };
+    let at = middle(clock);
+    desk.handle_input(
+        &InputEvent::PointerDown {
+            x: at.x,
+            y: at.y,
+            button: MouseButton::Left,
+        },
+        Instant::now(),
+    );
+    let appearance = desk
+        .control_center_layout()
+        .expect("open")
+        .part(ControlPart::Appearance);
+    for target in [clock, appearance] {
+        guest.ok(ControlAction::Click(ClickAction::left(ClickTarget::Point(
+            middle(target),
+        ))));
+    }
+    let info = app.request(&ShellRequest::GetInfo).expect("info");
+    assert_eq!(info.scheme, ColorScheme::Dark);
+    saved_choices(&home, |saved| saved.contains("dark"));
     drop(app);
     assert!(guest.shut_down().is_ok());
     std::fs::remove_dir_all(&home).expect("cleans up");

@@ -3,6 +3,8 @@
 //!
 //! [`AudioPump`] reads raw `s16le` PCM from any [`Read`]: the virtual
 //! speaker's monitor on Linux ([`Speaker`]), a FIFO, or a test's bytes.
+//! Muted, it still reads every chunk, so the stream never backs up, but
+//! encodes none.
 
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -21,15 +23,17 @@ const CHUNK_DURATION: Duration = Duration::from_millis(20);
 pub struct AudioPump {
     encoder: Arc<EncoderPipeline>,
     stop: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
 }
 
 impl AudioPump {
-    /// A pump into `encoder`.
+    /// A pump into `encoder`, silent while `muted` is set.
     #[must_use]
-    pub fn new(encoder: Arc<EncoderPipeline>) -> Self {
+    pub fn new(encoder: Arc<EncoderPipeline>, muted: Arc<AtomicBool>) -> Self {
         Self {
             encoder,
             stop: Arc::new(AtomicBool::new(false)),
+            muted,
         }
     }
 
@@ -40,9 +44,9 @@ impl AudioPump {
     }
 
     /// Reads chunks from `source` until it ends or the pump is stopped,
-    /// submitting each with the time its first sample was captured. A
-    /// chunk the encoder has no room for is dropped, leaving a gap rather
-    /// than lag. Returns how many whole chunks were read.
+    /// submitting each with the time its first sample was captured, unless
+    /// muted. A chunk the encoder has no room for is dropped, leaving a gap
+    /// rather than lag. Returns how many whole chunks were read.
     ///
     /// # Errors
     ///
@@ -54,6 +58,10 @@ impl AudioPump {
             if !read_chunk(&mut source, &mut bytes)? {
                 break;
             }
+            chunks += 1;
+            if self.muted.load(Ordering::Acquire) {
+                continue;
+            }
             let now = Instant::now();
             let at = now.checked_sub(CHUNK_DURATION).unwrap_or(now);
             let pcm = bytes
@@ -64,7 +72,6 @@ impl AudioPump {
                 .collect();
             // A full queue drops the chunk: the encoder is behind.
             let _ = self.encoder.try_submit_audio_at(pcm, at);
-            chunks += 1;
         }
         Ok(chunks)
     }
@@ -113,8 +120,8 @@ mod speaker {
     type Children = Mutex<Vec<OwnedChild>>;
 
     /// A virtual speaker: a `PulseAudio` server with one null sink, whose
-    /// monitor `parec` captures into an [`AudioPump`]. Dropping it stops
-    /// both.
+    /// monitor `parec` captures into an [`AudioPump`], silent while its
+    /// mute flag is set. Dropping it stops both.
     #[derive(Debug)]
     pub struct Speaker {
         stop: Arc<AtomicBool>,
@@ -130,16 +137,18 @@ mod speaker {
             format!("unix:{}", socket(runtime_dir).display())
         }
 
-        /// Starts the speaker on its own thread. When `pulseaudio` or
-        /// `parec` is missing, it logs that and the Seat stays silent.
+        /// Starts the speaker on its own thread, silent while `muted` is
+        /// set. When `pulseaudio` or `parec` is missing, it logs that and
+        /// the Seat stays silent.
         #[must_use]
         pub fn start(
             encoder: Arc<EncoderPipeline>,
+            muted: Arc<AtomicBool>,
             runtime_dir: &Path,
             home: &Path,
             user: Option<SeatUser>,
         ) -> Self {
-            let pump = AudioPump::new(encoder);
+            let pump = AudioPump::new(encoder, muted);
             let stop = pump.stop_flag();
             let children = Arc::new(Mutex::new(Vec::new()));
             let spawned = Arc::clone(&children);
@@ -310,6 +319,7 @@ mod tests {
     use std::f32::consts::TAU;
     use std::thread;
 
+    use crossbeam_channel::Receiver;
     use hotseat_proto::StreamFrame;
 
     use super::*;
@@ -349,17 +359,17 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn pcm_chunks_become_opus_frames_until_the_stream_ends() {
+    fn pump() -> (AudioPump, Receiver<StreamFrame>) {
         let (pipeline, output) = EncoderPipeline::spawn(Instant::now()).expect("encoder");
-        let pump = AudioPump::new(Arc::new(pipeline));
-        let mut chunks: Vec<Vec<u8>> = (0..5).map(tone_chunk).collect();
-        // A trailing partial chunk is not audio.
-        chunks.push(vec![0; CHUNK_BYTES / 2]);
-        assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 5);
+        let pump = AudioPump::new(Arc::new(pipeline), Arc::new(AtomicBool::new(false)));
+        (pump, output)
+    }
 
+    /// The audio frames the encoder made of `count` chunks, waiting for
+    /// each.
+    fn audio_frames(output: &Receiver<StreamFrame>, count: usize) -> Vec<u64> {
         let mut timestamps = Vec::new();
-        while timestamps.len() < 5 {
+        while timestamps.len() < count {
             match output
                 .recv_timeout(Duration::from_secs(5))
                 .expect("audio frame")
@@ -371,6 +381,18 @@ mod tests {
                 other => panic!("unexpected frame {other:?}"),
             }
         }
+        timestamps
+    }
+
+    #[test]
+    fn pcm_chunks_become_opus_frames_until_the_stream_ends() {
+        let (pump, output) = pump();
+        let mut chunks: Vec<Vec<u8>> = (0..5).map(tone_chunk).collect();
+        // A trailing partial chunk is not audio.
+        chunks.push(vec![0; CHUNK_BYTES / 2]);
+        assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 5);
+
+        let timestamps = audio_frames(&output, 5);
         assert!(
             timestamps
                 .windows(2)
@@ -379,9 +401,26 @@ mod tests {
     }
 
     #[test]
+    fn a_muted_pump_reads_every_chunk_but_encodes_none_until_unmuted() {
+        let (pipeline, output) = EncoderPipeline::spawn(Instant::now()).expect("encoder");
+        let muted = Arc::new(AtomicBool::new(true));
+        let pump = AudioPump::new(Arc::new(pipeline), Arc::clone(&muted));
+        let chunks = (0..4).map(tone_chunk).collect();
+        assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 4, "drained");
+        assert!(
+            output.recv_timeout(Duration::from_millis(200)).is_err(),
+            "nothing encoded"
+        );
+
+        muted.store(false, Ordering::Release);
+        let chunks = (0..3).map(tone_chunk).collect();
+        assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 3);
+        assert_eq!(audio_frames(&output, 3).len(), 3);
+    }
+
+    #[test]
     fn a_stopped_pump_reads_nothing_more() {
-        let (pipeline, _output) = EncoderPipeline::spawn(Instant::now()).expect("encoder");
-        let pump = AudioPump::new(Arc::new(pipeline));
+        let (pump, _output) = pump();
         pump.stop_flag().store(true, Ordering::Release);
         let chunks = vec![tone_chunk(0)];
         assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 0);
