@@ -18,9 +18,9 @@ const TRACK_INSET: i32 = 7;
 /// The gap between the track's round end and the percentage's column.
 const TRACK_GAP: i32 = 12;
 /// The room the percentage takes, right-aligned at the row's right edge:
-/// `100%` whole in the shell's fonts, so the slider never moves as the
-/// number changes.
-const PERCENT_WIDTH: i32 = 36;
+/// `100%` whole in the shell's fonts across macOS and Linux, so the slider
+/// never moves as the number changes.
+const PERCENT_WIDTH: i32 = 42;
 /// The slider's thumb and its track's thickness.
 pub const VOLUME_THUMB: i32 = 14;
 pub const VOLUME_TRACK: i32 = 4;
