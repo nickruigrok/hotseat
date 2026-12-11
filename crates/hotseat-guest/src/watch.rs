@@ -4,14 +4,16 @@
 //! wakes while nothing changes.
 //!
 //! A folder (or file) is watched along every existing ancestor on the way to
-//! it, each filtered to the next name in the path, plus the folder itself
-//! once it exists: renaming or replacing any parent re-arms the watch on the
-//! new tree, and a missing folder is watched once it is made. A burst of
-//! changes (a `tar` writing hundreds of files) is told once, [`SETTLE`] after
-//! the first of them began. Links are never followed, anywhere on the way: a
-//! path is walked from `/` one folder at a time, and a link on it is watched
-//! as a name in the folder holding it. Elsewhere than Linux nothing is
-//! watched, and nothing is told.
+//! it (only for moving or going, so unrelated activity in parents like `/tmp`
+//! or `~` never wakes the watcher), plus the deepest existing folder before
+//! it (filtered to the next name when missing, a file, or a link) or the
+//! folder itself once it exists: renaming or replacing any parent re-arms the
+//! watch on the new tree, and a missing folder is watched once it is made. A
+//! burst of changes (a `tar` writing hundreds of files) is told once,
+//! [`SETTLE`] after the first of them began. Links are never followed,
+//! anywhere on the way: a path is walked from `/` one folder at a time, and a
+//! link on it is watched as a name in the folder holding it. Elsewhere than
+//! Linux nothing is watched, and nothing is told.
 
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
@@ -29,11 +31,10 @@ pub struct DirWatch {
     inotify: Option<std::os::fd::OwnedFd>,
     /// What is watched, as asked.
     targets: Vec<PathBuf>,
-    /// The watches standing for them: each one's descriptor and, for an
-    /// ancestor watched in a target's place, the name in it on the way to
-    /// the target.
+    /// The watches standing for them: each one's descriptor and what events on
+    /// it matter.
     #[cfg(target_os = "linux")]
-    watches: Vec<(i32, Option<std::ffi::OsString>)>,
+    watches: Vec<(i32, linux::Watch)>,
     /// When the changes read are to be told.
     due: Option<Instant>,
 }
@@ -147,9 +148,9 @@ mod linux {
     use rustix::fs::{self, Mode, OFlags};
     use rustix::io::Errno;
 
-    /// What changes a watch tells of: names made, deleted, moved in or
-    /// out, files written or their permissions changed, and the folder
-    /// itself deleted or moved. Only folders, each one already open:
+    /// What changes a folder or child watch tells of: names made, deleted,
+    /// moved in or out, files written or their permissions changed, and the
+    /// folder itself deleted or moved. Only folders, each one already open:
     /// `/proc/self/fd` names it.
     const FLAGS: WatchFlags = WatchFlags::CREATE
         .union(WatchFlags::DELETE)
@@ -158,6 +159,12 @@ mod linux {
         .union(WatchFlags::CLOSE_WRITE)
         .union(WatchFlags::ATTRIB)
         .union(WatchFlags::DELETE_SELF)
+        .union(WatchFlags::MOVE_SELF)
+        .union(WatchFlags::ONLYDIR);
+    /// What changes an existing ancestor folder on the way to a target tells
+    /// of: only itself moving or going, so unrelated activity in parents like
+    /// `/tmp` or `~` never wakes the watcher.
+    const ANCESTOR_FLAGS: WatchFlags = WatchFlags::DELETE_SELF
         .union(WatchFlags::MOVE_SELF)
         .union(WatchFlags::ONLYDIR);
     /// How each folder on the way to a target is opened: never through a
@@ -172,6 +179,19 @@ mod linux {
     /// most 256.
     const BUFFER: usize = 4096;
 
+    /// What a single watch descriptor stands for.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum Watch {
+        /// The target folder itself: any change inside or to it.
+        Folder,
+        /// The deepest existing folder before a missing/file/link target:
+        /// changes to that one child name, or this folder moving/going.
+        Child(OsString),
+        /// An existing ancestor above the deepest folder: only itself moving,
+        /// going or unmounting.
+        Ancestor,
+    }
+
     pub(super) fn init() -> Option<OwnedFd> {
         inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
             .inspect_err(|error| tracing::warn!(%error, "folders can't be watched for changes"))
@@ -183,17 +203,31 @@ mod linux {
     pub(super) fn arm(
         inotify: &OwnedFd,
         targets: &[PathBuf],
-        old: &[(i32, Option<OsString>)],
-    ) -> Vec<(i32, Option<OsString>)> {
-        let mut watches = Vec::new();
+        old: &[(i32, Watch)],
+    ) -> Vec<(i32, Watch)> {
+        let mut ancestors = Vec::new();
+        let mut leaves = Vec::new();
         for target in targets {
-            for (folder, child) in path_chain(target) {
+            for (folder, watch) in path_chain(target) {
+                if matches!(watch, Watch::Ancestor) {
+                    ancestors.push((folder, watch));
+                } else {
+                    leaves.push((folder, watch));
+                }
+            }
+        }
+        let mut watches = Vec::new();
+        // Add ancestor watches first with `ANCESTOR_FLAGS`, then leaf/child
+        // watches with `FLAGS` (a strict superset) so shared directories get
+        // the exact mask they need with no stale bits.
+        for (items, flags) in [(ancestors, ANCESTOR_FLAGS), (leaves, FLAGS)] {
+            for (folder, watch) in items {
                 // The folder open, not its path, is watched: nothing on the
                 // way can be swapped for a link meanwhile.
                 let path = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
-                match inotify::add_watch(inotify, &path, FLAGS) {
+                match inotify::add_watch(inotify, &path, flags) {
                     Ok(wd) => {
-                        let entry = (wd, child);
+                        let entry = (wd, watch);
                         if !watches.contains(&entry) {
                             watches.push(entry);
                         }
@@ -221,10 +255,11 @@ mod linux {
     }
 
     /// Every existing folder on the way from `/` to `target` without
-    /// following a link, each paired with the next name along the path, plus
-    /// `(target, None)` when `target` itself is a folder. Empty for a
+    /// following a link: ancestors get [`Watch::Ancestor`], and the deepest
+    /// folder gets [`Watch::Folder`] (if `target` is a folder) or
+    /// [`Watch::Child`] for the missing/file/link name inside it. Empty for a
     /// relative path or one through `..`.
-    fn path_chain(target: &Path) -> Vec<(OwnedFd, Option<OsString>)> {
+    fn path_chain(target: &Path) -> Vec<(OwnedFd, Watch)> {
         let mut parts = target.components();
         if parts.next() != Some(Component::RootDir) {
             return Vec::new();
@@ -245,20 +280,20 @@ mod linux {
         let mut chain = Vec::with_capacity(names.len() + 1);
         for name in names {
             // A link (`ELOOP`), a file (`ENOTDIR`) or nothing there yet.
-            let next = fs::openat(&folder, name, DIR, Mode::empty());
-            chain.push((folder, Some(name.to_owned())));
-            let Ok(next) = next else {
+            let Ok(next) = fs::openat(&folder, name, DIR, Mode::empty()) else {
+                chain.push((folder, Watch::Child(name.to_owned())));
                 return chain;
             };
+            chain.push((folder, Watch::Ancestor));
             folder = next;
         }
-        chain.push((folder, None));
+        chain.push((folder, Watch::Folder));
         chain
     }
 
     /// Reads every event waiting; returns whether any told of a change to
     /// what `watches` watch.
-    pub(super) fn drain(inotify: &OwnedFd, watches: &[(i32, Option<OsString>)]) -> bool {
+    pub(super) fn drain(inotify: &OwnedFd, watches: &[(i32, Watch)]) -> bool {
         let mut buffer = [MaybeUninit::<u8>::uninit(); BUFFER];
         let mut reader = inotify::Reader::new(inotify, &mut buffer);
         let mut changed = false;
@@ -269,19 +304,19 @@ mod linux {
                     let name = event
                         .file_name()
                         .map(|name| OsStr::from_bytes(name.to_bytes()));
+                    let moved_or_gone = events.intersects(
+                        ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF | ReadFlags::UNMOUNT,
+                    );
                     changed |= events.contains(ReadFlags::QUEUE_OVERFLOW)
                         || (!events.contains(ReadFlags::IGNORED)
-                            && watches.iter().any(|(wd, child)| {
+                            && watches.iter().any(|(wd, watch)| {
                                 *wd == event.wd()
-                                    && match (child, name) {
-                                        (None, _) => true,
-                                        (Some(child), Some(name)) => child == name,
-                                        // Only the ancestor itself moving or going
-                                        // invalidates the path, not an unrelated
-                                        // `ATTRIB` on an ancestor like `/tmp`.
-                                        (Some(_), None) => events.intersects(
-                                            ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF,
-                                        ),
+                                    && match (watch, name) {
+                                        (Watch::Folder, _) => true,
+                                        (Watch::Child(child), Some(name)) => child == name,
+                                        (Watch::Child(_), None) | (Watch::Ancestor, _) => {
+                                            moved_or_gone
+                                        }
                                     }
                             }));
                 }
