@@ -36,7 +36,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RawMode, Stat, fstat, openat, statat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, RawMode, Stat, fstat, openat, readlinkat, statat,
+};
+use rustix::io::Errno;
 use tiny_skia::Pixmap;
 
 use crate::init::{DATA_DIR, DATA_LAYERS};
@@ -403,6 +406,98 @@ impl Trust {
     pub(crate) fn read_text(&self, path: &Path, max: u64) -> Option<String> {
         String::from_utf8(self.read(path, max)?).ok()
     }
+
+    /// Reads `start` (a path inside `boundary`) while resolving relative or
+    /// in-boundary symbolic links up to 8 hops, refusing any hop that leaves
+    /// `boundary` (used for user Flatpak exported `.desktop` symlinks).
+    fn read_bounded(&self, boundary: &Path, start: &Path, max: u64) -> Option<Vec<u8>> {
+        const MAX_LINK_HOPS: usize = 8;
+        let boundary_fd = self.open_dir(boundary)?;
+        let mut rel = start.strip_prefix(boundary).ok()?.to_path_buf();
+        let mut hops = 0;
+        'walk: loop {
+            let parts: Vec<&OsStr> = rel
+                .components()
+                .map(|part| match part {
+                    Component::Normal(name) => Some(name),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if parts.is_empty() {
+                return None;
+            }
+            let mut at: Option<OwnedFd> = None;
+            for (index, name) in parts.iter().enumerate() {
+                let dir = at.as_ref().unwrap_or(&boundary_fd);
+                if !self.may(dir, OTHER_SEARCH) {
+                    return None;
+                }
+                let last = index + 1 == parts.len();
+                let flags = if last {
+                    FILE_FLAGS | OFlags::NOFOLLOW
+                } else {
+                    DIR_FLAGS
+                };
+                match openat(dir, *name, flags, Mode::empty()) {
+                    Ok(fd) if last => {
+                        if !self.may(&fd, OTHER_READ) {
+                            return None;
+                        }
+                        return read_limited(File::from(fd), max);
+                    }
+                    Ok(fd) => at = Some(fd),
+                    Err(Errno::LOOP | Errno::NOTDIR) => {
+                        if hops >= MAX_LINK_HOPS {
+                            return None;
+                        }
+                        hops += 1;
+                        let target = readlinkat(dir, *name, Vec::new()).ok()?;
+                        let target = PathBuf::from(OsString::from(target.to_str().ok()?));
+                        let mut stack: Vec<OsString> = if target.is_absolute() {
+                            Vec::new()
+                        } else {
+                            parts[..index]
+                                .iter()
+                                .map(|part| (*part).to_owned())
+                                .collect()
+                        };
+                        let resolved_target = if target.is_absolute() {
+                            target.strip_prefix(boundary).ok()?
+                        } else {
+                            target.as_path()
+                        };
+                        for component in resolved_target.components() {
+                            match component {
+                                Component::CurDir => {}
+                                Component::ParentDir => {
+                                    stack.pop()?;
+                                }
+                                Component::Normal(seg) => stack.push(seg.to_owned()),
+                                Component::RootDir | Component::Prefix(_) => return None,
+                            }
+                        }
+                        for rest in &parts[index + 1..] {
+                            stack.push((*rest).to_owned());
+                        }
+                        rel = stack.into_iter().collect();
+                        continue 'walk;
+                    }
+                    Err(_) => return None,
+                }
+            }
+            return None;
+        }
+    }
+}
+
+/// If `dir` is a Flatpak exported applications directory
+/// (`.../flatpak/exports/share/applications`), returns its `.../flatpak` root
+/// so exported symlinks can be resolved strictly within that Flatpak tree.
+fn flatpak_boundary(dir: &Path) -> Option<&Path> {
+    if !dir.ends_with(Path::new("flatpak/exports/share/applications")) {
+        return None;
+    }
+    dir.parent()?.parent()?.parent()
 }
 
 /// Where the apps and the files they open are read from: desktop entries,
@@ -560,8 +655,16 @@ pub fn discover_apps(
             continue;
         };
         let trusted = trust.trusts(dir);
+        let flatpak = (!trusted).then(|| flatpak_boundary(dir)).flatten();
         let mut found = Vec::new();
-        collect_entries(&dir_fd, Path::new(""), trusted, 0, &mut scanned, &mut found);
+        collect_entries(
+            &dir_fd,
+            Path::new(""),
+            trusted || flatpak.is_some(),
+            0,
+            &mut scanned,
+            &mut found,
+        );
         found.sort();
         for (id, path) in found {
             if apps.len() == MAX_APPS {
@@ -573,7 +676,14 @@ pub fn discover_apps(
                 continue;
             }
             let Some(text) = path
-                .and_then(|path| trust.read_at(&dir_fd, &path, trusted, MAX_ENTRY_LEN))
+                .and_then(|path| {
+                    trust
+                        .read_at(&dir_fd, &path, trusted, MAX_ENTRY_LEN)
+                        .or_else(|| {
+                            let boundary = flatpak?;
+                            trust.read_bounded(boundary, &dir.join(&path), MAX_ENTRY_LEN)
+                        })
+                })
                 .and_then(|bytes| String::from_utf8(bytes).ok())
             else {
                 continue;
@@ -2273,5 +2383,47 @@ mod tests {
                 dir.0.join("vendor/deeper"),
             ]
         );
+    }
+
+    #[test]
+    fn user_flatpak_exports_resolve_inside_flatpak_root_and_refuse_escapes() {
+        use std::os::unix::fs::symlink;
+        let home = Dir::new("flatpak-home");
+        let outside = Dir::new("flatpak-outside");
+        let flatpak = home.0.join(".local/share/flatpak");
+        let exports = flatpak.join("exports/share/applications");
+        let commit =
+            flatpak.join("app/org.example.Notes/aarch64/stable/abc123/export/share/applications");
+        fs::create_dir_all(&exports).expect("exports");
+        fs::create_dir_all(&commit).expect("commit");
+        fs::write(
+            commit.join("org.example.Notes.desktop"),
+            app("Flatpak Notes", "flatpak"),
+        )
+        .expect("writes valid");
+        symlink(
+            "abc123",
+            flatpak.join("app/org.example.Notes/aarch64/stable/active"),
+        )
+        .expect("active link");
+        symlink(
+            "aarch64/stable",
+            flatpak.join("app/org.example.Notes/current"),
+        )
+        .expect("current link");
+        symlink(
+            "../../../app/org.example.Notes/current/active/export/share/applications/org.example.Notes.desktop",
+            exports.join("org.example.Notes.desktop"),
+        )
+        .expect("export link");
+
+        // Escape symlink pointing outside flatpak root must be rejected.
+        fs::write(outside.0.join("evil.desktop"), app("Evil", "evil")).expect("writes evil");
+        symlink(outside.0.join("evil.desktop"), exports.join("evil.desktop")).expect("evil link");
+
+        let trust = Trust::new(vec![home.0.clone()]);
+        let apps = discover_apps(&[exports], &[], OsStr::new(""), &trust);
+        let names: Vec<&str> = apps.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["Flatpak Notes"]);
     }
 }

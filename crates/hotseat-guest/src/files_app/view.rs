@@ -652,6 +652,10 @@ pub struct FilesView {
     /// there.
     pressed: Option<Action>,
     scroll: SmoothScroll,
+    /// Scroll offset for the sidebar places/favorites list when many
+    /// Favorites overflow above the pinned Trash footer.
+    sidebar_scroll: i32,
+    sidebar_layer: Option<Pixmap>,
     size: (i32, i32),
     /// The last plain press on a row, where and when, for a double click.
     last_press: Option<Press>,
@@ -741,6 +745,8 @@ impl FilesView {
             hits: Vec::new(),
             pressed: None,
             scroll: SmoothScroll::default(),
+            sidebar_scroll: 0,
+            sidebar_layer: None,
             size: (
                 i32::try_from(width).unwrap_or(0),
                 i32::try_from(height).unwrap_or(0),
@@ -3245,6 +3251,19 @@ impl AppView for FilesView {
                 .as_mut()
                 .is_some_and(|open_with| open_with.scroll(delta, submenu.height()));
         }
+        let max_sidebar = self.max_sidebar_scroll();
+        if x < self.layout().sheet.x() && max_sidebar > 0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "float to int casts saturate, and a wheel step is small"
+            )]
+            let next = (self.sidebar_scroll + delta.round() as i32).clamp(0, max_sidebar);
+            if next == self.sidebar_scroll {
+                return false;
+            }
+            self.sidebar_scroll = next;
+            return true;
+        }
         let target = (self.scroll.target() + delta).clamp(0.0, self.max_scroll());
         self.scroll.scroll(target, Instant::now(), smooth)
     }
@@ -3430,12 +3449,8 @@ impl FilesView {
         } else {
             self.pointer
         };
-        let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
-        {
-            let mut ui = Ui::new(pixmap, labels, palette, (0, 0), window, pointer, &mut hits)
-                .with_pressed(self.pressed);
-            self.sidebar(&mut ui, pane.sidebar.map_or(0, Rect::width));
-        }
+        let sidebar_width = pane.sidebar.map_or(0, Rect::width);
+        self.draw_sidebar(pixmap, labels, sidebar_width, pointer, &mut hits);
         {
             let mut ui = Ui::new(
                 pixmap,
@@ -3617,14 +3632,76 @@ impl FilesView {
         self.drawn_menu = Some(menu);
     }
 
-    /// The places: Home, the Favorites, and the Trash after a divider
-    /// under the rest; while something that pins is dragged, the gaps
-    /// between the Favorites take it, the one it would go to lit.
-    fn sidebar(&self, ui: &mut Ui<'_, Action>, width: i32) {
+    /// Available vertical space for Home + Favorites above the Trash footer.
+    fn sidebar_places_room(&self) -> i32 {
+        (self.size.1 - (8 + NAV_ITEM_HEIGHT + 8)).max(0)
+    }
+
+    /// Maximum scroll offset of the sidebar's Home + Favorites section.
+    fn max_sidebar_scroll(&self) -> i32 {
+        let pitch = NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
+        let places_bottom = 8 + to_i32_from(1 + self.favorites.len()) * pitch;
+        (places_bottom - self.sidebar_places_room()).max(0)
+    }
+
+    /// Draws the sidebar: Home and Favorites (scrolling inside a clipped
+    /// region whenever many Favorites would push Trash offscreen), with the
+    /// divider and Trash always visible below.
+    fn draw_sidebar(
+        &mut self,
+        pixmap: &mut Pixmap,
+        labels: &mut LabelCache,
+        width: i32,
+        pointer: Option<(i32, i32)>,
+        hits: &mut Vec<(Rect, Action)>,
+    ) {
+        if width <= 0 {
+            return;
+        }
+        let palette = self.style.palette;
+        let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
+        let max_scroll = self.max_sidebar_scroll();
+        self.sidebar_scroll = self.sidebar_scroll.clamp(0, max_scroll);
+        if max_scroll == 0 {
+            self.sidebar_layer = None;
+            let mut ui = Ui::new(pixmap, labels, palette, (0, 0), window, pointer, hits)
+                .with_pressed(self.pressed);
+            let y = self.sidebar_places(&mut ui, width, 8);
+            self.sidebar_trash(&mut ui, width, y);
+            return;
+        }
+        let room = self.sidebar_places_room();
+        let clip = Rect::new_clamped(0, 0, width, room);
+        let top_pointer = pointer.filter(|&(x, y)| clip.contains(x, y));
+        let start = 8 - self.sidebar_scroll;
+        let mut clipped_hits = Vec::new();
+        let mut layer = self.sidebar_layer.take();
+        table::draw_list(
+            &mut layer,
+            (pixmap, labels, palette),
+            (clip, top_pointer, &mut clipped_hits),
+            |ui| {
+                let _ = self.sidebar_places(ui, width, start);
+            },
+        );
+        self.sidebar_layer = layer;
+        for (rect, action) in clipped_hits {
+            if let Some(visible) = rect.intersect(clip) {
+                hits.push((visible, action));
+            }
+        }
+        let mut ui = Ui::new(pixmap, labels, palette, (0, 0), window, pointer, hits)
+            .with_pressed(self.pressed);
+        self.sidebar_trash(&mut ui, width, room);
+    }
+
+    /// Draws Home, all Favorites, and any active pin-drop gaps starting at
+    /// `start_y`; returns the y coordinate below the last Favorite.
+    fn sidebar_places(&self, ui: &mut Ui<'_, Action>, width: i32, start_y: i32) -> i32 {
         let roots = self.roots();
         let selected = self.selected_place();
         let pitch = NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
-        let mut y = 8;
+        let mut y = start_y;
         let item = |ui: &mut Ui<'_, Action>, y: &mut i32, place, text: &str, glyph| {
             let rect = Rect::new_clamped(8, *y, width - 16, NAV_ITEM_HEIGHT);
             let color = ui.nav_item(rect, text, selected == Some(place), Action::Place(place));
@@ -3652,31 +3729,35 @@ impl FilesView {
                 roots.glyph(favorite),
             );
         }
-        ui.divider(20, y + 3, width - 40);
-        let mut trash = y + 8;
-        item(ui, &mut trash, Place::Trash, "Trash", Some(Glyph::Trash));
-        if !self.pinning() {
-            return;
-        }
-        let dragged = self.dragged().map(|(at, _)| at).or(self.pointer);
-        let reordering = self.reorder.is_some_and(|reorder| reorder.moving);
-        for gap in 0..=self.favorites.len() {
-            let line = first + to_i32_from(gap) * pitch - NAV_ITEM_GAP / 2;
-            // A Favorite moving lands in the gap nearest, each row's upper
-            // half the gap above it and its lower half the one below;
-            // folders dragged drop into the rows, so pin only between.
-            let rect = if reordering {
-                Rect::new_clamped(8, line - pitch / 2, width - 16, pitch)
-            } else {
-                Rect::new_clamped(8, line - PIN_SLOP, width - 16, 2 * PIN_SLOP)
-            };
-            ui.hit(rect, Action::PinGap(gap));
-            let over = dragged.is_some_and(|(x, y)| rect.contains(x, y));
-            if over && self.gap_takes(gap) {
-                let accent = ui.palette.accent;
-                ui.fill(Rect::new_clamped(16, line - 1, width - 32, 2), 1.0, accent);
+        if self.pinning() {
+            let dragged = self.dragged().map(|(at, _)| at).or(self.pointer);
+            let reordering = self.reorder.is_some_and(|reorder| reorder.moving);
+            for gap in 0..=self.favorites.len() {
+                let line = first + to_i32_from(gap) * pitch - NAV_ITEM_GAP / 2;
+                let rect = if reordering {
+                    Rect::new_clamped(8, line - pitch / 2, width - 16, pitch)
+                } else {
+                    Rect::new_clamped(8, line - PIN_SLOP, width - 16, 2 * PIN_SLOP)
+                };
+                ui.hit(rect, Action::PinGap(gap));
+                let over = dragged.is_some_and(|(x, y)| rect.contains(x, y));
+                if over && self.gap_takes(gap) {
+                    let accent = ui.palette.accent;
+                    ui.fill(Rect::new_clamped(16, line - 1, width - 32, 2), 1.0, accent);
+                }
             }
         }
+        y
+    }
+
+    /// Draws the divider and Trash row starting at `y`.
+    fn sidebar_trash(&self, ui: &mut Ui<'_, Action>, width: i32, y: i32) {
+        ui.divider(20, y + 3, width - 40);
+        let rect = Rect::new_clamped(8, y + 8, width - 16, NAV_ITEM_HEIGHT);
+        let selected = self.selected_place() == Some(Place::Trash);
+        let color = ui.nav_item(rect, "Trash", selected, Action::Place(Place::Trash));
+        let center = (rect.x() + 20, rect.y() + NAV_ITEM_HEIGHT / 2);
+        ui.glyph(Glyph::Trash, center, color);
     }
 
     /// Whether a drag goes on that the gaps between the Favorites take: a

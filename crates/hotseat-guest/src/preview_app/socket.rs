@@ -6,13 +6,17 @@
 //! theirs alone (`0600`) in their own runtime folder.
 
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket, sockopt};
 
 /// The socket's name in the runtime folder.
 pub const SOCKET: &str = "hotseat-preview.sock";
@@ -70,16 +74,60 @@ pub fn toggle(socket: &Path, path: &Path) -> bool {
     send(socket, Ask::Toggle, path).is_ok()
 }
 
-/// Sends `ask` about `path` to the Quick Look listening at `socket`.
+/// Sends `ask` about `path` to the Quick Look listening at `socket` without
+/// blocking past [`TIMEOUT`] even if the listener stopped accepting.
 ///
 /// # Errors
 ///
-/// When none listens there, or `path` can't be told.
-pub fn send(socket: &Path, ask: Ask, path: &Path) -> io::Result<()> {
+/// When none listens there, or `path` can't be told within [`TIMEOUT`].
+pub fn send(socket_path: &Path, ask: Ask, path: &Path) -> io::Result<()> {
     let message = encode(ask, path)?;
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    stream.write_all(&message)
+    let addr = SocketAddrUnix::new(socket_path)?;
+    let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+    ioctl_fionbio(&fd, true)?;
+    let deadline = Instant::now() + TIMEOUT;
+    match connect(&fd, &addr) {
+        Ok(()) => {}
+        Err(Errno::INPROGRESS | Errno::AGAIN) => {
+            wait_writable(&fd, deadline)?;
+            if let Err(error) = sockopt::socket_error(&fd)? {
+                return Err(error.into());
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let mut written = 0;
+    while written < message.len() {
+        match rustix::io::write(&fd, &message[written..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => written += count,
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => wait_writable(&fd, deadline)?,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Waits until `fd` is writable before `deadline`, or returns `TimedOut`.
+fn wait_writable(fd: &OwnedFd, deadline: Instant) -> io::Result<()> {
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::ErrorKind::TimedOut.into());
+        };
+        let timeout = Timespec {
+            tv_sec: i64::try_from(left.as_secs()).unwrap_or(0),
+            tv_nsec: i64::from(left.subsec_nanos()),
+        };
+        let mut fds = [PollFd::new(fd, PollFlags::OUT)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+            Ok(_) => return Ok(()),
+            Err(Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// `ask` about `path` as its line; a path that isn't absolute, or that a
@@ -226,6 +274,8 @@ impl Drop for Listener {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     /// A fresh folder, deleted when dropped.

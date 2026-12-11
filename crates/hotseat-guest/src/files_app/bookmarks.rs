@@ -133,11 +133,9 @@ impl Roots {
     /// are. A line that isn't a folder in the roots, or repeats one, is
     /// skipped.
     pub(super) fn load(&self) -> Vec<Favorite> {
-        let read = config_dir(&self.home, false).ok().and_then(|dir| {
-            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
-            let file = openat(&dir, BOOKMARKS, flags | OFlags::CLOEXEC, Mode::empty()).ok()?;
-            crate::apps::read_limited(File::from(file), MAX_BYTES)
-        });
+        let read = config_dir(&self.home, false)
+            .ok()
+            .and_then(|dir| read_bookmarks(&dir));
         match read {
             Some(bytes) => self.parse(&bytes),
             None => self.defaults(),
@@ -146,9 +144,21 @@ impl Roots {
 
     /// The Favorites in a bookmarks file's `bytes`.
     pub(super) fn parse(&self, bytes: &[u8]) -> Vec<Favorite> {
+        self.split_entries(bytes).0
+    }
+
+    /// Splits a bookmarks file into the Favorites Files manages and any
+    /// unsupported/overflow lines (e.g. remote URLs or out-of-root paths)
+    /// preserved verbatim on save so editing Favorites never erases other
+    /// apps' bookmarks.
+    fn split_entries(&self, bytes: &[u8]) -> (Vec<Favorite>, Vec<Vec<u8>>) {
         let mut favorites = Vec::new();
+        let mut preserved = Vec::new();
         for line in bytes.split(|&byte| byte == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
             let (uri, label) = match line.iter().position(|&byte| byte == b' ') {
                 Some(space) => (&line[..space], Some(&line[space + 1..])),
                 None => (line, None),
@@ -157,6 +167,7 @@ impl Roots {
                 Favorite::Applications
             } else {
                 let Some(path) = file_uri::path(uri).filter(|path| self.hold(path)) else {
+                    preserved.push(line.to_vec());
                     continue;
                 };
                 Favorite::Folder {
@@ -164,29 +175,40 @@ impl Roots {
                     label: label.and_then(shown_label),
                 }
             };
-            if !favorites.iter().any(|kept: &Favorite| kept.same(&favorite)) {
-                favorites.push(favorite);
+            if favorites.iter().any(|kept: &Favorite| kept.same(&favorite)) {
+                continue;
             }
             if favorites.len() == MAX_FAVORITES {
-                break;
+                preserved.push(line.to_vec());
+            } else {
+                favorites.push(favorite);
             }
         }
-        favorites
+        (favorites, preserved)
     }
 
     /// Saves `favorites` in the home, the file replaced whole so a reader
     /// never sees half of it: written to a new file of its own beside it,
-    /// the person's alone, then renamed over it. The folders on the way
-    /// are made where missing and never followed when links.
+    /// the person's alone, then renamed over it, keeping any unmanaged lines
+    /// other apps put in the shared file. The folders on the way are made
+    /// where missing and never followed when links.
     ///
     /// # Errors
     ///
     /// When the file can't be written.
     pub(super) fn save(&self, favorites: &[Favorite]) -> io::Result<()> {
         let dir = config_dir(&self.home, true)?;
+        let preserved = read_bookmarks(&dir)
+            .map(|bytes| self.split_entries(&bytes).1)
+            .unwrap_or_default();
+        let mut content = serialize(favorites).into_bytes();
+        for line in preserved {
+            content.extend_from_slice(&line);
+            content.push(b'\n');
+        }
         let (temporary, file) = temporary(&dir)?;
         let written = File::from(file)
-            .write_all(serialize(favorites).as_bytes())
+            .write_all(&content)
             .and_then(|()| Ok(renameat(&dir, &temporary, &dir, BOOKMARKS)?));
         if written.is_err() {
             // Ours, made above: nothing else can be under its name.
@@ -194,6 +216,13 @@ impl Roots {
         }
         written
     }
+}
+
+/// Reads the bookmarks file in `dir` without following links or blocking on a FIFO.
+fn read_bookmarks(dir: &OwnedFd) -> Option<Vec<u8>> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = openat(dir, BOOKMARKS, flags | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    crate::apps::read_limited(File::from(file), MAX_BYTES)
 }
 
 /// The folder the bookmarks are kept in, open: reached from `home` one
@@ -427,5 +456,31 @@ mod tests {
         assert_eq!(roots().parse(text.as_bytes()), favorites);
         let labels: Vec<String> = favorites.iter().map(|f| roots().label(f)).collect();
         assert_eq!(labels, ["Stuff", "Applications", "Files"]);
+    }
+
+    #[test]
+    fn saving_favorites_preserves_other_apps_bookmarks() {
+        let dir =
+            std::env::temp_dir().join(format!("hotseat-bookmarks-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gtk = dir.join(".config/gtk-3.0");
+        std::fs::create_dir_all(&gtk).expect("mkdir");
+        let roots = Roots {
+            home: dir.clone(),
+            files: dir.join("Files"),
+        };
+        let original = format!(
+            "file://{}/Desktop\nsftp://example.com/share Remote\nfile:///mnt/archive Archive\n",
+            dir.display()
+        );
+        std::fs::write(gtk.join("bookmarks"), original).expect("writes");
+        roots.save(&[]).expect("saves");
+        let after = std::fs::read_to_string(gtk.join("bookmarks")).expect("reads");
+        assert!(
+            after.contains("sftp://example.com/share Remote\n"),
+            "{after}"
+        );
+        assert!(after.contains("file:///mnt/archive Archive\n"), "{after}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

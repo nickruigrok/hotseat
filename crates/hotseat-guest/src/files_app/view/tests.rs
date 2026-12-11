@@ -2530,3 +2530,36 @@ fn quick_look_follows_the_selection_while_it_is_open() {
         "Space goes to the one open"
     );
 }
+
+#[test]
+fn many_favorites_scroll_in_the_sidebar_while_trash_stays_visible() {
+    let home = Home::new();
+    let mut dirs = Vec::new();
+    for i in 0..24 {
+        let dir = home.0.join(format!("Fav{i:02}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dirs.push(dir);
+    }
+    let mut view = home.view(&[]);
+    view.pin(&dirs, 0);
+    draw(&mut view);
+    let trash = view
+        .hits
+        .iter()
+        .find(|(_, action)| *action == Action::Place(Place::Trash))
+        .expect("Trash stays visible")
+        .0;
+    assert!(
+        trash.bottom() <= view.size.1,
+        "Trash inside window: {trash:?}"
+    );
+    assert!(view.max_sidebar_scroll() > 0);
+    assert!(view.on_scroll(20, 40, (0.0, 2000.0), false));
+    draw(&mut view);
+    assert!(
+        view.hits
+            .iter()
+            .any(|(_, action)| *action == Action::Place(Place::Favorite(23))),
+        "scrolled to bottom favorite"
+    );
+}
