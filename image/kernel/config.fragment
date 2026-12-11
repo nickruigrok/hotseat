@@ -94,6 +94,10 @@ CONFIG_MISC_FILESYSTEMS=y
 CONFIG_SQUASHFS=y
 CONFIG_SQUASHFS_ZSTD=y
 CONFIG_SQUASHFS_XATTR=y
+# Reads decompress straight into the page cache, with no intermediate
+# buffer, and on every CPU at once rather than one at a time.
+CONFIG_SQUASHFS_FILE_DIRECT=y
+CONFIG_SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU=y
 CONFIG_EXT4_FS=y
 CONFIG_OVERLAY_FS=y
 CONFIG_PROC_FS=y

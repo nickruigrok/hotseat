@@ -34,6 +34,7 @@ PACKAGES=(
   git
   unzip
   xz-utils
+  zstd
   sudo
   e2fsprogs
   fonts-inter

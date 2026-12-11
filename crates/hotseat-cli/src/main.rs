@@ -70,11 +70,13 @@ struct Cli {
 /// Where Seats boot from, and the sandboxes' own programs.
 #[derive(Debug, Clone, clap::Args)]
 struct SandboxArgs {
-    /// The Seat root file system: a directory built by
-    /// `image/rootfs/build.sh --format=dir` for libkrun and gVisor, or its
-    /// `rootfs.squashfs` for Firecracker. In the data directory's
-    /// `releases/v<version>` by default (the data directory itself for a
-    /// development build), downloaded there when missing.
+    /// The Seat root file system: the `rootfs.squashfs` built by
+    /// `image/rootfs/build.sh` for Firecracker, the directory it builds with
+    /// `--format=dir` for gVisor, either for libkrun. In the data
+    /// directory's `releases/v<version>` by default (the data directory
+    /// itself for a development build), downloaded there when missing: the
+    /// image for libkrun on arm64, the directory on amd64, whose libkrun
+    /// kernel reads no squashfs.
     #[arg(long, env = "HOTSEAT_ROOTFS")]
     rootfs: Option<PathBuf>,
     /// The guest kernel Firecracker boots, built by `image/kernel/build.sh`.
@@ -99,15 +101,11 @@ impl SandboxArgs {
     fn config(&self, kind: DriverKind) -> DriverConfig {
         let data_dir = self.data_dir.clone().unwrap_or_else(default_data_dir);
         let images = assets::default_images_dir(&data_dir, env!("CARGO_PKG_VERSION"));
-        let rootfs_name = match kind {
-            DriverKind::Firecracker => "rootfs.squashfs",
-            DriverKind::Libkrun | DriverKind::Gvisor => "rootfs",
-        };
         DriverConfig {
             rootfs: self
                 .rootfs
                 .clone()
-                .unwrap_or_else(|| images.join(rootfs_name)),
+                .unwrap_or_else(|| assets::default_rootfs(kind, &images)),
             kernel: self
                 .kernel
                 .clone()
@@ -264,8 +262,14 @@ enum Command {
         vcpus: u8,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         memory_mb: u32,
+        /// The root directory is shared with other Seats: read it only.
+        #[arg(long)]
+        shared_root: bool,
         #[arg(long)]
         disk: Option<PathBuf>,
+        /// The disk outlives the Seat: flush guest writes to the host's OS buffers.
+        #[arg(long, requires = "disk")]
+        persistent_disk: bool,
     },
 }
 
@@ -348,18 +352,22 @@ fn main() -> ExitCode {
         // Never returns on success: the process becomes the VM.
         Command::KrunVm {
             root,
+            shared_root,
             socket,
             egress_socket,
             vcpus,
             memory_mb,
             disk,
+            persistent_disk,
         } => libkrun::enter_vm(&KrunVm {
             root,
+            shared_root,
             socket,
             egress_socket,
             vcpus,
             memory_mb,
             disk,
+            persistent_disk,
         })
         .map(|_| ())
         .map_err(CliError::from),
@@ -1219,12 +1227,14 @@ fn check_rootfs(kind: DriverKind, given: Option<&Path>, rootfs: &Path) -> bool {
         check(true, "Root file system", &will_download(rootfs));
         return true;
     }
+    let tree = rootfs.join(GUEST_PATH.trim_start_matches('/')).is_file();
     let (ready, build) = match kind {
         DriverKind::Firecracker => (rootfs.is_file(), "--format=squashfs"),
-        DriverKind::Libkrun | DriverKind::Gvisor => (
-            rootfs.join(GUEST_PATH.trim_start_matches('/')).is_file(),
-            "--format=dir",
+        DriverKind::Libkrun => (
+            rootfs.is_file() || tree,
+            "--format=squashfs or --format=dir",
         ),
+        DriverKind::Gvisor => (tree, "--format=dir"),
     };
     let detail = if ready {
         rootfs.display().to_string()
@@ -1618,8 +1628,16 @@ mod tests {
         let parsed = vm("1", "256").expect("parses");
         assert!(matches!(
             parsed.command,
-            Command::KrunVm { ref socket, ref egress_socket, vcpus: 1, memory_mb: 256, disk: None, .. }
-                if socket == Path::new("/s") && egress_socket == Path::new("/e")
+            Command::KrunVm {
+                ref socket,
+                ref egress_socket,
+                vcpus: 1,
+                memory_mb: 256,
+                shared_root: false,
+                disk: None,
+                persistent_disk: false,
+                ..
+            } if socket == Path::new("/s") && egress_socket == Path::new("/e")
         ));
         let with_disk = Cli::try_parse_from([
             "hotseat",
@@ -1634,14 +1652,36 @@ mod tests {
             "1",
             "--memory-mb",
             "256",
+            "--shared-root",
             "--disk",
             "/path/to/data.ext4",
+            "--persistent-disk",
         ])
         .expect("parses");
         assert!(matches!(
             with_disk.command,
-            Command::KrunVm { disk: Some(ref disk), .. } if disk == Path::new("/path/to/data.ext4")
+            Command::KrunVm { shared_root: true, disk: Some(ref disk), persistent_disk: true, .. }
+                if disk == Path::new("/path/to/data.ext4")
         ));
+        // Only a disk can be persistent.
+        assert!(
+            Cli::try_parse_from([
+                "hotseat",
+                "_krun-vm",
+                "--root",
+                "/r",
+                "--socket",
+                "/s",
+                "--egress-socket",
+                "/e",
+                "--vcpus",
+                "1",
+                "--memory-mb",
+                "256",
+                "--persistent-disk",
+            ])
+            .is_err()
+        );
         assert!(vm("0", "256").is_err());
         assert!(vm("1", "0").is_err());
         assert!(
