@@ -9,6 +9,7 @@ use tiny_skia::{
     PathBuilder, Pattern, Pixmap, PixmapPaint, Point, Shader, SpreadMode, Stroke, Transform,
 };
 
+use super::icons::IconCache;
 use crate::damage::Rect;
 use crate::shell::{TextRenderer, TextStyle, to_f32, to_u8};
 
@@ -622,6 +623,8 @@ pub struct LabelCache {
     cache: HashMap<String, HashMap<LabelStyle, Label>>,
     /// How many labels `cache` holds.
     cached: usize,
+    /// App icons painted at this scale, with this font's initials.
+    icons: IconCache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -642,6 +645,7 @@ impl LabelCache {
             scale: 1,
             cache: HashMap::new(),
             cached: 0,
+            icons: IconCache::default(),
         }
     }
 
@@ -689,7 +693,8 @@ impl LabelCache {
             .is_some_and(|styles| styles.contains_key(&style));
         if !hit {
             if self.cached >= MAX_CACHED_LABELS {
-                self.clear();
+                self.cache.clear();
+                self.cached = 0;
             }
             let pixmap = self
                 .text
@@ -715,9 +720,15 @@ impl LabelCache {
         self.text.cursor_x(text, bytes, style)
     }
 
-    /// Forgets every label.
+    /// The app icons painted at this scale and with this font.
+    pub fn icons(&mut self) -> &mut IconCache {
+        &mut self.icons
+    }
+
+    /// Forgets every label, and every icon.
     pub fn clear(&mut self) {
         self.cache.clear();
         self.cached = 0;
+        self.icons.clear();
     }
 }

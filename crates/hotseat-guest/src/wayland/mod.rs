@@ -1305,6 +1305,7 @@ impl Compositor {
             .chain(self.desktop_watch.due())
             .chain(self.apps_watch.due())
             .chain(self.state.wm.deadline())
+            .chain(self.renderer.trim_deadline())
             .chain([self.clock_due])
             .min()
             .map(|at| at.saturating_duration_since(now));
@@ -1486,10 +1487,12 @@ impl Compositor {
         for message in std::mem::take(&mut self.state.outbox) {
             (self.sink)(message);
         }
+        self.state.release_held_callbacks();
         let now = Instant::now();
         if self.frame_deadline(now).is_some_and(|due| due <= now) {
             self.draw(now);
         }
+        self.renderer.trim(now);
         if let Err(error) = self.display.flush_clients() {
             tracing::debug!(%error, "couldn't flush a Wayland client");
         }
@@ -2192,6 +2195,9 @@ pub(crate) struct State {
     /// app each went to, oldest first.
     input_serials: VecDeque<(ClientId, u32)>,
     frame_callbacks: Vec<WlCallback>,
+    /// Frame callbacks of minimized windows, held until each is restored:
+    /// an app nobody sees isn't asked for 60 frames a second.
+    held_callbacks: Vec<(WindowId, WlCallback)>,
     outbox: Vec<GuestMessage>,
     /// Apps chosen in the Start menu, started once events settle.
     launches: Vec<AppEntry>,
@@ -2237,6 +2243,7 @@ impl State {
             clipboard_writes: Vec::new(),
             input_serials: VecDeque::new(),
             frame_callbacks: Vec::new(),
+            held_callbacks: Vec::new(),
             outbox: Vec::new(),
             launches: Vec::new(),
             scratch: Vec::new(),
@@ -2416,6 +2423,35 @@ impl State {
             }
         }
         false
+    }
+
+    /// The minimized window a surface draws in, whose frame callbacks are
+    /// held until it is restored.
+    fn minimized_window_of(&self, surface: &ObjectId) -> Option<WindowId> {
+        self.window_of(surface).filter(|&window| {
+            self.wm
+                .window(window)
+                .is_some_and(crate::shell::Window::is_minimized)
+        })
+    }
+
+    /// Hands the held frame callbacks of windows restored, or gone, to
+    /// the next frame, which they then draw for.
+    fn release_held_callbacks(&mut self) {
+        if self.held_callbacks.is_empty() {
+            return;
+        }
+        let wm = &self.wm;
+        let (released, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_callbacks)
+            .into_iter()
+            .filter(|(_, callback)| callback.is_alive())
+            .partition(|&(window, _)| {
+                !wm.window(window)
+                    .is_some_and(crate::shell::Window::is_minimized)
+            });
+        self.held_callbacks = held;
+        self.frame_callbacks
+            .extend(released.into_iter().map(|(_, callback)| callback));
     }
 
     fn window_of(&self, surface: &ObjectId) -> Option<WindowId> {
@@ -2658,6 +2694,7 @@ impl State {
             };
             let client = self.wm.client_rect(frame);
             let placement = frame.placement();
+            let minimized = frame.is_minimized();
             let activated = focused == Some(window);
             let resizing = self.wm.is_resizing(window);
             let Some(Surface {
@@ -2672,11 +2709,14 @@ impl State {
             else {
                 continue;
             };
-            let states =
-                xdg::toplevel_states(placement, activated, resizing, toplevel.resource.version());
+            let version = toplevel.resource.version();
+            let states = xdg::toplevel_states(placement, activated, resizing, minimized, version);
             let wanted = (client.width(), client.height(), states);
             if !force_configure && toplevel.configured.as_ref() == Some(&wanted) {
                 continue;
+            }
+            if toplevel.configured.is_none() && version >= 5 {
+                toplevel.resource.wm_capabilities(xdg::wm_capabilities());
             }
             self.serial = self.serial.wrapping_add(1);
             toplevel
