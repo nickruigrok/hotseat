@@ -877,4 +877,129 @@ mod tests {
             Err(HostError::Driver(message)) if message.contains("--rootfs")
         ));
     }
+
+    #[tokio::test]
+    async fn two_seats_share_the_rootfs_with_distinct_overlay_directories() {
+        let mock = MockRunsc::new();
+        let driver = GvisorDriver::new(mock.config.clone()).expect("a driver");
+        let first = driver
+            .create(&SeatSpec::default(), &deny())
+            .await
+            .expect("first starts");
+        let second = driver
+            .create(&SeatSpec::default(), &deny())
+            .await
+            .expect("second starts");
+        let bundle_of = |seat: &dyn RunningSeat| -> PathBuf {
+            let GuestTransport::Unix(socket) = seat.transport().clone() else {
+                panic!("a Unix socket");
+            };
+            socket
+                .parent()
+                .and_then(Path::parent)
+                .expect("bundle")
+                .to_owned()
+        };
+        let b1 = bundle_of(first.as_ref());
+        let b2 = bundle_of(second.as_ref());
+        assert_ne!(b1, b2);
+        let calls = mock.calls(2).await;
+        assert!(
+            calls[0].contains(&format!("--overlay2=root:dir={}", b1.display())),
+            "{calls:?}"
+        );
+        assert!(
+            calls[1].contains(&format!("--overlay2=root:dir={}", b2.display())),
+            "{calls:?}"
+        );
+        let canonical_rootfs = mock.config.rootfs.canonicalize().expect("canonical rootfs");
+        for bundle in [&b1, &b2] {
+            let config: Value =
+                serde_json::from_slice(&std::fs::read(bundle.join("config.json")).expect("reads"))
+                    .expect("JSON");
+            assert_eq!(
+                config["root"]["path"],
+                json!(canonical_rootfs.to_str()),
+                "both Seats point at the shared rootfs"
+            );
+            assert_eq!(
+                config["root"]["readonly"],
+                json!(false),
+                "runsc overlays only a writable OCI root"
+            );
+        }
+        first.destroy().await.expect("first destroys");
+        second.destroy().await.expect("second destroys");
+    }
+
+    /// Real `runsc` shared-root isolation check: boots two containers against
+    /// one shared rootfs tree using [`runsc_flags`], mutates a file inside the
+    /// first, and verifies both the shared tree and the second container stay
+    /// untouched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires runsc on PATH and HOTSEAT_TEST_ROOTFS pointing to a Linux rootfs tree"]
+    fn real_runsc_isolates_writes_on_a_shared_rootfs() {
+        let rootfs = PathBuf::from(
+            std::env::var_os("HOTSEAT_TEST_ROOTFS")
+                .expect("set HOTSEAT_TEST_ROOTFS to a Linux rootfs directory"),
+        );
+        let probe = rootfs.join("etc/hotseat-overlay-probe");
+        let _ = std::fs::remove_file(&probe);
+        let original = std::fs::read_to_string(rootfs.join("etc/hostname")).unwrap_or_default();
+
+        let run = |command: &str| -> std::process::Output {
+            let dir = SeatDir::create().expect("seat dir");
+            let state = dir.path().join(STATE_DIR);
+            let control = dir.path().join(CONTROL_DIR);
+            let egress = dir.path().join(EGRESS_DIR);
+            for path in [&state, &control, &egress] {
+                std::fs::create_dir_all(path).expect("dir");
+            }
+            let flags = runsc_flags(dir.path()).expect("flags");
+            let mut config = build_oci_spec(&SeatSpec::default(), &rootfs, &control, &egress, None)
+                .expect("spec");
+            config["process"]["args"] = json!(["/bin/sh", "-c", command]);
+            std::fs::write(dir.path().join(CONFIG_NAME), config.to_string()).expect("writes spec");
+            let output = std::process::Command::new(DEFAULT_BIN)
+                .arg("--root")
+                .arg(&state)
+                .args(flags)
+                .arg("run")
+                .arg("--bundle")
+                .arg(dir.path())
+                .arg(dir.name())
+                .output()
+                .expect("runs runsc");
+            let _ = std::process::Command::new(DEFAULT_BIN)
+                .arg("--root")
+                .arg(&state)
+                .args(["delete", "--force", dir.name()])
+                .output();
+            output
+        };
+
+        let first = run(
+            "echo mutated > /etc/hostname && echo leaked > /etc/hotseat-overlay-probe && cat /etc/hostname",
+        );
+        assert!(
+            first.status.success(),
+            "first container failed: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&first.stdout).trim(), "mutated");
+        assert!(!probe.exists(), "shared rootfs must not receive writes");
+        assert_eq!(
+            std::fs::read_to_string(rootfs.join("etc/hostname")).unwrap_or_default(),
+            original
+        );
+
+        let second = run("test ! -e /etc/hotseat-overlay-probe && cat /etc/hostname");
+        assert!(
+            second.status.success(),
+            "second container saw leaked state: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&second.stdout), original);
+    }
 }
