@@ -440,8 +440,12 @@ async fn run_command(command: Command, overrides: &[&str]) -> Result<(), CliErro
                     driver,
                     api_key,
                     overrides,
+                    // A person watches the Seat `up` opens, so it plays
+                    // the Seat's sound; API and SDK Seats stay silent
+                    // unless they ask.
                     spec: SeatSpec {
                         egress,
+                        audio: true,
                         ..SeatSpec::default()
                     },
                 },

@@ -59,8 +59,9 @@ jobs:
       - run: pnpm exec vp test
       # `vp pack` builds one package; `build` runs it in each.
       - run: pnpm exec vp run -r build
-      # The host builds in the viewer page's script as committed.
-      - run: git diff --exit-code crates/hotseat-host/src/viewer_page.js
+      # The host serves the viewer page's script and audio worklet as
+      # committed.
+      - run: git diff --exit-code crates/hotseat-host/src/viewer_page.js crates/hotseat-host/src/audio_worklet.js
 
   hygiene:
     runs-on: ubuntu-latest

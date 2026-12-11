@@ -89,9 +89,6 @@ const DESKTOP_POLL: Duration = Duration::from_secs(1);
 /// apps installed or removed, as in the app container: a few `stat`
 /// calls, and a fresh read only when one changed.
 const APPS_POLL: Duration = Duration::from_secs(2);
-/// How long after a touchpad's last scroll its fingers count as lifted:
-/// apps then end the scroll, as `wl_pointer.axis_stop` tells them.
-const SCROLL_STOP: Duration = Duration::from_millis(60);
 /// A wheel notch's `wl_pointer.axis` distance, as libinput reports it.
 const NOTCH_PIXELS: f64 = 15.0;
 /// How deep popups and subsurfaces may nest before the rest are ignored.
@@ -102,11 +99,8 @@ const MAX_CURSOR_SIDE: u32 = 128;
 pub const MAX_SCREEN_SIDE: u16 = 4096;
 /// The largest device pixel ratio a viewer may report.
 pub const MAX_DPR: f32 = 4.0;
-/// The most pixels a screen drawn at 2x may have: 1440 by 900 at 2x, 2880
-/// by 1800, is 5.18 million. A larger screen is drawn at 1x, where drawing
-/// and encoding it keep up.
-const MAX_HIDPI_PIXELS: u64 = 5_250_000;
-/// The widest and tallest screen drawn at 2x, as the video takes it.
+/// The longest and shortest sides of a screen drawn at 2x, either way
+/// round, as the video takes it.
 const MAX_HIDPI_SIDES: (u64, u64) = (3840, 2160);
 /// The most surfaces one app may hold, and all apps together.
 const MAX_SURFACES_PER_CLIENT: usize = 1024;
@@ -186,18 +180,15 @@ pub fn viewport_is_valid(viewport: Viewport) -> bool {
 
 /// The buffer pixels the compositor draws to each of `viewport`'s pixels:
 /// 2 for a viewer of density 1.5 and up whose screen at 2x stays within
-/// [`MAX_HIDPI_SIDES`] and [`MAX_HIDPI_PIXELS`], else 1. Layout, input and
-/// windows stay in the viewport's pixels; frames, video and tiles are in
-/// buffer pixels.
+/// [`MAX_HIDPI_SIDES`], else 1. Layout, input and windows stay in the
+/// viewport's pixels; frames, video and tiles are in buffer pixels.
 #[must_use]
 pub(crate) fn effective_scale(viewport: Viewport) -> i32 {
     let (width, height) = (
         u64::from(viewport.width) * 2,
         u64::from(viewport.height) * 2,
     );
-    let fits = width <= MAX_HIDPI_SIDES.0
-        && height <= MAX_HIDPI_SIDES.1
-        && width * height <= MAX_HIDPI_PIXELS;
+    let fits = width.max(height) <= MAX_HIDPI_SIDES.0 && width.min(height) <= MAX_HIDPI_SIDES.1;
     if viewport.dpr >= 1.5 && fits { 2 } else { 1 }
 }
 
@@ -713,7 +704,6 @@ impl Compositor {
             .into_iter()
             .chain(self.state.clipboard_deadline())
             .chain(self.state.drop_deadline())
-            .chain(self.state.scroll_deadline())
             .chain(self.x11_server.as_ref().and_then(Server::deadline))
             .chain(self.desktop.as_ref().map(|_| self.desktop_due))
             .chain(self.app_sources.as_ref().map(|_| self.apps_due))
@@ -778,7 +768,6 @@ impl Compositor {
             self.state.pump_clipboard();
         }
         self.state.pump_drop(Instant::now());
-        self.state.pump_scroll(Instant::now());
         self.settle();
         Ok(extra_ready)
     }
@@ -1498,9 +1487,6 @@ struct PointerState {
     enter_serial: u32,
     /// The cursor the focused app set.
     cursor: Option<AppCursor>,
-    /// A touchpad scroll still going: where it went, when its fingers
-    /// count as lifted, and whether it scrolled across and down.
-    scrolling: Option<(WlSurface, Instant, (bool, bool))>,
 }
 
 #[derive(Debug, Default)]
@@ -2133,7 +2119,7 @@ impl State {
                 if *dx == 0 && *dy == 0 {
                     return;
                 }
-                self.scroll(surface, &pointers, time, (*dx, *dy), *continuous);
+                scroll(&pointers, time, (*dx, *dy), *continuous);
             }
             InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. } => {}
         }
@@ -2141,103 +2127,6 @@ impl State {
             if pointer.version() >= 5 {
                 pointer.frame();
             }
-        }
-    }
-
-    /// Scrolls `surface`'s app by `dx`, `dy`, as a touchpad when
-    /// `continuous`, else as a wheel, by something either way.
-    fn scroll(
-        &mut self,
-        surface: WlSurface,
-        pointers: &[WlPointer],
-        time: u32,
-        (dx, dy): (i32, i32),
-        continuous: bool,
-    ) {
-        // A touchpad's scroll ends, in its own frame, before a
-        // wheel's or another surface's starts.
-        if !continuous
-            || self
-                .pointer
-                .scrolling
-                .as_ref()
-                .is_some_and(|(before, ..)| *before != surface)
-        {
-            let scrolling = self.pointer.scrolling.take();
-            self.stop_scrolling(scrolling);
-        }
-        // A touchpad scrolls pixel for pixel, its fingers lifting
-        // once it stops; a wheel by notches, 120 each.
-        let source = if continuous {
-            wl_pointer::AxisSource::Finger
-        } else {
-            wl_pointer::AxisSource::Wheel
-        };
-        let axes = [
-            (wl_pointer::Axis::VerticalScroll, dy),
-            (wl_pointer::Axis::HorizontalScroll, dx),
-        ];
-        for pointer in pointers {
-            if pointer.version() >= 5 {
-                pointer.axis_source(source);
-            }
-            for (axis, delta) in axes.into_iter().filter(|(_, delta)| *delta != 0) {
-                if continuous {
-                    pointer.axis(time, axis, f64::from(delta));
-                    continue;
-                }
-                if pointer.version() >= 8 {
-                    pointer.axis_value120(axis, delta);
-                }
-                pointer.axis(time, axis, f64::from(delta) * NOTCH_PIXELS / 120.0);
-            }
-        }
-        if continuous {
-            let (across, down) = self
-                .pointer
-                .scrolling
-                .take()
-                .map_or((false, false), |(_, _, moved)| moved);
-            let moved = (across || dx != 0, down || dy != 0);
-            self.pointer.scrolling = Some((surface, Instant::now() + SCROLL_STOP, moved));
-        }
-    }
-
-    /// When a touchpad's scroll ends, if one is going.
-    pub(super) fn scroll_deadline(&self) -> Option<Instant> {
-        self.pointer.scrolling.as_ref().map(|(_, at, _)| *at)
-    }
-
-    /// Ends a touchpad's scroll once it has been still for [`SCROLL_STOP`].
-    pub(super) fn pump_scroll(&mut self, now: Instant) {
-        if self.scroll_deadline().is_some_and(|at| at <= now) {
-            let scrolling = self.pointer.scrolling.take();
-            self.stop_scrolling(scrolling);
-        }
-    }
-
-    /// Tells the app a touchpad scrolled that its fingers lifted, on each
-    /// axis it scrolled.
-    fn stop_scrolling(&self, scrolling: Option<(WlSurface, Instant, (bool, bool))>) {
-        let Some((surface, _, (across, down))) =
-            scrolling.filter(|(surface, ..)| surface.is_alive())
-        else {
-            return;
-        };
-        let time = self.time();
-        let axes = [
-            (wl_pointer::Axis::HorizontalScroll, across),
-            (wl_pointer::Axis::VerticalScroll, down),
-        ];
-        for pointer in self.client_pointers(&surface) {
-            if pointer.version() < 5 {
-                continue;
-            }
-            pointer.axis_source(wl_pointer::AxisSource::Finger);
-            for (axis, _) in axes.iter().filter(|(_, moved)| *moved) {
-                pointer.axis_stop(time, *axis);
-            }
-            pointer.frame();
         }
     }
 
@@ -2291,12 +2180,6 @@ impl State {
         }
         if self.pointer.cursor.take().is_some() {
             self.cursor_dirty = true;
-        }
-        if self.pointer.scrolling.as_ref().map(|(surface, ..)| surface)
-            == self.pointer.focus.as_ref()
-        {
-            let scrolling = self.pointer.scrolling.take();
-            self.stop_scrolling(scrolling);
         }
         let Some(surface) = self.pointer.focus.take() else {
             return;
@@ -2407,8 +2290,6 @@ impl State {
 
     /// Releases held keys and buttons in the apps that got their presses.
     fn release_input(&mut self) {
-        let scrolling = self.pointer.scrolling.take();
-        self.stop_scrolling(scrolling);
         let time = self.time();
         if let Some(surface) = self.keyboard.focus.clone().filter(Resource::is_alive) {
             let keyboards = self.client_keyboards(&surface);
@@ -2534,6 +2415,37 @@ fn offset(at: i32, origin: i32) -> f64 {
     f64::from(at) - f64::from(origin)
 }
 
+/// Scrolls the apps behind `pointers` by `dx`, `dy`: pixel for pixel as a
+/// continuous source when `continuous`, which a viewer's touchpad or
+/// Magic Mouse already gave its own momentum, so apps add none; else as a
+/// wheel, by notches of 120.
+fn scroll(pointers: &[WlPointer], time: u32, (dx, dy): (i32, i32), continuous: bool) {
+    let source = if continuous {
+        wl_pointer::AxisSource::Continuous
+    } else {
+        wl_pointer::AxisSource::Wheel
+    };
+    let axes = [
+        (wl_pointer::Axis::VerticalScroll, dy),
+        (wl_pointer::Axis::HorizontalScroll, dx),
+    ];
+    for pointer in pointers {
+        if pointer.version() >= 5 {
+            pointer.axis_source(source);
+        }
+        for (axis, delta) in axes.into_iter().filter(|(_, delta)| *delta != 0) {
+            if continuous {
+                pointer.axis(time, axis, f64::from(delta));
+                continue;
+            }
+            if pointer.version() >= 8 {
+                pointer.axis_value120(axis, delta);
+            }
+            pointer.axis(time, axis, f64::from(delta) * NOTCH_PIXELS / 120.0);
+        }
+    }
+}
+
 fn evdev_button(button: MouseButton) -> u32 {
     match button {
         MouseButton::Left => BTN_LEFT,
@@ -2572,10 +2484,15 @@ mod tests {
         assert_eq!(scale(1440, 900, 2.0), 2);
         assert_eq!(scale(1280, 800, 2.0), 2);
         assert_eq!(scale(1440, 900, 3.0), 2, "never more than 2x");
-        // 2x of a screen past 5.25 million pixels, or past 3840 by 2160,
-        // is more than the video takes.
-        assert_eq!(scale(1680, 1050, 2.0), 1);
-        assert_eq!(scale(1920, 1080, 2.0), 1);
+        // Up to 3840 by 2160 at 2x, either way round, as the video takes.
+        assert_eq!(scale(1728, 1030, 2.0), 2);
+        assert_eq!(scale(1920, 1050, 2.0), 2);
+        assert_eq!(scale(1920, 1080, 2.0), 2);
+        assert_eq!(scale(1080, 1920, 2.0), 2);
+        // Past it, the screen is drawn at 1x.
+        assert_eq!(scale(1921, 1080, 2.0), 1);
+        assert_eq!(scale(1920, 1081, 2.0), 1);
+        assert_eq!(scale(1081, 1920, 2.0), 1);
         assert_eq!(scale(2000, 600, 2.0), 1);
     }
 

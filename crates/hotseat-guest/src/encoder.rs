@@ -3,8 +3,8 @@
 //! - An idle screen sends nothing.
 //! - Small or infrequent changes (typing, clicks, menus) send lossless
 //!   WebP tiles of just the damage, so text stays sharp.
-//! - Motion (a quarter of the screen or more, or 8 sizeable updates
-//!   within a second) sends whole H.264 frames; 150 ms after it stops,
+//! - Motion (a quarter of the screen or more, or 4 sizeable updates
+//!   within half a second) sends whole H.264 frames; 100 ms after it stops,
 //!   lossless tiles of the whole screen make text crisp again, one band of
 //!   rows at a time. A frame that arrives between bands goes first, and
 //!   the refresh resumes where it stopped unless that frame was motion.
@@ -20,6 +20,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -30,8 +31,8 @@ use hotseat_proto::{MAX_PAYLOAD_LEN, StreamFrame};
 use image_webp::{ColorType, WebPEncoder};
 use openh264::Timestamp;
 use openh264::encoder::{
-    BitRate, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
-    Profile, QpRange, RateControlMode, UsageType, VuiConfig,
+    BitRate, Complexity, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType,
+    IntraFramePeriod, Profile, QpRange, RateControlMode, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSource;
 use thiserror::Error;
@@ -40,14 +41,15 @@ use tiny_skia::Pixmap;
 use crate::damage::{DamageTracker, Rect, area_ratio};
 
 /// How long after motion stops the crisp refresh follows.
-pub const IDLE_REFRESH: Duration = Duration::from_millis(150);
+pub const IDLE_REFRESH: Duration = Duration::from_millis(100);
 /// Damage covering this share of the screen or more is motion.
 pub const MOTION_AREA: f64 = 0.25;
 /// This many sizeable updates within [`MOTION_WINDOW`] is motion:
-/// scrolling and dragging, but not typing.
-pub const MOTION_RATE: usize = 8;
+/// scrolling and dragging, but not typing. A drag at 60 frames a second
+/// turns into video on its fourth frame, about 50 ms in.
+pub const MOTION_RATE: usize = 4;
 /// How recent the updates [`MOTION_RATE`] counts are.
-pub const MOTION_WINDOW: Duration = Duration::from_millis(1000);
+pub const MOTION_WINDOW: Duration = Duration::from_millis(500);
 /// An update counts toward [`MOTION_RATE`] only when it damages this many
 /// pixels or [`SIZEABLE_SHARE`] of the screen, whichever is fewer: a
 /// caret or a spinner never turns the screen into 4:2:0 video.
@@ -67,14 +69,19 @@ const AUDIO_HANGOVER: u8 = 5;
 /// The largest Opus packet.
 const MAX_OPUS_PACKET: usize = 4000;
 /// High enough that text stays legible while it scrolls.
-const VIDEO_BITRATE: u32 = 14_000_000;
+const VIDEO_BITRATE: u32 = 25_000_000;
 const VIDEO_MAX_FPS: f32 = 60.0;
 /// A minimum above 0 keeps `OpenH264`'s screen-content mode from raising
 /// it to 26 or more, which blurs text while it moves.
-const VIDEO_QP: QpRange = QpRange::new(18, 32);
+const VIDEO_QP: QpRange = QpRange::new(12, 26);
 /// A keyframe every 2 s at 60 fps, so a viewer that lost one recovers
 /// without asking.
 const VIDEO_INTRA_PERIOD: u32 = 120;
+/// `OpenH264`'s threads, at most: one per core the Seat has, up to four.
+const VIDEO_MAX_THREADS: usize = 4;
+/// Upper bound per H.264 slice, enabling `OpenH264`'s multi-threaded
+/// `SM_SIZELIMITED_SLICE` path instead of forcing a single slice.
+const VIDEO_MAX_SLICE_LEN: u32 = 60_000;
 /// The largest frame `OpenH264` encodes, either way round.
 const H264_MAX_LONG_SIDE: usize = 3840;
 const H264_MAX_SHORT_SIDE: usize = 2160;
@@ -191,6 +198,7 @@ impl VideoEncoder {
     pub fn encode(&mut self, frame: VideoFrame) -> Result<Vec<StreamFrame>, EncodeError> {
         if frame.restart {
             self.h264.encoder.force_intra_frame();
+            self.h264.invalidate();
         }
         let damage = coalesce(&frame.pixmap, &frame.damage)?;
         if damage.is_empty() {
@@ -219,8 +227,13 @@ impl VideoEncoder {
             self.last_motion = Some(at);
             self.refresh_row = 0;
             let ts_us = self.timestamp(at);
-            self.h264.encode(&frame.pixmap, ts_us).map(Vec::from_iter)
+            self.h264
+                .encode(&frame.pixmap, &damage, ts_us)
+                .map(Vec::from_iter)
         } else {
+            // The picture moves on without the H.264 copy: the next video
+            // frame converts the whole screen again.
+            self.h264.invalidate();
             tiles(&frame.pixmap, &damage)
         };
         self.last_frame = Some(frame.pixmap);
@@ -274,6 +287,7 @@ impl VideoEncoder {
     /// refresh, so a viewer that missed frames sees the whole screen again.
     pub fn resync(&mut self, now: Instant) {
         self.h264.encoder.force_intra_frame();
+        self.h264.invalidate();
         self.last_motion = Some(now.checked_sub(IDLE_REFRESH).unwrap_or(now));
         self.refresh_row = 0;
     }
@@ -305,20 +319,24 @@ impl fmt::Debug for H264 {
 
 impl H264 {
     fn new() -> Result<Self, EncodeError> {
-        // Screen content tuning and Baseline (no B-frames), so each frame
-        // goes out as soon as it is encoded. The bitrate holds by skipping
-        // a frame rather than by blurring them all; the next one carries
-        // the change. One slice, so one thread: more only contend for the
-        // Seat's few cores. BT.709 limited range, signalled, so video and
-        // tiles show the same colours.
+        // Screen content tuning, Baseline (no B-frames) and the lowest
+        // complexity, so each frame goes out as soon as it is encoded. A
+        // burst over the bitrate raises the quantizer within its range
+        // rather than skip frames, which froze the picture. BT.709 limited
+        // range, signalled, so video and tiles show the same colours.
+        let threads = thread::available_parallelism()
+            .map_or(2, usize::from)
+            .clamp(1, VIDEO_MAX_THREADS);
         let config = EncoderConfig::new()
-            .num_threads(1)
+            .num_threads(u16::try_from(threads).unwrap_or(2))
+            .max_slice_len(VIDEO_MAX_SLICE_LEN)
             .usage_type(UsageType::ScreenContentRealTime)
             .profile(Profile::Baseline)
-            .rate_control_mode(RateControlMode::Bitrate)
+            .complexity(Complexity::Low)
+            .rate_control_mode(RateControlMode::Quality)
             .bitrate(BitRate::from_bps(VIDEO_BITRATE))
             .max_frame_rate(FrameRate::from_hz(VIDEO_MAX_FPS))
-            .skip_frames(true)
+            .skip_frames(false)
             .qp(VIDEO_QP)
             .intra_frame_period(IntraFramePeriod::from_num_frames(VIDEO_INTRA_PERIOD))
             .vui(VuiConfig::bt709())
@@ -330,11 +348,24 @@ impl H264 {
         })
     }
 
-    fn encode(&mut self, pixmap: &Pixmap, ts_us: u64) -> Result<Option<StreamFrame>, EncodeError> {
+    /// Forgets the converted picture: the next frame converts all of it.
+    fn invalidate(&mut self) {
+        self.yuv.valid = false;
+    }
+
+    /// Encodes `pixmap`, converting only `damage` when the previous frame
+    /// was H.264 too.
+    fn encode(
+        &mut self,
+        pixmap: &Pixmap,
+        damage: &[Rect],
+        ts_us: u64,
+    ) -> Result<Option<StreamFrame>, EncodeError> {
         let width = usize::try_from(pixmap.width()).map_err(|_| EncodeError::ScreenTooLarge)?;
         let height = usize::try_from(pixmap.height()).map_err(|_| EncodeError::ScreenTooLarge)?;
         // The desktop is opaque, so premultiplied RGBA is the picture.
-        self.yuv.read_rgba(pixmap.data(), width, height);
+        self.yuv
+            .read_rgba_damage(pixmap.data(), width, height, damage);
         let stream = self
             .encoder
             .encode_at(&self.yuv, Timestamp::from_millis(ts_us / 1000))?;
@@ -361,50 +392,112 @@ impl H264 {
 struct I420 {
     width: usize,
     height: usize,
+    source_width: usize,
+    source_height: usize,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+    /// The planes hold the last picture read, so a damaged region of the
+    /// next one is all that needs converting.
+    valid: bool,
 }
 
 impl I420 {
     /// Converts `width` by `height` opaque RGBA, padding an odd side to an
     /// even one by repeating its last column or row, as 4:2:0 chroma needs.
-    /// Each chroma sample is the mean of its 2 by 2 pixels. The loops run
-    /// over fixed-size blocks so they compile without bounds checks.
+    /// Each chroma sample is the mean of its 2 by 2 pixels.
     fn read_rgba(&mut self, rgba: &[u8], width: usize, height: usize) {
         let (even_width, even_height) = (width + width % 2, height + height % 2);
         let half = even_width / 2;
         self.width = even_width;
         self.height = even_height;
+        self.source_width = width;
+        self.source_height = height;
         self.y.resize(even_width * even_height, 0);
         self.u.resize(half * (even_height / 2), 0);
         self.v.resize(half * (even_height / 2), 0);
-        let stride = width * 4;
-        if width == 0 || height == 0 || rgba.len() < stride * height {
+        self.valid = width != 0 && height != 0 && rgba.len() >= width * 4 * height;
+        if self.valid {
+            self.convert(rgba, width, height, 0..even_height / 2, 0..half);
+        }
+    }
+
+    /// As [`I420::read_rgba`], converting only the 2 by 2 blocks `damage`
+    /// touches when the planes hold the previous picture of the same size.
+    fn read_rgba_damage(&mut self, rgba: &[u8], width: usize, height: usize, damage: &[Rect]) {
+        let (even_width, even_height) = (width + width % 2, height + height % 2);
+        if !self.valid || (self.source_width, self.source_height) != (width, height) {
+            self.read_rgba(rgba, width, height);
             return;
         }
-        let rows = self.y.chunks_exact_mut(2 * even_width);
-        let chroma = self
-            .u
-            .chunks_exact_mut(half)
-            .zip(self.v.chunks_exact_mut(half));
-        for (pair, (luma, (u_row, v_row))) in rows.zip(chroma).enumerate() {
-            let line = |index: usize| {
-                let start = index.min(height - 1) * stride;
-                rgba.get(start..start + stride).unwrap_or_default()
-            };
+        if rgba.len() < width * 4 * height {
+            self.valid = false;
+            return;
+        }
+        let blocks = |start: i32, end: i32, limit: usize| {
+            let start = usize::try_from(start).unwrap_or(0) / 2;
+            let end = usize::try_from(end).unwrap_or(0).div_ceil(2).min(limit);
+            start.min(end)..end
+        };
+        for rect in damage {
+            self.convert(
+                rgba,
+                width,
+                height,
+                blocks(rect.y(), rect.bottom(), even_height / 2),
+                blocks(rect.x(), rect.right(), even_width / 2),
+            );
+        }
+    }
+
+    /// Converts the 2 by 2 blocks of `pairs` of rows and `columns` of
+    /// chroma samples. The loops run over fixed-size blocks so they compile
+    /// without bounds checks.
+    fn convert(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        pairs: Range<usize>,
+        columns: Range<usize>,
+    ) {
+        if pairs.is_empty() || columns.is_empty() {
+            return;
+        }
+        let (even_width, half) = (self.width, self.width / 2);
+        let stride = width * 4;
+        // Blocks of two whole pixels; an odd width's last block repeats one.
+        let whole = columns.start.min(width / 2)..columns.end.min(width / 2);
+        let odd_tail = width % 2 == 1 && columns.end > width / 2;
+        let line = |index: usize| {
+            let start = index.min(height - 1) * stride;
+            rgba.get(start..start + stride).unwrap_or_default()
+        };
+        for pair in pairs {
             let (top, bottom) = (line(2 * pair), line(2 * pair + 1));
+            let (Some(luma), Some(u_row), Some(v_row)) = (
+                self.y
+                    .get_mut(2 * pair * even_width..2 * (pair + 1) * even_width),
+                self.u.get_mut(pair * half..(pair + 1) * half),
+                self.v.get_mut(pair * half..(pair + 1) * half),
+            ) else {
+                continue;
+            };
             let (y_top, y_bottom) = luma.split_at_mut(even_width);
-            let blocks = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
-            let lumas = y_top
-                .as_chunks_mut::<2>()
-                .0
+            let pixels = 8 * whole.start..8 * whole.end;
+            let lumas = 2 * whole.start..2 * whole.end;
+            let blocks = chunks::<8>(top.get(pixels.clone()))
+                .iter()
+                .zip(chunks::<8>(bottom.get(pixels)));
+            let lumas = chunks_mut::<2>(y_top.get_mut(lumas.clone()))
                 .iter_mut()
-                .zip(y_bottom.as_chunks_mut::<2>().0.iter_mut());
-            for (((above, below), (y_above, y_below)), (cb, cr)) in blocks
-                .zip(lumas)
-                .zip(u_row.iter_mut().zip(v_row.iter_mut()))
-            {
+                .zip(chunks_mut::<2>(y_bottom.get_mut(lumas)));
+            let chroma = u_row
+                .get_mut(whole.clone())
+                .unwrap_or_default()
+                .iter_mut()
+                .zip(v_row.get_mut(whole.clone()).unwrap_or_default());
+            for (((above, below), (y_above, y_below)), (cb, cr)) in blocks.zip(lumas).zip(chroma) {
                 let pixels = [
                     [above[0], above[1], above[2]],
                     [above[4], above[5], above[6]],
@@ -415,7 +508,7 @@ impl I420 {
                 *y_below = [bt709_luma(pixels[2]), bt709_luma(pixels[3])];
                 (*cb, *cr) = bt709_chroma(pixels);
             }
-            if width % 2 == 1 {
+            if odd_tail {
                 // The last column, repeated once.
                 let last = |line: &[u8]| match line.get(stride - 4..stride - 1) {
                     Some(&[red, green, blue]) => [red, green, blue],
@@ -435,6 +528,16 @@ impl I420 {
             }
         }
     }
+}
+
+/// `bytes` as whole blocks of `N`, none when out of range.
+fn chunks<const N: usize>(bytes: Option<&[u8]>) -> &[[u8; N]] {
+    bytes.unwrap_or_default().as_chunks::<N>().0
+}
+
+/// `bytes` as whole mutable blocks of `N`, none when out of range.
+fn chunks_mut<const N: usize>(bytes: Option<&mut [u8]>) -> &mut [[u8; N]] {
+    bytes.unwrap_or_default().as_chunks_mut::<N>().0
 }
 
 impl YUVSource for I420 {
@@ -1139,9 +1242,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let sizeable = rect(0, 0, 200, 100);
-        // An update every 150 ms: never eight within a second.
-        assert_eq!(kinds(Duration::from_millis(150), sizeable), [false; 10]);
-        // A scroll at 60 frames a second: H.264 from the eighth frame on.
+        // An update every 200 ms: never four within half a second.
+        assert_eq!(kinds(Duration::from_millis(200), sizeable), [false; 10]);
+        // A drag at 60 frames a second: H.264 from the fourth frame on.
         let mut expected = vec![false; MOTION_RATE - 1];
         expected.resize(10, true);
         assert_eq!(kinds(Duration::from_millis(16), sizeable), expected);
@@ -1243,6 +1346,128 @@ mod tests {
         assert_eq!((yuv.u()[1], yuv.v()[1]), (102, 240));
     }
 
+    /// Deterministic opaque RGBA noise.
+    fn noise(width: usize, height: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..width * height)
+            .flat_map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let [red, green, blue, _] = state.to_le_bytes();
+                [red, green, blue, 255]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn converting_only_the_damage_matches_converting_everything() {
+        let cases: [(usize, usize, &[Rect]); 6] = [
+            (1, 1, &[rect(0, 0, 1, 1)]),
+            (3, 1, &[rect(2, 0, 1, 1)]),
+            (7, 5, &[rect(6, 4, 1, 1), rect(0, 0, 1, 1)]),
+            (
+                16,
+                9,
+                &[rect(3, 3, 5, 5), rect(5, 1, 6, 4), rect(0, 8, 16, 1)],
+            ),
+            (
+                33,
+                17,
+                &[rect(1, 1, 3, 3), rect(30, 2, 3, 15), rect(11, 11, 2, 2)],
+            ),
+            (40, 30, &[rect(0, 0, 40, 30), rect(9, 9, 1, 1)]),
+        ];
+        for (seed, (width, height, damage)) in (0..).zip(cases) {
+            let before = noise(width, height, seed);
+            let mut after = before.clone();
+            let fresh = noise(width, height, seed + 100);
+            for area in damage {
+                for y in area.y()..area.bottom() {
+                    for x in area.x()..area.right() {
+                        let at = (usize::try_from(y).expect("y") * width
+                            + usize::try_from(x).expect("x"))
+                            * 4;
+                        after[at..at + 4].copy_from_slice(&fresh[at..at + 4]);
+                    }
+                }
+            }
+            let mut partial = I420::default();
+            partial.read_rgba(&before, width, height);
+            partial.read_rgba_damage(&after, width, height, damage);
+            let mut whole = I420::default();
+            whole.read_rgba(&after, width, height);
+            let size = format!("{width}x{height}");
+            assert_eq!(partial.y(), whole.y(), "{size} luma");
+            assert_eq!(partial.u(), whole.u(), "{size} Cb");
+            assert_eq!(partial.v(), whole.v(), "{size} Cr");
+        }
+        // Adjacent odd/even dimensions share the same padded I420 size; partial
+        // damage must fall back to full conversion so no stale stride remains.
+        let mut resized = I420::default();
+        for (seed, (width, height)) in [(200, (101, 75)), (201, (102, 76)), (202, (101, 75))] {
+            let picture = noise(width, height, seed);
+            resized.read_rgba_damage(&picture, width, height, &[rect(0, 0, 2, 2)]);
+            let mut whole = I420::default();
+            whole.read_rgba(&picture, width, height);
+            assert_eq!(resized.y(), whole.y(), "{width}x{height} luma");
+            assert_eq!(resized.u(), whole.u(), "{width}x{height} Cb");
+            assert_eq!(resized.v(), whole.v(), "{width}x{height} Cr");
+        }
+        // An off-screen damage rect on an odd width leaves the cached planes intact.
+        let before = noise(3, 3, 300);
+        let after = noise(3, 3, 301);
+        let mut intact = I420::default();
+        intact.read_rgba(&before, 3, 3);
+        let mut expected = I420::default();
+        expected.read_rgba(&before, 3, 3);
+        intact.read_rgba_damage(&after, 3, 3, &[rect(100, 0, 10, 10)]);
+        assert_eq!(intact.y(), expected.y());
+        assert_eq!(intact.u(), expected.u());
+        assert_eq!(intact.v(), expected.v());
+    }
+
+    #[test]
+    fn video_after_tiles_shows_what_the_tiles_changed() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let mut decoder = openh264::decoder::Decoder::new().expect("decoder");
+        let mut screen = pixmap(64, 48, ColorU8::from_rgba(0, 0, 0, 255));
+        let full = rect(0, 0, 64, 48);
+        let luma_at = |frames: &[StreamFrame], decoder: &mut openh264::decoder::Decoder| {
+            let [StreamFrame::Video { h264, .. }] = frames else {
+                panic!("expected video, got {frames:?}");
+            };
+            let picture = decoder.decode(h264).expect("decodes").expect("a picture");
+            picture.y()[8 * picture.strides().0 + 8]
+        };
+        let first = video
+            .encode(frame(&screen, vec![full], start))
+            .expect("encodes");
+        assert!(luma_at(&first, &mut decoder) < 40, "black");
+        // A small, rare change goes out as a tile.
+        let corner = rect(0, 0, 16, 16);
+        paint(
+            &mut screen,
+            corner,
+            ColorU8::from_rgba(255, 255, 255, 255).premultiply(),
+        );
+        let later = start + Duration::from_secs(2);
+        let tile = video
+            .encode(frame(&screen, vec![corner], later))
+            .expect("encodes");
+        assert!(matches!(tile.as_slice(), [StreamFrame::Tile { .. }]));
+        // Motion elsewhere: the video carries the tile's change too.
+        let motion = rect(0, 24, 64, 24);
+        paint(
+            &mut screen,
+            motion,
+            ColorU8::from_rgba(90, 90, 90, 255).premultiply(),
+        );
+        let moved = video
+            .encode(frame(&screen, vec![motion], later))
+            .expect("encodes");
+        assert!(luma_at(&moved, &mut decoder) > 200, "white");
+    }
+
     #[test]
     fn i420_round_trips_through_a_bt709_decoder() {
         // Pairs of rows of flat colour, 6 wide, so chroma averaging
@@ -1323,7 +1548,7 @@ mod tests {
 
         assert_eq!(
             video
-                .poll_idle_refresh(moved + Duration::from_millis(100))
+                .poll_idle_refresh(moved + IDLE_REFRESH / 2)
                 .expect("polls"),
             []
         );

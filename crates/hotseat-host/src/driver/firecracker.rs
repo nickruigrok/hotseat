@@ -929,7 +929,7 @@ mod tests {
                 call(
                     Method::PUT,
                     "/machine-config",
-                    json!({ "vcpu_count": 2, "mem_size_mib": 2048, "track_dirty_pages": true }),
+                    json!({ "vcpu_count": 4, "mem_size_mib": 2048, "track_dirty_pages": true }),
                 ),
                 call(
                     Method::PUT,

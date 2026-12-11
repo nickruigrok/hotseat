@@ -1,84 +1,13 @@
+import {
+  PROCESSOR,
+  RESET,
+  SAMPLE_RATE,
+  workletModule,
+} from "./audio-worklet.ts";
 import type { StreamFrame } from "./types.ts";
 
-/** A Seat's audio: 48 kHz stereo Opus, in 20 ms packets. */
-const SAMPLE_RATE = 48_000;
+/** A Seat's audio is stereo Opus, in 20 ms packets. */
 const CHANNELS = 2;
-
-const PROCESSOR = "hotseat-audio";
-
-/** The worklet's message that empties its buffer, as a mute does. */
-const RESET = "reset";
-
-/**
- * A ring buffer that smooths out packet arrival. It starts playing once it
- * holds 50 ms, stops on running dry until it holds 50 ms again, and drops
- * the oldest samples when it holds more than 100 ms, so latency never grows.
- * Its messages are each channel's samples, or {@link RESET}.
- */
-const JITTER_BUFFER = `
-const TARGET = ${SAMPLE_RATE * 0.05};
-const MAX = ${SAMPLE_RATE * 0.1};
-const CAPACITY = ${SAMPLE_RATE * 0.25};
-
-class JitterBuffer extends AudioWorkletProcessor {
-  channels = [new Float32Array(CAPACITY), new Float32Array(CAPACITY)];
-  start = 0;
-  size = 0;
-  playing = false;
-
-  constructor() {
-    super();
-    this.port.onmessage = ({ data }) => {
-      if (data === "${RESET}") {
-        this.start = 0;
-        this.size = 0;
-        this.playing = false;
-      } else {
-        this.push(data);
-      }
-    };
-  }
-
-  push([left, right]) {
-    for (let i = 0; i < left.length; i += 1) {
-      if (this.size === CAPACITY) {
-        this.start = (this.start + 1) % CAPACITY;
-        this.size -= 1;
-      }
-      const at = (this.start + this.size) % CAPACITY;
-      this.channels[0][at] = left[i];
-      this.channels[1][at] = right[i];
-      this.size += 1;
-    }
-    if (this.size > MAX) {
-      this.start = (this.start + this.size - TARGET) % CAPACITY;
-      this.size = TARGET;
-    }
-  }
-
-  process(_inputs, [output]) {
-    this.playing ||= this.size >= TARGET;
-    if (!this.playing) {
-      return true;
-    }
-    const frames = output[0].length;
-    for (let i = 0; i < frames; i += 1) {
-      if (this.size === 0) {
-        this.playing = false;
-        break;
-      }
-      for (let channel = 0; channel < output.length; channel += 1) {
-        output[channel][i] = this.channels[Math.min(channel, 1)][this.start];
-      }
-      this.start = (this.start + 1) % CAPACITY;
-      this.size -= 1;
-    }
-    return true;
-  }
-}
-
-registerProcessor("${PROCESSOR}", JitterBuffer);
-`;
 
 const isAvailable = (): boolean =>
   typeof AudioDecoder !== "undefined" &&
@@ -98,34 +27,41 @@ const settle = (change: Promise<void>): void => {
 /** The audio context and its worklet, made on the first unmute. */
 interface Graph {
   context: AudioContext;
-  moduleUrl: string;
+  /** The `blob:` URL of the worklet's module, if the graph made one. */
+  blobUrl: string | null;
   /** Settles once the worklet's module has loaded. */
   ready: Promise<void>;
 }
 
 /**
- * Makes the audio context and starts loading the worklet. The worklet's
- * code ships inside the package, so it needs no file of its own.
+ * Makes the audio context and starts loading the worklet from `workletUrl`,
+ * or else from a `blob:` URL of its code, which ships inside the package.
  */
-const newGraph = (): Graph => {
+const newGraph = (workletUrl: string | undefined): Graph => {
   const context = new AudioContext({
     latencyHint: "interactive",
     sampleRate: SAMPLE_RATE,
   });
-  const moduleUrl = URL.createObjectURL(
-    new Blob([JITTER_BUFFER], { type: "text/javascript" })
-  );
+  const moduleUrl =
+    workletUrl ??
+    URL.createObjectURL(
+      new Blob([workletModule()], { type: "text/javascript" })
+    );
+  const blobUrl = workletUrl === undefined ? moduleUrl : null;
   // Async, so a page without `audioWorklet` (an insecure origin) rejects
   // rather than throws.
   const ready = (async () => {
     await context.audioWorklet.addModule(moduleUrl);
   })();
-  return { context, moduleUrl, ready };
+  return { blobUrl, context, ready };
 };
 
-const closeGraph = ({ context, moduleUrl }: Graph): void => {
+/** Closes the context, and revokes the `blob:` URL only if it made one. */
+const closeGraph = ({ blobUrl, context }: Graph): void => {
   settle(context.close());
-  URL.revokeObjectURL(moduleUrl);
+  if (blobUrl !== null) {
+    URL.revokeObjectURL(blobUrl);
+  }
 };
 
 /** One channel of decoded audio as 32-bit float samples. */
@@ -149,6 +85,8 @@ const channelOf = (
  * or `AudioWorklet`.
  */
 export class AudioPlayer {
+  /** Where the worklet's module is served, if not from a `blob:` URL. */
+  readonly #workletUrl: string | undefined;
   #muted = true;
   /** Closed, or the browser refused the worklet: no sound for good. */
   #off = false;
@@ -156,6 +94,15 @@ export class AudioPlayer {
   /** The worklet, made once and kept across mutes. */
   #node: AudioWorkletNode | null = null;
   #decoder: AudioDecoder | null = null;
+
+  /**
+   * Loads the worklet's module from `workletUrl`, such as the host's
+   * `/viewer/audio-worklet.js` for a page whose policy allows no `blob:`
+   * scripts, or else from a `blob:` URL of its code.
+   */
+  constructor(workletUrl?: string) {
+    this.#workletUrl = workletUrl;
+  }
 
   setMuted(muted: boolean): void {
     this.#muted = muted;
@@ -207,7 +154,7 @@ export class AudioPlayer {
     }
     let graph = this.#graph;
     try {
-      graph ??= newGraph();
+      graph ??= newGraph(this.#workletUrl);
     } catch {
       this.close();
       return;
@@ -228,7 +175,7 @@ export class AudioPlayer {
       this.#node = node;
     } catch {
       // The page's policy refused the worklet, such as a CSP without
-      // `blob:`: no sound on this connection.
+      // `blob:` and no worklet URL: no sound on this connection.
       if (this.#graph === graph) {
         this.close();
       }

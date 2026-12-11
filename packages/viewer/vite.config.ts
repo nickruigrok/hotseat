@@ -1,5 +1,19 @@
 import { defineConfig } from "vite-plus";
 
+/**
+ * A script the host builds in or serves, as one file: CI checks it is
+ * committed as built. Never cleaned, as its folder holds the host's sources.
+ */
+const hostScript = {
+  clean: false,
+  dts: false,
+  format: "iife",
+  minify: true,
+  outDir: "../../crates/hotseat-host/src",
+  outputOptions: { entryFileNames: "[name].js" },
+  platform: "browser",
+} as const;
+
 export default defineConfig({
   pack: [
     {
@@ -7,19 +21,10 @@ export default defineConfig({
       entry: ["src/index.ts", "src/element.ts"],
       format: "esm",
     },
-    // The host's viewer page, one script the host builds in and serves
-    // inline: CI checks it is committed as built. Never cleaned, as its
-    // folder holds the host's sources.
-    {
-      clean: false,
-      dts: false,
-      entry: { viewer_page: "src/host-page.ts" },
-      format: "iife",
-      minify: true,
-      outDir: "../../crates/hotseat-host/src",
-      outputOptions: { entryFileNames: "[name].js" },
-      platform: "browser",
-    },
+    // The host's viewer page, served inline.
+    { ...hostScript, entry: { viewer_page: "src/host-page.ts" } },
+    // Its audio worklet, served at `/viewer/audio-worklet.js`.
+    { ...hostScript, entry: { audio_worklet: "src/host-audio-worklet.ts" } },
   ],
   test: {
     environment: "happy-dom",

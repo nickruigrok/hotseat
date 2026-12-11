@@ -586,19 +586,19 @@ describe("the Seat's screen size", () => {
   it("asks once for a size the host clamps, and again once the canvas changes", () => {
     vi.stubGlobal("devicePixelRatio", 2);
     const { socket } = connectedSeat("agent");
-    layout(2000, 1000);
+    layout(1900, 1000);
     vi.advanceTimersByTime(150);
-    const clamped = { dpr: 2, height: 1000, width: 1920 };
+    const clamped = { dpr: 2, height: 1000, width: 1800 };
     socket.receive(encodeFrame(config("agent", clamped)));
     socket.receive(encodeFrame(config("agent", clamped)));
-    layout(1920, 1000);
+    layout(1800, 1000);
     vi.advanceTimersByTime(150);
-    layout(2000, 1000);
+    layout(1900, 1000);
     vi.advanceTimersByTime(150);
 
     expect(resizes(socket)).toStrictEqual([
-      { dpr: 2, height: 1000, width: 2000 },
-      { dpr: 2, height: 1000, width: 2000 },
+      { dpr: 2, height: 1000, width: 1900 },
+      { dpr: 2, height: 1000, width: 1900 },
     ]);
   });
 
@@ -655,11 +655,31 @@ describe("the Seat's screen size", () => {
     layout(5120, 1440);
     vi.advanceTimersByTime(150);
 
+    // Drawn at 2x, so within 1920 by 1080 CSS pixels.
     expect(resizes(socket)).toStrictEqual([
-      { dpr: 4, height: 2160, width: 3840 },
-      { dpr: 4, height: 1080, width: 3840 },
+      { dpr: 4, height: 1080, width: 1920 },
+      { dpr: 4, height: 540, width: 1920 },
     ]);
   });
+
+  it.each([
+    ["a 13-inch Retina laptop", 2, [1512, 900], [1512, 900]],
+    ["a 16-inch Retina laptop", 2, [1728, 1030], [1728, 1030]],
+    ["a 5K display", 2, [2560, 1400], [1920, 1050]],
+    ["a 5K display turned upright", 2, [1400, 2560], [1050, 1920]],
+    ["a 1x display past 1920 wide", 1, [2528, 1241], [2528, 1241]],
+    ["a 1x 4K stage", 1, [3840, 2160], [3840, 2160]],
+  ] as const)(
+    "keeps %s sharp within the video's 3840 by 2160 pixels",
+    (_, dpr, [stageWidth, stageHeight], [width, height]) => {
+      vi.stubGlobal("devicePixelRatio", dpr);
+      const { socket } = connectedSeat("agent");
+      layout(stageWidth, stageHeight);
+      vi.advanceTimersByTime(150);
+
+      expect(resizes(socket)).toStrictEqual([{ dpr, height, width }]);
+    }
+  );
 
   it("keeps read-only viewers from resizing or overwriting the browser clipboard", () => {
     const writeText = vi
@@ -689,7 +709,7 @@ describe("the Seat's screen size", () => {
   });
 
   it("follows the size of the element the page names, whatever the canvas's", () => {
-    vi.stubGlobal("devicePixelRatio", 2);
+    vi.stubGlobal("devicePixelRatio", 1);
     const viewer = new HotseatViewer();
     const canvas = document.createElement("canvas");
     const stage = document.createElement("main");
@@ -703,7 +723,7 @@ describe("the Seat's screen size", () => {
     vi.advanceTimersByTime(150);
 
     expect(resizes(socket)).toStrictEqual([
-      { dpr: 2, height: canvas.height, width: canvas.width },
+      { dpr: 1, height: canvas.height, width: canvas.width },
     ]);
   });
 

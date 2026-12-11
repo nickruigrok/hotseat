@@ -10,6 +10,7 @@ import {
 } from "vite-plus/test";
 
 import { encodeFrame } from "../src/frames.ts";
+import { HotseatViewer } from "../src/viewer.ts";
 import { FakeAudioContext } from "./fake-audio-context.ts";
 import { FakeAudioWorkletNode } from "./fake-audio-node.ts";
 import { FakeDecoder, lastDecoder } from "./fake-decoder.ts";
@@ -21,7 +22,7 @@ import {
   stubMedia,
 } from "./fake-media.ts";
 import { FakeSocket } from "./fake-socket.ts";
-import { config, connectedSeat, sentFrames } from "./seat.ts";
+import { STREAM_URL, config, connectedSeat, sentFrames } from "./seat.ts";
 
 const video = (keyframe: boolean, tsUs: bigint): Uint8Array =>
   encodeFrame({
@@ -61,7 +62,7 @@ const decodersMade = (): [string, string[]][] =>
 
 /** The worklet processor, as the audio thread drives it. */
 interface Processor {
-  port: { onmessage: (event: { data: unknown }) => void };
+  port: EventTarget;
   process: (inputs: unknown[], outputs: Float32Array[][]) => boolean;
 }
 
@@ -77,7 +78,9 @@ const workletProcessor = async (): Promise<Processor> => {
   vi.stubGlobal(
     "AudioWorkletProcessor",
     class {
-      port = { onmessage: () => null };
+      port = Object.assign(new EventTarget(), {
+        start: (): undefined => undefined,
+      });
     }
   );
   vi.stubGlobal(
@@ -563,6 +566,30 @@ describe("a Seat's media", () => {
       expect(FakeAudioContext.made.at(-1)?.state).toBe("running");
     });
 
+    it("loads the worklet from the URL the page serves it at, and never revokes it", async () => {
+      const createUrl = vi.spyOn(URL, "createObjectURL");
+      const revoke = vi.spyOn(URL, "revokeObjectURL");
+      const viewer = new HotseatViewer();
+      viewer.connect({
+        audioWorkletUrl: "/viewer/audio-worklet.js",
+        canvas: document.createElement("canvas"),
+        token: "tok_abc",
+        url: STREAM_URL,
+      });
+      viewer.setMuted(false);
+      await vi.waitFor(() => {
+        expect(FakeAudioWorkletNode.made).toHaveLength(1);
+      });
+      viewer.close();
+
+      expect(FakeAudioContext.made[0]?.modules).toStrictEqual([
+        "/viewer/audio-worklet.js",
+      ]);
+      expect(FakeAudioContext.made[0]?.state).toBe("closed");
+      expect(createUrl).not.toHaveBeenCalled();
+      expect(revoke).not.toHaveBeenCalled();
+    });
+
     it("makes no node for a viewer that closed while the worklet loaded", async () => {
       const { viewer } = connectedSeat("agent");
       viewer.setMuted(false);
@@ -591,7 +618,9 @@ describe("a Seat's media", () => {
       const push = (count: number): void => {
         const left = Float32Array.from({ length: count }, (_, i) => sent + i);
         sent += count;
-        processor.port.onmessage({ data: [left, left.map((v) => v * 2)] });
+        processor.port.dispatchEvent(
+          new MessageEvent("message", { data: [left, left.map((v) => v * 2)] })
+        );
       };
       /** One render quantum's first frame, left and right; null for silence. */
       const play = (): number[] | null => {
@@ -614,7 +643,9 @@ describe("a Seat's media", () => {
       const drained = Array.from({ length: 18 }, play).at(-1)?.[0];
       push(2399);
       const underrun = play();
-      processor.port.onmessage({ data: "reset" });
+      processor.port.dispatchEvent(
+        new MessageEvent("message", { data: "reset" })
+      );
       push(2400);
       const reset = play();
 

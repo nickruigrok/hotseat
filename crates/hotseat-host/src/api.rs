@@ -192,6 +192,10 @@ pub fn router(manager: Arc<SeatManager>, config: ApiConfig) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/seats/{id}/stream", get(stream))
         .route("/v1/seats/{id}/events", get(events))
+        .route(
+            "/viewer/audio-worklet.js",
+            get(|| async { viewer_page::audio_worklet() }),
+        )
         .route("/viewer/{id}", get(viewer))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such route") })
         .method_not_allowed_fallback(|| async {
