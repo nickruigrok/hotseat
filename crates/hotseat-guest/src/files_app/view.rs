@@ -1772,7 +1772,7 @@ impl FilesView {
     /// Moves `paths` into `dir`, never over anything and never a folder
     /// into itself, so `Ctrl+Z` takes it back; whether all of them moved.
     fn move_to(&mut self, paths: &[PathBuf], dir: &Path) -> bool {
-        if self.refuse_into_itself(paths, dir) {
+        if self.refuse_kept(paths) || self.refuse_into_itself(paths, dir) {
             return false;
         }
         let before_ids: std::collections::HashMap<PathBuf, Option<FileId>> = paths
@@ -2765,6 +2765,9 @@ impl FilesView {
             }
             _ => self.dir.clone(),
         };
+        if self.kept_folder(paths).is_some() {
+            return None;
+        }
         let here = !paths.is_empty()
             && paths
                 .iter()

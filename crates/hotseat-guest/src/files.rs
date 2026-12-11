@@ -37,7 +37,18 @@ use crate::init::{SeatUser, seat_home};
 
 /// The hidden folder, from the home, that files staged for a drop wait
 /// in: on the home's own file system, so a drop moves them out whole.
+/// The files directory under the apps' home for staged host drops.
 const DROPS: &[&str] = &[".cache", "hotseat-drops"];
+
+/// Whether `path` sits inside `home`'s ephemeral staged host-drop folder.
+#[must_use]
+pub(crate) fn is_staged_drop(home: &Path, path: &Path) -> bool {
+    let mut drops = home.to_path_buf();
+    for segment in DROPS {
+        drops.push(segment);
+    }
+    path.starts_with(drops)
+}
 /// How long a staged drop is kept, for an app that only opens it, such as
 /// a browser that uploads it when its form is sent.
 const DROP_TTL: Duration = Duration::from_hours(24);

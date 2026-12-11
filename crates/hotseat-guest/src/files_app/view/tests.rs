@@ -1245,6 +1245,16 @@ fn the_homes_own_folders_are_never_cut_renamed_or_thrown_away() {
         "Documents and all in it stay"
     );
     assert_eq!(trash::list_trash(&home.0).unwrap_or_default(), []);
+
+    // Dragging a protected home folder onto another folder or sidebar place
+    // must also be refused so its sidebar path can never be broken.
+    let target = row(&view, "Projects");
+    drag(&mut view, "Documents", target);
+    assert!(
+        home.files().join("a.txt").is_file(),
+        "Documents stays in Home after drag onto another folder"
+    );
+    assert!(!home.0.join("Projects/Documents").exists());
 }
 
 #[test]

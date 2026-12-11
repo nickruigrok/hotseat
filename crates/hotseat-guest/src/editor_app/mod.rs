@@ -17,7 +17,7 @@ use tiny_skia::Pixmap;
 pub use save::save;
 
 use crate::damage::Rect;
-use crate::files_app::{DOCUMENTS, UNTITLED, label, new_text_file};
+use crate::files_app::{DOCUMENTS, UNTITLED, label, new_file_named};
 use crate::mime::TEXT_EDITOR;
 use crate::ui::draw::{CAPTION, LabelCache, STRONG, with_alpha};
 use crate::ui::pane;
@@ -173,12 +173,18 @@ impl TextEditor {
         let Ok(view) = &mut self.document else {
             return false;
         };
-        let (path, created) = if let Some(path) = &self.path {
-            (Ok(path.clone()), false)
-        } else {
-            let documents = self.link.info().files_dir.join(DOCUMENTS);
-            let made = std::fs::create_dir_all(&documents);
-            (made.and_then(|()| new_text_file(&documents)), true)
+        let home = &self.link.info().files_dir;
+        let (path, created) = match &self.path {
+            Some(path) if !crate::files::is_staged_drop(home, path) => (Ok(path.clone()), false),
+            staged => {
+                let documents = home.join(DOCUMENTS);
+                let name = staged
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .unwrap_or_else(|| std::ffi::OsStr::new(UNTITLED));
+                let made = std::fs::create_dir_all(&documents);
+                (made.and_then(|()| new_file_named(&documents, name)), true)
+            }
         };
         let saved = path.and_then(|path| {
             if let Err(error) = save(&path, view.buffer().text().as_bytes()) {

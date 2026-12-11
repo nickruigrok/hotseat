@@ -137,6 +137,7 @@ pub fn run(path: &Path) -> Result<(), AppError> {
 /// Why it wasn't uninstalled.
 pub fn run_uninstall(id: &str, entry: Option<&Path>) -> Result<(), String> {
     let home = crate::init::seat_home(None);
+    let _lock = acquire_uninstall_lock(&home);
     let Some(entry) = entry else {
         crate::app_trash::sweep_data(&home, &[id]);
         if let Err(error) = crate::app_trash::unhide(&home, id) {
@@ -175,6 +176,22 @@ pub fn run_uninstall(id: &str, entry: Option<&Path>) -> Result<(), String> {
         Err(error) => tracing::debug!(%error, "no desktop to tell"),
     }
     uninstalled.map(drop)
+}
+
+/// Serializes concurrent uninstalls (for example when emptying Trash with
+/// multiple package apps) so they never collide on the apt/dpkg lock.
+fn acquire_uninstall_lock(home: &Path) -> Option<std::fs::File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map_or_else(|| home.join(".cache"), std::path::PathBuf::from);
+    let _ = std::fs::create_dir_all(&dir);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("hotseat-uninstall.lock"))
+        .ok()?;
+    let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive);
+    Some(file)
 }
 
 impl Installer {

@@ -929,10 +929,10 @@ fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     })
 }
 
-/// Makes a new empty text file in `dir`, numbered if "Untitled.txt" is
-/// taken: never over anything, a link included.
-pub(crate) fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
-    claim(dir, OsStr::new(UNTITLED), false, |path| {
+/// Makes a new empty file in `dir`, numbered if `name` is taken: never
+/// over anything, a link included.
+pub(crate) fn new_file_named(dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    claim(dir, name, false, |path| {
         rustix::fs::open(
             path,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -941,6 +941,12 @@ pub(crate) fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
         .map(drop)
         .map_err(io::Error::from)
     })
+}
+
+/// Makes a new empty text file in `dir`, numbered if "Untitled.txt" is
+/// taken: never over anything, a link included.
+pub(crate) fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
+    new_file_named(dir, OsStr::new(UNTITLED))
 }
 
 /// Whether `dir` is `from` itself or inside it, resolving symlinks so an

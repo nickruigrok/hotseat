@@ -293,3 +293,29 @@ fn a_file_that_isnt_text_isnt_edited() {
     );
     assert_eq!(editor.title(), "new.md");
 }
+
+#[test]
+fn saving_a_dropped_staged_file_writes_durably_to_documents() {
+    let folder = Folder::new("staged-drop");
+    let drops = folder.0.join(".cache/hotseat-drops");
+    std::fs::create_dir_all(&drops).expect("drops");
+    let staged = drops.join("notes.txt");
+    std::fs::write(&staged, "draft").expect("writes");
+
+    let mut editor = open(None, &folder.0);
+    assert!(editor.on_drop(40, 80, vec![staged.clone()], DropAction::Copy));
+    assert_eq!(editor.title(), "notes.txt");
+    type_keys(&mut editor, &[KEY_A]);
+    assert!(editor.save());
+
+    let durable = folder.0.join("Documents/notes.txt");
+    assert_eq!(editor.path(), Some(durable.as_path()));
+    assert_eq!(
+        std::fs::read_to_string(&durable).expect("durable"),
+        "adraft"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&staged).expect("staged left untouched"),
+        "draft"
+    );
+}

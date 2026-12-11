@@ -391,7 +391,14 @@ fn apt_get(args: &[&OsStr]) -> Result<(), String> {
         let (mut reader, writer) = io::pipe()?;
         let mut command = Command::new("sudo");
         command
-            .args(["-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get"])
+            .args([
+                "-n",
+                "env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "apt-get",
+                "-o",
+                "DPkg::Lock::Timeout=120",
+            ])
             .args(args)
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
