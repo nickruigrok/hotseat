@@ -12,10 +12,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hotseat_guest::apps::AppEntry;
 use hotseat_guest::damage::Rect;
-use hotseat_guest::files_app::{self, FilesView};
+use hotseat_guest::files_app::{self, FilesView, Properties};
 use hotseat_guest::mime::MimeApps;
 use hotseat_guest::settings::{Section, SettingsView, WINDOW_SIZE};
-use hotseat_guest::shell::wm::{MenuCommand, MenuLine};
+use hotseat_guest::shell::desktop::DesktopLayout;
+use hotseat_guest::shell::wm::{ContextMenu, MenuCommand, MenuLine};
 use hotseat_guest::shell::{
     DesktopItem, DesktopKind, ShellRenderer, ShellStyle, TextRenderer, WindowManager,
 };
@@ -180,7 +181,7 @@ const CROWD: [(&str, &str); 6] = [
 fn desktop(scheme: ColorScheme, start: Start, extra: &[(&str, &str)]) -> Pixmap {
     let (width, height) = (1440, 900);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Agent);
-    wm.set_clock("09:41");
+    wm.set_clock("09:41", "Friday, 11 December 2026");
     wm.set_apps(vec![
         app("chromium", "Chromium", "Browse the web"),
         app("hotseat-files", "Files", "Your files folder"),
@@ -239,7 +240,10 @@ const KEY_F: u32 = 33;
 const KEY_A: u32 = 30;
 const KEY_R: u32 = 19;
 const KEY_F2: u32 = 60;
+const KEY_L: u32 = 38;
+const KEY_ENTER: u32 = 28;
 const CONTROL: u32 = 1 << 2;
+const ALT: u32 = 1 << 3;
 
 /// A home whose files folder looks like a person's: two folders, a file
 /// of each kind, of real sizes and ages, and a shortcut to an app, shown
@@ -315,6 +319,15 @@ enum FilesScene {
     Menu,
     /// A file being renamed in place.
     Rename,
+    /// The path bar edited after Ctrl+L.
+    Path,
+    /// An image's Properties card, after Alt+Enter.
+    Properties,
+    /// A marquee dragged over the rows from below them.
+    Marquee,
+    /// Two files carried over a folder, which is lit, with the pill
+    /// counting them.
+    Drag,
 }
 
 /// Files as its window shows it at `size`, in `scene`.
@@ -370,8 +383,40 @@ fn files(
             press(&mut view, row(4));
             key(&mut view, KEY_F2, 0);
         }
+        FilesScene::Path => key(&mut view, KEY_L, CONTROL),
+        FilesScene::Properties => {
+            press(&mut view, row(3));
+            key(&mut view, KEY_ENTER, ALT);
+        }
+        FilesScene::Marquee => {
+            let (x, y) = (640, 500);
+            view.on_pointer(PointerEvent::Motion { x, y });
+            view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+            for (x, y) in [(560, 420), (300, row(4).1)] {
+                view.on_pointer(PointerEvent::Motion { x, y });
+            }
+        }
+        FilesScene::Drag => {
+            press(&mut view, row(3));
+            let (x, y) = row(4);
+            view.on_pointer(PointerEvent::Motion { x, y });
+            view.on_pointer(PointerEvent::Press {
+                x,
+                y,
+                modifiers: CONTROL,
+            });
+            view.on_pointer(PointerEvent::Release { x, y });
+            view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+            let (x, y) = row(0);
+            for x in [x + 20, x + 40] {
+                view.on_pointer(PointerEvent::Motion { x, y });
+            }
+        }
     }
-    if scene != FilesScene::Menu {
+    if !matches!(
+        scene,
+        FilesScene::Menu | FilesScene::Marquee | FilesScene::Drag
+    ) {
         view.on_pointer(PointerEvent::Leave);
     }
     view.finish_animations();
@@ -384,7 +429,7 @@ fn files(
 fn desktop_files(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Agent);
-    wm.set_clock("09:41");
+    wm.set_clock("09:41", "Friday, 11 December 2026");
     for (title, app_id) in [
         ("New Tab - Chromium", "chromium"),
         ("seat@hotseat: ~", "foot"),
@@ -421,7 +466,7 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
     wm.measure_menus_with(text());
-    wm.set_clock("09:41");
+    wm.set_clock("09:41", "Friday, 11 December 2026");
     wm.set_apps(vec![
         app("chromium", "Chromium", "Browse the web"),
         handler(
@@ -536,7 +581,7 @@ fn desktop_drag(scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
     wm.measure_menus_with(text());
-    wm.set_clock("09:41");
+    wm.set_clock("09:41", "Friday, 11 December 2026");
     let item = |name: &str, kind: DesktopKind| DesktopItem::new(name, kind);
     wm.set_desktop(
         PathBuf::from("/home/seat/Desktop"),
@@ -591,6 +636,131 @@ fn desktop_drag(scheme: ColorScheme) -> Pixmap {
     renderer.frame().clone()
 }
 
+/// The apps of the taskbar previews, three of them pinned with Chromium
+/// open, which its window's button stands for.
+fn taskbar_desk(scheme: ColorScheme) -> WindowManager {
+    let (width, height) = (1280, 800);
+    let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
+    wm.measure_menus_with(text());
+    wm.set_clock("09:41", "Friday, 11 December 2026");
+    wm.set_apps(vec![
+        app("chromium", "Chromium", "Browse the web"),
+        app("hotseat-files", "Files", "Your files folder"),
+        app("foot", "Terminal", "A command line"),
+        app("gimp", "GIMP", "Edit images"),
+        app("org.inkscape.Inkscape", "Inkscape", "Draw vector graphics"),
+    ]);
+    wm.set_desktop(
+        PathBuf::from("/home/seat/Desktop"),
+        vec![DesktopItem::trash(false)],
+    );
+    wm.set_desktop_layout(DesktopLayout {
+        slots: std::collections::BTreeMap::new(),
+        pinned_apps: ["chromium", "foot", "gimp", "org.inkscape.Inkscape"]
+            .map(str::to_owned)
+            .to_vec(),
+    });
+    for (title, app_id) in [
+        ("New Tab - Chromium", "chromium"),
+        ("Q4 report - Files", "hotseat-files"),
+    ] {
+        let id = wm.add_window(title);
+        wm.set_app_id(id, app_id);
+    }
+    wm
+}
+
+/// Draws the whole of `wm`'s screen.
+fn render_all(wm: &WindowManager) -> Pixmap {
+    let (width, height) = (1280, 800);
+    let mut renderer = ShellRenderer::with_text(wm, text()).expect("renderer");
+    renderer.render(wm, &[Rect::new_clamped(0, 0, width, height)]);
+    renderer.frame().clone()
+}
+
+/// Clicks `button` at the middle of `rect`.
+fn click(wm: &mut WindowManager, rect: Rect, button: MouseButton, now: Instant) {
+    let x = u16::try_from(rect.x() + rect.width() / 2).expect("x");
+    let y = u16::try_from(rect.y() + rect.height() / 2).expect("y");
+    wm.handle_input(&InputEvent::PointerMove { x, y }, now);
+    wm.handle_input(&InputEvent::PointerDown { x, y, button }, now);
+    wm.handle_input(&InputEvent::PointerUp { x, y, button }, now);
+}
+
+/// The taskbar with pinned apps beside the windows' buttons, the Files
+/// button right-clicked for its menu.
+fn taskbar_window_menu(scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    let layout = wm.taskbar_layout().expect("taskbar");
+    assert_eq!(layout.pinned.len(), 3, "Chromium's window stands for it");
+    let (_, files) = *layout.pills.last().expect("the Files button");
+    click(&mut wm, files, MouseButton::Right, Instant::now());
+    assert!(wm.context_menu().is_some(), "the button's menu is open");
+    wm.finish_animations();
+    render_all(&wm)
+}
+
+/// The empty taskbar right-clicked, the pointer on `Taskbar position`
+/// with its submenu open.
+fn taskbar_menu(scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    let layout = wm.taskbar_layout().expect("taskbar");
+    let (_, last) = *layout.pills.last().expect("a button");
+    let empty = Rect::new_clamped(last.right() + 120, last.y(), 8, last.height());
+    click(&mut wm, empty, MouseButton::Right, Instant::now());
+    let position = wm
+        .context_menu()
+        .and_then(|menu| {
+            let index = menu
+                .lines
+                .iter()
+                .position(|line| *line == MenuLine::Item(MenuCommand::TaskbarPosition))?;
+            menu.item(index)
+        })
+        .expect("the taskbar's menu is open, with Taskbar position");
+    let x = u16::try_from(position.x() + position.width() / 2).expect("x");
+    let y = u16::try_from(position.y() + position.height() / 2).expect("y");
+    wm.handle_input(&InputEvent::PointerMove { x, y }, Instant::now());
+    assert!(
+        wm.context_menu().and_then(ContextMenu::submenu).is_some(),
+        "Bottom and Top beside it"
+    );
+    wm.finish_animations();
+    render_all(&wm)
+}
+
+/// A pinned app's name in its tooltip, and a toast saying an app was
+/// pinned.
+fn taskbar_tooltip_toast(scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    let now = Instant::now();
+    let layout = wm.taskbar_layout().expect("taskbar");
+    let &(_, gimp) = layout.pinned.get(1).expect("GIMP's icon");
+    let x = u16::try_from(gimp.x() + gimp.width() / 2).expect("x");
+    let y = u16::try_from(gimp.y() + gimp.height() / 2).expect("y");
+    wm.handle_input(&InputEvent::PointerMove { x, y }, now);
+    wm.show_toast("Pinned GIMP", now);
+    wm.tick(now + Duration::from_millis(500));
+    wm.finish_animations();
+    assert_eq!(wm.tooltip().map(|(text, _)| text), Some("GIMP"));
+    assert!(wm.drawn_toast().is_some_and(|(_, shown)| shown >= 1.0));
+    render_all(&wm)
+}
+
+/// A file's Properties card over the desktop.
+fn desktop_properties(scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    wm.show_desktop_properties(Properties {
+        name: "Q4 Summary.pdf".to_owned(),
+        kind: "PDF document".to_owned(),
+        location: "/home/seat/Desktop".to_owned(),
+        size: "1.4 MB".to_owned(),
+        modified: "8 Dec 2026, 16:20".to_owned(),
+        permissions: "rw-r--r--".to_owned(),
+    });
+    render_all(&wm)
+}
+
 #[test]
 fn render_ui_previews() {
     let out = std::env::var_os("HOTSEAT_RENDER_PREVIEWS_DIR").map(PathBuf::from);
@@ -632,6 +802,10 @@ fn render_ui_previews() {
             (FilesScene::Search, "search"),
             (FilesScene::Menu, "menu"),
             (FilesScene::Rename, "rename"),
+            (FilesScene::Path, "path"),
+            (FilesScene::Properties, "properties"),
+            (FilesScene::Marquee, "marquee"),
+            (FilesScene::Drag, "drag"),
         ] {
             let app = files(&home, scheme, scene, files_app::WINDOW_SIZE);
             previews.push((format!("files-{slug}-{name}.png"), alone(scheme, &app)));
@@ -642,6 +816,19 @@ fn render_ui_previews() {
         ));
         previews.push((format!("desktop-icons-{name}.png"), desktop_icons(scheme)));
         previews.push((format!("desktop-drag-{name}.png"), desktop_drag(scheme)));
+        previews.push((
+            format!("taskbar-window-menu-{name}.png"),
+            taskbar_window_menu(scheme),
+        ));
+        previews.push((format!("taskbar-menu-{name}.png"), taskbar_menu(scheme)));
+        previews.push((
+            format!("taskbar-tooltip-toast-{name}.png"),
+            taskbar_tooltip_toast(scheme),
+        ));
+        previews.push((
+            format!("desktop-properties-{name}.png"),
+            desktop_properties(scheme),
+        ));
         for (file, pixmap) in previews {
             let first = pixmap.pixels().first().copied();
             assert!(

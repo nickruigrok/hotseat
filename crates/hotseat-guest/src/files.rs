@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::fchown;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hotseat_proto::{FileOutcome, MAX_FILE_BYTES, file_path_segments};
@@ -111,6 +111,44 @@ pub(crate) fn open_dir(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<O
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
+}
+
+/// Opens the folder at `path`, `home` or a real folder in it: walked from
+/// `home` one plain segment at a time, never through a link, each folder on
+/// the way passing `check`.
+///
+/// # Errors
+///
+/// `PermissionDenied` for a path out of `home`, `InvalidInput` for one that
+/// isn't plain, or why a folder on the way couldn't be opened or failed
+/// `check`: a link or a file in its place among them.
+pub(crate) fn open_home_folder(
+    home: &Path,
+    path: &Path,
+    check: impl Fn(&OwnedFd) -> io::Result<()>,
+) -> io::Result<OwnedFd> {
+    let rest = path.strip_prefix(home).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "only a folder in the home folder can be opened",
+        )
+    })?;
+    let open = |at: &dyn AsFd, segment: &OsStr| -> io::Result<OwnedFd> {
+        let dir = open_dir(at, segment)?;
+        check(&dir)?;
+        Ok(dir)
+    };
+    let mut dir = open(&CWD, home.as_os_str())?;
+    for segment in rest.components() {
+        let Component::Normal(segment) = segment else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a plain path",
+            ));
+        };
+        dir = open(&dir, segment)?;
+    }
+    Ok(dir)
 }
 
 impl FilesRoot {

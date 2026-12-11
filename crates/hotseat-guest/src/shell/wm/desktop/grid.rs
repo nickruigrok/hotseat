@@ -3,10 +3,12 @@
 //! else the first free cell, down then across; scrolled by columns when
 //! there are more than fit; arranged by `Sort by` and `Clean up`, gliding
 //! into their new cells; and the drags from the desktop and the Start menu
-//! that select, move, file, trash or drop icons.
+//! that select, move, file, trash or drop icons, or pin an app to the
+//! taskbar.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use super::{
     DESKTOP_GAP, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_MARGIN, DESKTOP_TILE_HEIGHT,
@@ -212,12 +214,16 @@ impl WindowManager {
         self.clamp_desktop_scroll();
     }
 
-    /// Where the person arranged the icons, saved once they did since it
-    /// was last taken: the slots of the icons there are.
+    /// Where the person arranged the icons, and the apps pinned to the
+    /// taskbar, saved once either changed since it was last taken: the
+    /// slots of the icons there are.
     pub fn take_desktop_layout(&mut self) -> Option<DesktopLayout> {
-        if !std::mem::take(&mut self.desktop.arranged) {
+        let arranged = std::mem::take(&mut self.desktop.arranged);
+        let pinned = self.take_pinned_apps();
+        if !arranged && pinned.is_none() {
             return None;
         }
+        let pinned_apps = pinned.unwrap_or_else(|| self.pinned_apps().to_vec());
         let desktop = &self.desktop;
         let slots = desktop
             .items
@@ -228,12 +234,14 @@ impl WindowManager {
                 Some((item.name.clone(), cell))
             })
             .collect();
-        Some(DesktopLayout { slots })
+        Some(DesktopLayout { slots, pinned_apps })
     }
 
     /// Puts the icons back where `layout` saved them, those in the grid's
-    /// first [`MAX_DESKTOP_ENTRIES`] columns and rows.
+    /// first [`MAX_DESKTOP_ENTRIES`] columns and rows, and pins its apps to
+    /// the taskbar.
     pub fn set_desktop_layout(&mut self, layout: DesktopLayout) {
+        self.set_pinned_apps(layout.pinned_apps);
         self.desktop.slots = layout
             .slots
             .into_iter()
@@ -257,6 +265,14 @@ impl WindowManager {
     /// `cell`, down then across.
     pub fn place_desktop_item(&mut self, name: &str, cell: Cell) {
         self.arrange_into(&[name.to_owned()], cell);
+        self.layout_desktop();
+    }
+
+    /// Puts the icons `names`, just dropped at screen point `at`, in the
+    /// first free cells from the cell there, down then across.
+    pub fn place_dropped_items(&mut self, names: &[String], (x, y): (i32, i32)) {
+        let cell = self.desktop_cell_at(x, y);
+        self.arrange_into(names, cell);
         self.layout_desktop();
     }
 
@@ -447,11 +463,7 @@ impl WindowManager {
 
     /// Moves the icons' glides on to `now` from the tick `before`,
     /// redrawing where each was and is; whether one still runs.
-    pub(super) fn tick_desktop_glides(
-        &mut self,
-        now: std::time::Instant,
-        before: std::time::Instant,
-    ) -> bool {
+    pub(super) fn tick_desktop_glides(&mut self, now: Instant, before: Instant) -> bool {
         let tiles: HashMap<String, Option<Rect>> = self
             .desktop
             .glides
@@ -631,6 +643,8 @@ impl WindowManager {
         }
         let (drop, cursor) = self.desktop_drop_at(x, y);
         self.set_drop_mark(drop);
+        let pin = self.pin_drop_at(x, y);
+        self.set_pin_drop(pin);
         if let Some(cursor) = cursor {
             self.cursor = cursor;
         }
@@ -645,11 +659,18 @@ impl WindowManager {
         }
     }
 
-    /// A drag on the desktop or of a Start menu app ended at `x`, `y`: the
-    /// icons land in the cell there, or go into the folder, the Trash or
-    /// the window there; the app gets a shortcut in the cell there. A
-    /// press on a selected icon released where it was selects only it.
-    pub(in crate::shell::wm) fn drop_desktop(&mut self, x: i32, y: i32) -> Option<ShellAction> {
+    /// A drag on the desktop or of a Start menu app ended at `x`, `y` at
+    /// `now`: the icons land in the cell there, or go into the folder, the
+    /// Trash or the window there; the app gets a shortcut in the cell
+    /// there, or is pinned to the taskbar there. A press on a selected
+    /// icon released where it was selects only it.
+    pub(in crate::shell::wm) fn drop_desktop(
+        &mut self,
+        x: i32,
+        y: i32,
+        now: Instant,
+    ) -> Option<ShellAction> {
+        let pin = self.pin_drop_at(x, y);
         let names = self.dragged_names();
         let target = self.items_drop_at(x, y);
         let filed: Vec<String> = names
@@ -699,17 +720,24 @@ impl WindowManager {
                 ItemsDrop::Trash => Some(ShellAction::DesktopTrash(filed)),
                 ItemsDrop::Window => Some(ShellAction::DesktopDropOnWindow { x, y, names: filed }),
             },
-            Drag::LauncherApp { app } => cell.map(|cell| ShellAction::AddToDesktop {
-                app,
-                at: Some(cell),
-            }),
+            Drag::LauncherApp { app } => match pin {
+                Some((at, _)) => {
+                    self.pin_app(&app, at, now);
+                    None
+                }
+                None => cell.map(|cell| ShellAction::AddToDesktop {
+                    app,
+                    at: Some(cell),
+                }),
+            },
             _ => None,
         }
     }
 
     /// Redraws what a drag on the desktop draws, which is going: its
-    /// ghost, its marquee, its drop mark and the icons it faded.
+    /// ghost, its marquee, its drop marks and the icons it faded.
     pub(in crate::shell::wm) fn end_desktop_drag(&mut self) {
+        self.set_pin_drop(None);
         if let Some(ghost) = self.drag_ghost() {
             self.damage.add(ghost.rect.outset(GHOST_EXTENT));
             self.damage_desktop_selection();
@@ -832,6 +860,8 @@ impl WindowManager {
                     let cell = self.first_free_cell(self.desktop_cell_at(x, y));
                     let slot = self.desktop_cell_rect(cell);
                     (slot.map(DropMark::Slot), Some(COPY_CURSOR))
+                } else if self.pin_drop_at(x, y).is_some() {
+                    (None, Some(COPY_CURSOR))
                 } else {
                     (None, Some(NO_DROP_CURSOR))
                 }

@@ -29,6 +29,7 @@ pub(crate) const KEY_ENTER: u32 = 28;
 pub(crate) const KEY_A: u32 = 30;
 pub(crate) const KEY_F: u32 = 33;
 pub(crate) const KEY_H: u32 = 35;
+pub(crate) const KEY_L: u32 = 38;
 pub(crate) const KEY_Z: u32 = 44;
 pub(crate) const KEY_X: u32 = 45;
 pub(crate) const KEY_C: u32 = 46;

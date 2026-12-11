@@ -2,6 +2,8 @@
 //! frame draws every control and records where it can be clicked, and the
 //! next click is matched against those rectangles.
 
+use std::time::{Duration, Instant};
+
 use tiny_skia::{ColorU8, LineCap, LineJoin, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::draw::{
@@ -12,8 +14,8 @@ use super::icons::{self, AppIcon, Glyph};
 #[cfg(unix)]
 use super::text_field::TextField;
 use super::tokens::{
-    CARD_INSET, CARD_RADIUS, CONTROL_RADIUS, PILL_RADIUS, ROW_HEIGHT, SEGMENT_INSET,
-    SEGMENT_THUMB_RADIUS, TALL_ROW_HEIGHT,
+    CARD_INSET, CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, PILL_RADIUS, ROW_HEIGHT,
+    SEGMENT_INSET, SEGMENT_THUMB_RADIUS, TALL_ROW_HEIGHT,
 };
 use crate::damage::Rect;
 use crate::shell::{Palette, TextStyle, to_f32, to_i32};
@@ -61,6 +63,29 @@ pub const MENU_MARGIN: i32 = 8;
 /// How far a menu card's soft shadow reaches past it: its outermost
 /// layer's outset plus that layer's drop.
 pub const MENU_SHADOW_EXTENT: i32 = 12 + 6;
+/// The Properties card's width, its title's line, the gap above its Close
+/// button and that button's width.
+pub const PROPERTIES_WIDTH: i32 = 420;
+const PROPERTIES_TITLE: i32 = 32;
+const PROPERTIES_BUTTON_GAP: i32 = 12;
+const PROPERTIES_BUTTON: i32 = 88;
+/// How long the pointer rests on something before its tooltip shows.
+pub const TOOLTIP_DWELL: Duration = Duration::from_millis(450);
+/// A tooltip's height, its text's padding at either end, its gap to what
+/// it describes, and its widest.
+const TOOLTIP_HEIGHT: i32 = 26;
+const TOOLTIP_PADDING: i32 = 10;
+const TOOLTIP_GAP: i32 = 6;
+pub const TOOLTIP_MAX_WIDTH: i32 = 360;
+/// A toast's height, its text's padding at either end, its gap to the foot
+/// of the area it shows in, and its widest.
+const TOAST_HEIGHT: i32 = 36;
+const TOAST_PADDING: i32 = 16;
+const TOAST_MARGIN: i32 = 16;
+pub const TOAST_MAX_WIDTH: i32 = 480;
+/// How far a tooltip's or a toast's soft shadow reaches past it: its
+/// outermost layer's outset plus that layer's drop.
+pub const FLOAT_SHADOW_EXTENT: i32 = 4 + 2;
 /// A text field's selection band and caret.
 const SELECTION_HEIGHT: i32 = 18;
 const CARET: (i32, i32) = (2, 16);
@@ -287,12 +312,9 @@ pub fn submenu_card_rect(
     } else {
         right
     };
-    let keep = |start: i32, size: i32, (low, high): (i32, i32)| {
-        start.min(high - MENU_MARGIN - size).max(low + MENU_MARGIN)
-    };
     Rect::new_clamped(
-        keep(x, width, (bounds.x(), bounds.right())),
-        keep(
+        keep_inside(x, width, (bounds.x(), bounds.right())),
+        keep_inside(
             trigger.y() - MENU_PADDING,
             height,
             (bounds.y(), bounds.bottom()),
@@ -300,6 +322,128 @@ pub fn submenu_card_rect(
         width,
         height,
     )
+}
+
+/// The width of a floating pill, a tooltip or a toast, whose text is
+/// `text_width` wide: its `padding` at either end included, at most `max`.
+const fn float_width(text_width: i32, padding: i32, max: i32) -> i32 {
+    let width = text_width + 2 * padding;
+    if width < max { width } else { max }
+}
+
+/// A tooltip `width` wide for `anchor`, what it describes: centered under
+/// it, or over it when there is no room below inside `bounds` less
+/// [`MENU_MARGIN`], then kept inside them, as narrow as it must be to fit.
+/// A narrower tooltip for the same anchor always lies within a wider one.
+#[must_use]
+pub fn tooltip_rect(anchor: Rect, width: i32, bounds: Rect) -> Rect {
+    let width = width.min(bounds.width() - 2 * MENU_MARGIN);
+    let below = anchor.bottom() + TOOLTIP_GAP;
+    let y = if below + TOOLTIP_HEIGHT <= bounds.bottom() - MENU_MARGIN {
+        below
+    } else {
+        anchor.y() - TOOLTIP_GAP - TOOLTIP_HEIGHT
+    };
+    let x = anchor.x() + (anchor.width() - width) / 2;
+    Rect::new_clamped(
+        keep_inside(x, width, (bounds.x(), bounds.right())),
+        keep_inside(y, TOOLTIP_HEIGHT, (bounds.y(), bounds.bottom())),
+        width,
+        TOOLTIP_HEIGHT,
+    )
+}
+
+/// A toast `width` wide at the foot of `area`, centered, [`TOAST_MARGIN`]
+/// above its edge and as narrow as it must be to fit. A narrower toast in
+/// the same area always lies within a wider one.
+#[must_use]
+pub fn toast_rect(width: i32, area: Rect) -> Rect {
+    let width = width.min(area.width() - 2 * TOAST_MARGIN);
+    Rect::new_clamped(
+        area.x() + (area.width() - width) / 2,
+        area.bottom() - TOAST_MARGIN - TOAST_HEIGHT,
+        width,
+        TOAST_HEIGHT,
+    )
+}
+
+/// The wait before a tooltip shows: once the pointer has rested on one
+/// target for [`TOOLTIP_DWELL`]. Moving onto another target starts the wait
+/// again; moving off, a press or a key cancels it, until the pointer moves
+/// onto a target anew. It is a single deadline: nothing waits while
+/// nothing is pointed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dwell<T> {
+    /// What the pointer rests on.
+    target: Option<T>,
+    /// When its tooltip shows, while it waits.
+    due: Option<Instant>,
+    /// Whether its tooltip shows.
+    shown: bool,
+}
+
+impl<T> Default for Dwell<T> {
+    fn default() -> Self {
+        Self {
+            target: None,
+            due: None,
+            shown: false,
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> Dwell<T> {
+    /// The pointer rests on `target`, or on nothing, at `now`: a new target
+    /// waits [`TOOLTIP_DWELL`] from now. Returns whether a tooltip that
+    /// showed went away.
+    pub fn hover(&mut self, target: Option<T>, now: Instant) -> bool {
+        if target == self.target {
+            return false;
+        }
+        let shown = self.shown;
+        *self = Self {
+            target,
+            due: target.map(|_| now + TOOLTIP_DWELL),
+            shown: false,
+        };
+        shown
+    }
+
+    /// A press or a key: the tooltip goes away, and none shows until the
+    /// pointer moves onto a target anew. Returns whether one showed.
+    pub fn cancel(&mut self) -> bool {
+        self.due = None;
+        std::mem::take(&mut self.shown)
+    }
+
+    /// Shows the tooltip once it is due at `now`. Returns whether it just
+    /// showed.
+    pub fn wake(&mut self, now: Instant) -> bool {
+        if self.due.is_none_or(|due| now < due) {
+            return false;
+        }
+        self.due = None;
+        self.shown = true;
+        true
+    }
+
+    /// When the tooltip shows, while it waits.
+    #[must_use]
+    pub const fn deadline(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// What the pointer rests on, whether or not its tooltip shows yet.
+    #[must_use]
+    pub const fn target(&self) -> Option<T> {
+        self.target
+    }
+
+    /// The target whose tooltip shows.
+    #[must_use]
+    pub fn shown(&self) -> Option<T> {
+        self.target.filter(|_| self.shown)
+    }
 }
 
 /// The `index`th line's row in a menu `card` of lines `heights` tall.
@@ -353,6 +497,54 @@ fn thumb_rect(segments: &[Option<Rect>], selected: f32) -> Option<Rect> {
         lerp(from.width(), to.width()),
         from.height(),
     ))
+}
+
+/// Where the Properties card has its parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropertiesLayout {
+    /// The card.
+    pub card: Rect,
+    /// Its Close button, at its bottom right.
+    pub close: Rect,
+}
+
+impl PropertiesLayout {
+    /// The same parts moved by `dx`, `dy`.
+    #[must_use]
+    pub const fn translate(self, dx: i32, dy: i32) -> Self {
+        Self {
+            card: self.card.translate(dx, dy),
+            close: self.close.translate(dx, dy),
+        }
+    }
+}
+
+/// The Properties card of `rows` info rows, centered in `area` and kept
+/// inside it: [`PROPERTIES_WIDTH`] wide, its title, the rows, and the
+/// Close button under them.
+#[must_use]
+pub fn properties_layout(area: Rect, rows: usize) -> PropertiesLayout {
+    let rows = i32::try_from(rows).unwrap_or(0);
+    let width = PROPERTIES_WIDTH.min(area.width() - 2 * MENU_MARGIN);
+    let height = CARD_INSET
+        + PROPERTIES_TITLE
+        + rows * INFO_ROW
+        + PROPERTIES_BUTTON_GAP
+        + CONTROL_HEIGHT
+        + CARD_INSET;
+    let card = Rect::new_clamped(
+        area.x() + (area.width() - width) / 2,
+        area.y() + ((area.height() - height) / 2).max(0),
+        width,
+        height,
+    );
+    let close = Rect::new_clamped(
+        card.right() - CARD_INSET - PROPERTIES_BUTTON,
+        card.bottom() - CARD_INSET - CONTROL_HEIGHT,
+        PROPERTIES_BUTTON,
+        CONTROL_HEIGHT,
+    );
+    PropertiesLayout { card, close }
 }
 
 /// A faint shadow line under raised controls, and a toggle's knob shadow.
@@ -680,9 +872,16 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
     /// A card of read-only rows from `y`, each a label on the left and its
     /// value on the right; returns where it ends.
     pub fn info_card(&mut self, left: i32, y: i32, width: i32, rows: &[(&str, String)]) -> i32 {
-        let palette = self.palette;
         let height = i32::try_from(rows.len()).unwrap_or(0) * INFO_ROW;
         self.card(Rect::new_clamped(left, y, width, height));
+        self.info_rows(left, y, width, rows)
+    }
+
+    /// An info card's rows from `y`, without the card; returns where they
+    /// end.
+    fn info_rows(&mut self, left: i32, y: i32, width: i32, rows: &[(&str, String)]) -> i32 {
+        let palette = self.palette;
+        let height = i32::try_from(rows.len()).unwrap_or(0) * INFO_ROW;
         let value_style = BODY.tabular();
         let half = (width - 2 * CARD_INSET) / 2;
         for (index, (label, value)) in (0..).zip(rows) {
@@ -700,6 +899,20 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
             self.label_centered(value, at, value_style, palette.text, value_width);
         }
         y + height
+    }
+
+    /// The Properties card in `layout`, a modal popover raised as a
+    /// menu's card is: its title, an info card's `rows` and a Close button
+    /// that runs `close`.
+    pub fn properties_card(&mut self, layout: PropertiesLayout, rows: &[(&str, String)], close: A) {
+        let card = layout.card;
+        self.menu_card(card);
+        let inner = card.width() - 2 * CARD_INSET;
+        let title_y = card.y() + CARD_INSET + PROPERTIES_TITLE / 2;
+        self.heading("Properties", (card.x() + CARD_INSET, title_y), inner);
+        let top = card.y() + CARD_INSET + PROPERTIES_TITLE;
+        self.info_rows(card.x(), top, card.width(), rows);
+        self.button(layout.close, "Close", close);
     }
 
     /// A card: a raised surface with a hairline edge.
@@ -1361,6 +1574,58 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         self.card(card);
     }
 
+    /// A tooltip of `text` for `anchor`, what it describes, placed by
+    /// [`tooltip_rect`] inside `bounds`: one line on a small raised pill.
+    /// Returns where it is.
+    pub fn tooltip(&mut self, text: &str, anchor: Rect, bounds: Rect) -> Rect {
+        let width = float_width(
+            self.text_width(text, CAPTION),
+            TOOLTIP_PADDING,
+            TOOLTIP_MAX_WIDTH,
+        );
+        let rect = tooltip_rect(anchor, width, bounds);
+        self.float_pill(rect, text, CAPTION, TOOLTIP_PADDING);
+        rect
+    }
+
+    /// A toast of `text` at the foot of `area`, placed by [`toast_rect`]:
+    /// one line on a raised pill. Returns where it is.
+    pub fn toast(&mut self, text: &str, area: Rect) -> Rect {
+        let width = float_width(self.text_width(text, BODY), TOAST_PADDING, TOAST_MAX_WIDTH);
+        let rect = toast_rect(width, area);
+        self.float_pill(rect, text, BODY, TOAST_PADDING);
+        rect
+    }
+
+    /// A raised pill floating over everything, as a menu's card does but
+    /// lighter: a soft shadow within [`FLOAT_SHADOW_EXTENT`], the card's
+    /// color and a hairline edge, with `text` in `style` centered on one
+    /// line, `padding` clear of either end.
+    fn float_pill(&mut self, rect: Rect, text: &str, style: TextStyle, padding: i32) {
+        let palette = self.palette;
+        let (layer, contact) = if palette.dark { (20, 40) } else { (9, 18) };
+        for offset in [4, 2] {
+            let shadow = rect.outset(offset).translate(0, offset / 2);
+            let radius = to_f32(PILL_RADIUS + offset);
+            self.fill(shadow, radius, ColorU8::from_rgba(0, 0, 0, layer));
+        }
+        let radius = to_f32(PILL_RADIUS);
+        self.fill(
+            rect.translate(0, 1),
+            radius,
+            ColorU8::from_rgba(0, 0, 0, contact),
+        );
+        self.fill(rect, radius, palette.card);
+        self.outline(rect, radius, palette.border);
+        let inner = Rect::new_clamped(
+            rect.x() + padding,
+            rect.y(),
+            rect.width() - 2 * padding,
+            rect.height(),
+        );
+        self.label_in(text, inner, style, palette.text, true);
+    }
+
     /// A thin scrollbar along `area`'s right edge, when `content` is
     /// taller than `area` and scrolled down by `scroll`.
     pub fn scrollbar(&mut self, area: Rect, scroll: i32, content: i32) {
@@ -1393,6 +1658,19 @@ fn menu_checks<A>(entries: &[MenuEntry<'_, A>]) -> bool {
     })
 }
 
+/// Where a popup `size` long starting at `start` along an axis starts
+/// once kept inside `low..high` less [`MENU_MARGIN`], the near edge
+/// winning when it doesn't fit.
+const fn keep_inside(start: i32, size: i32, (low, high): (i32, i32)) -> i32 {
+    let far = high - MENU_MARGIN - size;
+    let start = if start < far { start } else { far };
+    if start > low + MENU_MARGIN {
+        start
+    } else {
+        low + MENU_MARGIN
+    }
+}
+
 /// Where a popup `size` long starts along an axis from `at`, within
 /// `bounds` less a margin: flipped to end at `at` when it would cross the
 /// far edge, then kept inside, the near edge winning.
@@ -1402,13 +1680,75 @@ fn place(at: i32, size: i32, (low, high): (i32, i32)) -> i32 {
     } else {
         at
     };
-    start.min(high - MENU_MARGIN - size).max(low + MENU_MARGIN)
+    keep_inside(start, size, (low, high))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shell::{ShellStyle, TextRenderer};
+
+    /// A tooltip sits centered under what it describes, over it when there
+    /// is no room below, and always inside the bounds less their margin; a
+    /// narrower one lies within the widest, which damage can count on.
+    #[test]
+    fn a_tooltip_sits_by_what_it_describes_inside_the_bounds() {
+        let bounds = Rect::new_clamped(0, 0, 800, 600);
+        let inside = |rect: Rect| {
+            rect.x() >= MENU_MARGIN
+                && rect.y() >= MENU_MARGIN
+                && rect.right() <= bounds.right() - MENU_MARGIN
+                && rect.bottom() <= bounds.bottom() - MENU_MARGIN
+        };
+        let anchor = Rect::new_clamped(300, 100, 28, 28);
+        let tip = tooltip_rect(anchor, 120, bounds);
+        assert_eq!(tip.y(), anchor.bottom() + TOOLTIP_GAP, "under it");
+        assert_eq!(tip.x() + tip.width() / 2, anchor.x() + anchor.width() / 2);
+
+        // On a taskbar at the foot, it rises over it.
+        let pill = Rect::new_clamped(300, 556, 120, 36);
+        let tip = tooltip_rect(pill, 120, bounds);
+        assert_eq!(tip.bottom(), pill.y() - TOOLTIP_GAP);
+
+        // At the corners and too wide for the bounds, it stays inside.
+        for anchor in [
+            Rect::new_clamped(-20, -20, 28, 28),
+            Rect::new_clamped(790, 580, 28, 28),
+            Rect::new_clamped(780, 10, 28, 28),
+        ] {
+            let widest = tooltip_rect(
+                anchor,
+                float_width(2000, TOOLTIP_PADDING, TOOLTIP_MAX_WIDTH),
+                bounds,
+            );
+            assert!(inside(widest), "{anchor:?}: {widest:?}");
+            assert!(inside(tooltip_rect(anchor, 2000, bounds)), "{anchor:?}");
+            let tip = tooltip_rect(
+                anchor,
+                float_width(20, TOOLTIP_PADDING, TOOLTIP_MAX_WIDTH),
+                bounds,
+            );
+            assert_eq!(tip.intersect(widest), Some(tip), "{anchor:?}");
+        }
+        assert_eq!(
+            float_width(2000, TOOLTIP_PADDING, TOOLTIP_MAX_WIDTH),
+            TOOLTIP_MAX_WIDTH
+        );
+    }
+
+    /// A toast sits centered at the foot of its area, inside it.
+    #[test]
+    fn a_toast_sits_at_the_foot_of_its_area() {
+        let area = Rect::new_clamped(0, 0, 1280, 752);
+        let toast = toast_rect(float_width(200, TOAST_PADDING, TOAST_MAX_WIDTH), area);
+        assert_eq!(toast.bottom(), area.bottom() - TOAST_MARGIN);
+        assert_eq!(toast.x() + toast.width() / 2, area.width() / 2);
+        let widest = toast_rect(TOAST_MAX_WIDTH, area);
+        assert_eq!(toast.intersect(widest), Some(toast));
+        let narrow = Rect::new_clamped(0, 0, 300, 400);
+        let toast = toast_rect(TOAST_MAX_WIDTH, narrow);
+        assert!(toast.x() >= TOAST_MARGIN && toast.right() <= 300 - TOAST_MARGIN);
+    }
 
     /// A submenu opens beside its menu, overlapping its edge so the pointer
     /// crosses no gap, its first line level with the row that opened it;
@@ -1557,7 +1897,7 @@ mod tests {
         let mut labels = LabelCache::new(TextRenderer::bitmap());
         let mut hits = Vec::new();
         let window = Rect::new_clamped(0, 0, 240, 48);
-        let rect = Rect::new_clamped(20, 10, 160, crate::ui::tokens::CONTROL_HEIGHT);
+        let rect = Rect::new_clamped(20, 10, 160, CONTROL_HEIGHT);
         let options = ["Sharp", "Subtle", "Rounded", "Soft"];
         {
             let palette = ShellStyle::default().palette;

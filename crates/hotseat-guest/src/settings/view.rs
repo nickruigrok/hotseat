@@ -1486,6 +1486,8 @@ mod tests {
                     ShellRequest::GetInfo
                     | ShellRequest::Download { .. }
                     | ShellRequest::Open { .. }
+                    | ShellRequest::OpenUrl { .. }
+                    | ShellRequest::OpenTerminal { .. }
                     | ShellRequest::Handlers { .. }
                     | ShellRequest::SetDefaultHandler { .. } => {
                         server_state.lock().expect("lock").clone()

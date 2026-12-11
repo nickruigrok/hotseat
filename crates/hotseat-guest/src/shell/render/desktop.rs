@@ -128,8 +128,9 @@ pub(super) fn draw_desktop(
             }
         }
         if let Some(app_icon) = wm.desktop_icon(index) {
-            // What a drag carries draws faded where it was.
-            let opacity = if wm.desktop_dragged(index) {
+            // What a drag carries draws faded where it was, as what is
+            // cut does until it is pasted.
+            let opacity = if wm.desktop_dragged(index) || wm.desktop_cut(index) {
                 DRAGGED_OPACITY
             } else {
                 1.0

@@ -2347,3 +2347,42 @@ fn the_hosts_live_update_holds_over_the_choices_it_overlaps() {
     assert!(guest.shut_down().is_ok());
     std::fs::remove_dir_all(&home).expect("cleans up");
 }
+
+/// Moving the taskbar from its own menu is a choice as Settings makes
+/// it: shown, and saved for the next boot.
+#[test]
+fn the_taskbars_menu_moves_it_as_settings_does() {
+    let (mut guest, mut app, home) = personalized(Theme::default());
+    let viewport = Viewport::default();
+    let desk = WindowManager::new(
+        viewport.width,
+        viewport.height,
+        Theme::default(),
+        SeatMode::Agent,
+    );
+    let bar = desk.taskbar_layout().expect("taskbar").bar;
+    let empty = Point {
+        x: u16::try_from(bar.x() + bar.width() / 2).expect("x"),
+        y: u16::try_from(bar.y() + bar.height() / 2).expect("y"),
+    };
+    guest.ok(ControlAction::Click(ClickAction {
+        button: MouseButton::Right,
+        ..ClickAction::left(ClickTarget::Point(empty))
+    }));
+    // `Taskbar position`, its submenu, `Top`.
+    for chord in ["ArrowDown", "ArrowRight", "ArrowDown", "Enter"] {
+        guest.ok(ControlAction::Key {
+            chord: chord.to_owned(),
+            expected_window_id: None,
+        });
+    }
+    let info = app.request(&ShellRequest::GetInfo).expect("info");
+    assert_eq!(
+        shell_ipc::theme_config(&info.theme).taskbar,
+        Some(TaskbarPosition::Top)
+    );
+    saved_choices(&home, |saved| saved.contains("taskbar"));
+    drop(app);
+    assert!(guest.shut_down().is_ok());
+    std::fs::remove_dir_all(&home).expect("cleans up");
+}

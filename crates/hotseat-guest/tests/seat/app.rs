@@ -50,6 +50,15 @@ pub(crate) enum DragEvent {
     Leave,
 }
 
+/// What a dragging app's source heard of where its drag went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceEvent {
+    /// The action chosen for it.
+    Action(u32),
+    /// It was let go where it is taken.
+    DropPerformed,
+}
+
 #[derive(Default)]
 pub(crate) struct App {
     /// The serial of the last pointer enter, for `set_cursor`.
@@ -88,6 +97,15 @@ pub(crate) struct App {
     /// Hold copies open instead of writing them, in `held_copies`.
     pub(crate) hold_copies: bool,
     pub(crate) held_copies: Vec<OwnedFd>,
+    /// What its sources hand over: "from the app" unless set.
+    pub(crate) copy_body: Option<Vec<u8>>,
+    /// Drags of its sources that landed.
+    pub(crate) finished: usize,
+    /// What its sources heard of their drags, in order.
+    pub(crate) source_events: Vec<SourceEvent>,
+    /// The types the apps its drags are over took, in order, as its
+    /// sources heard: `None` when nothing takes it.
+    pub(crate) source_targets: Vec<Option<String>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
@@ -394,9 +412,18 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
         match event {
             wl_data_source::Event::Send { fd, .. } if app.hold_copies => app.held_copies.push(fd),
             wl_data_source::Event::Send { fd, .. } => {
-                File::from(fd).write_all(b"from the app").expect("copy");
+                let body = app.copy_body.as_deref().unwrap_or(b"from the app");
+                File::from(fd).write_all(body).expect("copy");
             }
             wl_data_source::Event::Cancelled => app.cancelled += 1,
+            wl_data_source::Event::DndFinished => app.finished += 1,
+            wl_data_source::Event::Target { mime_type } => app.source_targets.push(mime_type),
+            wl_data_source::Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => app.source_events.push(SourceEvent::Action(action.bits())),
+            wl_data_source::Event::DndDropPerformed => {
+                app.source_events.push(SourceEvent::DropPerformed);
+            }
             _ => {}
         }
     }

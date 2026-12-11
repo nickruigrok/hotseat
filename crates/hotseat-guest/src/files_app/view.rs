@@ -7,7 +7,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -16,11 +16,14 @@ use std::time::{Instant, SystemTime};
 use tiny_skia::{Color, ColorU8, Pixmap, Transform};
 
 use super::{
-    Column, Entry, copy_into, list, list_trash, modified_label, move_into, move_into_as,
-    new_folder, remove, rename, size_label, sort,
+    Column, Entry, Properties, UNKNOWN_SIZE, UNTITLED, copy_into, items, label, list, list_trash,
+    modified_label, move_into, move_into_as, new_folder, new_text_file, remove, rename, size_label,
+    sort,
 };
 use crate::apps;
 use crate::damage::Rect;
+use crate::file_uri::TOO_MANY;
+use crate::files::open_home_folder;
 use crate::shell::{ShellStyle, to_f32, to_i32};
 use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
 use crate::trash;
@@ -33,12 +36,15 @@ use crate::ui::text_field::TextField;
 use crate::ui::tokens::{
     CARD_RADIUS, CONTROL_RADIUS, DOUBLE_CLICK, DOUBLE_CLICK_SLOP, MENU_RISE, PILL_RADIUS,
 };
-use crate::ui::widgets::{MenuEntry, MenuItem, Ui, menu_heights, menu_row_rect, menu_step};
-use crate::ui::window::{AppView, PointerEvent};
+use crate::ui::widgets::{
+    Dwell, MenuEntry, MenuItem, PropertiesLayout, Ui, draw_marquee, menu_heights, menu_row_rect,
+    menu_step, properties_layout,
+};
+use crate::ui::window::{AppView, Copied, DropAction, PointerEvent, Request};
 use crate::wayland::keys::{
     ALT, CONTROL, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC,
-    KEY_F, KEY_F2, KEY_F5, KEY_H, KEY_HOME, KEY_KPENTER, KEY_LEFT, KEY_N, KEY_PAGEDOWN, KEY_PAGEUP,
-    KEY_R, KEY_RIGHT, KEY_TAB, KEY_UP, KEY_V, KEY_X, KEY_Z, SHIFT,
+    KEY_F, KEY_F2, KEY_F5, KEY_H, KEY_HOME, KEY_KPENTER, KEY_L, KEY_LEFT, KEY_N, KEY_PAGEDOWN,
+    KEY_PAGEUP, KEY_R, KEY_RIGHT, KEY_TAB, KEY_UP, KEY_V, KEY_X, KEY_Z, SHIFT,
 };
 
 /// The toolbar's height, its hairline on the last row, and its buttons'
@@ -97,6 +103,8 @@ const EMPTY_GROUP: i32 = 88;
 const EMPTY_LIFT: i32 = 8;
 /// How far a press on a row moves before it drags.
 const DRAG_THRESHOLD: i32 = 4;
+/// How far under the pointer the pill naming dragged files hangs.
+const GHOST_DROP: i32 = 16;
 /// The most changes `Ctrl+Z` takes back.
 const UNDO_DEPTH: usize = 20;
 
@@ -149,15 +157,62 @@ enum Target {
     Trash,
 }
 
-/// A press on selected rows, which drags them once it moves far enough.
+/// A press on selected rows, which drags them once it moves far enough,
+/// and on out of the window once it leaves it.
 #[derive(Debug)]
 struct Drag {
     from: (i32, i32),
-    names: Vec<OsString>,
+    paths: Vec<PathBuf>,
     moving: bool,
     /// The row a press on one of several selected rows selects alone, when
     /// it ends without dragging.
     collapse: Option<OsString>,
+}
+
+/// What the clipboard holds, as far as Files shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Clipboard {
+    /// No files: nothing to paste here.
+    NoFiles,
+    /// Files another window or app put there.
+    Files,
+    /// Files this window cut (`true`) or copied, while they are still
+    /// there: cut rows fade.
+    Own { cut: bool, paths: Vec<PathBuf> },
+}
+
+impl Clipboard {
+    /// Whether Paste has files to paste.
+    const fn has_files(&self) -> bool {
+        !matches!(self, Self::NoFiles)
+    }
+
+    /// Whether `path` is cut from this window.
+    fn is_cut(&self, path: &Path) -> bool {
+        matches!(self, Self::Own { cut: true, paths } if paths.iter().any(|cut| cut == path))
+    }
+}
+
+/// A press on the list around the rows, dragged into a marquee that
+/// selects the rows it crosses.
+#[derive(Debug)]
+struct Marquee {
+    /// Where it started and where the pointer is, on the list's content:
+    /// the rows' coordinates, which scroll with them.
+    from: (i32, i32),
+    to: (i32, i32),
+    /// The selection it adds to: what Ctrl kept, else nothing.
+    base: HashSet<OsString>,
+}
+
+impl Marquee {
+    /// Its rectangle on the list's content, at least a pixel each way.
+    fn rect(&self) -> Rect {
+        let (x, y) = (self.from.0.min(self.to.0), self.from.1.min(self.to.1));
+        let width = (self.from.0 - self.to.0).abs() + 1;
+        let height = (self.from.1 - self.to.1).abs() + 1;
+        Rect::new_clamped(x, y, width, height)
+    }
 }
 
 /// A file's on-disk identity (`(st_dev, st_ino)`), so `Ctrl+Z` never acts on
@@ -280,6 +335,9 @@ enum Action {
     Forward,
     Up,
     Crumb(usize),
+    /// The breadcrumbs' room, which turns into the path field.
+    PathBar,
+    PathField,
     SearchField,
     ClearSearch,
     NewFolder,
@@ -291,6 +349,7 @@ enum Action {
     Background,
     RenameField,
     DismissNotice,
+    CloseProperties,
     /// The menu's `i`th line.
     Menu(usize),
     /// The `Open with` submenu's `i`th line.
@@ -313,6 +372,9 @@ enum Item {
     DeletePermanently,
     EmptyTrash,
     NewFolder,
+    NewTextFile,
+    OpenInTerminal,
+    Properties,
     ToggleHidden,
     Refresh,
     ConfirmDelete,
@@ -337,6 +399,9 @@ impl Item {
             Self::EmptyTrash | Self::ConfirmEmptyTrash => "Empty Trash",
             Self::ConfirmDelete => "Delete",
             Self::NewFolder => "New folder",
+            Self::NewTextFile => "New text file",
+            Self::OpenInTerminal => "Open in Terminal",
+            Self::Properties => "Properties",
             Self::ToggleHidden => "Show hidden files",
             Self::Refresh => "Refresh",
             Self::Cancel => "Cancel",
@@ -346,7 +411,13 @@ impl Item {
     const fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::Open | Self::ConfirmDelete | Self::ConfirmEmptyTrash => Some("Enter"),
-            Self::Download | Self::OpenWith | Self::Restore | Self::EmptyTrash => None,
+            Self::Download
+            | Self::OpenWith
+            | Self::Restore
+            | Self::EmptyTrash
+            | Self::NewTextFile
+            | Self::OpenInTerminal => None,
+            Self::Properties => Some("Alt+Enter"),
             Self::Cut => Some("Ctrl+X"),
             Self::Copy => Some("Ctrl+C"),
             Self::Paste => Some("Ctrl+V"),
@@ -608,10 +679,13 @@ pub struct FilesView {
     selected: HashSet<OsString>,
     anchor: Option<OsString>,
     cursor: Option<OsString>,
-    /// Files cut (`true`) or copied, to paste.
-    clipboard: Option<(bool, Vec<PathBuf>)>,
+    clipboard: Clipboard,
     rename: Option<Rename>,
     menu: Option<Menu>,
+    /// The path typed in place of the breadcrumbs, while it is.
+    path: Option<TextField>,
+    /// The Properties card showing, over everything until dismissed.
+    properties: Option<Properties>,
     notice: Option<String>,
     focus: Focus,
     /// Whether the keyboard moved last, which shows the cursor's ring.
@@ -640,12 +714,19 @@ pub struct FilesView {
     layer: Option<Pixmap>,
     /// The menu's offscreen layer, kept between the frames of its fade.
     menu_layer: Option<Pixmap>,
-    /// Paths copied to the system clipboard, until the window takes them.
-    copied: Option<String>,
+    /// What the view asks of its window, the first first.
+    requests: VecDeque<Request>,
     /// A press on rows that may drag them.
     drag: Option<Drag>,
+    /// Files dragged over the window from outside it, or out of it and
+    /// back: where they are, and the files when they are this window's.
+    drag_over: Option<((i32, i32), Vec<PathBuf>)>,
+    /// A marquee selecting rows.
+    marquee: Option<Marquee>,
     /// What `Ctrl+Z` takes back, the last last.
     undo: Vec<Undo>,
+    /// The tooltip of the toolbar button the pointer rests on.
+    tooltip: Dwell<Action>,
 }
 
 impl FilesView {
@@ -675,9 +756,11 @@ impl FilesView {
             selected: HashSet::new(),
             anchor: None,
             cursor: None,
-            clipboard: None,
+            clipboard: Clipboard::NoFiles,
             rename: None,
             menu: None,
+            path: None,
+            properties: None,
             notice: None,
             focus: Focus::List,
             keyboard: false,
@@ -697,9 +780,12 @@ impl FilesView {
             aim: SubmenuAim::default(),
             layer: None,
             menu_layer: None,
-            copied: None,
+            requests: VecDeque::new(),
             drag: None,
+            drag_over: None,
+            marquee: None,
             undo: Vec::new(),
+            tooltip: Dwell::default(),
         };
         view.show(dir);
         view
@@ -898,6 +984,68 @@ impl FilesView {
         Some(path)
     }
 
+    /// Turns the breadcrumbs into a field holding the folder's path, all
+    /// of it selected, to type where to go.
+    fn open_path_bar(&mut self) {
+        self.commit_rename();
+        let mut field = TextField::new(&self.dir.to_string_lossy());
+        field.select_all();
+        self.path = Some(field);
+    }
+
+    /// Goes to the folder typed in the path field, which closes; the one
+    /// shown only closes it. One that isn't there, isn't a folder or is
+    /// out of the home says so, and the field stays open.
+    fn go_to_typed(&mut self) {
+        let Some(field) = self.path.take() else {
+            return;
+        };
+        let typed = field.text().to_owned();
+        let path = self.typed_path(&typed);
+        if path == self.dir {
+            return;
+        }
+        if !path.is_dir() {
+            self.notice = Some(format!("\"{typed}\" isn't a folder."));
+        } else if !self.reachable(&path) {
+            self.notice = Some(format!("\"{typed}\" is outside the home folder."));
+        } else {
+            self.go(path.clone(), History::Push);
+            if self.dir == path {
+                return;
+            }
+        }
+        self.path = Some(field);
+    }
+
+    /// The folder `typed` names: `~` is the home, a relative path is from
+    /// the folder shown, and `.` and `..` are walked by name, as the
+    /// breadcrumbs walk them.
+    fn typed_path(&self, typed: &str) -> PathBuf {
+        let path = match typed.strip_prefix('~') {
+            Some("") => self.home.clone(),
+            Some(rest) if rest.starts_with('/') => self.home.join(rest.trim_start_matches('/')),
+            _ => self.dir.join(typed),
+        };
+        let mut walked = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    walked.pop();
+                }
+                part => walked.push(part),
+            }
+        }
+        walked
+    }
+
+    /// Whether Files goes to `path`: in the home or the files folder, as
+    /// its places and breadcrumbs reach.
+    fn reachable(&self, path: &Path) -> bool {
+        path.starts_with(&self.home) || path.starts_with(&self.info.files_dir)
+    }
+
     /// Lists `dir` again, keeping the selection and scroll by name; a
     /// folder that is gone gives way to its nearest ancestor that lists.
     fn refresh(&mut self) {
@@ -1011,6 +1159,14 @@ impl FilesView {
     fn targets(&self) -> Vec<OsString> {
         self.shown_names()
             .filter(|name| self.selected.contains(name))
+            .collect()
+    }
+
+    /// The paths of [`FilesView::targets`].
+    fn target_paths(&self) -> Vec<PathBuf> {
+        self.targets()
+            .into_iter()
+            .map(|name| self.dir.join(name))
             .collect()
     }
 
@@ -1166,44 +1322,59 @@ impl FilesView {
         changed
     }
 
+    /// Puts the selection on the clipboard, `cut` to be moved where it is
+    /// pasted, or copied.
     fn set_clipboard(&mut self, cut: bool) {
-        let paths: Vec<PathBuf> = self
-            .targets()
-            .into_iter()
-            .map(|name| self.dir.join(name))
-            .collect();
+        let paths = self.target_paths();
         if !paths.is_empty() {
-            self.clipboard = Some((cut, paths));
+            self.clipboard = Clipboard::Own {
+                cut,
+                paths: paths.clone(),
+            };
+            self.requests
+                .push_back(Request::Copy(Copied::Files { cut, paths }));
         }
     }
 
-    /// Puts the selection's paths, one per line, on the system clipboard.
+    /// Puts the selection's paths, one per line, on the clipboard as text.
     fn copy_paths(&mut self) {
         let paths: Vec<String> = self
-            .targets()
-            .into_iter()
-            .map(|name| self.dir.join(name).to_string_lossy().into_owned())
+            .target_paths()
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
             .collect();
         if !paths.is_empty() {
-            self.copied = Some(paths.join("\n"));
+            self.clipboard = Clipboard::NoFiles;
+            self.requests
+                .push_back(Request::Copy(Copied::Text(paths.join("\n"))));
         }
     }
 
-    /// Pastes what was cut or copied into `dir`: never over anything, and
-    /// never a folder into itself.
-    fn paste(&mut self) {
-        let Some((cut, paths)) = self.clipboard.clone() else {
-            return;
-        };
+    /// Pastes files into the folder: moves them if they were `cut`,
+    /// emptying the clipboard once all moved, else copies them; never
+    /// over anything, and never a folder into itself.
+    fn paste(&mut self, cut: bool, paths: &[PathBuf]) {
         let dir = self.dir.clone();
         if cut {
-            if self.move_to(&paths, &dir) {
-                self.clipboard = None;
+            if self.move_to(paths, &dir) {
+                self.requests.push_back(Request::ClearClipboard);
             }
-        } else if !self.refuse_into_itself(&paths, &dir) {
-            let copied = paths.iter().map(|path| (path, copy_into(path, &dir)));
-            self.finish("paste", collect(copied));
+        } else {
+            self.copy_to(paths, &dir, "paste");
         }
+    }
+
+    /// Copies `paths` into `dir`, never over anything and never a folder
+    /// into itself; whether all were copied. What failed, saying it
+    /// couldn't `verb`, is said in the notice.
+    fn copy_to(&mut self, paths: &[PathBuf], dir: &Path, verb: &str) -> bool {
+        if self.refuse_into_itself(paths, dir) {
+            return false;
+        }
+        let (made, failures) = collect(paths.iter().map(|path| (path, copy_into(path, dir))));
+        let copied = failures.is_empty();
+        self.finish(verb, (made, failures));
+        copied
     }
 
     /// Whether any of `paths` is a folder `dir` is in, saying so.
@@ -1216,7 +1387,7 @@ impl FilesView {
     }
 
     /// Moves `paths` into `dir`, never over anything and never a folder
-    /// into itself, so `Ctrl+Z` takes it back; whether it tried.
+    /// into itself, so `Ctrl+Z` takes it back; whether all of them moved.
     fn move_to(&mut self, paths: &[PathBuf], dir: &Path) -> bool {
         if self.refuse_into_itself(paths, dir) {
             return false;
@@ -1243,18 +1414,21 @@ impl FilesView {
                 .collect();
             self.push_undo(Undo::Move(tracked));
         }
+        let all_moved = failures.is_empty();
         self.finish("move", (made, failures));
-        true
+        all_moved
     }
 
-    /// Moves `names` in `dir` to the Trash, so `Ctrl+Z` takes it back.
-    fn move_to_trash(&mut self, names: &[OsString]) {
+    /// Moves `paths` to the Trash, so `Ctrl+Z` takes it back; whether all
+    /// of them went.
+    fn move_to_trash(&mut self, paths: &[PathBuf]) -> bool {
         let mut trashed = Vec::new();
         let mut failures = Vec::new();
         let files = trash::files_dir(&self.home);
-        for name in names {
-            let original = self.dir.join(name);
+        for original in paths {
+            let original = original.clone();
             let before_id = file_id(&original);
+            let name = original.file_name().unwrap_or_default().to_owned();
             match trash::move_to_trash(&self.home, &original) {
                 Ok(item) => {
                     let trash_id = file_id(&files.join(&item.name));
@@ -1271,7 +1445,9 @@ impl FilesView {
         if !trashed.is_empty() {
             self.push_undo(Undo::Trash(trashed));
         }
+        let all = failures.is_empty();
         self.finish("move to the Trash", (Vec::new(), failures));
+        all
     }
 
     /// Moves the Trash's items `names` back where they were.
@@ -1428,25 +1604,82 @@ impl FilesView {
         }
     }
 
+    /// Makes a new folder and starts renaming it, all its name selected.
     fn create_folder(&mut self) {
+        if self.create(new_folder, "New folder")
+            && let Some(rename) = &mut self.rename
+        {
+            rename.field.select_all();
+        }
+    }
+
+    /// Makes a new empty text file and starts renaming it, "Untitled"
+    /// selected.
+    fn create_text_file(&mut self) {
+        self.create(new_text_file, UNTITLED);
+    }
+
+    /// Makes a new item in the folder with `new_item`, as `name` or
+    /// numbered, and starts renaming it; whether it was made.
+    fn create(&mut self, new_item: fn(&Path) -> io::Result<PathBuf>, name: &str) -> bool {
         self.search.clear();
-        let made = new_folder(&self.dir);
-        let name = made
+        let made = new_item(&self.dir);
+        let made_name = made
             .as_ref()
             .ok()
             .and_then(|path| path.file_name())
             .map(OsStr::to_owned);
         let outcome = match made {
             Ok(path) => (vec![path], Vec::new()),
-            Err(error) => (Vec::new(), vec![("New folder".to_owned(), error)]),
+            Err(error) => (Vec::new(), vec![(name.to_owned(), error)]),
         };
         self.finish("create", outcome);
-        if let Some(name) = name {
-            self.start_rename(&name);
-            if let Some(rename) = &mut self.rename {
-                rename.field.select_all();
+        let Some(made_name) = made_name else {
+            return false;
+        };
+        self.start_rename(&made_name);
+        true
+    }
+
+    /// Asks the desktop to open a terminal in the folder `name`, or else
+    /// the folder shown.
+    fn open_terminal(&mut self, name: Option<OsString>) {
+        let path = name.map_or_else(|| self.dir.clone(), |name| self.dir.join(name));
+        let label = label(&path);
+        self.request(
+            "open a terminal in",
+            &label,
+            &ShellRequest::OpenTerminal { path },
+        );
+    }
+
+    /// Shows the Properties card of `name`, or the cursor's item.
+    fn show_properties(&mut self, name: Option<OsString>) {
+        if self.in_trash() {
+            return;
+        }
+        let Some(name) = name.or_else(|| self.cursor.clone()) else {
+            return;
+        };
+        // The folder is opened as it is listed, through any link to it;
+        // the item itself is read without following it.
+        let read =
+            std::fs::File::open(&self.dir).and_then(|dir| Properties::read(dir, &name, &self.dir));
+        match read {
+            Ok(properties) => self.properties = Some(properties),
+            Err(error) => {
+                let failures = [(self.shown_label(&name), error)];
+                self.notice = failed("read the properties of", &failures);
             }
         }
+    }
+
+    /// Where the Properties card showing has its parts: centered in the
+    /// window.
+    fn properties_layout(&self) -> Option<PropertiesLayout> {
+        let properties = self.properties.as_ref()?;
+        let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
+        Some(properties_layout(window, properties.rows().len()))
     }
 
     /// Starts renaming `name` in place, its stem selected.
@@ -1549,11 +1782,14 @@ impl FilesView {
         if open_with.is_some() {
             open.push(Line::Item(Item::OpenWith));
         }
+        if self.real_folder(&self.dir.join(&target)) {
+            open.push(Line::Item(Item::OpenInTerminal));
+        }
         if self.download_path().is_some() {
             open.push(Line::Item(Item::Download));
         }
         let mut edit = vec![Line::Item(Item::Cut), Line::Item(Item::Copy)];
-        if self.clipboard.is_some() {
+        if self.clipboard.has_files() {
             edit.push(Line::Item(Item::Paste));
         }
         edit.push(Line::Item(Item::CopyPath));
@@ -1562,7 +1798,8 @@ impl FilesView {
             change.push(Line::Item(Item::Rename));
         }
         change.push(Line::Item(Item::MoveToTrash));
-        let mut menu = Menu::new(at, vec![open, edit, change], Some(target));
+        let properties = vec![Line::Item(Item::Properties)];
+        let mut menu = Menu::new(at, vec![open, edit, change, properties], Some(target));
         menu.open_with = open_with;
         menu
     }
@@ -1577,12 +1814,23 @@ impl FilesView {
             };
             return Menu::new(at, vec![empty, vec![Line::Item(Item::Refresh)]], None);
         }
-        let mut make = vec![Line::Item(Item::NewFolder)];
-        if self.clipboard.is_some() {
+        let mut make = vec![Line::Item(Item::NewFolder), Line::Item(Item::NewTextFile)];
+        if self.clipboard.has_files() {
             make.push(Line::Item(Item::Paste));
         }
+        let mut terminal = Vec::new();
+        if self.real_folder(&self.dir) {
+            terminal.push(Line::Item(Item::OpenInTerminal));
+        }
         let view = vec![Line::Item(Item::ToggleHidden), Line::Item(Item::Refresh)];
-        Menu::new(at, vec![make, view], None)
+        Menu::new(at, vec![make, terminal, view], None)
+    }
+
+    /// Whether a terminal opens in the folder at `path`: the home or a
+    /// real folder in it, reached through no link, as the desktop checks
+    /// before opening one.
+    fn real_folder(&self, path: &Path) -> bool {
+        open_home_folder(&self.home, path, |_| Ok(())).is_ok()
     }
 
     /// Asks before deleting the selection for good, in a menu at `at`.
@@ -1645,18 +1893,23 @@ impl FilesView {
             Item::Download => self.download(),
             Item::Cut => self.set_clipboard(true),
             Item::Copy => self.set_clipboard(false),
-            Item::Paste => self.paste(),
+            Item::Paste => self.requests.push_back(Request::Paste),
             Item::CopyPath => self.copy_paths(),
             Item::Rename => {
                 if let Some(target) = menu.target {
                     self.start_rename(&target);
                 }
             }
-            Item::MoveToTrash => self.move_to_trash(&self.targets()),
+            Item::MoveToTrash => {
+                self.move_to_trash(&self.target_paths());
+            }
             Item::Restore => self.restore(&self.targets()),
             Item::DeletePermanently => self.confirm_delete(menu.at),
             Item::EmptyTrash => self.confirm_empty_trash(menu.at),
             Item::NewFolder => self.create_folder(),
+            Item::NewTextFile => self.create_text_file(),
+            Item::OpenInTerminal => self.open_terminal(menu.target),
+            Item::Properties => self.show_properties(menu.target),
             Item::ToggleHidden => self.toggle_hidden(),
             Item::Refresh => self.refresh(),
             Item::ConfirmDelete => self.delete(&menu.delete),
@@ -1744,6 +1997,31 @@ impl FilesView {
         lit
     }
 
+    /// What the tooltip of `action` says, for the toolbar's buttons that
+    /// show only a glyph.
+    const fn tooltip_text(&self, action: Action) -> Option<&'static str> {
+        match action {
+            Action::Back => Some("Back"),
+            Action::Forward => Some("Forward"),
+            Action::Up => Some("Up"),
+            Action::NewFolder => Some("New folder"),
+            Action::ToggleHidden if self.show_hidden => Some("Hide hidden files"),
+            Action::ToggleHidden => Some("Show hidden files"),
+            _ => None,
+        }
+    }
+
+    /// The button the pointer rests on that has a tooltip, unless a menu
+    /// is open or rows are dragged.
+    fn tooltip_target(&self) -> Option<Action> {
+        self.hovered().filter(|&action| {
+            self.menu.is_none()
+                && self.properties.is_none()
+                && self.drag.is_none()
+                && self.tooltip_text(action).is_some()
+        })
+    }
+
     /// The name of the row `action` is, if it is one.
     fn row_name(&self, action: Option<Action>) -> Option<OsString> {
         match action {
@@ -1754,7 +2032,16 @@ impl FilesView {
 
     fn press(&mut self, (x, y): (i32, i32), modifiers: u32) {
         self.drag = None;
+        self.marquee = None;
         self.pressed = None;
+        // The Properties card is modal: a press on its Close button or off
+        // it closes it, and nothing beneath takes the press.
+        if let Some(layout) = self.properties_layout() {
+            if layout.close.contains(x, y) || !layout.card.contains(x, y) {
+                self.properties = None;
+            }
+            return;
+        }
         let hovered = self.hovered();
         if let Some(menu) = &self.menu {
             self.aim.reset();
@@ -1766,6 +2053,14 @@ impl FilesView {
             }
             return;
         }
+        if hovered == Some(Action::PathField) {
+            if let Some(field) = &mut self.path {
+                field.click_at(x);
+            }
+            return;
+        }
+        // A press anywhere else gives up the typed path.
+        self.path = None;
         let Some(action) = hovered else {
             return;
         };
@@ -1790,8 +2085,13 @@ impl FilesView {
                     self.press_row(name, (x, y), modifiers);
                 }
             }
-            Action::Background => self.clear_selection(),
-            Action::RenameField | Action::Menu(_) | Action::Submenu(_) => {}
+            Action::Background => self.start_marquee((x, y), modifiers),
+            Action::PathBar => self.open_path_bar(),
+            Action::RenameField
+            | Action::PathField
+            | Action::CloseProperties
+            | Action::Menu(_)
+            | Action::Submenu(_) => {}
             // A button acts when the pointer comes up on it.
             _ => self.pressed = Some(action),
         }
@@ -1826,6 +2126,9 @@ impl FilesView {
             | Action::Row(_)
             | Action::Background
             | Action::RenameField
+            | Action::PathBar
+            | Action::PathField
+            | Action::CloseProperties
             | Action::Menu(_)
             | Action::Submenu(_) => {}
         }
@@ -1843,36 +2146,120 @@ impl FilesView {
         if plain && !self.in_trash() && self.selected.contains(&name) {
             self.drag = Some(Drag {
                 from: at,
-                names: self.targets(),
+                paths: self.target_paths(),
                 moving: false,
                 collapse: keep.then_some(name),
             });
         }
     }
 
-    /// Where the dragged `names` go when dropped on `action`: a folder's
-    /// row not among them, a place or a breadcrumb, but not where they are.
-    fn drop_target(&self, action: Option<Action>, names: &[OsString]) -> Option<Target> {
-        let paths: Vec<PathBuf> = names.iter().map(|name| self.dir.join(name)).collect();
-        let dir = match action? {
-            Action::Place(Place::Trash) => {
+    /// Where the dragged `paths` go when dropped on `action`: a place, a
+    /// breadcrumb, a folder's row not among them, or else the folder
+    /// shown, but neither where they all are nor into one of them. Files
+    /// dragged in from another app are known only once dropped: with no
+    /// `paths`, only the Trash and the Trash's folders refuse them.
+    fn drop_target(&self, action: Option<Action>, paths: &[PathBuf]) -> Option<Target> {
+        let dir = match action {
+            Some(Action::Place(Place::Trash)) => {
                 let trashable = paths
                     .iter()
                     .all(|path| trash::is_trashable(&self.home, path));
                 return trashable.then_some(Target::Trash);
             }
-            Action::Place(place) => self.place_path(place),
-            Action::Crumb(depth) => self.crumbs().into_iter().nth(depth)?.0,
-            Action::Row(position) => {
-                let entry = self.shown_at(position)?;
-                if !entry.is_folder() || names.contains(&entry.name) {
+            Some(Action::Place(place)) => self.place_path(place),
+            _ if self.in_trash() => return None,
+            Some(Action::Crumb(depth)) => self.crumbs().into_iter().nth(depth)?.0,
+            Some(Action::Row(position))
+                if self.shown_at(position).is_some_and(Entry::is_folder) =>
+            {
+                let folder = self.dir.join(&self.shown_at(position)?.name);
+                if paths.contains(&folder) {
                     return None;
                 }
-                self.dir.join(&entry.name)
+                folder
             }
-            _ => return None,
+            _ => self.dir.clone(),
         };
-        (dir != self.dir && !any_into_itself(&paths, &dir)).then_some(Target::Folder(dir))
+        let here = !paths.is_empty()
+            && paths
+                .iter()
+                .all(|path| path.parent() == Some(dir.as_path()));
+        (!here && !any_into_itself(paths, &dir)).then_some(Target::Folder(dir))
+    }
+
+    /// Drops `paths` on `action`, where [`FilesView::drop_target`] puts
+    /// them, as `how` says: moved into a folder or the Trash, so `Ctrl+Z`
+    /// takes it back, or copied into a folder; the Trash takes no copies.
+    /// Returns whether all of them landed.
+    fn drop_on(&mut self, action: Option<Action>, paths: &[PathBuf], how: DropAction) -> bool {
+        match (self.drop_target(action, paths), how) {
+            (Some(Target::Trash), DropAction::Move) => self.move_to_trash(paths),
+            (Some(Target::Folder(dir)), _) => {
+                let ready = match action {
+                    Some(Action::Place(place)) => self.place_dir(place).is_some(),
+                    _ => true,
+                };
+                ready
+                    && match how {
+                        DropAction::Move => self.move_to(paths, &dir),
+                        DropAction::Copy => self.copy_to(paths, &dir, "copy"),
+                    }
+            }
+            (Some(Target::Trash), DropAction::Copy) | (None, _) => false,
+        }
+    }
+
+    /// The point `at` in the window on the list's content, where the rows
+    /// are, scrolled with them.
+    fn on_content(&self, (x, y): (i32, i32)) -> (i32, i32) {
+        let list = self.layout().list;
+        (x - list.x(), y - list.y() + self.scroll.offset())
+    }
+
+    /// Starts a marquee at `at` on the list around the rows: with Ctrl it
+    /// adds to the selection, else it starts a new one.
+    fn start_marquee(&mut self, at: (i32, i32), modifiers: u32) {
+        let base = if modifiers & CONTROL == 0 {
+            self.clear_selection();
+            HashSet::new()
+        } else {
+            self.selected.clone()
+        };
+        let from = self.on_content(at);
+        self.marquee = Some(Marquee {
+            from,
+            to: from,
+            base,
+        });
+    }
+
+    /// Takes the marquee to `at`: selects what it started with and the
+    /// rows it crosses, the anchor at the first crossed from where it
+    /// started and the cursor at the last, so `Enter` and `F2` act on
+    /// them.
+    fn drag_marquee(&mut self, at: (i32, i32)) {
+        let to = self.on_content(at);
+        let Some(marquee) = &mut self.marquee else {
+            return;
+        };
+        marquee.to = to;
+        let rect = marquee.rect();
+        let downward = marquee.to.1 >= marquee.from.1;
+        let mut selected = marquee.base.clone();
+        let layout = self.layout();
+        let mut crossed: Vec<OsString> = (0..self.shown.len())
+            .filter(|&position| layout.row(position, 0).intersect(rect).is_some())
+            .filter_map(|position| self.shown_at(position).map(|entry| entry.name.clone()))
+            .collect();
+        if !downward {
+            crossed.reverse();
+        }
+        selected.extend(crossed.iter().cloned());
+        self.selected = selected;
+        if let (Some(first), Some(last)) = (crossed.first(), crossed.last()) {
+            self.anchor = Some(first.clone());
+            self.cursor = Some(last.clone());
+        }
     }
 
     /// Ends a press at `x`, `y`: a button pressed acts if the pointer is
@@ -1885,26 +2272,14 @@ impl FilesView {
             }
             return true;
         }
+        if self.marquee.take().is_some() {
+            return true;
+        }
         let Some(drag) = self.drag.take() else {
             return false;
         };
         if drag.moving {
-            let hit = self.hit_at(x, y);
-            match self.drop_target(hit, &drag.names) {
-                Some(Target::Trash) => self.move_to_trash(&drag.names),
-                Some(Target::Folder(dir)) => {
-                    let ready = match hit {
-                        Some(Action::Place(place)) => self.place_dir(place).is_some(),
-                        _ => true,
-                    };
-                    if ready {
-                        let paths: Vec<PathBuf> =
-                            drag.names.iter().map(|name| self.dir.join(name)).collect();
-                        self.move_to(&paths, &dir);
-                    }
-                }
-                None => {}
-            }
+            self.drop_on(self.hit_at(x, y), &drag.paths, DropAction::Move);
             true
         } else if let Some(name) = drag.collapse {
             self.click_row(name, (x, y), 0);
@@ -1946,8 +2321,16 @@ impl FilesView {
 
     /// A right click at `at`: a row's menu, or the list's.
     fn context_menu(&mut self, at: (i32, i32)) {
+        if let Some(layout) = self.properties_layout() {
+            if !layout.card.contains(at.0, at.1) {
+                self.properties = None;
+            }
+            return;
+        }
         self.menu = None;
         self.drag = None;
+        self.marquee = None;
+        self.path = None;
         let hovered = self.hovered();
         let row = self.row_name(hovered);
         self.commit_rename();
@@ -1962,6 +2345,42 @@ impl FilesView {
             self.clear_selection();
             self.menu = Some(self.background_menu(at));
         }
+    }
+
+    /// A key went down with `modifiers` held: returns whether the window
+    /// must be drawn again.
+    fn key_down(&mut self, key: u32, modifiers: u32) -> bool {
+        // `Escape` lets go of a button held, which then doesn't act.
+        if key == KEY_ESC && self.pressed.take().is_some() {
+            return true;
+        }
+        if self.properties.is_some() {
+            return self.properties_key(key);
+        }
+        if self.menu.is_some() {
+            return self.menu_key(key);
+        }
+        // In a field, Ctrl+V pastes text there (`on_paste`), not files.
+        let paste = key == KEY_V && modifiers & CONTROL != 0;
+        if self.rename.is_some() {
+            return !paste && self.rename_key(key, modifiers);
+        }
+        if key == KEY_L && modifiers & (CONTROL | SHIFT | ALT) == CONTROL {
+            self.open_path_bar();
+            return true;
+        }
+        if self.path.is_some() {
+            return !paste && self.path_key(key, modifiers);
+        }
+        if self.focus == Focus::Search {
+            if paste {
+                return false;
+            }
+            if self.search_key(key, modifiers) {
+                return true;
+            }
+        }
+        self.list_key(key, modifiers)
     }
 
     /// A key while a menu is open: the arrows move through its items,
@@ -2026,6 +2445,32 @@ impl FilesView {
         true
     }
 
+    /// A key while the Properties card shows: `Escape` and `Enter` dismiss
+    /// it, and no other reaches anything beneath.
+    fn properties_key(&mut self, key: u32) -> bool {
+        let close = matches!(key, KEY_ESC | KEY_ENTER | KEY_KPENTER);
+        if close {
+            self.properties = None;
+        }
+        close
+    }
+
+    /// A key for the path field: `Enter` goes to the folder typed and
+    /// `Escape` gives it up for the breadcrumbs; the rest edit it.
+    fn path_key(&mut self, key: u32, modifiers: u32) -> bool {
+        match key {
+            KEY_ENTER | KEY_KPENTER => self.go_to_typed(),
+            KEY_ESC => self.path = None,
+            _ => {
+                return self
+                    .path
+                    .as_mut()
+                    .is_some_and(|field| field.edit(key, modifiers));
+            }
+        }
+        true
+    }
+
     fn rename_key(&mut self, key: u32, modifiers: u32) -> bool {
         match key {
             KEY_ENTER | KEY_KPENTER => self.commit_rename(),
@@ -2076,6 +2521,7 @@ impl FilesView {
             KEY_UP | KEY_DOWN | KEY_HOME | KEY_END | KEY_PAGEUP | KEY_PAGEDOWN if !ctrl => {
                 self.step(key, shift);
             }
+            KEY_ENTER | KEY_KPENTER if alt && !ctrl && !shift => self.show_properties(None),
             KEY_ENTER | KEY_KPENTER => self.open(None),
             KEY_BACKSPACE => self.go_up(),
             KEY_F2 if !trash => {
@@ -2084,7 +2530,9 @@ impl FilesView {
                 }
             }
             KEY_DELETE if shift || trash => self.delete_key(),
-            KEY_DELETE => self.move_to_trash(&self.targets()),
+            KEY_DELETE => {
+                self.move_to_trash(&self.target_paths());
+            }
             KEY_Z if ctrl => self.undo(),
             KEY_A if ctrl => {
                 self.selected = self.shown_names().collect();
@@ -2093,6 +2541,7 @@ impl FilesView {
                 }
             }
             KEY_ESC if self.drag.is_some() => self.drag = None,
+            KEY_ESC if self.marquee.is_some() => self.marquee = None,
             KEY_ESC if !self.search.text().is_empty() => {
                 self.search.clear();
                 self.filter();
@@ -2101,7 +2550,6 @@ impl FilesView {
             KEY_C if ctrl && shift => self.copy_paths(),
             KEY_C if ctrl => self.set_clipboard(false),
             KEY_X if ctrl && !trash => self.set_clipboard(true),
-            KEY_V if ctrl && !trash => self.paste(),
             KEY_F if ctrl => {
                 self.focus = Focus::Search;
                 self.search.select_all();
@@ -2227,23 +2675,6 @@ fn failed(verb: &str, failures: &[(String, io::Error)]) -> Option<String> {
     }
 }
 
-/// A path's last part as shown.
-fn label(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// "1 item" or "3 items".
-fn items(count: usize) -> String {
-    if count == 1 {
-        "1 item".to_owned()
-    } else {
-        format!("{count} items")
-    }
-}
-
 impl AppView for FilesView {
     const MIN_SIZE: (i32, i32) = (640, 360);
 
@@ -2284,25 +2715,38 @@ impl AppView for FilesView {
                 self.pointer = Some((x, y));
                 let hovered = self.hovered();
                 let lit = self.hover_menu((x, y), hovered, Instant::now());
+                let marquee = self.marquee.is_some();
+                self.drag_marquee((x, y));
                 let dragging = self.drag.as_mut().is_some_and(|drag| {
                     let far = (x - drag.from.0).abs().max((y - drag.from.1).abs());
-                    let start = !drag.moving && far > DRAG_THRESHOLD;
-                    drag.moving |= start;
-                    start
+                    drag.moving |= far > DRAG_THRESHOLD;
+                    drag.moving
                 });
-                lit || dragging || hovered != before
+                let outside = x < 0 || y < 0 || x >= self.size.0 || y >= self.size.1;
+                if dragging
+                    && outside
+                    && let Some(drag) = self.drag.take()
+                {
+                    // On, out of the window: the compositor carries it.
+                    self.requests.push_back(Request::Drag(drag.paths));
+                }
+                let hid = self.tooltip.hover(self.tooltip_target(), Instant::now());
+                lit || marquee || dragging || hovered != before || hid
             }
             PointerEvent::Leave => {
                 // Held, the pointer leaves only once the press is over: a
                 // button pressed is let go without acting.
                 self.aim.reset();
+                let hid = self.tooltip.hover(None, Instant::now());
                 let dragged = self.drag.take().is_some();
+                let marquee = self.marquee.take().is_some();
                 let pressed = self.pressed.take().is_some();
-                self.pointer.take().is_some() || dragged || pressed
+                self.pointer.take().is_some() || dragged || marquee || pressed || hid
             }
             PointerEvent::Press { x, y, modifiers } => {
                 self.pointer = Some((x, y));
                 self.keyboard = false;
+                self.tooltip.cancel();
                 self.press((x, y), modifiers);
                 true
             }
@@ -2313,6 +2757,7 @@ impl AppView for FilesView {
             PointerEvent::Menu { x, y } => {
                 self.pointer = Some((x, y));
                 self.keyboard = false;
+                self.tooltip.cancel();
                 self.pressed = None;
                 self.context_menu((x, y));
                 true
@@ -2345,35 +2790,24 @@ impl AppView for FilesView {
         if !pressed {
             return false;
         }
-        // `Escape` lets go of a button held, which then doesn't act.
-        if key == KEY_ESC && self.pressed.take().is_some() {
-            return true;
+        // A tooltip put away is drawn away, without the key counting as
+        // taken: one the view leaves, such as Ctrl+V, still reaches the
+        // window.
+        if self.tooltip.cancel() {
+            self.requests.push_back(Request::Redraw);
         }
-        if self.menu.is_some() {
-            return self.menu_key(key);
-        }
-        // In a field, Ctrl+V pastes text there (`on_paste`), not files.
-        let paste = key == KEY_V && modifiers & CONTROL != 0;
-        if self.rename.is_some() {
-            return !paste && self.rename_key(key, modifiers);
-        }
-        if self.focus == Focus::Search {
-            if paste {
-                return false;
-            }
-            if self.search_key(key, modifiers) {
-                return true;
-            }
-        }
-        self.list_key(key, modifiers)
+        self.key_down(key, modifiers)
     }
 
     fn on_paste(&mut self, text: &str) -> bool {
-        if self.menu.is_some() {
+        if self.menu.is_some() || self.properties.is_some() {
             return false;
         }
         if let Some(rename) = &mut self.rename {
             return rename.field.insert(text);
+        }
+        if let Some(field) = &mut self.path {
+            return field.insert(text);
         }
         if self.focus == Focus::Search && self.search.insert(text) {
             self.filter();
@@ -2397,8 +2831,11 @@ impl AppView for FilesView {
             self.refresh();
         } else {
             self.menu = None;
+            self.path = None;
             self.drag = None;
+            self.marquee = None;
             self.pressed = None;
+            self.tooltip.hover(None, Instant::now());
         }
         true
     }
@@ -2407,13 +2844,40 @@ impl AppView for FilesView {
         self.refresh_info()
     }
 
-    fn take_clipboard(&mut self) -> Option<String> {
-        self.copied.take()
+    fn on_paste_files(&mut self, cut: bool, paths: Vec<PathBuf>) -> bool {
+        if self.menu.is_some() || self.properties.is_some() {
+            return false;
+        }
+        // In a field, files paste as their paths.
+        if self.rename.is_some() || self.path.is_some() || self.focus == Focus::Search {
+            let text: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
+            return self.on_paste(&text.join("\n"));
+        }
+        if self.in_trash() {
+            return false;
+        }
+        self.paste(cut, &paths);
+        true
+    }
+
+    fn on_clipboard(&mut self, files: bool, own: bool) -> bool {
+        let next = match &self.clipboard {
+            Clipboard::Own { .. } if own => return false,
+            _ if files => Clipboard::Files,
+            _ => Clipboard::NoFiles,
+        };
+        let changed = next != self.clipboard;
+        self.clipboard = next;
+        changed
+    }
+
+    fn take_request(&mut self) -> Option<Request> {
+        self.requests.pop_front()
     }
 
     fn cursor(&self) -> &'static str {
         if let Some(drag) = &self.drag {
-            return match (drag.moving, self.drop_target(self.hovered(), &drag.names)) {
+            return match (drag.moving, self.drop_target(self.hovered(), &drag.paths)) {
                 (false, _) => "grab",
                 (true, Some(_)) => "grabbing",
                 (true, None) => "no-drop",
@@ -2426,13 +2890,21 @@ impl AppView for FilesView {
         };
         match hovered {
             None | Some(Action::Row(_) | Action::Background) => "default",
-            Some(Action::SearchField | Action::RenameField) => "text",
+            Some(Action::SearchField | Action::RenameField | Action::PathField) => "text",
             Some(_) => "pointer",
         }
     }
 
     fn animating(&self) -> bool {
         self.scroll.is_active() || self.menu_shown.is_active(self.now) || self.aim.is_holding()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.tooltip.deadline()
+    }
+
+    fn on_deadline(&mut self, now: Instant) -> bool {
+        self.tooltip.wake(now)
     }
 
     fn finish_animations(&mut self) {
@@ -2444,15 +2916,27 @@ impl AppView for FilesView {
         }
     }
 
-    fn on_drop(&mut self, x: i32, y: i32, paths: Vec<PathBuf>) -> bool {
-        if self.in_trash() {
-            return false;
-        }
-        let into = match self.row_name(self.hit_at(x, y)) {
-            Some(name) if self.entry(&name).is_some_and(Entry::is_folder) => self.dir.join(name),
-            _ => self.dir.clone(),
-        };
-        self.move_to(&paths, &into);
+    fn on_drag_motion(&mut self, x: i32, y: i32, paths: &[PathBuf]) -> bool {
+        let over = Some(((x, y), paths.to_vec()));
+        let moved = self.drag_over != over;
+        self.drag_over = over;
+        moved
+    }
+
+    /// Lists the folder again too: rows dragged out may have moved.
+    fn on_drag_leave(&mut self) -> bool {
+        self.drag_over = None;
+        self.refresh();
+        true
+    }
+
+    fn on_drop(&mut self, x: i32, y: i32, paths: Vec<PathBuf>, action: DropAction) -> bool {
+        self.drag_over = None;
+        self.drop_on(self.hit_at(x, y), &paths, action)
+    }
+
+    fn on_too_many_files(&mut self) -> bool {
+        self.notice = Some(format!("Couldn't take these files: {TOO_MANY}."));
         true
     }
 }
@@ -2468,8 +2952,8 @@ impl FilesView {
         let pane = pane::begin(pixmap, &palette, (self.size, labels.scale()), true);
         let mut hits = std::mem::take(&mut self.hits);
         hits.clear();
-        // Nothing under an open menu lights up.
-        let pointer = if self.menu.is_some() {
+        // Nothing under an open menu or the Properties card lights up.
+        let pointer = if self.menu.is_some() || self.properties.is_some() {
             None
         } else {
             self.pointer
@@ -2531,6 +3015,11 @@ impl FilesView {
                 &mut hits,
             );
             self.list(&mut ui, &layout);
+            if let Some(marquee) = &self.marquee {
+                let rect = marquee.rect().translate(0, -self.scroll.offset());
+                let transform = ui.transform();
+                draw_marquee(ui.pixmap(), rect, palette.accent, transform);
+            }
             draw::blit(pixmap, ui.pixmap(), shown.x(), shown.y());
         }
         self.layer = layer;
@@ -2553,8 +3042,63 @@ impl FilesView {
             ui.transform()
         };
         self.drop_ring(pixmap, &hits, transform);
+        self.draw_ghost(pixmap, labels);
         self.draw_menu_faded(pixmap, labels, &mut hits, now);
+        self.draw_properties(pixmap, labels, &mut hits);
+        self.draw_tooltip(pixmap, labels, &hits);
         self.hits = hits;
+    }
+
+    /// The Properties card showing, over the whole window, its Close
+    /// button among the click targets `hits`.
+    fn draw_properties(
+        &self,
+        pixmap: &mut Pixmap,
+        labels: &mut LabelCache,
+        hits: &mut Vec<(Rect, Action)>,
+    ) {
+        let (Some(properties), Some(layout)) = (&self.properties, self.properties_layout()) else {
+            return;
+        };
+        let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
+        let mut ui = Ui::new(
+            pixmap,
+            labels,
+            self.style.palette,
+            (0, 0),
+            window,
+            self.pointer,
+            hits,
+        );
+        ui.properties_card(layout, &properties.rows(), Action::CloseProperties);
+    }
+
+    /// The tooltip showing, under its button among the click targets
+    /// `hits`, over everything and inside the window.
+    fn draw_tooltip(&self, pixmap: &mut Pixmap, labels: &mut LabelCache, hits: &[(Rect, Action)]) {
+        let shown = self
+            .tooltip
+            .shown()
+            .filter(|_| self.menu.is_none() && self.properties.is_none());
+        let Some(action) = shown else {
+            return;
+        };
+        let anchor = hits.iter().find(|&&(_, hit)| hit == action);
+        let (Some(text), Some(&(anchor, _))) = (self.tooltip_text(action), anchor) else {
+            return;
+        };
+        let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
+        let mut none: Vec<(Rect, Action)> = Vec::new();
+        let mut ui = Ui::new(
+            pixmap,
+            labels,
+            self.style.palette,
+            (0, 0),
+            window,
+            None,
+            &mut none,
+        );
+        ui.tooltip(text, anchor, window);
     }
 
     /// Draws the menu, fading in and rising [`MENU_RISE`] pixels into
@@ -2629,21 +3173,59 @@ impl FilesView {
         ui.sidebar_from(y + 8, width, trash, selected);
     }
 
-    /// Rings where a drag would drop, among the click targets `hits`.
+    /// The files dragged over the window and where: the window's own
+    /// rows on the move, or files dragged in, known or not.
+    fn dragged(&self) -> Option<((i32, i32), &[PathBuf])> {
+        match (&self.drag, &self.drag_over) {
+            (Some(drag), _) if drag.moving => Some((self.pointer?, &drag.paths)),
+            (_, Some((at, paths))) => Some((*at, paths)),
+            _ => None,
+        }
+    }
+
+    /// Rings the folder row, place or breadcrumb a drag would drop on,
+    /// among the click targets `hits`.
     fn drop_ring(&self, pixmap: &mut Pixmap, hits: &[(Rect, Action)], transform: Transform) {
-        let Some(drag) = self.drag.as_ref().filter(|drag| drag.moving) else {
-            return;
-        };
-        let Some((x, y)) = self.pointer else {
+        let Some(((x, y), paths)) = self.dragged() else {
             return;
         };
         let hit = hits.iter().rev().find(|(rect, _)| rect.contains(x, y));
         if let Some(&(rect, action)) = hit
-            && self.drop_target(Some(action), &drag.names).is_some()
+            && matches!(action, Action::Row(_) | Action::Place(_) | Action::Crumb(_))
+            && self.drop_target(Some(action), paths).is_some()
         {
             let (radius, accent) = ([to_f32(CONTROL_RADIUS); 4], self.style.palette.accent);
             draw::stroke_rounded(pixmap, rect, radius, 2.0, accent, transform);
         }
+    }
+
+    /// A pill under the pointer naming the files dragged, when they are
+    /// known: the one's name, or how many.
+    fn draw_ghost(&self, pixmap: &mut Pixmap, labels: &mut LabelCache) {
+        let Some(((x, y), paths)) = self.dragged() else {
+            return;
+        };
+        let text = match paths {
+            [] => return,
+            [path] => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            _ => items(paths.len()),
+        };
+        let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
+        let mut none: Vec<(Rect, Action)> = Vec::new();
+        let mut ui = Ui::new(
+            pixmap,
+            labels,
+            self.style.palette,
+            (0, 0),
+            window,
+            None,
+            &mut none,
+        );
+        ui.tooltip(&text, Rect::new_clamped(x, y, 1, GHOST_DROP), window);
     }
 
     fn toolbar(&mut self, ui: &mut Ui<'_, Action>, layout: &Layout) {
@@ -2666,9 +3248,9 @@ impl FilesView {
                 ui.button(button, "Empty Trash", Action::EmptyTrash);
                 left = button.x();
             }
-            self.breadcrumbs(ui, (layout.crumbs.0, left - GUTTER));
+            self.path_bar(ui, (layout.crumbs.0, left - GUTTER));
         } else {
-            self.breadcrumbs(ui, layout.crumbs);
+            self.path_bar(ui, layout.crumbs);
             let new_folder = Some(Action::NewFolder);
             ui.tool_button(layout.new_folder, Glyph::NewFolder, false, new_folder);
         }
@@ -2676,6 +3258,28 @@ impl FilesView {
         ui.tool_button(layout.hidden, Glyph::Eye, self.show_hidden, hidden);
         self.search_field(ui, layout.search);
         ui.divider(layout.sheet.x(), TOOLBAR_HEIGHT - 1, layout.sheet.width());
+    }
+
+    /// The breadcrumbs in `left..right`, the empty room after them turning
+    /// them into the path field when clicked; or that field, while a path
+    /// is typed there.
+    fn path_bar(&mut self, ui: &mut Ui<'_, Action>, (left, right): (i32, i32)) {
+        let room = Rect::new_clamped(left, TOOL_TOP, right - left, TOOL_BUTTON);
+        let focused = self.focused;
+        let Some(field) = &mut self.path else {
+            ui.hit(room, Action::PathBar);
+            self.breadcrumbs(ui, (left, right));
+            return;
+        };
+        ui.hit(room, Action::PathField);
+        ui.field(room, CONTROL_RADIUS, focused);
+        let inner = Rect::new_clamped(
+            room.x() + CRUMB_PADDING,
+            room.y(),
+            room.width() - 2 * CRUMB_PADDING,
+            room.height(),
+        );
+        ui.field_text(inner, field, focused, "");
     }
 
     /// The folders from the root to `dir`, in `left..right`: as many of the
@@ -2866,7 +3470,7 @@ impl FilesView {
             }
         }
         let mut right = Vec::new();
-        if let Some((cut, paths)) = &self.clipboard {
+        if let Clipboard::Own { cut, paths } = &self.clipboard {
             let verb = if *cut { "cut" } else { "copied" };
             right.push(format!("{} {verb}", items(paths.len())));
         }
@@ -2970,10 +3574,7 @@ impl FilesView {
                 .is_some_and(|entry| self.selected.contains(&entry.name))
         };
         let path = self.dir.join(&entry.name);
-        let cut = self
-            .clipboard
-            .as_ref()
-            .is_some_and(|(cut, paths)| *cut && paths.contains(&path));
+        let cut = self.clipboard.is_cut(&path);
         let fade = |color| fade(color, cut);
         let radius = to_f32(CONTROL_RADIUS);
         if selected(Some(position)) {
@@ -3090,7 +3691,7 @@ impl FilesView {
                     let text = entry
                         .size
                         .filter(|_| !entry.is_folder())
-                        .map_or_else(|| "—".to_owned(), size_label);
+                        .map_or_else(|| UNKNOWN_SIZE.to_owned(), size_label);
                     let style = CAPTION.tabular();
                     let room = width - CELL_PADDING;
                     let text_width = ui.text_width(&text, style).min(room);

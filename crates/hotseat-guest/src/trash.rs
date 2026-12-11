@@ -40,8 +40,8 @@ const INFO_SUFFIX: &str = ".trashinfo";
 const MAX_NAME: usize = MAX_FILE_SEGMENT_LEN - INFO_SUFFIX.len() - " (1000)".len();
 /// The most of a `.trashinfo` read.
 const MAX_INFO: u64 = 16 * 1024;
-/// The deepest folder deleted.
-const MAX_DEPTH: usize = 64;
+/// The deepest folder deleted or copied.
+pub(crate) const MAX_DEPTH: usize = 64;
 
 /// Who owns what is made here: the home's owner when made as root.
 type Owner = Option<(u32, u32)>;
@@ -408,7 +408,7 @@ fn unlock_dir(dir: &OwnedFd, name: &CStr, mode: Mode) -> io::Result<()> {
 }
 
 /// The names in `dir`, but `.` and `..`.
-fn children(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+pub(crate) fn children(dir: &OwnedFd) -> io::Result<Vec<CString>> {
     Ok(Dir::read_from(dir)?
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_owned())

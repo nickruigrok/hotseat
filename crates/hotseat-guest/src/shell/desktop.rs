@@ -14,25 +14,26 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, fchown};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use hotseat_proto::{FileOutcome, MAX_FILE_SEGMENT_LEN, file_path_segments};
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fstat, mkdirat, openat, renameat_with,
-    statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, mkdirat, openat,
+    readlinkat, renameat_with, statat, symlinkat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use crate::apps::{self, AppEntry};
-use crate::files::FilesRoot;
-use crate::files_app::{Kind, MAX_NAME_ATTEMPTS, nth_name};
+use crate::files::{self, FilesRoot};
+use crate::files_app::{Kind, MAX_NAME_ATTEMPTS, Properties, UNTITLED, label, nth_name};
 use crate::init::SeatUser;
 use crate::shell_ipc;
-use crate::trash::{self, remove_at};
+use crate::trash::{self, MAX_DEPTH, children, remove_at};
 use crate::ui::icons::Glyph;
 
 /// The most icons shown: a folder with more shows its first ones, so a
@@ -52,6 +53,15 @@ pub const TRASH_ITEM_NAME: &str = "\0trash";
 /// the longest such file read: room for every icon's place many times.
 const LAYOUT_FILE: &str = "desktop.json";
 const MAX_LAYOUT_BYTES: usize = 256 * 1024;
+/// The most apps pinned to the taskbar: more are refused.
+pub const MAX_PINNED_APPS: usize = 16;
+
+/// The most bytes one paste copies, all its files together: past it the
+/// copy that would cross it fails, so a huge folder can't fill the disk.
+const MAX_COPY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The most files, folders and links one paste copies, all together.
+const MAX_COPY_ENTRIES: usize = 10_000;
 /// Folders and files made here, as the apps' user would make them.
 const FOLDER_MODE: Mode = Mode::from_raw_mode(0o755);
 const FILE_MODE: Mode = Mode::from_raw_mode(0o644);
@@ -82,6 +92,8 @@ pub struct DesktopItem {
     /// bytes, as `Sort by` orders icons.
     pub modified: i64,
     pub size: u64,
+    /// Whether it is a link, shown as the folder or file it points at.
+    pub link: bool,
 }
 
 impl DesktopItem {
@@ -93,6 +105,7 @@ impl DesktopItem {
             kind,
             modified: 0,
             size: 0,
+            link: false,
         }
     }
 
@@ -125,10 +138,16 @@ impl DesktopItem {
 }
 
 /// Where the icons sit on the desktop's grid, by file name: each its
-/// `[column, row]`, as kept in `~/.config/hotseat/desktop.json`.
+/// `[column, row]`; and the apps pinned to the taskbar, as kept in
+/// `~/.config/hotseat/desktop.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DesktopLayout {
     pub slots: BTreeMap<String, [u16; 2]>,
+    /// The apps pinned to the taskbar, by their desktop file ids, in the
+    /// taskbar's order: each once, at most [`MAX_PINNED_APPS`].
+    #[serde(default)]
+    pub pinned_apps: Vec<String>,
 }
 
 /// When the folder or any `.desktop` entry in it last changed, to tell that
@@ -139,6 +158,15 @@ pub struct Stamp {
     inode: u64,
     device: i128,
     shortcuts: u64,
+}
+
+/// What a paste onto the desktop made, and what failed.
+#[derive(Debug, Default)]
+pub struct Pasted {
+    /// The names it made, in the order pasted.
+    pub made: Vec<String>,
+    /// What couldn't be pasted, by name, and why.
+    pub failed: Vec<(String, io::Error)>,
 }
 
 /// The desktop's folder, and who owns what is made in it.
@@ -248,9 +276,13 @@ impl DesktopDir {
                 if name.ends_with(SHORTCUT) {
                     shortcut_stats.push((name.to_owned(), stat));
                 }
+                // A link's own `lstat` is what is kept of it.
+                let link = stat
+                    .is_some_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Symlink);
                 items.push(DesktopItem {
                     modified: stat.map_or(0, |stat| stat.st_mtime),
                     size: stat.map_or(0, |stat| u64::try_from(stat.st_size).unwrap_or(0)),
+                    link,
                     ..DesktopItem::new(name, kind)
                 });
             }
@@ -325,17 +357,8 @@ impl DesktopDir {
     /// can't point the root guest at a file elsewhere.
     #[must_use]
     pub fn shortcut_at(&self, path: &Path) -> Option<AppEntry> {
-        let mut segments = path.strip_prefix(&self.home).ok()?.components();
-        let Component::Normal(name) = segments.next_back()? else {
-            return None;
-        };
-        let mut dir = self.owned_dir(CWD, &self.home)?;
-        for segment in segments {
-            let Component::Normal(segment) = segment else {
-                return None;
-            };
-            dir = self.owned_dir(&dir, segment)?;
-        }
+        let name = path.file_name()?;
+        let dir = self.home_dir_at(path.parent()?, true).ok()?;
         apps::read_shortcut(
             &dir,
             Path::new(name),
@@ -346,24 +369,61 @@ impl DesktopDir {
         .0
     }
 
-    /// The folder `path` in `at`, opened refusing a link, when the apps'
-    /// user owns it (or anyone, when the guest isn't root).
-    fn owned_dir(&self, at: impl AsFd, path: impl rustix::path::Arg) -> Option<OwnedFd> {
-        let dir = open_dir(at, path).ok()?;
-        if let Some(owner) = self.owner
-            && fstat(&dir).ok()?.st_uid != owner.uid
-        {
-            return None;
-        }
-        Some(dir)
+    /// Opens the folder at `path`, the apps' home or a real folder in it, as
+    /// a terminal is opened in: walked from the home one plain segment at a
+    /// time, never through a link, so a link swapped in for a folder can't
+    /// point the root guest elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// `PermissionDenied` for a path out of the home, `InvalidInput` for
+    /// one that isn't plain, or why a folder on the way couldn't be opened:
+    /// a link or a file in its place among them.
+    pub fn home_folder(&self, path: &Path) -> io::Result<OwnedFd> {
+        self.home_dir_at(path, false)
     }
 
-    /// Where the icons sat when last arranged, from the person's settings
-    /// folder; none when there is no valid file of them.
+    /// Opens the folder at `path` in the apps' home, or the home itself,
+    /// one plain segment at a time from the home and never through a link;
+    /// with `owned`, only through folders the apps' user owns (or anyone,
+    /// when the guest isn't root).
+    fn home_dir_at(&self, path: &Path, owned: bool) -> io::Result<OwnedFd> {
+        files::open_home_folder(&self.home, path, |dir| {
+            if owned
+                && let Some(owner) = self.owner
+                && fstat(dir)?.st_uid != owner.uid
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        })
+    }
+
+    /// What the Properties card shows of the icon `name`, read from the
+    /// folder without following it when it is a link.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a name that isn't one plain segment, or why it
+    /// couldn't be read.
+    pub fn properties(&self, name: &str) -> io::Result<Properties> {
+        let name = plain_name(name)?;
+        Properties::read(self.open(false)?, OsStr::new(name), &self.dir)
+    }
+
+    /// Where the icons sat when last arranged, and the apps pinned to the
+    /// taskbar, each once and the first [`MAX_PINNED_APPS`] of them, from
+    /// the person's settings folder; none when there is no valid file of
+    /// them.
     #[must_use]
     pub fn load_layout(&self) -> DesktopLayout {
-        shell_ipc::load_config(&self.home, self.owner, LAYOUT_FILE, MAX_LAYOUT_BYTES)
-            .unwrap_or_default()
+        let mut layout: DesktopLayout =
+            shell_ipc::load_config(&self.home, self.owner, LAYOUT_FILE, MAX_LAYOUT_BYTES)
+                .unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        layout.pinned_apps.retain(|id| seen.insert(id.clone()));
+        layout.pinned_apps.truncate(MAX_PINNED_APPS);
+        layout
     }
 
     /// Keeps where the icons sit for the next boot, in the person's
@@ -426,6 +486,18 @@ impl DesktopDir {
             mkdirat(&dir, name, FOLDER_MODE)?;
             self.chown(open_dir(&dir, name)?)
         })
+    }
+
+    /// Makes an empty text file, "Untitled.txt" or the first free
+    /// "Untitled 2.txt", "Untitled 3.txt"...; returns its name. The
+    /// desktop's folder is made if it isn't there.
+    ///
+    /// # Errors
+    ///
+    /// When it can't be made.
+    pub fn create_text_file(&self) -> io::Result<String> {
+        let dir = self.open(true)?;
+        claim(UNTITLED, false, |name| self.write_new(&dir, name, &[]))
     }
 
     /// Renames `from` to `to`, both plain names in the folder, never
@@ -551,7 +623,8 @@ impl DesktopDir {
     ///
     /// # Errors
     ///
-    /// When the desktop or `folder` can't be opened.
+    /// When the desktop or `folder` can't be opened, or why the first file
+    /// that couldn't be written failed, once the rest are copied.
     pub fn receive_dropped_files(
         &self,
         files: &FilesRoot,
@@ -564,6 +637,7 @@ impl DesktopDir {
             None => desktop,
         };
         let mut copied = 0;
+        let mut failed = None;
         for path in paths {
             let Some(name) = file_path_segments(path)
                 .ok()
@@ -577,11 +651,246 @@ impl DesktopDir {
             match claim(name, false, |name| self.write_new(&target, name, &data)) {
                 Ok(_) => copied += 1,
                 Err(error) => {
-                    tracing::warn!(%error, "couldn't copy a dropped file onto the desktop");
+                    failed.get_or_insert(error);
                 }
             }
         }
-        Ok(copied)
+        failed.map_or(Ok(copied), Err)
+    }
+
+    /// Puts the files and folders at `paths`, in the apps' home, onto the
+    /// desktop, or into its folder `folder`: moved when `cut`, else copied,
+    /// each under its own name or the first free numbered one. Each is
+    /// reached from the home one plain segment at a time through folders
+    /// the apps' user owns, never through a link, and only what that user
+    /// owns is moved or copied; a copy is theirs, links copied as links.
+    /// What is cut from where it goes stays as it is, named among those
+    /// made. Returns the names made, and what failed by name.
+    #[must_use]
+    pub fn paste(&self, paths: &[PathBuf], cut: bool, folder: Option<&str>) -> Pasted {
+        let mut pasted = Pasted::default();
+        let target = self.open(true).and_then(|desktop| match folder {
+            Some(folder) => Ok(open_dir(&desktop, plain_name(folder)?)?),
+            None => Ok(desktop),
+        });
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => {
+                pasted.failed.push((DESKTOP_DIR.to_owned(), error));
+                return pasted;
+            }
+        };
+        let target_path = folder.map_or_else(|| self.dir.clone(), |folder| self.dir.join(folder));
+        let mut budget = CopyBudget::new();
+        for path in paths {
+            match self.paste_one(path, (&target, &target_path), cut, &mut budget) {
+                Ok(name) => pasted.made.push(name),
+                Err(error) => pasted.failed.push((label(path), error)),
+            }
+        }
+        pasted
+    }
+
+    /// Moves, when `cut`, or copies the file or folder at `path` into
+    /// `target`, the folder at `target_path`, as [`DesktopDir::paste`]
+    /// does, a copy taken from `budget`; returns the name it took, its
+    /// own when cut from there.
+    fn paste_one(
+        &self,
+        path: &Path,
+        (target, target_path): (&OwnedFd, &Path),
+        cut: bool,
+        budget: &mut CopyBudget,
+    ) -> io::Result<String> {
+        if target_path.starts_with(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "can't put a folder into itself",
+            ));
+        }
+        let (from, name, stat) = self.owned_item(path)?;
+        if cut && path.parent() == Some(target_path) {
+            return Ok(name.to_owned());
+        }
+        let folder = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+        claim(name, folder, |candidate| {
+            if cut {
+                Ok(renameat_with(
+                    &from,
+                    name,
+                    target,
+                    candidate,
+                    RenameFlags::NOREPLACE,
+                )?)
+            } else {
+                self.copy_at(
+                    (&from, OsStr::new(name)),
+                    (target, OsStr::new(candidate)),
+                    0,
+                    budget,
+                )
+            }
+        })
+    }
+
+    /// Opens the folder holding `path`, in the apps' home, and checks
+    /// what is there is the apps' user's, never through a link: the
+    /// folder, its plain name in it and what it is.
+    fn owned_item<'a>(&self, path: &'a Path) -> io::Result<(OwnedFd, &'a str, rustix::fs::Stat)> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let name = plain_name(name.to_str().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let folder = self.home_dir_at(parent, true)?;
+        let stat = statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        self.check_owner(&stat)?;
+        Ok((folder, name, stat))
+    }
+
+    /// Copies `name` in `from` to the new `copy` in `to`, `depth` folders
+    /// down: a folder with all it holds, a regular file with its
+    /// permissions, a link as a link, each the apps' user's and given to
+    /// them, never followed, each taken from `budget`. Anything else,
+    /// anyone else's, or past the budget fails the copy, and what it made
+    /// goes.
+    fn copy_at(
+        &self,
+        (from, name): (&OwnedFd, &OsStr),
+        (to, copy): (&OwnedFd, &OsStr),
+        depth: usize,
+        budget: &mut CopyBudget,
+    ) -> io::Result<()> {
+        let stat = statat(from, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        self.check_owner(&stat)?;
+        let permissions = Mode::from_raw_mode(stat.st_mode & 0o777);
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {
+                if depth == MAX_DEPTH {
+                    return Err(io::Error::other("the folder is nested too deeply"));
+                }
+                // The guest's alone while it fills: only once all it holds
+                // is copied does it take its permissions and go to the
+                // apps' user, so they can't swap anything into it midway.
+                mkdirat(to, copy, Mode::RWXU)?;
+                let made = match open_dir(to, copy) {
+                    Ok(made) => made,
+                    Err(errno) => {
+                        let _ = unlinkat(to, copy, AtFlags::REMOVEDIR);
+                        return Err(errno.into());
+                    }
+                };
+                let copied = (|| {
+                    budget.take(0)?;
+                    // Checked again as opened: the name may name another
+                    // folder by now.
+                    let source = open_dir(from, name)?;
+                    self.check_owner(&fstat(&source)?)?;
+                    for child in budget.children(&source)? {
+                        let child = OsStr::from_bytes(child.as_bytes());
+                        self.copy_at((&source, child), (&made, child), depth + 1, budget)?;
+                    }
+                    fchmod(&made, permissions)?;
+                    self.chown(&made)
+                })();
+                if copied.is_err() {
+                    // Emptied through the folder opened, never by its name.
+                    if let Ok(made_children) = children(&made) {
+                        for child in made_children {
+                            let _ = remove_at(&made, &child, depth + 1);
+                        }
+                    }
+                    let _ = unlinkat(to, copy, AtFlags::REMOVEDIR);
+                }
+                copied
+            }
+            FileType::RegularFile => {
+                // Without `NONBLOCK`, opening a FIFO swapped in waits.
+                let source = openat(
+                    from,
+                    name,
+                    OFlags::RDONLY
+                        | OFlags::NOFOLLOW
+                        | OFlags::NONBLOCK
+                        | OFlags::NOCTTY
+                        | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                let opened = fstat(&source)?;
+                if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                self.check_owner(&opened)?;
+                let made = openat(
+                    to,
+                    copy,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    permissions,
+                )?;
+                let mut made = File::from(made);
+                // No more than it held when opened, so a file still being
+                // written to can't make the copy endless.
+                let size = u64::try_from(opened.st_size).unwrap_or(0);
+                let copied = budget
+                    .take(size)
+                    .and_then(|()| io::copy(&mut File::from(source).take(size), &mut made))
+                    .map(drop)
+                    .and_then(|()| Ok(fchmod(&made, permissions)?))
+                    .and_then(|()| self.chown(&made));
+                if copied.is_err() {
+                    let _ = unlinkat(to, copy, AtFlags::empty());
+                }
+                copied
+            }
+            FileType::Symlink => {
+                let link = readlinkat(from, name, Vec::new())?;
+                symlinkat(link.as_c_str(), to, copy)?;
+                if let Err(error) = budget.take(0) {
+                    let _ = unlinkat(to, copy, AtFlags::empty());
+                    return Err(error);
+                }
+                match self.owner {
+                    Some(owner) => give_link(to, copy, owner),
+                    None => Ok(()),
+                }
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "can't copy a special file",
+            )),
+        }
+    }
+
+    /// Whether what `stat` describes is the apps' user's, or anyone's when
+    /// the guest isn't root: `PermissionDenied` when it isn't.
+    fn check_owner(&self, stat: &rustix::fs::Stat) -> io::Result<()> {
+        match self.owner {
+            Some(owner) if stat.st_uid != owner.uid => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "it isn't the Seat user's",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Moves the files and folders at `paths`, in the apps' home and the
+    /// apps' user's, to the Trash ([`trash::move_to_trash`]); returns what
+    /// failed by name.
+    #[must_use]
+    pub fn trash_paths(&self, paths: &[PathBuf]) -> Vec<(String, io::Error)> {
+        paths
+            .iter()
+            .filter_map(|path| {
+                let error = self
+                    .owned_item(path)
+                    .and_then(|_| trash::move_to_trash(&self.home, path).map(drop))
+                    .err()?;
+                Some((label(path), error))
+            })
+            .collect()
     }
 
     /// Opens the folder, making it when `create` and it isn't there. It
@@ -627,6 +936,64 @@ impl DesktopDir {
     }
 }
 
+/// What one paste may still copy: past [`MAX_COPY_BYTES`] or
+/// [`MAX_COPY_ENTRIES`], all it copies together, a copy fails.
+struct CopyBudget {
+    bytes: u64,
+    entries: usize,
+}
+
+impl CopyBudget {
+    fn new() -> Self {
+        Self {
+            bytes: MAX_COPY_BYTES,
+            entries: MAX_COPY_ENTRIES,
+        }
+    }
+
+    /// Takes one entry of `bytes` bytes, or fails, taking nothing, when
+    /// the paste would copy too much.
+    fn take(&mut self, bytes: u64) -> io::Result<()> {
+        let Some(entries) = self.entries.checked_sub(1) else {
+            return Err(too_much(&format!("{MAX_COPY_ENTRIES} items")));
+        };
+        let Some(left) = self.bytes.checked_sub(bytes) else {
+            return Err(too_much(&format!("{} MiB", MAX_COPY_BYTES >> 20)));
+        };
+        self.entries = entries;
+        self.bytes = left;
+        Ok(())
+    }
+
+    /// The names in the folder `dir`, read one at a time: as soon as there
+    /// are more than the entries left, which each would take, it fails as
+    /// [`CopyBudget::take`] would, taking nothing and never reading the
+    /// rest, so a folder of millions is never listed whole.
+    fn children(&self, dir: &OwnedFd) -> io::Result<Vec<CString>> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if names.len() == self.entries {
+                return Err(too_much(&format!("{MAX_COPY_ENTRIES} items")));
+            }
+            names.push(name.to_owned());
+        }
+        Ok(names)
+    }
+}
+
+/// Why a paste copying more than `what` fails.
+fn too_much(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::QuotaExceeded,
+        format!("can't copy more than {what} at once"),
+    )
+}
+
 /// Opens the directory `path` names in `dir`, refusing a symbolic link.
 fn open_dir(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<OwnedFd, Errno> {
     openat(
@@ -635,6 +1002,46 @@ fn open_dir(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<OwnedFd, Err
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
+}
+
+/// Gives the link `name` in `dir`, just made, to `owner`, through a
+/// descriptor of the link itself: by name, the apps' user could swap in a
+/// hard link to a file of root's first and be given that file. Anything
+/// but a link there now is refused, and left as it is; a link that can't
+/// be given goes, so none of root's is left behind.
+#[cfg(target_os = "linux")]
+fn give_link(dir: &OwnedFd, name: &OsStr, owner: SeatUser) -> io::Result<()> {
+    let link = openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if FileType::from_raw_mode(fstat(&link)?.st_mode) != FileType::Symlink {
+        return Err(io::Error::other("the copied link was replaced"));
+    }
+    let given = rustix::fs::chownat(
+        &link,
+        "",
+        Some(rustix::fs::Uid::from_raw(owner.uid)),
+        Some(rustix::fs::Gid::from_raw(owner.gid)),
+        AtFlags::EMPTY_PATH,
+    );
+    if given.is_err() {
+        let _ = unlinkat(dir, name, AtFlags::empty());
+    }
+    Ok(given?)
+}
+
+/// Elsewhere a link can't be given away safely, so it goes; the guest
+/// runs as root only on Linux.
+#[cfg(not(target_os = "linux"))]
+fn give_link(dir: &OwnedFd, name: &OsStr, _owner: SeatUser) -> io::Result<()> {
+    let _ = unlinkat(dir, name, AtFlags::empty());
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a link can be given away only on Linux",
+    ))
 }
 
 /// A file's icon by its name's extension, as the Files app shows it.
@@ -961,18 +1368,18 @@ mod tests {
         link(home.desktop(), "itself");
 
         let items = home.desktop_dir().scan();
-        let found: Vec<(&str, &DesktopKind)> = items
+        let found: Vec<(&str, &DesktopKind, bool)> = items
             .iter()
-            .map(|item| (item.label(), &item.kind))
+            .map(|item| (item.label(), &item.kind, item.link))
             .collect();
         assert_eq!(
             found,
             [
-                ("folder", &DesktopKind::Folder),
-                ("folder link", &DesktopKind::Folder),
-                ("alias.txt", &DesktopKind::File(Glyph::Text)),
-                ("inside.txt", &DesktopKind::File(Glyph::Text)),
-                ("linked.desktop", &DesktopKind::File(Glyph::File)),
+                ("folder", &DesktopKind::Folder, false),
+                ("folder link", &DesktopKind::Folder, true),
+                ("alias.txt", &DesktopKind::File(Glyph::Text), true),
+                ("inside.txt", &DesktopKind::File(Glyph::Text), false),
+                ("linked.desktop", &DesktopKind::File(Glyph::File), true),
             ]
         );
     }
@@ -1054,6 +1461,110 @@ mod tests {
         fs::write(home.desktop().join("New folder 3"), "").expect("a file");
         assert_eq!(desktop.create_folder().expect("made"), "New folder 4");
         assert!(home.desktop().join("New folder 4").is_dir());
+    }
+
+    #[test]
+    fn new_text_files_are_numbered_and_never_written_through_a_link() {
+        let home = Home::new("new-text-file");
+        let desktop = home.desktop_dir();
+        assert_eq!(desktop.create_text_file().expect("made"), "Untitled.txt");
+        assert_eq!(desktop.create_text_file().expect("made"), "Untitled 2.txt");
+        // A link planted where the next would go is skipped, as `O_EXCL`
+        // never follows it.
+        let target = home.outside().join("kept");
+        fs::write(&target, "kept").expect("writes");
+        symlink(&target, home.desktop().join("Untitled 3.txt")).expect("symlink");
+        assert_eq!(desktop.create_text_file().expect("made"), "Untitled 4.txt");
+        assert_eq!(fs::read_to_string(&target).expect("kept"), "kept");
+        assert_eq!(
+            fs::read(home.desktop().join("Untitled 4.txt")).expect("made"),
+            b""
+        );
+    }
+
+    #[test]
+    fn a_terminal_opens_only_in_a_real_folder_in_the_home() {
+        let home = Home::new("terminal");
+        home.with(&[("notes.md", "notes")]);
+        fs::create_dir_all(home.desktop().join("Projects/site")).expect("folder");
+        symlink(
+            home.desktop().join("Projects"),
+            home.desktop().join("alias"),
+        )
+        .expect("symlink");
+        symlink(home.outside(), home.desktop().join("out")).expect("symlink");
+        let desktop = home.desktop_dir();
+        let opens = |path: PathBuf| desktop.home_folder(&path).map(drop);
+        for folder in ["home", "home/Desktop", "home/Desktop/Projects/site"] {
+            assert!(opens(home.0.join(folder)).is_ok(), "{folder}");
+        }
+        for refused in [
+            home.desktop().join("alias"),
+            home.desktop().join("alias/site"),
+            home.desktop().join("out"),
+            home.desktop().join("notes.md"),
+            home.desktop().join("missing"),
+            home.desktop().join("../../outside"),
+            home.outside(),
+            PathBuf::from("Desktop"),
+        ] {
+            assert!(opens(refused.clone()).is_err(), "{refused:?}");
+        }
+        assert_eq!(
+            opens(home.outside()).map_err(|error| error.kind()),
+            Err(io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn an_icons_properties_say_what_it_is_without_following_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let home = Home::new("properties");
+        home.with(&[("notes.md", "notes")]);
+        let notes = home.desktop().join("notes.md");
+        fs::set_permissions(&notes, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let modified = UNIX_EPOCH + Duration::from_secs(1_773_300_001);
+        File::options()
+            .write(true)
+            .open(&notes)
+            .and_then(|file| file.set_modified(modified))
+            .expect("touches");
+        for name in ["a", "b", ".hidden"] {
+            fs::create_dir_all(home.desktop().join("Projects").join(name)).expect("folder");
+        }
+        fs::set_permissions(
+            home.desktop().join("Projects"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .expect("chmod");
+        symlink(home.outside(), home.desktop().join("out")).expect("symlink");
+        let desktop = home.desktop_dir();
+        let location = home.desktop().to_string_lossy().into_owned();
+
+        assert_eq!(
+            desktop.properties("notes.md").expect("read"),
+            Properties {
+                name: "notes.md".to_owned(),
+                kind: "MD document".to_owned(),
+                location: location.clone(),
+                size: "5 bytes".to_owned(),
+                modified: "12 Mar 2026, 07:20".to_owned(),
+                permissions: "rwxr-xr-x".to_owned(),
+            }
+        );
+        let folder = desktop.properties("Projects").expect("read");
+        assert_eq!(
+            (folder.kind.as_str(), folder.size.as_str()),
+            ("Folder", "3 items")
+        );
+        assert_eq!(folder.permissions, "rwxr-x---");
+        assert_eq!(folder.location, location);
+        let link = desktop.properties("out").expect("read");
+        assert_eq!(link.kind, "Link", "the link itself, not the folder");
+        assert!(desktop.properties("missing").is_err());
+        assert!(desktop.properties("../outside").is_err());
     }
 
     #[test]
@@ -1294,12 +1805,13 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            pinned_apps: Vec::new(),
         };
         desktop.save_layout(&layout).expect("saves");
         let file = home.0.join("home/.config/hotseat/desktop.json");
         assert_eq!(
             fs::read_to_string(&file).expect("written"),
-            r#"{"slots":{"Trash":[0,0],"notes.md":[3,2]}}"#
+            r#"{"slots":{"Trash":[0,0],"notes.md":[3,2]},"pinnedApps":[]}"#
         );
         assert_eq!(desktop.load_layout(), layout);
 
@@ -1330,6 +1842,41 @@ mod tests {
             fs::read_to_string(home.outside().join("desktop.json")).expect("kept"),
             r#"{"slots":{"x":[1,1]}}"#
         );
+    }
+
+    #[test]
+    fn pinned_apps_are_saved_and_read_back_each_once_and_no_more_than_fit() {
+        let home = Home::new("pinned");
+        let desktop = home.desktop_dir();
+        let layout = DesktopLayout {
+            slots: BTreeMap::new(),
+            pinned_apps: vec!["files.desktop".to_owned(), "editor.desktop".to_owned()],
+        };
+        desktop.save_layout(&layout).expect("saves");
+        assert_eq!(desktop.load_layout(), layout);
+
+        // A file from before apps could be pinned has none.
+        let file = home.0.join("home/.config/hotseat/desktop.json");
+        fs::write(&file, r#"{"slots":{"notes.md":[1,2]}}"#).expect("writes");
+        let old = desktop.load_layout();
+        assert_eq!(old.slots.get("notes.md"), Some(&[1, 2]));
+        assert_eq!(old.pinned_apps, Vec::<String>::new());
+
+        // Each app once, in its first place, and only as many as fit.
+        let ids: Vec<String> = ["a", "b", "a"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain((0..2 * MAX_PINNED_APPS).map(|n| format!("app{n}")))
+            .collect();
+        let saved = DesktopLayout {
+            slots: BTreeMap::new(),
+            pinned_apps: ids,
+        };
+        desktop.save_layout(&saved).expect("saves");
+        let pinned = desktop.load_layout().pinned_apps;
+        assert_eq!(pinned.len(), MAX_PINNED_APPS);
+        assert_eq!(pinned[..3], ["a", "b", "app0"]);
+        assert_eq!(pinned.last().map(String::as_str), Some("app13"));
     }
 
     #[test]
@@ -1448,5 +1995,253 @@ mod tests {
         .expect("rewrites");
         let after = desktop.stamp(&items).expect("stamp after");
         assert_ne!(before, after, "in-place shortcut edit updates stamp");
+    }
+
+    /// Makes `home/Files` holding `files`, by path in it and text; a path
+    /// ending in `/` is a folder.
+    fn files_in_home(home: &Home, files: &[(&str, &str)]) -> PathBuf {
+        let dir = home.0.join("home/Files");
+        fs::create_dir_all(&dir).expect("files");
+        for (name, text) in files {
+            match name.strip_suffix('/') {
+                Some(folder) => fs::create_dir_all(dir.join(folder)).expect("folder"),
+                None => fs::write(dir.join(name), text).expect("writes"),
+            }
+        }
+        dir
+    }
+
+    /// The names a paste made, and the names of what failed.
+    fn outcome(pasted: &Pasted) -> (Vec<&str>, Vec<&str>) {
+        (
+            pasted.made.iter().map(String::as_str).collect(),
+            pasted
+                .failed
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn pasted_files_and_folders_are_copied_with_links_as_links_under_free_names() {
+        let home = Home::new("paste-copy");
+        home.with(&[("a.txt", "old")]);
+        let files = files_in_home(
+            &home,
+            &[
+                ("a.txt", "new"),
+                ("tree/", ""),
+                ("tree/inner.txt", "inner"),
+                ("tree/sub/", ""),
+                ("tree/sub/deep.txt", "deep"),
+            ],
+        );
+        symlink("inner.txt", files.join("tree/link")).expect("symlink");
+        symlink(home.outside(), files.join("tree/out")).expect("symlink");
+        let desktop = home.desktop_dir();
+        let paths = [files.join("a.txt"), files.join("tree")];
+
+        let pasted = desktop.paste(&paths, false, None);
+        assert_eq!(outcome(&pasted), (vec!["a 2.txt", "tree"], vec![]));
+        let on_desktop = |name: &str| home.desktop().join(name);
+        assert_eq!(
+            fs::read_to_string(on_desktop("a.txt")).expect("kept"),
+            "old"
+        );
+        assert_eq!(
+            fs::read_to_string(on_desktop("a 2.txt")).expect("copied"),
+            "new"
+        );
+        assert_eq!(
+            fs::read_to_string(on_desktop("tree/sub/deep.txt")).expect("copied"),
+            "deep"
+        );
+        for (link, target) in [
+            ("tree/link", PathBuf::from("inner.txt")),
+            ("tree/out", home.outside()),
+        ] {
+            let copied = on_desktop(link);
+            assert!(
+                fs::symlink_metadata(&copied).expect("there").is_symlink(),
+                "{link} copied as a link"
+            );
+            assert_eq!(fs::read_link(&copied).expect("a link"), target);
+        }
+        assert!(paths.iter().all(|path| path.exists()), "copied, not moved");
+
+        // Pasted again, each takes the next free name.
+        let pasted = desktop.paste(&paths, false, None);
+        assert_eq!(outcome(&pasted), (vec!["a 3.txt", "tree 2"], vec![]));
+    }
+
+    #[test]
+    fn a_cut_moves_and_one_already_there_keeps_its_name() {
+        let home = Home::new("paste-cut");
+        home.with(&[("notes.txt", "notes")]);
+        fs::create_dir_all(home.desktop().join("Projects")).expect("folder");
+        let files = files_in_home(&home, &[("b.txt", "b"), ("c.txt", "c")]);
+        let desktop = home.desktop_dir();
+
+        let pasted = desktop.paste(
+            &[files.join("b.txt"), home.desktop().join("notes.txt")],
+            true,
+            None,
+        );
+        assert_eq!(outcome(&pasted), (vec!["b.txt", "notes.txt"], vec![]));
+        assert!(!files.join("b.txt").exists(), "moved");
+        assert_eq!(home.names(), ["Projects", "b.txt", "notes.txt"]);
+
+        let pasted = desktop.paste(&[files.join("c.txt")], true, Some("Projects"));
+        assert_eq!(outcome(&pasted), (vec!["c.txt"], vec![]));
+        assert_eq!(
+            fs::read_to_string(home.desktop().join("Projects/c.txt")).expect("moved"),
+            "c"
+        );
+        assert!(!files.join("c.txt").exists());
+    }
+
+    #[test]
+    fn pastes_from_out_of_the_home_through_a_link_or_into_themselves_are_refused() {
+        let home = Home::new("paste-refused");
+        fs::create_dir_all(home.desktop().join("Projects/Sub")).expect("folder");
+        let files = files_in_home(&home, &[("a.txt", "a")]);
+        fs::write(home.outside().join("secret.txt"), "secret").expect("writes");
+        symlink(&files, home.0.join("home/linked")).expect("symlink");
+        let desktop = home.desktop_dir();
+
+        for cut in [false, true] {
+            let pasted = desktop.paste(
+                &[
+                    home.outside().join("secret.txt"),
+                    home.0.join("home/Files/../Files/a.txt"),
+                    home.0.join("home/linked/a.txt"),
+                    PathBuf::from("/"),
+                ],
+                cut,
+                None,
+            );
+            assert_eq!(
+                outcome(&pasted),
+                (vec![], vec!["secret.txt", "a.txt", "a.txt", "/"]),
+                "cut: {cut}"
+            );
+            let kinds: Vec<io::ErrorKind> = pasted
+                .failed
+                .iter()
+                .map(|(_, error)| error.kind())
+                .collect();
+            assert_eq!(
+                kinds[..2],
+                [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput]
+            );
+
+            // A folder into itself, or into a folder in it.
+            for folder in [home.desktop().join("Projects"), home.desktop()] {
+                let pasted = desktop.paste(std::slice::from_ref(&folder), cut, Some("Projects"));
+                assert_eq!(pasted.made, Vec::<String>::new(), "{}", folder.display());
+                assert_eq!(pasted.failed[0].1.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+        assert_eq!(home.names(), ["Projects"]);
+        assert_eq!(
+            fs::read_dir(home.desktop().join("Projects"))
+                .expect("lists")
+                .count(),
+            1
+        );
+        assert!(files.join("a.txt").is_file());
+        assert!(home.outside().join("secret.txt").is_file());
+    }
+
+    #[test]
+    fn a_copy_that_fails_part_way_leaves_nothing_behind() {
+        let home = Home::new("paste-partial");
+        home.with(&[]);
+        let files = files_in_home(&home, &[("tree/", ""), ("tree/ok.txt", "ok")]);
+        // A pipe can't be copied: the folder holding it fails whole.
+        let made = std::process::Command::new("mkfifo")
+            .arg(files.join("tree/pipe"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        let desktop = home.desktop_dir();
+
+        let pasted = desktop.paste(&[files.join("tree"), files.join("tree/pipe")], false, None);
+        assert_eq!(outcome(&pasted), (vec![], vec!["tree", "pipe"]));
+        for (_, error) in &pasted.failed {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        assert_eq!(home.names(), Vec::<String>::new(), "nothing left behind");
+        assert!(files.join("tree/ok.txt").is_file());
+    }
+
+    #[test]
+    fn a_paste_past_its_bytes_fails_and_leaves_nothing_behind() {
+        let home = Home::new("paste-bytes");
+        home.with(&[]);
+        let files = files_in_home(
+            &home,
+            &[("tree/", ""), ("tree/a.txt", "a"), ("small.txt", "small")],
+        );
+        // Sparse, so the test writes nothing: the copy fails before it
+        // reads a byte.
+        File::create(files.join("tree/huge.bin"))
+            .and_then(|file| file.set_len(MAX_COPY_BYTES + 1))
+            .expect("sparse file");
+        let desktop = home.desktop_dir();
+
+        let pasted = desktop.paste(&[files.join("tree"), files.join("small.txt")], false, None);
+        assert_eq!(outcome(&pasted), (vec!["small.txt"], vec!["tree"]));
+        assert_eq!(pasted.failed[0].1.kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!(home.names(), ["small.txt"], "the folder's copy went whole");
+        assert!(files.join("tree/huge.bin").is_file());
+    }
+
+    #[test]
+    fn a_paste_past_its_entries_fails_and_leaves_nothing_behind() {
+        let home = Home::new("paste-entries");
+        home.with(&[]);
+        let files = files_in_home(&home, &[("tree/", ""), ("small.txt", "small")]);
+        // With the folder itself, one more than a paste may copy.
+        for n in 0..MAX_COPY_ENTRIES {
+            fs::write(files.join(format!("tree/{n}.txt")), "").expect("writes");
+        }
+        let desktop = home.desktop_dir();
+
+        // The folder fails as soon as it is seen to hold too much, before
+        // anything of it is copied, so what comes after it still fits.
+        let pasted = desktop.paste(&[files.join("tree"), files.join("small.txt")], false, None);
+        assert_eq!(outcome(&pasted), (vec!["small.txt"], vec!["tree"]));
+        assert_eq!(pasted.failed[0].1.kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!(
+            home.names(),
+            ["small.txt"],
+            "nothing of the folder left behind"
+        );
+
+        // The budget is each paste's own.
+        let pasted = desktop.paste(&[files.join("small.txt")], false, None);
+        assert!(pasted.failed.is_empty(), "{:?}", pasted.failed);
+    }
+
+    #[test]
+    fn only_files_in_the_home_go_to_the_trash() {
+        let home = Home::new("trash-paths");
+        let files = files_in_home(&home, &[("a.txt", "a")]);
+        fs::write(home.outside().join("x.txt"), "x").expect("writes");
+        symlink(&files, home.0.join("home/linked")).expect("symlink");
+        let desktop = home.desktop_dir();
+
+        let failed = desktop.trash_paths(&[
+            files.join("a.txt"),
+            home.outside().join("x.txt"),
+            home.0.join("home/linked/a.txt"),
+        ]);
+        let failed: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(failed, ["x.txt", "a.txt"]);
+        assert!(!files.join("a.txt").exists());
+        assert!(home.0.join("home/.local/share/Trash/files/a.txt").is_file());
+        assert!(home.outside().join("x.txt").is_file());
     }
 }

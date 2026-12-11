@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::str::Chars;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use std::os::fd::AsFd;
+
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, renameat_with, statat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use thiserror::Error;
@@ -24,6 +26,7 @@ use thiserror::Error;
 pub use view::FilesView;
 
 use crate::apps;
+use crate::files::open_dir;
 use crate::shell_ipc::{self, ShellClient, ShellRequest};
 use crate::trash;
 use crate::ui::icons::{AppIcon, Glyph};
@@ -33,6 +36,14 @@ use crate::ui::window::{self, WindowError};
 pub const WINDOW_SIZE: (u32, u32) = (920, 600);
 /// How many numbered names are tried for a copy before giving up.
 pub(crate) const MAX_NAME_ATTEMPTS: u32 = 1000;
+/// What a new text file is called, numbered when taken.
+pub(crate) const UNTITLED: &str = "Untitled.txt";
+/// The most items counted in a folder for its properties: a huge folder
+/// says it holds more rather than stall whoever asked.
+const MAX_COUNTED: usize = 10_000;
+/// What a size no one knows shows as: a folder's in the list, or one that
+/// can't be listed.
+const UNKNOWN_SIZE: &str = "\u{2014}";
 /// Extensions, lowercased, by the kind of file they name.
 const IMAGES: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "heic", "ico", "tif", "tiff",
@@ -136,6 +147,24 @@ impl Kind {
     }
 }
 
+/// What an item of `kind` called `name` is, as the Type column says:
+/// "Folder", "File", "PNG image", "PDF document" and the like.
+fn type_label(kind: Kind, name: &OsStr) -> String {
+    match (kind, extension(name)) {
+        (Kind::Folder, _) => "Folder".to_owned(),
+        (_, None) => "File".to_owned(),
+        (kind, Some(extension)) => {
+            let noun = match kind {
+                Kind::Image => "image",
+                Kind::Pdf | Kind::Text => "document",
+                Kind::Archive => "archive",
+                _ => "file",
+            };
+            format!("{} {noun}", extension.to_uppercase())
+        }
+    }
+}
+
 /// `name`'s extension, lowercased: none for a dotfile's leading dot.
 fn extension(name: &OsStr) -> Option<String> {
     Path::new(name)
@@ -172,24 +201,11 @@ impl Entry {
         } else {
             Kind::of(&name)
         };
-        let type_label = match (kind, extension(&name)) {
-            (Kind::Folder, _) => "Folder".to_owned(),
-            (_, None) => "File".to_owned(),
-            (kind, Some(extension)) => {
-                let noun = match kind {
-                    Kind::Image => "image",
-                    Kind::Pdf | Kind::Text => "document",
-                    Kind::Archive => "archive",
-                    _ => "file",
-                };
-                format!("{} {noun}", extension.to_uppercase())
-            }
-        };
         Self {
             label: name.to_string_lossy().into_owned(),
+            type_label: type_label(kind, &name),
             name,
             kind,
-            type_label,
             icon: None,
             size: metadata.filter(|_| !folder).map(Metadata::len),
             modified: metadata.and_then(|metadata| metadata.modified().ok()),
@@ -260,6 +276,104 @@ fn entry_at(name: OsString, path: &Path) -> Entry {
     };
     let regular = own.is_some_and(|own| own.is_file());
     Entry::new(name, regular, metadata.as_ref())
+}
+
+/// What the Properties card shows of an item, on the desktop and in
+/// Files alike, read from its folder without following it when it is a
+/// link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Properties {
+    /// Its name.
+    pub name: String,
+    /// What it is, as Files' Type column says, or "Link".
+    pub kind: String,
+    /// The folder it is in.
+    pub location: String,
+    /// A file's size, or how many items a folder holds.
+    pub size: String,
+    /// When it last changed, in UTC.
+    pub modified: String,
+    /// Who may read, write and run it, as `rwxr-xr-x`.
+    pub permissions: String,
+}
+
+impl Properties {
+    /// The item `name` in the folder `dir`, which is at `location`; a
+    /// folder that can't be listed has its size unknown.
+    ///
+    /// # Errors
+    ///
+    /// When it isn't there.
+    pub(crate) fn read(dir: impl AsFd, name: &OsStr, location: &Path) -> io::Result<Self> {
+        let stat = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let bytes = size_label(u64::try_from(stat.st_size).unwrap_or(0));
+        let (kind, size) = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => (
+                "Folder".to_owned(),
+                folder_size(&dir, name).unwrap_or_else(|_| UNKNOWN_SIZE.to_owned()),
+            ),
+            FileType::Symlink => ("Link".to_owned(), bytes),
+            FileType::RegularFile => (type_label(Kind::of(name), name), bytes),
+            _ => ("Special file".to_owned(), bytes),
+        };
+        Ok(Self {
+            name: name.to_string_lossy().into_owned(),
+            kind,
+            location: location.to_string_lossy().into_owned(),
+            size,
+            modified: date_time_label(stat.st_mtime),
+            permissions: permissions(Mode::from_raw_mode(stat.st_mode)),
+        })
+    }
+
+    /// Its rows, each a label and its value, in the card's order.
+    #[must_use]
+    pub fn rows(&self) -> [(&'static str, String); 6] {
+        [
+            ("Name", self.name.clone()),
+            ("Type", self.kind.clone()),
+            ("Location", self.location.clone()),
+            ("Size", self.size.clone()),
+            ("Modified", self.modified.clone()),
+            ("Permissions", self.permissions.clone()),
+        ]
+    }
+}
+
+/// How many items the folder `name` in `dir` holds: "12 items".
+fn folder_size(dir: impl AsFd, name: &OsStr) -> io::Result<String> {
+    let folder = open_dir(dir, name)?;
+    let count = Dir::read_from(&folder)?
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| !matches!(entry.file_name().to_bytes(), b"." | b".."))
+        })
+        .take(MAX_COUNTED + 1)
+        .count();
+    Ok(if count > MAX_COUNTED {
+        format!("More than {MAX_COUNTED} items")
+    } else {
+        items(count)
+    })
+}
+
+/// `mode`'s permission bits as `ls` shows them: `rwxr-xr-x`.
+fn permissions(mode: Mode) -> String {
+    [
+        (Mode::RUSR, 'r'),
+        (Mode::WUSR, 'w'),
+        (Mode::XUSR, 'x'),
+        (Mode::RGRP, 'r'),
+        (Mode::WGRP, 'w'),
+        (Mode::XGRP, 'x'),
+        (Mode::ROTH, 'r'),
+        (Mode::WOTH, 'w'),
+        (Mode::XOTH, 'x'),
+    ]
+    .into_iter()
+    .map(|(bit, letter)| if mode.contains(bit) { letter } else { '-' })
+    .collect()
 }
 
 /// A column the list sorts by.
@@ -388,11 +502,45 @@ fn modified_label(modified: SystemTime, now: SystemTime) -> String {
         Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
         Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
     };
+    date_label(seconds)
+}
+
+/// The date `seconds` after 1970 began, in UTC: "12 Mar 2026".
+fn date_label(seconds: i64) -> String {
     let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
     let month = MONTHS
         .get(usize::try_from(month - 1).unwrap_or(0))
         .unwrap_or(&MONTHS[0]);
     format!("{day} {month} {year}")
+}
+
+/// The date and time `seconds` after 1970 began, in UTC as the taskbar
+/// clock shows it: "12 Mar 2026, 14:05".
+fn date_time_label(seconds: i64) -> String {
+    let minutes = seconds.rem_euclid(86_400) / 60;
+    format!(
+        "{}, {:02}:{:02}",
+        date_label(seconds),
+        minutes / 60,
+        minutes % 60
+    )
+}
+
+/// A path's last part, as a notice or a toast names it.
+pub(crate) fn label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// "1 item" or "3 items".
+pub(crate) fn items(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{count} items")
+    }
 }
 
 /// The proleptic Gregorian date `days` after 1 January 1970, as year,
@@ -457,6 +605,20 @@ fn claim(
 fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     claim(dir, OsStr::new("New folder"), true, |path| {
         fs::create_dir(path)
+    })
+}
+
+/// Makes a new empty text file in `dir`, numbered if "Untitled.txt" is
+/// taken: never over anything, a link included.
+fn new_text_file(dir: &Path) -> io::Result<PathBuf> {
+    claim(dir, OsStr::new(UNTITLED), false, |path| {
+        rustix::fs::open(
+            path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )
+        .map(drop)
+        .map_err(io::Error::from)
     })
 }
 
