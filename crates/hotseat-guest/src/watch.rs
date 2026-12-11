@@ -137,6 +137,7 @@ impl DirWatch {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
     use std::mem::MaybeUninit;
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -199,50 +200,62 @@ mod linux {
     }
 
     /// Watches each of `targets` (absolute) and every existing ancestor along
-    /// the way to it, and lets go of the watches in `old` no longer needed.
+    /// the way to it, keeping at most two directory descriptors open at once,
+    /// and lets go of the watches in `old` no longer needed.
     pub(super) fn arm(
         inotify: &OwnedFd,
         targets: &[PathBuf],
         old: &[(i32, Watch)],
     ) -> Vec<(i32, Watch)> {
-        let mut ancestors = Vec::new();
-        let mut leaves = Vec::new();
-        for target in targets {
-            for (folder, watch) in path_chain(target) {
-                if matches!(watch, Watch::Ancestor) {
-                    ancestors.push((folder, watch));
-                } else {
-                    leaves.push((folder, watch));
-                }
-            }
-        }
         let mut watches = Vec::new();
-        // Add ancestor watches first with `ANCESTOR_FLAGS`, then leaf/child
-        // watches with `FLAGS` (a strict superset) so shared directories get
-        // the exact mask they need with no stale bits.
-        for (items, flags) in [(ancestors, ANCESTOR_FLAGS), (leaves, FLAGS)] {
-            for (folder, watch) in items {
-                // The folder open, not its path, is watched: nothing on the
-                // way can be swapped for a link meanwhile.
-                let path = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
-                match inotify::add_watch(inotify, &path, flags) {
-                    Ok(wd) => {
-                        let entry = (wd, watch);
-                        if !watches.contains(&entry) {
-                            watches.push(entry);
+        // Per `(st_dev, st_ino)` armed during this call: `(wd, has_full_flags)`.
+        // Prevents an ancestor visit from downgrading a folder/child watch and
+        // avoids redundant `add_watch` syscalls on shared parents.
+        let mut armed: HashMap<(u64, u64), (i32, bool)> = HashMap::new();
+        for target in targets {
+            walk_target(target, |folder, watch| {
+                let is_full = !matches!(watch, Watch::Ancestor);
+                let inode = fs::fstat(folder)
+                    .ok()
+                    .map(|stat| (stat.st_dev, stat.st_ino));
+                let wd = match inode.and_then(|key| armed.get(&key).copied()) {
+                    Some((wd, true)) => {
+                        if !is_full {
+                            return;
+                        }
+                        wd
+                    }
+                    Some((_, false)) if !is_full => return,
+                    _ => {
+                        // The folder open, not its path, is watched: nothing on
+                        // the way can be swapped for a link meanwhile.
+                        let path = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+                        let flags = if is_full { FLAGS } else { ANCESTOR_FLAGS };
+                        match inotify::add_watch(inotify, &path, flags) {
+                            Ok(wd) => {
+                                if let Some(key) = inode {
+                                    armed.insert(key, (wd, is_full));
+                                }
+                                wd
+                            }
+                            Err(Errno::NOSPC) => {
+                                if !WARNED.swap(true, Ordering::Relaxed) {
+                                    tracing::warn!(
+                                        "out of inotify watches: some folders aren't watched for changes"
+                                    );
+                                }
+                                return;
+                            }
+                            // Gone meanwhile: what made it so is told, and arms again.
+                            Err(_) => return,
                         }
                     }
-                    Err(Errno::NOSPC) => {
-                        if !WARNED.swap(true, Ordering::Relaxed) {
-                            tracing::warn!(
-                                "out of inotify watches: some folders aren't watched for changes"
-                            );
-                        }
-                    }
-                    // Gone meanwhile: what made it so is told, and arms again.
-                    Err(_) => {}
+                };
+                let entry = (wd, watch);
+                if !watches.contains(&entry) {
+                    watches.push(entry);
                 }
-            }
+            });
         }
         for (wd, _) in old {
             if !watches.iter().any(|(kept, _)| kept == wd) {
@@ -254,41 +267,35 @@ mod linux {
         watches
     }
 
-    /// Every existing folder on the way from `/` to `target` without
-    /// following a link: ancestors get [`Watch::Ancestor`], and the deepest
-    /// folder gets [`Watch::Folder`] (if `target` is a folder) or
-    /// [`Watch::Child`] for the missing/file/link name inside it. Empty for a
-    /// relative path or one through `..`.
-    fn path_chain(target: &Path) -> Vec<(OwnedFd, Watch)> {
+    /// Walks from `/` to `target` without following a link, calling `visit`
+    /// with each open directory and its [`Watch`] role while keeping at most
+    /// two descriptors open at once. Does nothing for relative paths or `..`.
+    fn walk_target(target: &Path, mut visit: impl FnMut(&OwnedFd, Watch)) {
         let mut parts = target.components();
         if parts.next() != Some(Component::RootDir) {
-            return Vec::new();
+            return;
         }
         let mut names = Vec::new();
         for part in parts {
             match part {
                 Component::Normal(name) => names.push(name),
                 Component::CurDir => {}
-                Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
-                    return Vec::new();
-                }
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir => return,
             }
         }
         let Ok(mut folder) = fs::open("/", DIR, Mode::empty()) else {
-            return Vec::new();
+            return;
         };
-        let mut chain = Vec::with_capacity(names.len() + 1);
         for name in names {
             // A link (`ELOOP`), a file (`ENOTDIR`) or nothing there yet.
             let Ok(next) = fs::openat(&folder, name, DIR, Mode::empty()) else {
-                chain.push((folder, Watch::Child(name.to_owned())));
-                return chain;
+                visit(&folder, Watch::Child(name.to_owned()));
+                return;
             };
-            chain.push((folder, Watch::Ancestor));
+            visit(&folder, Watch::Ancestor);
             folder = next;
         }
-        chain.push((folder, Watch::Folder));
-        chain
+        visit(&folder, Watch::Folder);
     }
 
     /// Reads every event waiting; returns whether any told of a change to
