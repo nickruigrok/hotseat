@@ -226,7 +226,8 @@ fn mode(path: &Path) -> u32 {
 
 /// Extracts `archive` within small limits, as a bomb would meet them.
 fn extract_small(archive: &Path, bytes: u64) -> Result<PathBuf> {
-    extract_within(archive, Limits { bytes, entries: 8 })
+    let limits = Limits { bytes, entries: 8 };
+    extract_within(archive, limits, &AtomicBool::new(false), &mut |_| {})
 }
 
 #[test]
@@ -836,4 +837,119 @@ fn only_the_known_endings_name_a_format() {
     for none in [".zip", ".tgz", "x.xz", "x.tar.bz2", "zip"] {
         assert_eq!(format(none), None, "{none}");
     }
+}
+
+/// `len` bytes no compressor shrinks, the same every run.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_u32;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+#[test]
+fn progress_is_told_as_the_archive_is_read() {
+    let dir = Dir::new("progress");
+    let data = noise(512 * 1024);
+    let archive = dir.write("data.tar.gz", &gzip(&tar_of(&[file("data", &data)])));
+    let len = fs::metadata(&archive).expect("stat").len();
+    let mut told = Vec::new();
+    let out = extract_with_progress(&archive, &AtomicBool::new(false), |progress| {
+        told.push(progress);
+    })
+    .expect("extracts");
+
+    assert_eq!(fs::read(out.join("data")).expect("reads"), data);
+    assert!(!told.is_empty(), "told at least once");
+    assert!(told.iter().all(|progress| progress.total_bytes == len));
+    assert!(
+        told.windows(2)
+            .all(|pair| pair[0].read_bytes < pair[1].read_bytes),
+        "read on"
+    );
+    assert!(told.iter().all(|progress| progress.read_bytes <= len));
+}
+
+#[test]
+fn cancelling_while_reading_leaves_nothing_behind() {
+    let data = noise(512 * 1024);
+    let tar = tar_of(&[folder("pkg/"), file("pkg/a", &data), file("pkg/b", &data)]);
+    let archives: [(&str, Vec<u8>); 6] = [
+        ("pkg.tar", tar.clone()),
+        ("pkg.tar.gz", gzip(&tar)),
+        ("pkg.tar.zst", zstd_of(&tar)),
+        ("blob.gz", gzip(&data)),
+        ("blob.zst", zstd_of(&data)),
+        (
+            "pkg.zip",
+            zip_of(&[
+                zip_file("pkg/a", &data, true),
+                zip_file("pkg/b", &data, false),
+            ]),
+        ),
+    ];
+    for (name, bytes) in archives {
+        let parent = Dir::new(&format!("cancel-{name}"));
+        let dir = Dir(parent.0.join("in"));
+        fs::create_dir(&dir.0).expect("mkdir");
+        let archive = dir.write(name, &bytes);
+        let cancel = AtomicBool::new(false);
+        // The person cancels once the first progress shows, halfway in.
+        let error = extract_with_progress(&archive, &cancel, |_| {
+            cancel.store(true, Ordering::Relaxed);
+        })
+        .expect_err(name);
+
+        assert!(
+            matches!(error, ExtractError::Cancelled),
+            "{name}: {error:?}"
+        );
+        assert_eq!(dir.names(), [name], "{name}: nothing left behind");
+        assert_eq!(parent.names(), ["in"], "{name}: nothing outside");
+    }
+}
+
+#[test]
+fn copy_stops_mid_stream_when_cancelled() {
+    struct CountingReader<'a> {
+        reads: usize,
+        cancel: &'a AtomicBool,
+    }
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            self.cancel.store(true, Ordering::Relaxed);
+            buf.fill(0);
+            Ok(buf.len())
+        }
+    }
+    let dir = Dir::new("cancel-copy");
+    let cancel = AtomicBool::new(false);
+    let mut out = File::create(dir.0.join("out")).expect("create");
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut source = CountingReader {
+        reads: 0,
+        cancel: &cancel,
+    };
+    let error = copy(&mut source, &mut out, 1024 * 1024, &mut buffer, &cancel).expect_err("stops");
+    assert!(matches!(error, ExtractError::Cancelled), "{error:?}");
+    assert_eq!(source.reads, 1, "stopped before reading a second chunk");
+}
+
+#[test]
+fn an_archive_cancelled_before_it_starts_extracts_nothing() {
+    let dir = Dir::new("cancel-first");
+    // Folders only: nothing to read but their headers.
+    let archive = dir.write(
+        "dirs.zip",
+        &zip_of(&[zip_file("a/", b"", false), zip_file("a/b/", b"", false)]),
+    );
+    let error = extract_with_progress(&archive, &AtomicBool::new(true), |_| {}).expect_err("zip");
+    assert!(matches!(error, ExtractError::Cancelled), "{error:?}");
+    assert_eq!(dir.names(), ["dirs.zip"]);
 }

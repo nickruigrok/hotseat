@@ -23,8 +23,9 @@
 //! - [`file_uri`]: `file:` URIs and the `text/uri-list`s that carry them.
 //! - [`shell_ipc`]: the desktop's local socket for the built-in apps.
 //! - [`open`]: `hotseat-guest open`, the apps' `xdg-open`.
-//! - [`archive`]: `hotseat-guest extract`, archives opened beside
-//!   themselves.
+//! - [`archive`]: archives extracted beside themselves.
+//! - [`extract_app`]: `hotseat-guest extract`, the Archive Extractor,
+//!   which shows an archive's progress when it takes long.
 //! - [`settings`]: the built-in Settings app.
 //! - [`files_app`]: the built-in Files app.
 //! - [`image_app`]: the built-in Image Viewer.
@@ -64,6 +65,8 @@ pub mod editor_app;
 #[cfg(unix)]
 pub mod egress;
 pub mod encoder;
+#[cfg(unix)]
+pub mod extract_app;
 #[cfg(unix)]
 pub mod file_uri;
 #[cfg(unix)]

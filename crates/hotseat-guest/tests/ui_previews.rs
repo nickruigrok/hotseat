@@ -12,8 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use hotseat_guest::apps::AppEntry;
+use hotseat_guest::archive::Progress;
 use hotseat_guest::damage::Rect;
 use hotseat_guest::editor_app::{self, TextEditor};
+use hotseat_guest::extract_app::{self, Extractor};
 use hotseat_guest::files_app::{self, FilesView, Properties};
 use hotseat_guest::image_app::{self, ImageViewer};
 use hotseat_guest::install_app::package::{InstallAction, Package, parse_package_info};
@@ -1183,9 +1185,22 @@ fn package_installer(scheme: ColorScheme, architecture: &str, stage: install_app
     app_window(scheme, &mut installer, install_app::WINDOW_SIZE)
 }
 
-/// The built-in viewers, editor, monitor and installer in `scheme`, called
-/// `name`.
-fn app_previews(scheme: ColorScheme, name: &str) -> [(String, Pixmap); 9] {
+/// The Archive Extractor partway through a large download.
+fn archive_extractor(scheme: ColorScheme) -> Pixmap {
+    let mut extractor = Extractor::new(
+        ShellLink::offline(info(scheme)),
+        "code-stable-arm64.tar.gz".to_owned(),
+    )
+    .with_progress(Progress {
+        read_bytes: 142_000_000,
+        total_bytes: 363_000_000,
+    });
+    app_window(scheme, &mut extractor, extract_app::WINDOW_SIZE)
+}
+
+/// The built-in viewers, editor, monitor, installer and extractor in
+/// `scheme`, called `name`.
+fn app_previews(scheme: ColorScheme, name: &str) -> [(String, Pixmap); 10] {
     let samples = Samples::new();
     [
         (
@@ -1227,6 +1242,10 @@ fn app_previews(scheme: ColorScheme, name: &str) -> [(String, Pixmap); 9] {
         (
             format!("installer-arch-mismatch-{name}.png"),
             package_installer(scheme, "amd64", install_app::Stage::Ready),
+        ),
+        (
+            format!("extract-progress-{name}.png"),
+            archive_extractor(scheme),
         ),
     ]
 }

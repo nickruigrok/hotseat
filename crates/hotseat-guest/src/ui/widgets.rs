@@ -86,6 +86,10 @@ pub const TOAST_MAX_WIDTH: i32 = 480;
 /// How far a tooltip's or a toast's soft shadow reaches past it: its
 /// outermost layer's outset plus that layer's drop.
 pub const FLOAT_SHADOW_EXTENT: i32 = 4 + 2;
+/// A progress bar's height, and how long its gliding pill takes to go
+/// across and back when there is no fraction to show.
+pub const PROGRESS_HEIGHT: i32 = 6;
+const PROGRESS_CYCLE: Duration = Duration::from_millis(1400);
 /// A text field's selection band and caret.
 const SELECTION_HEIGHT: i32 = 18;
 const CARET: (i32, i32) = (2, 16);
@@ -95,6 +99,14 @@ const CARET: (i32, i32) = (2, 16);
 const fn line_offset(caret_x: i32, width: i32) -> i32 {
     let offset = caret_x - width + CARET.0;
     if offset > 0 { offset } else { 0 }
+}
+
+/// Where a [`Ui::progress_bar`]'s gliding pill is `elapsed` after it
+/// started: easing from its left (0) to its right (1) and back.
+#[must_use]
+pub fn progress_phase(elapsed: Duration) -> f32 {
+    let turns = elapsed.as_secs_f32() / PROGRESS_CYCLE.as_secs_f32();
+    0.5 - 0.5 * (turns * std::f32::consts::TAU).cos()
 }
 
 /// A marquee selecting what it touches: the accent faintly over `rect`,
@@ -1226,6 +1238,31 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         self.fill(rect.translate(0, 1), radius, RAISED_EDGE);
         self.fill(rect, radius, fill);
         self.label_in(text, rect, STRONG, palette.on_accent, true);
+    }
+
+    /// A pill progress bar filling `rect`: `fraction` of it in the accent
+    /// from its left, at least a round dot once anything is done; or, with
+    /// no fraction to show, a third of it gliding across at `phase`, from 0
+    /// at its left to 1 at its right ([`progress_phase`]).
+    pub fn progress_bar(&mut self, rect: Rect, fraction: Option<f32>, phase: f32) {
+        let palette = self.palette;
+        let (width, height) = (rect.width(), rect.height());
+        let radius = to_f32(height) / 2.0;
+        self.fill(rect, radius, with_alpha(palette.text, 28));
+        let (x, fill) = match fraction {
+            Some(fraction) if fraction > 0.0 => {
+                let done = to_i32((to_f32(width) * fraction.min(1.0)).round());
+                (rect.x(), done.max(height).min(width))
+            }
+            Some(_) => return,
+            None => {
+                let pill = (width / 3).max(32).min(width);
+                let travel = to_f32(width - pill) * phase.clamp(0.0, 1.0);
+                (rect.x() + to_i32(travel.round()), pill)
+            }
+        };
+        let bar = Rect::new_clamped(x, rect.y(), fill, height);
+        self.fill(bar, radius, palette.accent);
     }
 
     /// The width a [`Ui::pill`] of `text` takes.

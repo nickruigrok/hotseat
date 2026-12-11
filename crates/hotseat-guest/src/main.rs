@@ -285,7 +285,7 @@ mod guest {
             Some(App::Extract { path }) => {
                 return app_exit(
                     "Archive Extractor",
-                    hotseat_guest::archive::run(&absolute(path)),
+                    hotseat_guest::extract_app::run(&absolute(path)),
                 );
             }
             Some(App::Install { path }) => {

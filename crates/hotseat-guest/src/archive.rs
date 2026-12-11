@@ -1,7 +1,7 @@
 //! `hotseat-guest extract`, which opens an archive as a desktop does: the
 //! `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`, `.tar` or `.zip` beside it
 //! becomes its one folder, or a folder named after it; a `.gz` or `.zst`
-//! becomes the file it holds. The desktop shows what it is doing.
+//! becomes the file it holds. [`crate::extract_app`] shows it as it goes.
 //!
 //! # Threat model
 //!
@@ -30,7 +30,7 @@
 //!   [`RECORDS_PER_ENTRY`] records an item.
 //! - **Replacing something**: it extracts into a hidden staging folder
 //!   beside the archive, which then takes a free name by a rename that
-//!   never replaces; a failure removes the staging folder.
+//!   never replaces; a failure, or cancelling, removes the staging folder.
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
@@ -40,6 +40,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use flate2::CrcReader;
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
@@ -52,7 +54,6 @@ use thiserror::Error;
 
 use crate::files::open_dir;
 use crate::files_app::{MAX_NAME_ATTEMPTS, nth_name};
-use crate::shell_ipc::{self, ShellClient, ShellRequest};
 use crate::trash::{self, remove_at};
 
 /// The most an archive may write: 4 GiB, past a large developer download
@@ -93,6 +94,10 @@ const S_IFLNK: u32 = 0o120_000;
 const S_IFREG: u32 = 0o100_000;
 /// A zip entry's host system when it was made on Unix, which keeps a mode.
 const ZIP_UNIX: u16 = 3;
+/// How often extracting tells how far it has read: once this much more
+/// of the archive is read, and no sooner than this after it last told.
+const TELL_BYTES: u64 = 64 * 1024;
+const TELL_EVERY: Duration = Duration::from_millis(50);
 
 /// Why an archive didn't extract, as a person reads it after "Couldn't
 /// extract …:".
@@ -134,6 +139,9 @@ pub enum ExtractError {
     /// Nothing to extract.
     #[error("it's empty")]
     Empty,
+    /// Extracting was cancelled.
+    #[error("it was cancelled")]
+    Cancelled,
     /// Reading the archive or writing what it holds failed.
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -197,44 +205,6 @@ fn format_of(name: &OsStr) -> Option<(Format, OsString)> {
     })
 }
 
-/// Extracts the archive at `archive`, telling the desktop as it starts and
-/// how it ended.
-///
-/// # Errors
-///
-/// As [`extract`].
-pub fn run(archive: &Path) -> Result<()> {
-    let name = archive
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let mut desktop = std::env::var_os("XDG_RUNTIME_DIR").and_then(|dir| {
-        ShellClient::connect(&shell_ipc::socket_path(Path::new(&dir)))
-            .inspect_err(|error| tracing::debug!(%error, "no desktop to tell"))
-            .ok()
-    });
-    // The desktop lists its folder again only once something is there.
-    let mut notify = |message: String, refresh: bool| {
-        if let Some(desktop) = &mut desktop
-            && let Err(error) = desktop.request(&ShellRequest::Notify { message, refresh })
-        {
-            tracing::debug!(%error, "the desktop wasn't told");
-        }
-    };
-    notify(format!("Extracting {name}…"), false);
-    let extracted = extract(archive);
-    notify(
-        match &extracted {
-            Ok(out) => format!(
-                "Extracted {}",
-                out.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            Err(error) => format!("Couldn't extract {name}: {error}"),
-        },
-        extracted.is_ok(),
-    );
-    extracted.map(drop)
-}
-
 /// Extracts the archive at `archive` beside it: a tar or zip archive of
 /// one folder as that folder, else as a folder named after the archive;
 /// a `.gz` or `.zst` as the file it holds. A name that is taken is
@@ -246,13 +216,35 @@ pub fn run(archive: &Path) -> Result<()> {
 /// ([`ExtractError`]), or reading or writing fails. Nothing is left
 /// behind then.
 pub fn extract(archive: &Path) -> Result<PathBuf> {
-    extract_within(
-        archive,
-        Limits {
-            bytes: MAX_EXTRACT_BYTES,
-            entries: MAX_EXTRACT_ENTRIES,
-        },
-    )
+    extract_with_progress(archive, &AtomicBool::new(false), |_| {})
+}
+
+/// How far extracting has read of the archive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The bytes of the archive's file read so far.
+    pub read_bytes: u64,
+    /// The archive file's size.
+    pub total_bytes: u64,
+}
+
+/// [`extract`], telling `on_progress` how far it has read every so often
+/// ([`TELL_EVERY`]), and stopping once `cancel` is set.
+///
+/// # Errors
+///
+/// As [`extract`]; [`ExtractError::Cancelled`] once cancelled, leaving
+/// nothing behind.
+pub fn extract_with_progress(
+    archive: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<PathBuf> {
+    let limits = Limits {
+        bytes: MAX_EXTRACT_BYTES,
+        entries: MAX_EXTRACT_ENTRIES,
+    };
+    extract_within(archive, limits, cancel, &mut on_progress)
 }
 
 /// The most an archive may write, and in how many items.
@@ -262,8 +254,13 @@ struct Limits {
     entries: usize,
 }
 
-/// [`extract`] within `limits`.
-fn extract_within(archive: &Path, limits: Limits) -> Result<PathBuf> {
+/// [`extract_with_progress`] within `limits`.
+fn extract_within(
+    archive: &Path,
+    limits: Limits,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<PathBuf> {
     let name = archive.file_name().ok_or(ExtractError::Unsupported)?;
     let (format, stem) = format_of(name).ok_or(ExtractError::Unsupported)?;
     let stem = if matches!(stem.as_bytes(), b"." | b"..") {
@@ -284,14 +281,34 @@ fn extract_within(archive: &Path, limits: Limits) -> Result<PathBuf> {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    if FileType::from_raw_mode(fstat(&file)?.st_mode) != FileType::RegularFile {
+    let stat = fstat(&file)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(ExtractError::Unsupported);
     }
+    let mut meter = Meter {
+        cancel,
+        progress: Progress {
+            read_bytes: 0,
+            total_bytes: u64::try_from(stat.st_size).unwrap_or(0),
+        },
+        told: (0, None),
+        on_progress,
+    };
+    checked(cancel)?;
     let (staging_name, root) = make_staging(&parent)?;
-    let mut staging = Staging::new(root, limits);
+    let mut staging = Staging::new(root, limits, cancel);
     let placed = staging
-        .fill(format, &stem, file)
-        .and_then(|()| staging.place(&parent, &staging_name, &stem, format));
+        .fill(format, &stem, file, &mut meter)
+        .and_then(|()| checked(cancel))
+        .and_then(|()| staging.place(&parent, &staging_name, &stem, format))
+        // Whatever failed once cancelled, as a read cut off is, was that.
+        .map_err(|error| {
+            if cancel.load(Ordering::Relaxed) {
+                ExtractError::Cancelled
+            } else {
+                error
+            }
+        });
     match placed {
         Ok(out) => Ok(folder.join(out)),
         Err(error) => {
@@ -302,6 +319,61 @@ fn extract_within(archive: &Path, limits: Limits) -> Result<PathBuf> {
             }
             Err(error)
         }
+    }
+}
+
+/// [`ExtractError::Cancelled`] once `cancel` is set.
+fn checked(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(ExtractError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// How far the archive has been read, told every so often, and whether
+/// extracting is cancelled.
+struct Meter<'a> {
+    cancel: &'a AtomicBool,
+    progress: Progress,
+    /// How much was read when it was last told, and when: never yet.
+    told: (u64, Option<Instant>),
+    on_progress: &'a mut dyn FnMut(Progress),
+}
+
+impl<'a> Meter<'a> {
+    /// Counts `read` more bytes, telling once enough more were read, and
+    /// enough time passed.
+    fn advance(&mut self, read: usize) {
+        self.progress.read_bytes = self.progress.read_bytes.saturating_add(read as u64);
+        let (bytes, at) = self.told;
+        if self.progress.read_bytes - bytes >= TELL_BYTES
+            && at.is_none_or(|at| at.elapsed() >= TELL_EVERY)
+        {
+            self.told = (self.progress.read_bytes, Some(Instant::now()));
+            (self.on_progress)(self.progress);
+        }
+    }
+
+    /// `inner`, part of the archive, read through the meter.
+    fn reader<R: Read>(&mut self, inner: R) -> Metered<'_, 'a, R> {
+        Metered { inner, meter: self }
+    }
+}
+
+/// Part of the archive read through its [`Meter`]: counted, and cut off
+/// once extracting is cancelled.
+struct Metered<'m, 'a, R> {
+    inner: R,
+    meter: &'m mut Meter<'a>,
+}
+
+impl<R: Read> Read for Metered<'_, '_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        checked(self.meter.cancel).map_err(io::Error::other)?;
+        let read = self.inner.read(buffer)?;
+        self.meter.advance(read);
+        Ok(read)
     }
 }
 
@@ -400,8 +472,10 @@ fn split(path: &[OsString]) -> Result<(&[OsString], &OsString)> {
 
 /// What an archive is extracted into, and what it held so far.
 #[derive(Debug)]
-struct Staging {
+struct Staging<'a> {
     tree: Tree,
+    /// Set once extracting is cancelled.
+    cancel: &'a AtomicBool,
     /// Bytes left to write.
     budget: u64,
     entries: usize,
@@ -414,10 +488,11 @@ struct Staging {
     buffer: Vec<u8>,
 }
 
-impl Staging {
-    fn new(root: OwnedFd, limits: Limits) -> Self {
+impl<'a> Staging<'a> {
+    fn new(root: OwnedFd, limits: Limits, cancel: &'a AtomicBool) -> Self {
         Self {
             tree: Tree { root, open: None },
+            cancel,
             budget: limits.bytes,
             entries: 0,
             max_entries: limits.entries,
@@ -505,7 +580,7 @@ impl Staging {
             created => created?,
         };
         let mut out = File::from(fd);
-        let written = copy(data, &mut out, limit, &mut self.buffer)?;
+        let written = copy(data, &mut out, limit, &mut self.buffer, self.cancel)?;
         if written > limit {
             return Err(if size.is_some() {
                 ExtractError::Damaged
@@ -561,6 +636,7 @@ impl Staging {
         let floor = usize::from(self.one_folder(format).is_some());
         let links = std::mem::take(&mut self.links);
         for (at, target) in &links {
+            checked(self.cancel)?;
             let (dirs, _) = split(at)?;
             let mut hops = 0;
             match resolve(&links, dirs.to_vec(), Path::new(target), floor, &mut hops) {
@@ -569,6 +645,7 @@ impl Staging {
             }
         }
         for (at, target) in &links {
+            checked(self.cancel)?;
             let (dirs, name) = split(at)?;
             let parent = self.tree.dir(dirs)?;
             match symlinkat(target, parent, name) {
@@ -586,25 +663,34 @@ impl Staging {
         Ok(())
     }
 
-    /// Fills the staging folder from `file`, an archive of `format`; a
-    /// single compressed file is named `stem`.
-    fn fill(&mut self, format: Format, stem: &OsStr, file: File) -> Result<()> {
+    /// Fills the staging folder from `file`, an archive of `format` read
+    /// through `meter`; a single compressed file is named `stem`.
+    fn fill(
+        &mut self,
+        format: Format,
+        stem: &OsStr,
+        file: File,
+        meter: &mut Meter<'_>,
+    ) -> Result<()> {
         match format {
-            Format::TarGz => self.tar(MultiGzDecoder::new(file))?,
-            Format::TarZst => self.tar(zstd::stream::read::Decoder::new(file).map_err(damaged)?)?,
-            Format::Tar => self.tar(file)?,
-            Format::Zip => self.zip(&file)?,
+            Format::TarGz => self.tar(MultiGzDecoder::new(meter.reader(file)))?,
+            Format::TarZst => {
+                let input = zstd::stream::read::Decoder::new(meter.reader(file));
+                self.tar(input.map_err(damaged)?)?;
+            }
+            Format::Tar => self.tar(meter.reader(file))?,
+            Format::Zip => self.zip(&file, meter)?,
             Format::Gz => self.file(
                 &[stem.to_owned()],
                 0o644,
                 None,
-                &mut MultiGzDecoder::new(file),
+                &mut MultiGzDecoder::new(meter.reader(file)),
             )?,
             Format::Zst => self.file(
                 &[stem.to_owned()],
                 0o644,
                 None,
-                &mut zstd::stream::read::Decoder::new(file).map_err(damaged)?,
+                &mut zstd::stream::read::Decoder::new(meter.reader(file)).map_err(damaged)?,
             )?,
         }
         if self.entries == 0 {
@@ -669,6 +755,7 @@ impl Staging {
         let mut long_link = None;
         let mut pax = Pax::default();
         for entry in archive.entries().map_err(damaged)?.raw(true) {
+            checked(self.cancel)?;
             records += 1;
             if records > max_records {
                 return Err(ExtractError::TooMany);
@@ -740,8 +827,9 @@ impl Staging {
     }
 
     /// Extracts a zip archive: its central directory, then each entry from
-    /// its local header, stored or deflated, checked against its CRC.
-    fn zip(&mut self, file: &File) -> Result<()> {
+    /// its local header, stored or deflated, checked against its CRC, its
+    /// data read through `meter`.
+    fn zip(&mut self, file: &File, meter: &mut Meter<'_>) -> Result<()> {
         let len = file.metadata()?.len();
         let directory = central_directory(file, len)?;
         if usize::try_from(directory.count).map_or(true, |count| count > self.max_entries) {
@@ -754,13 +842,20 @@ impl Staging {
             .ok_or(ExtractError::Damaged)?;
         let mut at = directory.start;
         for _ in 0..directory.count {
+            checked(self.cancel)?;
             let entry = ZipEntry::read(file, &mut at, end)?;
-            self.zip_entry(file, len, &entry)?;
+            self.zip_entry(file, len, &entry, meter)?;
         }
         Ok(())
     }
 
-    fn zip_entry(&mut self, file: &File, len: u64, entry: &ZipEntry) -> Result<()> {
+    fn zip_entry(
+        &mut self,
+        file: &File,
+        len: u64,
+        entry: &ZipEntry,
+        meter: &mut Meter<'_>,
+    ) -> Result<()> {
         if entry.flags & 1 != 0 {
             return Err(ExtractError::Encrypted);
         }
@@ -801,7 +896,7 @@ impl Staging {
                     .is_some_and(|end| end <= len)
             })
             .ok_or(ExtractError::Damaged)?;
-        let raw = At { file, pos: start }.take(entry.compressed);
+        let raw = meter.reader(At { file, pos: start }.take(entry.compressed));
         let data: Box<dyn Read + '_> = if entry.method == 8 {
             Box::new(DeflateDecoder::new(raw))
         } else {
@@ -852,11 +947,18 @@ fn permissions(mode: u32) -> Mode {
 }
 
 /// Copies what `data` holds to `out`, reading at most one chunk past
-/// `limit`. Returns how much it read.
-fn copy(data: &mut dyn Read, out: &mut File, limit: u64, buffer: &mut [u8]) -> Result<u64> {
+/// `limit` and stopping when `cancel` is set. Returns how much it read.
+fn copy(
+    data: &mut dyn Read,
+    out: &mut File,
+    limit: u64,
+    buffer: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<u64> {
     let mut data = data.take(limit.saturating_add(1));
     let mut written = 0_u64;
     loop {
+        checked(cancel)?;
         let read = match data.read(buffer) {
             Ok(0) => return Ok(written),
             Ok(read) => read,
