@@ -8,7 +8,9 @@ use tiny_skia::ColorU8;
 use super::{Canvas, PopupGlass, Shadow, draw_popup, mode_name};
 use crate::calendar::{Month, WEEKDAY_NAMES};
 use crate::damage::Rect;
-use crate::shell::wm::{ControlCenter, ControlCenterLayout, ControlPart, MODE_DOT, WindowManager};
+use crate::shell::wm::{
+    CalendarLayout, ControlCenter, ControlCenterLayout, ControlPart, MODE_DOT, WindowManager,
+};
 use crate::shell::{TextStyle, to_f32};
 use crate::ui::draw::{BODY, CAPTION, HEADING, Label, LabelCache, STRONG, with_alpha};
 use crate::ui::icons::{Direction, Glyph};
@@ -40,9 +42,16 @@ pub(super) fn draw_control_center(
     let palette = canvas.palette;
     let behind = glass.get(canvas, layout.card);
     draw_popup(canvas, &palette, layout.card, shadow, behind);
-    draw_calendar(canvas, wm, center, &layout, labels);
-    let divider = Rect::new_clamped(layout.days.x(), layout.divider, layout.days.width(), 1);
-    canvas.fill_rect(divider, palette.border);
+    if let Some(calendar) = &layout.calendar {
+        draw_calendar(canvas, wm, center, calendar, labels);
+        let divider = Rect::new_clamped(
+            calendar.days.x(),
+            calendar.divider,
+            calendar.days.width(),
+            1,
+        );
+        canvas.fill_rect(divider, palette.border);
+    }
     draw_controls(canvas, wm, center, &layout, labels);
     draw_footer(canvas, wm, &layout, labels);
 }
@@ -52,7 +61,7 @@ fn draw_calendar(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     center: &ControlCenter,
-    layout: &ControlCenterLayout,
+    calendar: &CalendarLayout,
     labels: &mut LabelCache,
 ) {
     let palette = canvas.palette;
@@ -61,37 +70,40 @@ fn draw_calendar(
         canvas,
         labels,
         &month.label(),
-        layout.title,
+        calendar.title,
         (HEADING, palette.text),
         false,
     );
     let lit = |part| lit(wm, center, part);
-    flat_button(canvas, layout.today, lit(ControlPart::Today), false);
+    flat_button(canvas, calendar.today, lit(ControlPart::Today), false);
     text(
         canvas,
         labels,
         "Today",
-        layout.today,
+        calendar.today,
         (STRONG, palette.text),
         true,
     );
-    for (part, direction) in [
-        (ControlPart::PreviousMonth, Direction::Left),
-        (ControlPart::NextMonth, Direction::Right),
+    for (part, rect, direction) in [
+        (
+            ControlPart::PreviousMonth,
+            calendar.previous,
+            Direction::Left,
+        ),
+        (ControlPart::NextMonth, calendar.next, Direction::Right),
     ] {
-        let rect = layout.part(part);
         flat_button(canvas, rect, lit(part), false);
         let middle = (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2);
         canvas.glyph(Glyph::Chevron(direction), middle, palette.text);
     }
 
     for (column, name) in (0..).zip(WEEKDAY_NAMES) {
-        let rect = layout.day(column);
+        let rect = calendar.day(column);
         let rect = Rect::new_clamped(
             rect.x(),
-            layout.weekdays.y(),
+            calendar.weekdays.y(),
             rect.width(),
-            layout.weekdays.height(),
+            calendar.weekdays.height(),
         );
         let short = name.get(..2).unwrap_or(name);
         text(
@@ -104,12 +116,13 @@ fn draw_calendar(
         );
     }
     let today = wm.today();
+    let radius = (to_f32(calendar.day_height) / 2.0 - 2.0).clamp(8.0, TODAY_RADIUS);
     for (cell, day) in month.grid().into_iter().enumerate() {
-        let rect = layout.day(cell);
+        let rect = calendar.day(cell);
         if !canvas.visible(rect) {
             continue;
         }
-        draw_day(canvas, labels, month, (day, today), rect);
+        draw_day(canvas, labels, month, (day, today), rect, radius);
     }
 }
 
@@ -121,6 +134,7 @@ fn draw_day(
     month: Month,
     (day, today): (i64, i64),
     rect: Rect,
+    radius: f32,
 ) {
     let palette = canvas.palette;
     let (_, _, number) = crate::calendar::civil_from_days(day);
@@ -129,7 +143,7 @@ fn draw_day(
             to_f32(rect.x()) + to_f32(rect.width()) / 2.0,
             to_f32(rect.y()) + to_f32(rect.height()) / 2.0,
         );
-        canvas.circle(middle, TODAY_RADIUS, palette.accent);
+        canvas.circle(middle, radius, palette.accent);
         palette.on_accent
     } else if month.contains(day) {
         palette.text

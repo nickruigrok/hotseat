@@ -26,7 +26,7 @@ use hotseat_proto::{
 use tiny_skia::Pixmap;
 
 pub use self::control_center::{
-    CONTROL_CENTER_SIZE, ControlCenter, ControlCenterLayout, ControlPart, DAY_CELL,
+    CONTROL_CENTER_SIZE, CalendarLayout, ControlCenter, ControlCenterLayout, ControlPart, DAY_CELL,
 };
 pub use self::desktop::{
     Cell, ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL, DESKTOP_LABEL_TOP,
@@ -7807,7 +7807,7 @@ mod tests {
         // A button acts on release over it: pressed and slid off, it is
         // let go.
         let layout = desk.wm.control_center_layout().expect("open");
-        let (x, y) = middle(layout.next);
+        let (x, y) = middle(layout.part(ControlPart::NextMonth));
         desk.down(x, y);
         assert_eq!(desk.wm.pressed_control(), Some(ControlPart::NextMonth));
         desk.move_to(x, y + 100);
@@ -8103,5 +8103,45 @@ mod tests {
             ..ThemeConfig::default()
         })));
         assert!(desk.wm.control_center().is_none());
+    }
+
+    #[test]
+    fn control_center_keeps_quick_controls_on_screen_for_short_viewports() {
+        // Medium-short viewport: day rows compress so calendar and controls all fit.
+        let mut medium = Desk::new(Theme::default());
+        medium.wm.resize_viewport(800, 380);
+        let layout = medium.open_control_center();
+        let work = medium.wm.work_area();
+        assert_eq!(layout.card.intersect(work), Some(layout.card));
+        let cal = layout.calendar.expect("calendar still fits compressed");
+        assert!(cal.day_height < DAY_CELL.1);
+        for part in [
+            ControlPart::Appearance,
+            ControlPart::Audio,
+            ControlPart::Screenshot,
+        ] {
+            let rect = layout.part(part);
+            assert_eq!(rect.intersect(work), Some(rect), "{part:?} on screen");
+        }
+
+        // Very short viewport (800x300): drops calendar grid so quick controls fit.
+        let mut short = Desk::new(Theme::default());
+        short.wm.resize_viewport(800, 300);
+        let layout = short.open_control_center();
+        let work = short.wm.work_area();
+        assert_eq!(layout.card.intersect(work), Some(layout.card));
+        assert!(layout.calendar.is_none());
+        for part in [
+            ControlPart::Appearance,
+            ControlPart::Audio,
+            ControlPart::Screenshot,
+        ] {
+            let rect = layout.part(part);
+            assert_eq!(rect.intersect(work), Some(rect), "{part:?} on screen");
+        }
+        assert_eq!(
+            short.click_control(ControlPart::Audio),
+            Some(ShellAction::SetMuted(true))
+        );
     }
 }

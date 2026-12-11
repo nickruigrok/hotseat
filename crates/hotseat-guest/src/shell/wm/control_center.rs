@@ -37,19 +37,19 @@ const FOOTER: i32 = 16;
 /// The weeks the calendar shows.
 const WEEKS: i32 = 6;
 
-/// The Control Center's width and height.
+/// The shortest a day row shrinks to before the calendar gives way to the
+/// quick controls on a very short screen.
+const MIN_DAY_HEIGHT: i32 = 20;
+/// The card's height with no calendar rows: quick controls, footer and insets.
+const COMPACT_HEIGHT: i32 = 2 * CARD_INSET + CONTROL + SECTION_GAP + FOOTER;
+/// Everything in the full card besides the six day rows.
+const CALENDAR_OVERHEAD: i32 =
+    COMPACT_HEIGHT + HEADER + BELOW_HEADER + WEEKDAYS + 2 * SECTION_GAP + 1;
+
+/// The Control Center's width and full height.
 pub const CONTROL_CENTER_SIZE: (i32, i32) = (
     2 * CARD_INSET + 7 * DAY_CELL.0,
-    2 * CARD_INSET
-        + HEADER
-        + BELOW_HEADER
-        + WEEKDAYS
-        + WEEKS * DAY_CELL.1
-        + 2 * SECTION_GAP
-        + 1
-        + CONTROL
-        + SECTION_GAP
-        + FOOTER,
+    CALENDAR_OVERHEAD + WEEKS * DAY_CELL.1,
 );
 
 /// What a click on the Control Center acts on.
@@ -91,11 +91,10 @@ impl ControlCenter {
     }
 }
 
-/// The Control Center's parts on the screen.
+/// The calendar section of the Control Center, omitted on very short
+/// screens so the quick controls stay reachable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ControlCenterLayout {
-    /// The whole card.
-    pub card: Rect,
+pub struct CalendarLayout {
     /// The month's name and year.
     pub title: Rect,
     pub today: Rect,
@@ -103,10 +102,35 @@ pub struct ControlCenterLayout {
     pub next: Rect,
     /// The weekdays' names, Monday first.
     pub weekdays: Rect,
-    /// The days, six weeks of [`DAY_CELL`]s.
+    /// The days, six weeks of `DAY_CELL.0 × day_height`.
     pub days: Rect,
-    /// The hairline's top edge.
+    /// One day row's height, in `[MIN_DAY_HEIGHT, DAY_CELL.1]`.
+    pub day_height: i32,
+    /// The hairline's top edge, below the days.
     pub divider: i32,
+}
+
+impl CalendarLayout {
+    /// The `cell`th day of the calendar's grid, week by week.
+    #[must_use]
+    pub fn day(&self, cell: usize) -> Rect {
+        let cell = i32::try_from(cell).unwrap_or(0);
+        Rect::new_clamped(
+            self.days.x() + cell % 7 * DAY_CELL.0,
+            self.days.y() + cell / 7 * self.day_height,
+            DAY_CELL.0,
+            self.day_height,
+        )
+    }
+}
+
+/// The Control Center's parts on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlCenterLayout {
+    /// The whole card.
+    pub card: Rect,
+    /// The monthly calendar, when the screen is tall enough for it.
+    pub calendar: Option<CalendarLayout>,
     pub appearance: Rect,
     pub audio: Rect,
     pub screenshot: Rect,
@@ -115,17 +139,23 @@ pub struct ControlCenterLayout {
 }
 
 impl ControlCenterLayout {
-    /// The `layout`'s parts a click acts on.
+    /// The `layout`'s clickable parts currently shown.
     #[must_use]
-    pub const fn parts(&self) -> [(ControlPart, Rect); 6] {
-        [
-            (ControlPart::PreviousMonth, self.previous),
-            (ControlPart::NextMonth, self.next),
-            (ControlPart::Today, self.today),
+    pub fn parts(&self) -> Vec<(ControlPart, Rect)> {
+        let mut parts = Vec::with_capacity(6);
+        if let Some(calendar) = &self.calendar {
+            parts.extend([
+                (ControlPart::PreviousMonth, calendar.previous),
+                (ControlPart::NextMonth, calendar.next),
+                (ControlPart::Today, calendar.today),
+            ]);
+        }
+        parts.extend([
             (ControlPart::Appearance, self.appearance),
             (ControlPart::Audio, self.audio),
             (ControlPart::Screenshot, self.screenshot),
-        ]
+        ]);
+        parts
     }
 
     /// The part at `x`, `y`.
@@ -146,18 +176,6 @@ impl ControlCenterLayout {
             .map_or(self.card, |(_, rect)| rect)
     }
 
-    /// The `cell`th day of the calendar's grid, week by week.
-    #[must_use]
-    pub fn day(&self, cell: usize) -> Rect {
-        let cell = i32::try_from(cell).unwrap_or(0);
-        Rect::new_clamped(
-            self.days.x() + cell % 7 * DAY_CELL.0,
-            self.days.y() + cell / 7 * DAY_CELL.1,
-            DAY_CELL.0,
-            DAY_CELL.1,
-        )
-    }
-
     /// Where it draws, its shadow included.
     #[must_use]
     pub fn area(&self) -> Rect {
@@ -173,37 +191,56 @@ impl WindowManager {
     }
 
     /// The open Control Center's parts: at the screen's right, just off
-    /// the taskbar, above it at the foot and under it at the top.
+    /// the taskbar, above it at the foot and under it at the top. On short
+    /// screens the day rows compress first, then the calendar hides so the
+    /// quick controls always fit on screen.
     #[must_use]
     pub fn control_center_layout(&self) -> Option<ControlCenterLayout> {
         self.control_center.as_ref()?;
         let work = self.work_area();
-        let (width, height) = CONTROL_CENTER_SIZE;
+        let width = CONTROL_CENTER_SIZE.0;
+        let available = (work.height() - 2 * MENU_MARGIN).max(0);
+        let min_calendar_height = CALENDAR_OVERHEAD + WEEKS * MIN_DAY_HEIGHT;
+        let day_height = (available >= min_calendar_height)
+            .then(|| ((available - CALENDAR_OVERHEAD) / WEEKS).clamp(MIN_DAY_HEIGHT, DAY_CELL.1));
+        let height = day_height.map_or(COMPACT_HEIGHT, |row| CALENDAR_OVERHEAD + WEEKS * row);
         let x = (work.right() - MENU_MARGIN - width).max(work.x() + MENU_MARGIN);
         let y = if self.style.taskbar == TaskbarPosition::Top {
-            work.y() + MENU_MARGIN
+            (work.y() + MENU_MARGIN).min((work.bottom() - height).max(work.y()))
         } else {
             (work.bottom() - MENU_MARGIN - height).max(work.y())
         };
         let left = x + CARD_INSET;
         let inner = width - 2 * CARD_INSET;
         let mut top = y + CARD_INSET;
-        let next = Rect::new_clamped(left + inner - HEADER, top, HEADER, HEADER);
-        let previous = next.translate(-HEADER - HEADER_GAP, 0);
-        let today = Rect::new_clamped(
-            previous.x() - HEADER_GAP - TODAY_WIDTH,
-            top,
-            TODAY_WIDTH,
-            HEADER,
-        );
-        let title = Rect::new_clamped(left, top, today.x() - HEADER_GAP - left, HEADER);
-        top += HEADER + BELOW_HEADER;
-        let weekdays = Rect::new_clamped(left, top, inner, WEEKDAYS);
-        top += WEEKDAYS;
-        let days = Rect::new_clamped(left, top, inner, WEEKS * DAY_CELL.1);
-        top += days.height() + SECTION_GAP;
-        let divider = top;
-        top += 1 + SECTION_GAP;
+        let calendar = day_height.map(|day_height| {
+            let next = Rect::new_clamped(left + inner - HEADER, top, HEADER, HEADER);
+            let previous = next.translate(-HEADER - HEADER_GAP, 0);
+            let today = Rect::new_clamped(
+                previous.x() - HEADER_GAP - TODAY_WIDTH,
+                top,
+                TODAY_WIDTH,
+                HEADER,
+            );
+            let title = Rect::new_clamped(left, top, today.x() - HEADER_GAP - left, HEADER);
+            top += HEADER + BELOW_HEADER;
+            let weekdays = Rect::new_clamped(left, top, inner, WEEKDAYS);
+            top += WEEKDAYS;
+            let days = Rect::new_clamped(left, top, inner, WEEKS * day_height);
+            top += days.height() + SECTION_GAP;
+            let divider = top;
+            top += 1 + SECTION_GAP;
+            CalendarLayout {
+                title,
+                today,
+                previous,
+                next,
+                weekdays,
+                days,
+                day_height,
+                divider,
+            }
+        });
         let control = (inner - 2 * CONTROL_GAP) / 3;
         let appearance = Rect::new_clamped(left, top, control, CONTROL);
         let audio = appearance.translate(control + CONTROL_GAP, 0);
@@ -217,13 +254,7 @@ impl WindowManager {
         let footer = Rect::new_clamped(left, top, inner, FOOTER);
         Some(ControlCenterLayout {
             card: Rect::new_clamped(x, y, width, height),
-            title,
-            today,
-            previous,
-            next,
-            weekdays,
-            days,
-            divider,
+            calendar,
             appearance,
             audio,
             screenshot,
