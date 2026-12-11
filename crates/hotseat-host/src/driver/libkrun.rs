@@ -276,11 +276,16 @@ impl LibkrunDriver {
         })
     }
 
-    /// The Seat's data disk, made blank the first time: its profile's,
-    /// when `lease` holds one, else its own in `dir`. `None` when this
-    /// `libkrun` attaches no disks, which a Seat with a profile can't do
-    /// without.
-    fn data_disk(&self, lease: Option<&ProfileLease>, dir: &SeatDir) -> Result<Option<PathBuf>> {
+    /// The Seat's data disk, made blank of `size_bytes` the first time: its
+    /// profile's, when `lease` holds one, else its own in `dir`. `None` when
+    /// this `libkrun` attaches no disks, which a Seat with a profile can't
+    /// do without.
+    fn data_disk(
+        &self,
+        lease: Option<&ProfileLease>,
+        dir: &SeatDir,
+        size_bytes: u64,
+    ) -> Result<Option<PathBuf>> {
         if !self.supports_disk {
             return match lease {
                 Some(_) => Err(HostError::Driver(
@@ -292,7 +297,7 @@ impl LibkrunDriver {
             };
         }
         let disk = lease.map_or_else(|| dir.path().join(DATA_DISK_NAME), ProfileLease::home_disk);
-        ensure_blank_disk(&disk)?;
+        ensure_blank_disk(&disk, size_bytes)?;
         Ok(Some(disk))
     }
 }
@@ -326,7 +331,7 @@ impl SeatDriver for LibkrunDriver {
             .transpose()?;
         // Deleted with everything in it if the Seat doesn't start.
         let dir = SeatDir::create()?;
-        let disk = self.data_disk(lease.as_ref(), &dir)?;
+        let disk = self.data_disk(lease.as_ref(), &dir, spec.resources.disk_bytes())?;
         let root = dir.path().join(ROOTFS_NAME);
         clone_path(&self.rootfs, &root).await?;
         let socket = dir.path().join(SOCKET_NAME);
@@ -707,6 +712,7 @@ mod ffi {
 mod tests {
     use std::fs;
 
+    use hotseat_proto::Resources;
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
 
@@ -941,10 +947,11 @@ mod tests {
 
         let dir = SeatDir::create().expect("creates");
         let disk = dir.path().join(DATA_DISK_NAME);
-        ensure_blank_disk(&disk).expect("makes");
+        let size = Resources::default().disk_bytes();
+        ensure_blank_disk(&disk, size).expect("makes");
         let meta = fs::symlink_metadata(&disk).expect("stat");
         assert!(meta.is_file());
-        assert_eq!(meta.len(), crate::driver::DISK_BYTES);
+        assert_eq!(meta.len(), size);
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert!(
             meta.blocks() * 512 < 1 << 20,
@@ -953,9 +960,9 @@ mod tests {
         );
         assert!(!dir.path().join("data.ext4.new").exists());
 
-        // A disk that is there is kept as it is.
+        // A disk that is there is kept as it is, whatever size is asked.
         fs::write(&disk, b"formatted").expect("writes");
-        ensure_blank_disk(&disk).expect("keeps");
+        ensure_blank_disk(&disk, size * 2).expect("keeps");
         assert_eq!(fs::read(&disk).expect("reads"), b"formatted");
     }
 
@@ -968,7 +975,7 @@ mod tests {
         let disk = dir.path().join(DATA_DISK_NAME);
         std::os::unix::fs::symlink(&target, &disk).expect("links");
         assert!(matches!(
-            ensure_blank_disk(&disk),
+            ensure_blank_disk(&disk, 1 << 20),
             Err(HostError::Driver(_))
         ));
         assert_eq!(fs::read(&target).expect("reads"), b"elsewhere");
@@ -977,12 +984,9 @@ mod tests {
         // removed, never written through.
         let other = dir.path().join("other.ext4");
         std::os::unix::fs::symlink(&target, dir.path().join("other.ext4.new")).expect("links");
-        ensure_blank_disk(&other).expect("makes");
+        ensure_blank_disk(&other, 1 << 20).expect("makes");
         assert_eq!(fs::read(&target).expect("reads"), b"elsewhere");
-        assert_eq!(
-            fs::metadata(&other).expect("stat").len(),
-            crate::driver::DISK_BYTES
-        );
+        assert_eq!(fs::metadata(&other).expect("stat").len(), 1 << 20);
     }
 
     #[test]
@@ -991,20 +995,33 @@ mod tests {
         let driver = driver(data.path(), true);
         let lease = driver.profiles.acquire("work").expect("acquires");
         let dir = SeatDir::create().expect("creates");
-        let disk = driver.data_disk(Some(&lease), &dir).expect("a disk");
+        let small = 256 << 20;
+        let disk = driver.data_disk(Some(&lease), &dir, small).expect("a disk");
         assert_eq!(disk, Some(lease.home_disk()));
-        assert!(lease.home_disk().is_file());
+        assert_eq!(fs::metadata(lease.home_disk()).expect("stat").len(), small);
         assert_eq!(
-            driver.data_disk(None, &dir).expect("a disk"),
+            driver.data_disk(None, &dir, small * 2).expect("a disk"),
             Some(dir.path().join(DATA_DISK_NAME))
         );
+        assert_eq!(
+            fs::metadata(dir.path().join(DATA_DISK_NAME))
+                .expect("stat")
+                .len(),
+            small * 2
+        );
+
+        // A profile's disk keeps the size it was made with.
+        driver
+            .data_disk(Some(&lease), &dir, small * 4)
+            .expect("a disk");
+        assert_eq!(fs::metadata(lease.home_disk()).expect("stat").len(), small);
 
         // Without block devices a Seat has no disk, and a profile can't be
         // kept.
         let old = self::driver(data.path(), false);
-        assert_eq!(old.data_disk(None, &dir).expect("none"), None);
+        assert_eq!(old.data_disk(None, &dir, small).expect("none"), None);
         assert!(matches!(
-            old.data_disk(Some(&lease), &dir),
+            old.data_disk(Some(&lease), &dir, small),
             Err(HostError::Driver(message)) if message.contains("blk")
         ));
     }

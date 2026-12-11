@@ -41,10 +41,6 @@ pub const GUEST_VSOCK_PORT: u32 = 1024;
 /// The host vsock port a microVM's guest sends its apps' traffic to, which
 /// the driver joins to the Seat's egress proxy.
 pub const EGRESS_VSOCK_PORT: u32 = 1080;
-/// The size of a microVM Seat's data disk, which holds its `/home/seat` and
-/// the writable layers of the system directories installing packages
-/// writes to. Sparse: it takes only what is written.
-pub(crate) const DISK_BYTES: u64 = 16 << 30;
 
 /// How `cp` copies a root file system or disk, tried in order: cloned file
 /// by file with `clonefile` on APFS, else copied.
@@ -262,11 +258,11 @@ pub(crate) async fn clone_path(template: &Path, target: &Path) -> Result<()> {
     )))
 }
 
-/// Makes a new sparse file of [`DISK_BYTES`] beside `disk`, at
+/// Makes a new sparse file of `size_bytes` beside `disk`, at
 /// `<disk>.new`, readable only by this user, for the caller to fill and
 /// move into place, so a disk that is there is always whole. A file a crash
 /// left there goes first; a link there is removed, never followed.
-pub(crate) fn new_sparse_disk(disk: &Path) -> Result<PathBuf> {
+pub(crate) fn new_sparse_disk(disk: &Path, size_bytes: u64) -> Result<PathBuf> {
     let mut partial = disk.as_os_str().to_owned();
     partial.push(".new");
     let partial = PathBuf::from(partial);
@@ -276,7 +272,7 @@ pub(crate) fn new_sparse_disk(disk: &Path) -> Result<PathBuf> {
         .create_new(true)
         .mode(0o600)
         .open(&partial)?;
-    if let Err(error) = file.set_len(DISK_BYTES) {
+    if let Err(error) = file.set_len(size_bytes) {
         drop(file);
         let _ = std::fs::remove_file(&partial);
         return Err(error.into());
@@ -284,19 +280,20 @@ pub(crate) fn new_sparse_disk(disk: &Path) -> Result<PathBuf> {
     Ok(partial)
 }
 
-/// Makes a blank sparse data disk at `disk` unless one is there: a microVM
-/// guest formats a disk that is all zeros on its first boot, so the host
-/// needs no `mkfs.ext4`.
+/// Makes a blank sparse data disk of `size_bytes` at `disk` unless one is
+/// there: a microVM guest formats a disk that is all zeros on its first
+/// boot, so the host needs no `mkfs.ext4`. A disk that is there, such as a
+/// profile's, is kept as it is, at the size it was made with.
 ///
 /// # Errors
 ///
 /// [`HostError::Driver`] when something other than a regular file, such as
 /// a link, is at `disk`, and [`HostError::Io`] when it can't be made.
-pub(crate) fn ensure_blank_disk(disk: &Path) -> Result<()> {
+pub(crate) fn ensure_blank_disk(disk: &Path, size_bytes: u64) -> Result<()> {
     if ensure_regular_file_if_exists(disk)? {
         return Ok(());
     }
-    let partial = new_sparse_disk(disk)?;
+    let partial = new_sparse_disk(disk, size_bytes)?;
     std::fs::rename(&partial, disk).map_err(|error| {
         let _ = std::fs::remove_file(&partial);
         HostError::from(error)

@@ -182,6 +182,12 @@ fn a_proc_folder_is_read_whole() {
     );
     assert!(sample.disk.total > 0, "the disk holding the folder");
     assert_eq!(sample.processes, [process(7, "foot", 1000, 7, 10 * 1024)]);
+
+    // A disk that can't be read is the one holding `/`.
+    let root_disk = ProcSource::new(&root, "/").sample().disk;
+    assert!(root_disk.total > 0, "the disk holding /");
+    let fallback = ProcSource::new(&root, root.join("missing")).sample().disk;
+    assert_eq!(fallback.total, root_disk.total);
     let _ = std::fs::remove_dir_all(&root);
 }
 
