@@ -2616,6 +2616,7 @@ fn bind_x11(xwayland: &XWaylandConfig, user: Option<SeatUser>) -> Option<(X11Soc
 fn audio_switch(encoder: &Arc<EncoderPipeline>, config: &GuestConfig) -> Box<dyn FnMut(bool)> {
     let encoder = Arc::clone(encoder);
     let runtime_dir = config.runtime_dir.clone();
+    let home = config.home.clone();
     let user = config.user;
     let mut speaker = None;
     Box::new(move |on| {
@@ -2625,6 +2626,7 @@ fn audio_switch(encoder: &Arc<EncoderPipeline>, config: &GuestConfig) -> Box<dyn
             speaker = Some(crate::audio::Speaker::start(
                 Arc::clone(&encoder),
                 &runtime_dir,
+                &home,
                 user,
             ));
         }

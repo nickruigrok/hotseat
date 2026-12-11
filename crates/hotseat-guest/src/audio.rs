@@ -136,6 +136,7 @@ mod speaker {
         pub fn start(
             encoder: Arc<EncoderPipeline>,
             runtime_dir: &Path,
+            home: &Path,
             user: Option<SeatUser>,
         ) -> Self {
             let pump = AudioPump::new(encoder);
@@ -143,10 +144,11 @@ mod speaker {
             let children = Arc::new(Mutex::new(Vec::new()));
             let spawned = Arc::clone(&children);
             let runtime_dir = runtime_dir.to_path_buf();
+            let home = home.to_path_buf();
             let thread = thread::Builder::new()
                 .name("hotseat-audio".to_owned())
                 .spawn(move || {
-                    run(&pump, &runtime_dir, user, &spawned);
+                    run(&pump, &runtime_dir, &home, user, &spawned);
                     // However the speaker ended, nothing it started is
                     // left running: a sound server without its capture
                     // is of no use.
@@ -186,10 +188,8 @@ mod speaker {
         runtime_dir.join("pulse").join("native")
     }
 
-    fn run(pump: &AudioPump, runtime_dir: &Path, user: Option<SeatUser>, children: &Children) {
+    pub(super) fn server_command(runtime_dir: &Path, home: &Path) -> Command {
         let socket = socket(runtime_dir);
-        let _ = std::fs::remove_file(&socket);
-
         let mut server = Command::new("pulseaudio");
         server
             .args([
@@ -203,9 +203,46 @@ mod speaker {
                 "--load=module-native-protocol-unix socket={} auth-anonymous=1",
                 socket.display()
             ))
+            // `pulseaudio` aborts if `HOME` points to root's 0700 home after
+            // dropping privileges to `seat`.
+            .env("HOME", home)
             .env("XDG_RUNTIME_DIR", runtime_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
+        server
+    }
+
+    pub(super) fn capture_command(runtime_dir: &Path, home: &Path) -> Command {
+        let mut capture = Command::new("parec");
+        capture
+            .arg(format!("--server={}", Speaker::server(runtime_dir)))
+            .args([
+                "--raw",
+                "--rate=48000",
+                "--channels=2",
+                "--format=s16le",
+                "--latency-msec=20",
+                "-d",
+            ])
+            .arg(format!("{SINK}.monitor"))
+            .env("HOME", home)
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        capture
+    }
+
+    fn run(
+        pump: &AudioPump,
+        runtime_dir: &Path,
+        home: &Path,
+        user: Option<SeatUser>,
+        children: &Children,
+    ) {
+        let socket = socket(runtime_dir);
+        let _ = std::fs::remove_file(&socket);
+
+        let mut server = server_command(runtime_dir, home);
         if spawn_owned(&mut server, user, pump, children).is_err() {
             return;
         }
@@ -219,19 +256,7 @@ mod speaker {
             thread::sleep(STARTUP_POLL);
         }
 
-        let mut capture = Command::new("parec");
-        capture
-            .arg(format!("--server={}", Speaker::server(runtime_dir)))
-            .args([
-                "--raw",
-                "--rate=48000",
-                "--channels=2",
-                "--format=s16le",
-                "-d",
-            ])
-            .arg(format!("{SINK}.monitor"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped());
+        let mut capture = capture_command(runtime_dir, home);
         let Ok(Some(stdout)) = spawn_owned(&mut capture, user, pump, children) else {
             return;
         };
@@ -360,5 +385,35 @@ mod tests {
         pump.stop_flag().store(true, Ordering::Release);
         let chunks = vec![tone_chunk(0)];
         assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn speaker_commands_set_seat_home_and_runtime_dir() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let runtime = Path::new("/run/hotseat");
+        let home = Path::new("/home/seat");
+        for command in [
+            speaker::server_command(runtime, home),
+            speaker::capture_command(runtime, home),
+        ] {
+            let envs: Vec<_> = command.get_envs().collect();
+            assert!(
+                envs.contains(&(OsStr::new("HOME"), Some(home.as_os_str()))),
+                "missing HOME in {envs:?}"
+            );
+            assert!(
+                envs.contains(&(OsStr::new("XDG_RUNTIME_DIR"), Some(runtime.as_os_str()))),
+                "missing XDG_RUNTIME_DIR in {envs:?}"
+            );
+        }
+        let capture = speaker::capture_command(runtime, home);
+        let args: Vec<_> = capture.get_args().collect();
+        assert!(
+            args.contains(&OsStr::new("--latency-msec=20")),
+            "missing low-latency capture flag in {args:?}"
+        );
     }
 }
