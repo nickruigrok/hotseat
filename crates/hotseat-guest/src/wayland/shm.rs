@@ -234,19 +234,29 @@ impl BufferSpec {
 }
 
 /// Little-endian ARGB (`B G R A` bytes, premultiplied) to premultiplied
-/// RGBA, with no channel above its alpha so the pixel stays valid.
+/// RGBA, with no channel above its alpha so the pixel stays valid. An
+/// opaque row, which almost every app draws, is a plain swizzle: a loop
+/// with no branch or clamp, which the compiler vectorizes.
 fn convert_row(source: &[u8], target: &mut [u8], opaque: bool) {
-    for (from, to) in source
+    let pixels = source
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(target.as_chunks_mut::<4>().0)
-    {
-        let alpha = if opaque { 255 } else { from[3] };
-        to[0] = from[2].min(alpha);
-        to[1] = from[1].min(alpha);
-        to[2] = from[0].min(alpha);
-        to[3] = alpha;
+        .zip(target.as_chunks_mut::<4>().0);
+    if opaque {
+        for (from, to) in pixels {
+            *to = [from[2], from[1], from[0], 255];
+        }
+    } else {
+        for (from, to) in pixels {
+            let alpha = from[3];
+            *to = [
+                from[2].min(alpha),
+                from[1].min(alpha),
+                from[0].min(alpha),
+                alpha,
+            ];
+        }
     }
 }
 
@@ -300,6 +310,51 @@ mod tests {
         xrgb.read_rows(0..1, &mut pixmap, &mut scratch)
             .expect("reads");
         assert_eq!(pixmap.data(), [60, 50, 40, 255, 9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn rows_convert_at_the_edges_of_each_channel() {
+        // B G R A: black, white, the extremes, and channels at, below and
+        // above their alpha.
+        let source = [
+            0, 0, 0, 0, //
+            255, 255, 255, 255, //
+            0, 128, 255, 0, //
+            255, 0, 1, 1, //
+            100, 200, 50, 100, //
+        ];
+        let mut target = [9; 20];
+
+        // An opaque row ignores the fourth byte and keeps every channel.
+        convert_row(&source, &mut target, true);
+        assert_eq!(
+            target,
+            [
+                0, 0, 0, 255, //
+                255, 255, 255, 255, //
+                255, 128, 0, 255, //
+                1, 0, 255, 255, //
+                50, 200, 100, 255, //
+            ]
+        );
+
+        // One with alpha keeps it and holds each channel at or below it.
+        convert_row(&source, &mut target, false);
+        assert_eq!(
+            target,
+            [
+                0, 0, 0, 0, //
+                255, 255, 255, 255, //
+                0, 0, 0, 0, //
+                1, 0, 1, 1, //
+                50, 100, 100, 100, //
+            ]
+        );
+
+        // A trailing partial pixel and a short target are left alone.
+        let mut short = [9; 6];
+        convert_row(&source[..7], &mut short, true);
+        assert_eq!(short, [0, 0, 0, 255, 9, 9]);
     }
 
     #[test]

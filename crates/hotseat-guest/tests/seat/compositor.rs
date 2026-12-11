@@ -2612,6 +2612,59 @@ fn halves(width: i32, height: i32, split: i32, left: [u8; 4], right: [u8; 4]) ->
 }
 
 #[test]
+fn a_window_of_several_surfaces_shows_what_changed_with_its_subsurfaces_still_over_it() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const YELLOW: [u8; 4] = [255, 255, 0, 255];
+    let bgra = |[red, green, blue, alpha]: [u8; 4]| [blue, green, red, alpha];
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let parent = open_red_window(&mut client);
+    let window = only_window(&seat);
+    let child = mapped_subsurface(
+        &mut client,
+        &parent,
+        (100, 100, &bgra(GREEN).repeat(100 * 100)),
+        1,
+        wl_output::Transform::Normal,
+    );
+    let shown = |x, y| {
+        let (width, rgba) = screen(&seat);
+        let (x, y) = at(&window, x, y);
+        pixel(&rgba, width, x.into(), y.into())
+    };
+
+    // The app paints its window blue, changing only a square across the
+    // subsurface's corner.
+    let (width, height) = client.app.configured.expect("configured");
+    let blue = client.buffer_of(
+        width,
+        height,
+        &bgra(BLUE).repeat(usize::try_from(width * height).expect("size")),
+    );
+    parent.attach(Some(&blue), 0, 0);
+    parent.damage_buffer(50, 50, 100, 100);
+    parent.commit();
+    client.roundtrip();
+    assert_eq!(shown(120, 120), BLUE, "what changed");
+    assert_eq!(shown(60, 60), GREEN, "the subsurface stays over it");
+    assert_eq!(shown(10, 10), GREEN);
+    assert_eq!(shown(200, 200), RED, "what didn't change keeps its pixels");
+
+    // The subsurface changes in part, over the window as it is now.
+    let yellow = client.buffer_of(100, 100, &bgra(YELLOW).repeat(100 * 100));
+    child.attach(Some(&yellow), 0, 0);
+    child.damage_buffer(0, 0, 30, 30);
+    child.commit();
+    client.roundtrip();
+    assert_eq!(shown(10, 10), YELLOW);
+    assert_eq!(shown(60, 60), GREEN);
+    assert_eq!(shown(120, 120), BLUE);
+    assert_eq!(shown(200, 200), RED);
+}
+
+#[test]
 fn a_scaled_buffer_is_drawn_and_pointed_at_in_surface_pixels() {
     const GREEN: [u8; 4] = [0, 255, 0, 255];
     let seat = Seat::start(Viewport::default());

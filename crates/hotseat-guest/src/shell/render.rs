@@ -229,13 +229,14 @@ struct CachedWallpaper {
     key: WallpaperKey,
     /// `None` only when the screen is too large to allocate twice.
     pixmap: Option<Pixmap>,
-    /// The wallpaper [`blur`]red, which each glass is tinted from.
-    small: Option<Pixmap>,
-    /// The wallpaper blurred and tinted, which the taskbar shows.
+    /// The wallpaper blurred and tinted, which the taskbar and the
+    /// desktop's selected icons show. Kept as small as the blur left it,
+    /// a fraction of the screen's size, and stretched as it is drawn.
     frosted: Option<Pixmap>,
     /// The wallpaper blurred and tinted for the focused window, under its
-    /// titlebar and whatever of its app is transparent. Made with the
-    /// rest, so a crossfade's frames do no blurring.
+    /// titlebar and whatever of its app is transparent, kept small as
+    /// `frosted` is. Made with the rest, so a crossfade's frames do no
+    /// blurring.
     mica: Option<Pixmap>,
 }
 
@@ -257,7 +258,6 @@ impl CachedWallpaper {
         Self {
             key: over.key.clone(),
             pixmap: mix(self.pixmap, over.pixmap.as_ref()),
-            small: mix(self.small, over.small.as_ref()),
             frosted: mix(self.frosted, over.frosted.as_ref()),
             mica: mix(self.mica, over.mica.as_ref()),
         }
@@ -664,17 +664,12 @@ fn bake_wallpaper(key: WallpaperKey) -> CachedWallpaper {
     let pixmap = wallpaper::render(&key.3, key.0, key.1, key.2);
     // One blur, tinted for each glass.
     let small = pixmap.as_ref().and_then(|pixmap| blur(pixmap, key.6));
-    let glass = |saturation, tint| {
-        small
-            .as_ref()
-            .and_then(|small| frost(small, (key.0, key.1), saturation, tint))
-    };
+    let glass = |saturation, tint| small.as_ref().map(|small| frost(small, saturation, tint));
     let frosted = glass(FROST_SATURATION, key.4);
     let mica = glass(MICA_SATURATION, key.5);
     CachedWallpaper {
         key,
         pixmap,
-        small,
         frosted,
         mica,
     }
@@ -742,22 +737,20 @@ fn blur(image: &Pixmap, scale: i32) -> Option<Pixmap> {
     Some(small)
 }
 
-/// Frosted glass `size` big from `small`, an image [`blur`]red: its colors
-/// lifted by `saturation` so the hues behind bloom through, smoothly
-/// stretched to `size` and tinted with `tint`. Not dithered: noise would
+/// Frosted glass from `small`, an image [`blur`]red: its colors lifted by
+/// `saturation` so the hues behind bloom through, and tinted with `tint`.
+/// Both are linear, as stretching is, so it stays small and
+/// [`Canvas::glass`] stretches it as it draws. Not dithered: noise would
 /// cost every frame and every lossless tile of it far more than the faint
 /// banding it hides.
-fn frost(small: &Pixmap, size: (u32, u32), saturation: f32, tint: ColorU8) -> Option<Pixmap> {
-    // Saturating is linear, as stretching is: done on the small image, it
-    // costs a 64th as much.
-    let mut small = small.clone();
-    for pixel in small.pixels_mut() {
+fn frost(small: &Pixmap, saturation: f32, tint: ColorU8) -> Pixmap {
+    let mut frosted = small.clone();
+    for pixel in frosted.pixels_mut() {
         *pixel = saturate(*pixel, saturation);
     }
-    let mut frosted = draw::resample(&small, size.0, size.1, FilterQuality::Bicubic)?;
-    let screen = Rect::new_clamped(0, 0, pixmap_width(&frosted), pixmap_height(&frosted));
-    draw::fill_rect(&mut frosted, screen, tint, Transform::identity());
-    Some(frosted)
+    let all = Rect::new_clamped(0, 0, pixmap_width(&frosted), pixmap_height(&frosted));
+    draw::fill_rect(&mut frosted, all, tint, Transform::identity());
+    frosted
 }
 
 /// `pixel` with its colors pushed `amount` times as far from its luma
@@ -1026,7 +1019,7 @@ impl<'a> Canvas<'a> {
         let backdrop = self.backdrop;
         let mut layers = backdrop
             .iter()
-            .filter_map(|(wallpaper, opacity)| Some((glass(wallpaper)?, *opacity)))
+            .filter_map(|(wallpaper, opacity)| Some((glass(wallpaper)?, &wallpaper.key, *opacity)))
             .peekable();
         if layers.peek().is_none() {
             return self.fill_round(rect, radii, fallback);
@@ -1034,16 +1027,22 @@ impl<'a> Canvas<'a> {
         let Some(path) = draw::rounded_rect_path(rect, radii, 0.0) else {
             return;
         };
-        // The glass is in buffer pixels: one to one with the canvas's.
+        // The glass is small: smoothly stretched over the frame's buffer
+        // pixels, as it is drawn on them.
         let pixel = self.pixel();
-        for (frosted, opacity) in layers {
+        for (frosted, key, opacity) in layers {
+            let stretch = Transform::from_scale(
+                image_side(key.0) / image_side(frosted.width()),
+                image_side(key.1) / image_side(frosted.height()),
+            )
+            .post_scale(pixel, pixel);
             let paint = Paint {
                 shader: Pattern::new(
                     frosted.as_ref(),
                     SpreadMode::Pad,
-                    FilterQuality::Nearest,
+                    FilterQuality::Bilinear,
                     opacity,
-                    Transform::from_scale(pixel, pixel),
+                    stretch,
                 ),
                 ..Paint::default()
             };
@@ -1074,12 +1073,12 @@ impl<'a> Canvas<'a> {
             (self.area.y() - source.y()) * self.scale,
         );
         draw::copy(&mut behind, &self.pixmap, x, y);
-        let glass = frost(
+        let small = frost(
             &blur(&behind, self.scale)?,
-            (width, height),
             POPUP_SATURATION,
             self.palette.popup_glass,
-        )?;
+        );
+        let glass = draw::resample(&small, width, height, FilterQuality::Bicubic)?;
         Some((glass, source))
     }
 

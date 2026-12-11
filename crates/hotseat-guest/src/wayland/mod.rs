@@ -2584,26 +2584,51 @@ impl State {
             self.wm_has_damage = true;
             return;
         }
-        let Some(mut canvas) = Pixmap::new(width, height) else {
-            return;
+        // Otherwise the window's pixels, kept between commits, are drawn
+        // again where damaged: cleared there and every surface drawn over
+        // it. A smoothly scaled surface blends each pixel with its
+        // neighbors, so its damage reaches one pixel further. New pixels,
+        // for a window that has none of this size, are drawn whole.
+        let mut drawn = None;
+        let (canvas, redraw) = match self.wm.client_buffer_mut(window) {
+            Some(buffer) if (buffer.width(), buffer.height()) == (width, height) => {
+                let redraw: Vec<Rect> = if damage.is_empty() {
+                    vec![area]
+                } else {
+                    damage
+                        .iter()
+                        .filter_map(|rect| rect.outset(1).intersect(area))
+                        .collect()
+                };
+                (buffer, redraw)
+            }
+            _ => {
+                let Some(canvas) = Pixmap::new(width, height) else {
+                    return;
+                };
+                (drawn.insert(canvas), vec![area])
+            }
         };
-        for (id, (x, y)) in surfaces.into_iter().rev() {
-            let Some(surface) = self.surfaces.get(&id) else {
-                continue;
-            };
-            let (Some(pixels), Some((width, height))) = (&surface.pixels, surface.size()) else {
-                continue;
-            };
-            // Only what shows is drawn: a surface an app put far outside
-            // its window would overflow the drawing's coordinates.
-            if Rect::new_clamped(x, y, width, height)
-                .intersect(area)
-                .is_some()
-            {
-                surface.mapping.draw(&mut canvas, pixels, (x, y), scale);
+        if redraw.is_empty() {
+            return;
+        }
+        for rect in &redraw {
+            let clip = rect.scale(scale);
+            draw::clear_rect(canvas, clip);
+            for (id, origin) in surfaces.iter().rev() {
+                if let Some(surface) = self.surfaces.get(id)
+                    && let Some(pixels) = &surface.pixels
+                {
+                    surface.mapping.draw(canvas, pixels, *origin, scale, clip);
+                }
             }
         }
-        self.wm.commit_client_buffer(window, canvas, damage);
+        match drawn {
+            Some(canvas) => {
+                self.wm.commit_client_buffer(window, canvas, damage);
+            }
+            None => self.wm.damage_client_buffer(window, &redraw),
+        }
         self.wm_has_damage = true;
     }
 
@@ -3080,7 +3105,8 @@ impl State {
         let Some(mut image) = Pixmap::new(u32::from(width), u32::from(height)) else {
             return css("default");
         };
-        surface.mapping.draw(&mut image, pixels, (0, 0), 1);
+        let whole = Rect::new_clamped(0, 0, i32::from(width), i32::from(height));
+        surface.mapping.draw(&mut image, pixels, (0, 0), 1, whole);
         let pixels = &image;
         let mut rgba = Vec::with_capacity(pixels.data().len());
         for pixel in pixels.pixels() {
