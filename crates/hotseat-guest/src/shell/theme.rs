@@ -1,7 +1,7 @@
 //! Resolves a Seat's [`Theme`] into the concrete style the shell draws with.
 
 use hotseat_proto::{
-    ColorScheme, HexColor, SeatMode, TaskbarPosition, Theme, ThemeConfig, ThemePalette, Wallpaper,
+    ColorScheme, HexColor, TaskbarPosition, Theme, ThemeConfig, ThemePalette, Wallpaper,
     WindowChrome, WindowControlsPosition,
 };
 use tiny_skia::ColorU8;
@@ -57,17 +57,6 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// The taskbar dot for `mode`: blue while the agent drives, amber
-    /// while a person does, neutral while nobody does.
-    #[must_use]
-    pub const fn mode_color(&self, mode: SeatMode) -> ColorU8 {
-        match mode {
-            SeatMode::Agent => rgb(0x3B, 0x82, 0xF6),
-            SeatMode::Human => rgb(0xF5, 0x9E, 0x0B),
-            SeatMode::Observe => self.text_muted,
-        }
-    }
-
     /// These colors with `accent` as the accent, and text on it to match.
     #[must_use]
     pub fn with_accent(self, accent: ColorU8) -> Self {
@@ -90,8 +79,6 @@ pub struct ShellStyle {
     pub taskbar: TaskbarPosition,
     /// Where the window controls sit.
     pub window_controls: WindowControlsPosition,
-    /// Whether the taskbar shows the mode dot.
-    pub mode_indicator: bool,
     /// Whether the taskbar shows the clock.
     pub clock: bool,
     /// Corner radius of floating windows, in pixels.
@@ -171,7 +158,6 @@ impl ShellStyle {
             chrome: config.chrome.unwrap_or_default(),
             taskbar: config.taskbar.unwrap_or_default(),
             window_controls: config.window_controls.unwrap_or_default(),
-            mode_indicator: config.mode_indicator.unwrap_or(true),
             clock: config.clock.unwrap_or(true),
             radius: config
                 .radius
@@ -328,7 +314,6 @@ mod tests {
         assert_eq!(style.window_controls, WindowControlsPosition::Left);
         assert_eq!(style.radius, 0);
         assert!(!style.clock);
-        assert!(style.mode_indicator);
 
         let mut light = theme;
         light.apply_update(Theme::Mode(ColorScheme::Light));

@@ -91,7 +91,7 @@ impl WindowManager {
         self.close_launcher_menu();
         self.close_context_menu();
         self.close_control_center();
-        self.close_volume_popover();
+        self.close_task_preview();
         self.clear_hover();
         self.tooltip.cancel();
         self.region = Some(RegionSelect {

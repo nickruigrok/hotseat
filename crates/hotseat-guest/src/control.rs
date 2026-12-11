@@ -71,6 +71,7 @@ use crate::mime;
 use crate::portal::PortalHandle;
 use crate::profile;
 use crate::shell::DesktopDir;
+use crate::shell::wm::ToastKind;
 use crate::shell_ipc::{self, FileHandler, ShellInfo, ShellRequest, ShellResponse};
 use crate::wayland::{
     Compositor, CompositorError, Desktop, DesktopDone, DesktopJob, DesktopJobs, LaunchRequest,
@@ -1637,7 +1638,7 @@ impl Session {
             // length, and the desktop's folder listed again when asked.
             ShellRequest::Notify { message, refresh } => {
                 if let Some(note) = shell_ipc::toast_note(&message) {
-                    compositor.show_toast(note);
+                    compositor.show_toast(ToastKind::Note, note);
                 }
                 if refresh {
                     compositor.refresh_desktop();

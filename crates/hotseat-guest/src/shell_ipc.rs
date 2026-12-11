@@ -40,7 +40,7 @@
 //! # Precedence
 //!
 //! A person may choose light or dark, the accent, wallpapers, the taskbar,
-//! window buttons, corner radius, clock and mode indicator. The rest
+//! window buttons, corner radius and clock. The rest
 //! (chrome, font, launcher icon, surface, border and text colors) is the
 //! host's alone: it is dropped from what an app sends and from
 //! `~/.config/hotseat/settings.json`, where the choices are kept.
@@ -253,7 +253,6 @@ pub fn personalize(host: Theme, saved: Option<&Theme>) -> Theme {
     config.mode = saved.mode.or(config.mode);
     config.taskbar = saved.taskbar.or(config.taskbar);
     config.window_controls = saved.window_controls.or(config.window_controls);
-    config.mode_indicator = saved.mode_indicator.or(config.mode_indicator);
     config.clock = saved.clock.or(config.clock);
     config.radius = saved.radius.or(config.radius);
     config.accent = saved.accent.or(config.accent);
@@ -291,7 +290,6 @@ pub fn yield_to_host(chosen: &Theme, update: &Theme) -> Theme {
     yield_to(&mut chosen.mode, update.mode.as_ref());
     yield_to(&mut chosen.taskbar, update.taskbar.as_ref());
     yield_to(&mut chosen.window_controls, update.window_controls.as_ref());
-    yield_to(&mut chosen.mode_indicator, update.mode_indicator.as_ref());
     yield_to(&mut chosen.clock, update.clock.as_ref());
     yield_to(&mut chosen.radius, update.radius.as_ref());
     yield_to(&mut chosen.accent, update.accent.as_ref());

@@ -1,17 +1,12 @@
-//! The volume popover, over the windows on the popups' frosted glass: the
-//! mute button at its left, the slider, its track filled in the accent up
-//! to a raised thumb, and the volume in percent at its right, in figures of
-//! one width so nothing moves as it changes. It rises off the taskbar as
-//! it fades in, and sinks as it fades out.
+//! The Control Center's volume row: the mute button at its left, the
+//! slider, its track filled in the accent up to a raised thumb, and the
+//! volume in percent at its right, in figures of one width so nothing
+//! moves as it changes.
 
-use tiny_skia::Pixmap;
-
-use super::{Canvas, PopupGlass, Shadow, draw_popup, draw_risen};
+use super::Canvas;
 use crate::damage::Rect;
 use crate::shell::to_f32;
-use crate::shell::wm::{
-    VOLUME_THUMB, VOLUME_TRACK, VolumeLayout, VolumePart, VolumePopover, WindowManager,
-};
+use crate::shell::wm::{PERCENT_ROOM, VOLUME_THUMB, VOLUME_TRACK, VolumeRow, WindowManager};
 use crate::ui::draw::{BODY, LabelCache, WHITE, rgb, with_alpha};
 use crate::ui::tokens::CONTROL_RADIUS;
 
@@ -23,41 +18,21 @@ const THUMB_LIFT: f32 = 1.0;
 /// How faint the track is past the thumb.
 const TRACK_ALPHA: u8 = 60;
 
-/// The volume popover, open or fading out.
-pub(super) fn draw_volume(
+/// The volume row at `row`; its mute button lit when `(hovered, pressed)`
+/// and its thumb lifted when `lifted`.
+pub(super) fn draw_volume_row(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
-    shadow: Option<&Shadow>,
-    glass: &mut PopupGlass,
-    labels: &mut LabelCache,
-) {
-    let Some((popover, layout, rise)) = wm.drawn_volume() else {
-        return;
-    };
-    if !canvas.visible(layout.area(wm.popovers_from_above())) {
-        return;
-    }
-    let behind = glass.get(canvas, layout.card);
-    draw_risen(canvas, wm, rise, |canvas| {
-        draw_card(canvas, wm, popover, &layout, (shadow, behind), labels);
-    });
-}
-
-/// The popover's card and all on it, where it rests.
-fn draw_card(
-    canvas: &mut Canvas<'_>,
-    wm: &WindowManager,
-    popover: &VolumePopover,
-    layout: &VolumeLayout,
-    (shadow, behind): (Option<&Shadow>, Option<&(Pixmap, Rect)>),
+    row: &VolumeRow,
+    (mute, lifted): ((bool, bool), bool),
     labels: &mut LabelCache,
 ) {
     let palette = canvas.palette;
-    draw_popup(canvas, &palette, layout.card, shadow, behind);
-
     let radii = [to_f32(CONTROL_RADIUS); 4];
-    if popover.hovered() == Some(VolumePart::Mute) {
-        canvas.fill_round(layout.mute, radii, palette.hover);
+    match mute {
+        (_, true) => canvas.fill_round(row.mute, radii, palette.pressed),
+        (true, false) => canvas.fill_round(row.mute, radii, palette.hover),
+        (false, false) => {}
     }
     let silent = wm.is_silent();
     let ink = if silent {
@@ -65,18 +40,21 @@ fn draw_card(
     } else {
         palette.text
     };
-    let mute = layout.mute;
+    let button = row.mute;
     canvas.glyph(
         wm.audio_glyph(),
-        (mute.x() + mute.width() / 2, mute.y() + mute.height() / 2),
+        (
+            button.x() + button.width() / 2,
+            button.y() + button.height() / 2,
+        ),
         ink,
     );
 
-    draw_slider(canvas, wm, popover, layout);
+    draw_slider(canvas, wm, row, lifted);
 
     let percent = format!("{}%", if wm.is_muted() { 0 } else { wm.volume() });
-    if let Some(label) = labels.get(&percent, BODY.tabular(), ink, layout.percent.width()) {
-        let rect = layout.percent;
+    if let Some(label) = labels.get(&percent, BODY.tabular(), ink, PERCENT_ROOM) {
+        let rect = row.percent;
         canvas.label_centered(
             label,
             rect.right() - label.width(),
@@ -87,18 +65,13 @@ fn draw_card(
 
 /// The slider: the track, faint past the thumb and in the accent up to
 /// it, and the thumb, white in a hairline ring over a soft shadow, grown
-/// a little while hovered or held.
-fn draw_slider(
-    canvas: &mut Canvas<'_>,
-    wm: &WindowManager,
-    popover: &VolumePopover,
-    layout: &VolumeLayout,
-) {
+/// a little while `lifted`.
+fn draw_slider(canvas: &mut Canvas<'_>, wm: &WindowManager, row: &VolumeRow, lifted: bool) {
     let palette = canvas.palette;
-    let track = layout.track;
+    let track = row.track;
     let middle = track.y() + track.height() / 2;
     let heard = if wm.is_muted() { 0 } else { wm.volume() };
-    let thumb = layout.thumb_x(heard);
+    let thumb = row.thumb_x(heard);
     let radii = [to_f32(VOLUME_TRACK) / 2.0; 4];
     let bar = |from: i32, to: i32| {
         Rect::new_clamped(
@@ -117,7 +90,6 @@ fn draw_slider(
         canvas.fill_round(bar(track.x(), thumb), radii, palette.accent);
     }
 
-    let lifted = popover.hovered() == Some(VolumePart::Slider) || wm.is_dragging_volume();
     let radius = to_f32(VOLUME_THUMB) / 2.0 + if lifted { THUMB_LIFT } else { 0.0 };
     let center = (to_f32(thumb), to_f32(middle));
     canvas.circle(
