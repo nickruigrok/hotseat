@@ -1722,9 +1722,10 @@ impl FilesView {
         let on = menu.on(at, hovered);
         let open = |menu: &Menu| menu.open_with.as_ref().is_some_and(OpenWith::is_open);
         let submenu = menu.submenu.filter(|_| open(menu));
+        let was_holding = self.aim.is_holding();
         match submenu {
             Some(submenu) if submenu.contains(at.0, at.1) => self.aim.reset(),
-            Some(submenu) if self.aim.heads_for(at, submenu, now) => return false,
+            Some(submenu) if self.aim.heads_for(at, submenu, now) => return !was_holding,
             _ => {}
         }
         let lit = menu.hover(on);
@@ -2253,6 +2254,13 @@ impl AppView for FilesView {
             i32::try_from(height).unwrap_or(i32::MAX),
         );
         self.now = Instant::now();
+        if let Some(at) = self.aim.take_expired(self.now) {
+            let hovered = self.hit_at(at.0, at.1);
+            if let Some(menu) = &mut self.menu {
+                let on = menu.on(at, hovered);
+                menu.hover(on);
+            }
+        }
         self.clamp_scroll();
         self.scroll.advance(self.now);
         self.draw(pixmap, labels, self.now);
@@ -2412,10 +2420,11 @@ impl AppView for FilesView {
     }
 
     fn animating(&self) -> bool {
-        self.scroll.is_active() || self.menu_shown.is_active(self.now)
+        self.scroll.is_active() || self.menu_shown.is_active(self.now) || self.aim.is_holding()
     }
 
     fn finish_animations(&mut self) {
+        self.aim.reset();
         self.scroll.jump_to(self.scroll.target());
         self.menu_shown = Tween::settled(if self.menu.is_some() { 1.0 } else { 0.0 });
         if self.menu.is_none() {

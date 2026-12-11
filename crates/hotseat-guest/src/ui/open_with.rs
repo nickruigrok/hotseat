@@ -22,10 +22,15 @@ const AIM_GRACE: Duration = Duration::from_millis(180);
 
 /// The pointer on its way from a menu to its open submenu: while it moves
 /// toward the submenu, diagonally across other items, they don't shut it.
+/// If the pointer pauses over another item instead of reaching the submenu,
+/// [`Self::take_expired`] releases that held point once [`AIM_GRACE`] elapses.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SubmenuAim {
     /// Where the pointer last moved over the menu, and when.
     last: Option<((i32, i32), Instant)>,
+    /// A held pointer position waiting for [`AIM_GRACE`] to expire if the
+    /// pointer stops moving before reaching the submenu.
+    held: Option<((i32, i32), Instant)>,
 }
 
 impl SubmenuAim {
@@ -35,9 +40,11 @@ impl SubmenuAim {
     /// remembers `to` either way.
     pub fn heads_for(&mut self, to: (i32, i32), submenu: Rect, now: Instant) -> bool {
         let Some((from, at)) = self.last.replace((to, now)) else {
+            self.held = None;
             return false;
         };
         if now.saturating_duration_since(at) > AIM_GRACE {
+            self.held = None;
             return false;
         }
         let edge = if submenu.x() >= from.0 {
@@ -45,18 +52,39 @@ impl SubmenuAim {
         } else {
             submenu.right()
         };
-        in_triangle(to, [from, (edge, submenu.y()), (edge, submenu.bottom())])
+        let heading = in_triangle(to, [from, (edge, submenu.y()), (edge, submenu.bottom())]);
+        self.held = heading.then_some((to, now + AIM_GRACE));
+        heading
+    }
+
+    /// Whether a hover update is held waiting for [`AIM_GRACE`] to elapse.
+    #[must_use]
+    pub const fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Returns and clears the held pointer position once [`AIM_GRACE`] has
+    /// elapsed without the pointer reaching the submenu.
+    pub fn take_expired(&mut self, now: Instant) -> Option<(i32, i32)> {
+        let (point, deadline) = self.held?;
+        if now < deadline {
+            return None;
+        }
+        self.reset();
+        Some(point)
     }
 
     /// Remembers that the pointer stood at `at` at `now`, where a move
     /// toward the submenu just opened starts.
     pub fn start(&mut self, at: (i32, i32), now: Instant) {
         self.last = Some((at, now));
+        self.held = None;
     }
 
     /// Forgets where the pointer was, as the submenu shut.
     pub fn reset(&mut self) {
         self.last = None;
+        self.held = None;
     }
 }
 
@@ -465,7 +493,16 @@ mod tests {
         let step = Duration::from_millis(16);
         // Down and to the right, toward its lower items.
         assert!(aim.heads_for((160, 60), submenu, start + step));
+        assert!(aim.is_holding());
+        assert_eq!(aim.take_expired(start + step * 2), None);
         assert!(aim.heads_for((175, 90), submenu, start + step * 2));
+        // Pausing without another move expires the held point after AIM_GRACE.
+        assert_eq!(
+            aim.take_expired(start + step * 2 + AIM_GRACE),
+            Some((175, 90))
+        );
+        assert!(!aim.is_holding());
+        aim.start((175, 90), start + step * 2);
         // Straight down, away from it.
         assert!(!aim.heads_for((175, 140), submenu, start + step * 3));
         // Toward it again, but after a pause.

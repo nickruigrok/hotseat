@@ -1270,6 +1270,9 @@ impl WindowManager {
     /// redrawing it while it runs and on the frame it ends; whether it
     /// still runs.
     pub(super) fn tick_desktop(&mut self, now: Instant, before: Instant) -> bool {
+        if let Some((x, y)) = self.desktop.aim.take_expired(now) {
+            self.hover_menu_item(x, y);
+        }
         let before = self.desktop.menu_shown.is_active(before);
         let target = if self.desktop.menu.is_some() {
             1.0
@@ -1291,11 +1294,12 @@ impl WindowManager {
         if self.desktop.menu.is_none() && !active {
             self.desktop.closing_menu = None;
         }
-        active
+        active || self.desktop.aim.is_holding()
     }
 
     /// Ends the context menu's fade where it is heading.
     pub(super) fn finish_desktop_animations(&mut self) {
+        self.desktop.aim.reset();
         self.desktop.menu_shown.finish();
         if self.desktop.menu.is_none() {
             self.desktop.closing_menu = None;
@@ -1459,7 +1463,10 @@ impl WindowManager {
                 }
                 return;
             }
-            Some(submenu) if self.desktop.aim.heads_for((x, y), submenu, now) => return,
+            Some(submenu) if self.desktop.aim.heads_for((x, y), submenu, now) => {
+                self.animating = true;
+                return;
+            }
             _ => {}
         }
         self.hover_menu_item(x, y);

@@ -2658,6 +2658,15 @@ impl WindowManager {
         }
     }
 
+    /// Where a window's or an overlay's app is drawn now, during a glide
+    /// too: used for hit-testing and pointer coordinates so clicks match
+    /// what the person sees on screen.
+    fn drawn_client_area(&self, id: WindowId) -> Option<Rect> {
+        self.window(id)
+            .map(|window| self.drawn_client_rect(window))
+            .or_else(|| self.overlay(id).map(Overlay::rect))
+    }
+
     /// The window or overlay whose app draws at screen point `x`, `y`, with
     /// the point in its client area: where something dropped there lands.
     #[must_use]
@@ -2665,12 +2674,12 @@ impl WindowManager {
         let (Hit::Window(id, Part::Client) | Hit::Overlay(id)) = self.hit_test(x, y) else {
             return None;
         };
-        let client = self.client_area(id)?;
+        let client = self.drawn_client_area(id)?;
         Some((id, x - client.x(), y - client.y()))
     }
 
     fn pointer_action(&self, id: WindowId, x: i32, y: i32) -> Option<ShellAction> {
-        let client = self.client_area(id)?;
+        let client = self.drawn_client_area(id)?;
         Some(ShellAction::Pointer {
             window: id,
             x: x - client.x(),
@@ -2795,7 +2804,7 @@ impl WindowManager {
     }
 
     fn window_part(&self, window: &Window, x: i32, y: i32) -> Option<Part> {
-        let rect = window.rect;
+        let rect = self.frame_rect(window);
         if self.is_borderless() {
             return rect.contains(x, y).then_some(Part::Client);
         }
