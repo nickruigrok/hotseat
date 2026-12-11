@@ -765,6 +765,10 @@ impl Dispatch<WlSubsurface, WlSurface> for State {
                     if above { at + 1 } else { at }
                 };
                 parent_surface.children.insert(index, id);
+                // Restacked surfaces show where no damage says they changed.
+                if let Some(window) = state.window_of(&parent) {
+                    state.present(window, &[]);
+                }
             }
             // Synchronized subsurfaces show each commit as it comes, which
             // is the desynchronized behavior; apps see no difference but

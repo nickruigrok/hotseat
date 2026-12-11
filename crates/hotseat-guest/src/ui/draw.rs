@@ -413,6 +413,35 @@ pub fn copy_rect(from: &Pixmap, to: &mut Pixmap, rect: Rect) {
     }
 }
 
+/// Makes `rect` of `pixmap` transparent; what of it the pixmap lacks is
+/// left out.
+pub fn clear_rect(pixmap: &mut Pixmap, rect: Rect) {
+    let Some(rect) = Rect::new(0, 0, pixmap_width(pixmap), pixmap_height(pixmap))
+        .and_then(|all| all.intersect(rect))
+    else {
+        return;
+    };
+    let (Ok(stride), Ok(x), Ok(y), Ok(width), Ok(rows)) = (
+        usize::try_from(pixmap.width()),
+        usize::try_from(rect.x()),
+        usize::try_from(rect.y()),
+        usize::try_from(rect.width()),
+        usize::try_from(rect.height()),
+    ) else {
+        return;
+    };
+    for row in pixmap
+        .data_mut()
+        .chunks_exact_mut(stride * 4)
+        .skip(y)
+        .take(rows)
+    {
+        if let Some(pixels) = row.get_mut(x * 4..(x + width) * 4) {
+            pixels.fill(0);
+        }
+    }
+}
+
 /// `text` in `style` in at most two lines of `room` pixels: the first
 /// broken after the last space that fits, or else between characters; the
 /// second is the rest, which drawing cuts with an ellipsis. Desktop icons

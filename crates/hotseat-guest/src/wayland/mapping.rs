@@ -6,7 +6,7 @@
 //! surface. Window layout, damage and pointer coordinates are all in
 //! surface coordinates; only the buffer's copy is in buffer pixels.
 
-use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{FilterQuality, Paint, Pattern, Pixmap, SpreadMode, Transform};
 use wayland_server::protocol::wl_output::Transform as BufferTransform;
 
 use crate::damage::Rect;
@@ -91,46 +91,68 @@ impl Mapping {
 
     /// Draws `buffer` onto `canvas`, whose pixels are `output` to a surface
     /// pixel, as the surface it maps to, its top-left corner at surface
-    /// point `x`, `y`. A buffer at the output's scale, unturned, is copied
-    /// pixel for pixel; one at another scale, such as a 1x app's on a 2x
-    /// screen, is smoothly resampled.
+    /// point `x`, `y`; only the canvas pixels in `clip` change, each as a
+    /// whole draw would leave it. A buffer at the output's scale, unturned,
+    /// is copied pixel for pixel; one at another scale, such as a 1x app's
+    /// on a 2x screen, is smoothly resampled.
     pub(super) fn draw(
         self,
         canvas: &mut Pixmap,
         buffer: &Pixmap,
         (x, y): (i32, i32),
         output: i32,
+        clip: Rect,
     ) {
         let output = output.max(1);
-        let (x, y) = (x.saturating_mul(output), y.saturating_mul(output));
         let scale = self.scale.max(1);
-        if scale == output && self.transform == BufferTransform::Normal {
-            canvas.draw_pixmap(
-                x,
-                y,
-                buffer.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
+        let Some((width, height)) = self.surface_size(buffer.width(), buffer.height()) else {
             return;
-        }
-        // Turning alone moves whole pixels; scaling blends them.
-        let quality = if scale == output {
-            FilterQuality::Nearest
+        };
+        let (x, y) = (x.saturating_mul(output), y.saturating_mul(output));
+        // Whole canvas pixels, as a surface is whole surface pixels: only
+        // what shows is drawn, so a surface an app put far off its window
+        // can't overflow the drawing's coordinates.
+        let Some(to) = Rect::new(
+            x,
+            y,
+            width.saturating_mul(output),
+            height.saturating_mul(output),
+        )
+        .and_then(|to| to.intersect(clip)) else {
+            return;
+        };
+        let Some(to) = tiny_skia::Rect::from_xywh(
+            to_f32(to.x()),
+            to_f32(to.y()),
+            to_f32(to.width()),
+            to_f32(to.height()),
+        ) else {
+            return;
+        };
+        let (left, top) = (to_f32(x), to_f32(y));
+        let (quality, matrix) = if scale == output && self.transform == BufferTransform::Normal {
+            (FilterQuality::Nearest, Transform::from_translate(left, top))
         } else {
-            FilterQuality::Bilinear
+            // Turning alone moves whole pixels; scaling blends them.
+            let quality = if scale == output {
+                FilterQuality::Nearest
+            } else {
+                FilterQuality::Bilinear
+            };
+            let ratio = to_f32(output) / to_f32(scale);
+            let matrix = self
+                .matrix(buffer.width(), buffer.height())
+                .post_scale(ratio, ratio)
+                .post_translate(left, top);
+            (quality, matrix)
         };
-        let paint = PixmapPaint {
-            quality,
-            ..PixmapPaint::default()
+        // As `Pixmap::draw_pixmap` draws, filling only `to`.
+        let paint = Paint {
+            shader: Pattern::new(buffer.as_ref(), SpreadMode::Pad, quality, 1.0, matrix),
+            anti_alias: false,
+            ..Paint::default()
         };
-        let ratio = to_f32(output) / to_f32(scale);
-        let matrix = self
-            .matrix(buffer.width(), buffer.height())
-            .post_scale(ratio, ratio)
-            .post_translate(to_f32(x), to_f32(y));
-        canvas.draw_pixmap(0, 0, buffer.as_ref(), &paint, matrix, None);
+        canvas.fill_rect(to, &paint, Transform::identity(), None);
     }
 
     /// Maps a point in a `width` by `height` buffer to the turned buffer,
@@ -314,7 +336,7 @@ mod tests {
         };
 
         let mut canvas = Pixmap::new(4, 4).expect("canvas");
-        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, (1, 1), 1);
+        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, (1, 1), 1, rect(0, 0, 4, 4));
         assert_eq!(at(&canvas, 1, 1), (255, 0, 255));
         assert_eq!(at(&canvas, 2, 1), (0, 255, 255));
         assert_eq!(at(&canvas, 3, 1), (0, 0, 0), "a 2 by 1 surface");
@@ -322,7 +344,7 @@ mod tests {
 
         // Turned a quarter: 1 by 2, the buffer's left half on top.
         let mut canvas = Pixmap::new(4, 4).expect("canvas");
-        mapping(2, BufferTransform::_90).draw(&mut canvas, &buffer, (1, 1), 1);
+        mapping(2, BufferTransform::_90).draw(&mut canvas, &buffer, (1, 1), 1, rect(0, 0, 4, 4));
         assert_eq!(at(&canvas, 1, 1), (255, 0, 255));
         assert_eq!(at(&canvas, 1, 2), (0, 255, 255));
         assert_eq!(at(&canvas, 2, 1), (0, 0, 0), "a 1 by 2 surface");
@@ -331,7 +353,7 @@ mod tests {
         // On a 2x screen, every buffer pixel lands on one of the screen's
         // own, at its surface position doubled.
         let mut canvas = Pixmap::new(8, 8).expect("canvas");
-        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, (1, 1), 2);
+        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, (1, 1), 2, rect(0, 0, 8, 8));
         for (x, color) in [(2, (255, 0, 255)), (3, (255, 0, 255)), (4, (0, 255, 255))] {
             assert_eq!(at(&canvas, x, 2), color, "column {x}");
         }
@@ -340,9 +362,41 @@ mod tests {
 
         // A 1x buffer on a 2x screen covers twice its size.
         let mut canvas = Pixmap::new(8, 8).expect("canvas");
-        mapping(1, BufferTransform::Normal).draw(&mut canvas, &buffer, (0, 0), 2);
+        mapping(1, BufferTransform::Normal).draw(&mut canvas, &buffer, (0, 0), 2, rect(0, 0, 8, 8));
         assert_eq!(at(&canvas, 0, 0), (255, 0, 255));
         assert_eq!(at(&canvas, 7, 3), (0, 255, 255));
         assert_eq!(at(&canvas, 0, 4), (0, 0, 0), "8 by 4 on the screen");
+    }
+
+    #[test]
+    fn a_draw_in_parts_leaves_each_pixel_as_a_whole_draw_does() {
+        // A 6 by 4 buffer of distinct, partly transparent pixels.
+        let mut buffer = Pixmap::new(6, 4).expect("buffer");
+        for (index, pixel) in buffer.pixels_mut().iter_mut().enumerate() {
+            let value = u8::try_from(index * 10).expect("small");
+            *pixel =
+                ColorU8::from_rgba(value, 255 - value, value / 2, 128 + value / 2).premultiply();
+        }
+        for transform in ALL {
+            // Copied, turned, enlarged, shrunk and resampled by a third.
+            for (scale, output) in [(1, 1), (1, 2), (2, 2), (2, 1), (2, 3)] {
+                let map = mapping(scale, transform);
+                let draw = |clips: &[Rect]| {
+                    let mut canvas = Pixmap::new(24, 24).expect("canvas");
+                    for &clip in clips {
+                        map.draw(&mut canvas, &buffer, (1, 1), output, clip);
+                    }
+                    canvas
+                };
+                let whole = draw(&[rect(0, 0, 24, 24)]);
+                let parts = draw(&[rect(0, 0, 5, 7), rect(5, 0, 19, 7), rect(0, 7, 24, 17)]);
+                assert!(whole.data().iter().any(|&byte| byte != 0));
+                assert_eq!(
+                    whole.data(),
+                    parts.data(),
+                    "{transform:?}, scale {scale} on {output}"
+                );
+            }
+        }
     }
 }
