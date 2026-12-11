@@ -6,7 +6,7 @@
 //! smoothly, or its initial on such a tile.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tiny_skia::{
     ColorU8, FilterQuality, LineCap, LineJoin, Path, PathBuilder, Pixmap, Stroke, Transform,
@@ -265,19 +265,6 @@ impl AppIcon {
         });
     }
 
-    /// Whether `other` is drawn as this icon is: the same app image,
-    /// compared by identity rather than pixel by pixel, or the same kind.
-    fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Image(image), Self::Image(other)) => Arc::ptr_eq(image, other),
-            (Self::Document(app), Self::Document(other)) => app.same(other),
-            (Self::Image(_) | Self::Document(_), _) | (_, Self::Image(_) | Self::Document(_)) => {
-                false
-            }
-            _ => self == other,
-        }
-    }
-
     /// Paints the icon filling `pixmap`, a square.
     fn paint(&self, pixmap: &mut Pixmap, labels: &mut LabelCache, dark: bool) {
         let side = pixmap_width(pixmap);
@@ -431,10 +418,49 @@ pub struct IconCache {
 
 #[derive(Debug)]
 struct CachedIcon {
-    icon: AppIcon,
+    key: IconKey,
     size: (u32, u32),
     dark: bool,
     pixmap: Arc<Pixmap>,
+}
+
+/// An [`IconCache`] key that holds only weak references to [`AppIcon::Image`]
+/// source pixmaps so reloading apps never pins replaced source images in
+/// memory past their own lifetime.
+#[derive(Debug)]
+enum IconKey {
+    Image(Weak<Pixmap>),
+    Document(Box<Self>),
+    Static(AppIcon),
+}
+
+impl IconKey {
+    fn from_icon(icon: &AppIcon) -> Self {
+        match icon {
+            AppIcon::Image(image) => Self::Image(Arc::downgrade(image)),
+            AppIcon::Document(app) => Self::Document(Box::new(Self::from_icon(app))),
+            other => Self::Static(other.clone()),
+        }
+    }
+
+    fn matches(&self, icon: &AppIcon) -> bool {
+        match (self, icon) {
+            (Self::Image(weak), AppIcon::Image(other)) => {
+                weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(other))
+            }
+            (Self::Document(app), AppIcon::Document(other)) => app.matches(other),
+            (Self::Static(kept), other) => kept == other,
+            _ => false,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Image(weak) => weak.strong_count() > 0,
+            Self::Document(app) => app.is_alive(),
+            Self::Static(_) => true,
+        }
+    }
 }
 
 impl IconCache {
@@ -442,12 +468,13 @@ impl IconCache {
     fn get(&self, icon: &AppIcon, size: (u32, u32), dark: bool) -> Option<Arc<Pixmap>> {
         self.icons
             .iter()
-            .find(|cached| cached.size == size && cached.dark == dark && cached.icon.same(icon))
+            .find(|cached| cached.size == size && cached.dark == dark && cached.key.matches(icon))
             .map(|cached| Arc::clone(&cached.pixmap))
     }
 
     /// Keeps `pixmap`, `icon` painted at `size` on a `dark` surface,
-    /// starting over when full, and returns it.
+    /// pruning dropped image sources and starting over when full, and
+    /// returns it.
     fn insert(
         &mut self,
         icon: &AppIcon,
@@ -460,17 +487,31 @@ impl IconCache {
         if bytes > MAX_CACHED_ICON_BYTES {
             return pixmap;
         }
+        self.prune_dead();
         if self.icons.len() >= MAX_CACHED_ICONS || self.bytes + bytes > MAX_CACHED_ICON_BYTES {
             self.clear();
         }
         self.bytes += bytes;
         self.icons.push(CachedIcon {
-            icon: icon.clone(),
+            key: IconKey::from_icon(icon),
             size,
             dark,
             pixmap: Arc::clone(&pixmap),
         });
         pixmap
+    }
+
+    /// Drops entries whose source [`AppIcon::Image`] is gone.
+    fn prune_dead(&mut self) {
+        let mut kept_bytes = 0;
+        self.icons.retain(|cached| {
+            let alive = cached.key.is_alive();
+            if alive {
+                kept_bytes += cached.pixmap.data().len();
+            }
+            alive
+        });
+        self.bytes = kept_bytes;
     }
 
     /// Forgets every icon.
@@ -1882,5 +1923,45 @@ mod tests {
         assert_eq!((large.width(), large.height()), (128, 128));
         let small = shrink(Pixmap::clone(&image(32))).expect("kept");
         assert_eq!(small, *image(32));
+    }
+
+    #[test]
+    fn icon_cache_uses_weak_image_keys_and_prunes_dropped_sources() {
+        let mut cache = IconCache::default();
+        let src = image(64);
+        let icon = AppIcon::Image(Arc::clone(&src));
+        let doc = AppIcon::Document(Box::new(AppIcon::Image(Arc::clone(&src))));
+        let drawn = |side| Pixmap::new(side, side).expect("pixmap");
+
+        let first = cache.insert(&icon, (32, 32), false, drawn(32));
+        let second = cache.insert(&doc, (32, 32), false, drawn(32));
+        // Only our local handles keep `src` alive; the cache holds weak keys.
+        drop(icon);
+        drop(doc);
+        assert_eq!(Arc::strong_count(&src), 1);
+        assert!(Arc::ptr_eq(
+            &cache
+                .get(&AppIcon::Image(Arc::clone(&src)), (32, 32), false)
+                .expect("cached image"),
+            &first
+        ));
+        assert!(Arc::ptr_eq(
+            &cache
+                .get(
+                    &AppIcon::Document(Box::new(AppIcon::Image(Arc::clone(&src)))),
+                    (32, 32),
+                    false
+                )
+                .expect("cached doc"),
+            &second
+        ));
+
+        // Dropping the source frees it and lets the next insert prune dead entries.
+        let weak = Arc::downgrade(&src);
+        drop(src);
+        assert_eq!(weak.strong_count(), 0);
+        let _ = cache.insert(&AppIcon::Files, (32, 32), false, drawn(32));
+        assert_eq!(cache.icons.len(), 1);
+        assert_eq!(cache.bytes, 32 * 32 * 4);
     }
 }
