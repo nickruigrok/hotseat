@@ -6,9 +6,12 @@
 //! It owns layout and interaction only. It records exactly which screen
 //! rectangles changed; [`super::ShellRenderer`] redraws just those. The
 //! desktop's icons and the shell's context menus are in [`desktop`]; the
-//! taskbar's pinned apps, its menus and `Show desktop` in [`taskbar`].
+//! taskbar's pinned apps, its menus and `Show desktop` in [`taskbar`]; the
+//! clock's popover in [`control_center`]; screenshots in [`screenshot`].
 
+mod control_center;
 mod desktop;
+mod screenshot;
 mod taskbar;
 
 use std::collections::HashSet;
@@ -17,15 +20,20 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hotseat_proto::{
-    InputEvent, MouseButton, SeatMode, TaskbarPosition, Theme, WindowChrome, WindowControlsPosition,
+    ColorScheme, InputEvent, MouseButton, SeatMode, TaskbarPosition, Theme, WindowChrome,
+    WindowControlsPosition,
 };
 use tiny_skia::Pixmap;
 
+pub use self::control_center::{
+    CONTROL_CENTER_SIZE, CalendarLayout, ControlCenter, ControlCenterLayout, ControlPart, DAY_CELL,
+};
 pub use self::desktop::{
     Cell, ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL, DESKTOP_LABEL_TOP,
     DESKTOP_LINE, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, DesktopDrop, DragGhost, DropMark,
     GHOST_EXTENT, MenuCommand, MenuLine, RENAME_PADDING, SortKey, Submenu,
 };
+pub use self::screenshot::{MIN_REGION, REGION_BADGE_HEIGHT, REGION_BADGE_MAX_WIDTH, REGION_EDGE};
 use super::text::clip_label;
 use super::theme::ShellStyle;
 use super::{to_f32, to_i32};
@@ -334,6 +342,13 @@ pub enum ShellAction {
     CopyText(String),
     /// Paste the clipboard's text into the desktop name being edited.
     PasteIntoRename,
+    /// Switch the desktop to this scheme, as choosing it in Settings does.
+    SetColorScheme(ColorScheme),
+    /// Mute the Seat's sound, or turn it back on.
+    SetMuted(bool),
+    /// Save a screenshot of this part of the screen, or of all of it, to
+    /// the desktop and copy it.
+    Screenshot(Option<Rect>),
 }
 
 /// One window.
@@ -741,6 +756,7 @@ enum Part {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
     ContextMenu,
+    ControlCenter,
     Menu,
     Overlay(WindowId),
     /// The open switcher's card, and the window of its tile there.
@@ -819,6 +835,9 @@ enum Drag {
         /// The buttons held, as [`button_bit`]s.
         buttons: u8,
     },
+    /// A part of the Control Center is held down; it acts on release over
+    /// it.
+    Control(ControlPart),
 }
 
 impl Drag {
@@ -832,7 +851,8 @@ impl Drag {
             Self::Tile { .. }
             | Self::LauncherApp { .. }
             | Self::Marquee { .. }
-            | Self::DesktopItems { .. } => None,
+            | Self::DesktopItems { .. }
+            | Self::Control(_) => None,
         }
     }
 }
@@ -1026,6 +1046,14 @@ pub struct WindowManager {
     pin_drop: Option<(usize, Rect)>,
     /// The windows `Show desktop` minimized, to show again.
     shown_desktop: Option<taskbar::ShownDesktop>,
+    /// The clock's popover, when open.
+    control_center: Option<ControlCenter>,
+    /// The day it is, counted from 1 January 1970, in UTC.
+    today: i64,
+    /// Whether the Seat's sound is muted.
+    muted: bool,
+    /// The region screenshot under way.
+    region: Option<screenshot::RegionSelect>,
 }
 
 impl WindowManager {
@@ -1084,6 +1112,10 @@ impl WindowManager {
             pins_changed: false,
             pin_drop: None,
             shown_desktop: None,
+            control_center: None,
+            today: 0,
+            muted: false,
+            region: None,
         }
     }
 
@@ -2370,6 +2402,8 @@ impl WindowManager {
             );
         if relaid {
             self.clear_chrome_interaction();
+        } else if !self.style.clock {
+            self.close_control_center();
         }
         self.relayout();
         self.damage.add_all();
@@ -2382,6 +2416,7 @@ impl WindowManager {
             if let Some(pill) = self.taskbar_layout().and_then(|layout| layout.mode) {
                 self.damage.add(pill);
             }
+            self.damage_control_center();
         }
     }
 
@@ -2522,8 +2557,10 @@ impl WindowManager {
     /// Forgets held buttons, keys, drags, the switcher and the Start menu,
     /// when someone else takes over the Seat mid-gesture.
     pub fn reset_input(&mut self) {
+        self.end_region_screenshot();
         self.dismiss_switcher();
         self.close_launcher_menu();
+        self.close_control_center();
         self.reset_desktop_input();
         match self.drag {
             Some(Drag::Button(id, button)) => self.damage_button(id, button),
@@ -2549,10 +2586,12 @@ impl WindowManager {
         }
     }
 
-    /// Updates the taskbar clock, such as `14:05`, and the full date its
-    /// tooltip shows, such as `Friday, 11 December 2026`.
-    pub fn set_clock(&mut self, text: impl Into<String>, date: impl Into<String>) {
+    /// Updates the taskbar clock, such as `14:05`, the full date its
+    /// tooltip shows, such as `Friday, 11 December 2026`, and the day it
+    /// is, counted from 1 January 1970, which its calendar marks.
+    pub fn set_clock(&mut self, text: impl Into<String>, date: impl Into<String>, today: i64) {
         self.date = label(date);
+        self.set_today(today);
         let text = label(text);
         if self.clock != text {
             self.clock = text;
@@ -2580,6 +2619,8 @@ impl WindowManager {
         self.closing_switcher = None;
         self.launcher_menu = None;
         self.closing_menu = None;
+        self.control_center = None;
+        self.region = None;
         self.desktop.menu_closed();
         self.menu_rise = Tween::settled(0.0);
         self.switcher_shown = Tween::settled(0.0);
@@ -2603,6 +2644,7 @@ impl WindowManager {
             .map(|(_, layout)| layout.card)
             .into_iter()
             .chain(self.switcher_layout().map(|(card, _)| card))
+            .chain(self.control_center_layout().map(|layout| layout.card))
             .collect();
         let behind_a_card = self
             .damage
@@ -2618,8 +2660,8 @@ impl WindowManager {
         self.damage.take()
     }
 
-    /// Changes each time what is behind an open Start menu's or switcher's
-    /// card changes, as [`Self::take_damage`] hands it out: their frosted
+    /// Changes each time what is behind an open Start menu's, switcher's or
+    /// Control Center's card changes, as [`Self::take_damage`] hands it out: their frosted
     /// glass is kept only while it stays the same.
     #[must_use]
     pub const fn backdrop_revision(&self) -> u64 {
@@ -2632,7 +2674,10 @@ impl WindowManager {
     /// puts the tooltip away; anything else lets the pointer rest on what
     /// it is over now, whose tooltip shows after a while.
     pub fn handle_input(&mut self, event: &InputEvent, now: Instant) -> Option<ShellAction> {
-        let action = self.dispatch_input(event, now);
+        let action = match self.region_input(event) {
+            ControlFlow::Break(action) => action,
+            ControlFlow::Continue(()) => self.dispatch_input(event, now),
+        };
         match event {
             InputEvent::PointerDown { .. }
             | InputEvent::KeyDown { .. }
@@ -2674,12 +2719,21 @@ impl WindowManager {
     }
 
     fn pointer_move(&mut self, x: i32, y: i32, now: Instant) -> Option<ShellAction> {
-        let pressed = (self.pressed_pill(), self.pressed_tile());
+        let pressed = (
+            self.pressed_pill(),
+            self.pressed_tile(),
+            self.pressed_control(),
+        );
         let old_ghost = self.drag_ghost().map(|ghost| ghost.rect);
         self.pointer = (x, y);
-        // A taskbar button or Start menu app held looks let go while the
-        // pointer is off it, and pressed again back on it.
-        if (self.pressed_pill(), self.pressed_tile()) != pressed {
+        // A held taskbar button, Start menu app or Control Center button looks
+        // let go while the pointer is off it, and pressed again back on it.
+        if (
+            self.pressed_pill(),
+            self.pressed_tile(),
+            self.pressed_control(),
+        ) != pressed
+        {
             self.damage_held();
         }
         match self.drag {
@@ -2696,7 +2750,7 @@ impl WindowManager {
                 self.drag_resize(id, edges, from, (x - start.0, y - start.1));
                 None
             }
-            Some(Drag::Button(..)) => None,
+            Some(Drag::Button(..) | Drag::Control(_)) => None,
             Some(
                 Drag::Tile { .. }
                 | Drag::LauncherApp { .. }
@@ -2721,6 +2775,7 @@ impl WindowManager {
                 if hit != Hit::ContextMenu {
                     self.hover_menu_row(x, y);
                 }
+                self.hover_control_center(x, y);
                 self.hover_context_menu(x, y, now);
                 match hit {
                     Hit::Window(id, Part::Client) | Hit::Overlay(id) => {
@@ -2756,6 +2811,9 @@ impl WindowManager {
         }
         if let ControlFlow::Break(action) = self.press_desktop_popups(hit, (x, y), button, now) {
             return action;
+        }
+        if self.press_control_center(hit, (x, y), button).is_break() {
+            return None;
         }
         if self.launcher_menu.is_some() {
             match hit {
@@ -2795,6 +2853,10 @@ impl WindowManager {
                 None
             }
             Hit::Pinned(index) => self.pinned_app(index).cloned().map(ShellAction::LaunchApp),
+            Hit::Clock => {
+                self.toggle_control_center();
+                None
+            }
             Hit::Pill(id) => {
                 let (_, pill) = self.pill_slot(id)?;
                 self.drag = Some(Drag::Pill {
@@ -2808,10 +2870,10 @@ impl WindowManager {
                 None
             }
             Hit::ContextMenu
+            | Hit::ControlCenter
             | Hit::Menu
             | Hit::Switcher(_)
             | Hit::Mode
-            | Hit::Clock
             | Hit::Taskbar
             | Hit::Desktop
             | Hit::DesktopIcon(_)
@@ -2927,6 +2989,7 @@ impl WindowManager {
                 | Drag::DesktopItems { .. },
             )
             | None => None,
+            Some(Drag::Control(part)) => self.release_control(part, x, y),
             Some(Drag::Pill {
                 id,
                 grab_x,
@@ -3078,13 +3141,29 @@ impl WindowManager {
             self.update_hover(hit);
             return None;
         }
+        // Screenshots are taken over anything but a single app's screen;
+        // `Ctrl+Shift+4` by its key, whatever Shift makes it type.
+        if !self.is_borderless() {
+            if code == "PrintScreen" {
+                return Some(ShellAction::Screenshot(None));
+            }
+            if code == "Digit4" && self.modifiers.ctrl.held() && self.modifiers.shift.held() {
+                self.begin_region_screenshot();
+                return None;
+            }
+        }
         // The Properties card takes every key, then an open context menu,
-        // then the open Start menu; none reaches a window.
+        // then the open Start menu; none reaches a window. Escape closes
+        // the Control Center.
         if self.desktop_properties().is_some() {
             return self.desktop_properties_key(code);
         }
         if self.context_menu().is_some() {
             return self.context_menu_key(code, now);
+        }
+        if code == "Escape" && self.control_center.is_some() {
+            self.close_control_center();
+            return None;
         }
         if self.launcher_menu.is_some() {
             return self.menu_key(code, keysym);
@@ -3169,6 +3248,12 @@ impl WindowManager {
             return Hit::ContextMenu;
         }
         if self
+            .control_center_layout()
+            .is_some_and(|layout| layout.card.contains(x, y))
+        {
+            return Hit::ControlCenter;
+        }
+        if self
             .launcher_menu_layout()
             .is_some_and(|layout| layout.card.contains(x, y))
         {
@@ -3241,6 +3326,10 @@ impl WindowManager {
     /// Lights what the pointer is over, `hit`, and sets the cursor for it;
     /// nothing beneath the Properties card, which is modal.
     fn update_hover(&mut self, hit: Hit) {
+        // A region screenshot keeps its crosshair and lights nothing.
+        if self.region.is_some() {
+            return;
+        }
         let modal = self.desktop_properties().is_some();
         let hover = match hit {
             _ if modal => None,
@@ -3282,8 +3371,16 @@ impl WindowManager {
             Hit::Launcher
             | Hit::Pill(_)
             | Hit::Pinned(_)
+            | Hit::Clock
             | Hit::Switcher(Some(_))
             | Hit::Window(_, Part::Button(_)) => POINTER_CURSOR,
+            Hit::ControlCenter
+                if self
+                    .control_center_layout()
+                    .is_some_and(|layout| layout.part_at(x, y).is_some()) =>
+            {
+                POINTER_CURSOR
+            }
             Hit::Menu if in_layout(|layout, x, y| layout.search.contains(x, y)) => TEXT_CURSOR,
             Hit::Menu if in_layout(|layout, x, y| layout.item_at(x, y).is_some()) => POINTER_CURSOR,
             Hit::ContextMenu if self.context_menu_item_at(x, y) => POINTER_CURSOR,
@@ -3362,6 +3459,7 @@ impl WindowManager {
     /// of them is ever open.
     fn open_launcher_menu(&mut self) {
         self.dismiss_switcher();
+        self.close_control_center();
         // One fading out gives way, and the new one rises from where it
         // had faded to.
         self.damage_menu_card();
@@ -3670,6 +3768,7 @@ impl WindowManager {
                 }
             }
             Some(Drag::Tile { index, .. }) => self.damage_menu_item(index),
+            Some(Drag::Control(_)) => self.damage_control_center(),
             _ => {}
         }
     }
@@ -3924,6 +4023,7 @@ impl WindowManager {
     fn tooltip_target(&self) -> Option<Hover> {
         self.hover.filter(|&hover| {
             self.drag.is_none()
+                && self.control_center.is_none()
                 && self.desktop_properties().is_none()
                 && self.tooltip_text(hover).is_some()
         })
@@ -4137,6 +4237,7 @@ impl WindowManager {
             if order.is_empty() {
                 return;
             }
+            self.close_control_center();
             // Opening already takes the first step away from the focused
             // window; one still fading out gives way.
             self.damage_switcher();
@@ -4378,7 +4479,7 @@ mod tests {
 
     use super::*;
     use crate::shell::desktop::{DesktopLayout, MAX_PINNED_APPS};
-    use crate::ui::widgets::{MenuEntry, TOOLTIP_DWELL};
+    use crate::ui::widgets::{MENU_MARGIN, MenuEntry, TOOLTIP_DWELL};
 
     const WIDTH: u16 = 1280;
     const HEIGHT: u16 = 800;
@@ -6079,7 +6180,7 @@ mod tests {
         let client = desk.wm.client_rect(desk.wm.window(id).expect("window"));
         desk.move_to(client.x() + 40, client.y() + 40);
         desk.wm.set_mode(SeatMode::Agent);
-        desk.wm.set_clock("", "");
+        desk.wm.set_clock("", "", 0);
         assert_eq!(desk.wm.take_damage(), []);
 
         let buffer = Pixmap::new(
@@ -6110,7 +6211,7 @@ mod tests {
         assert_eq!(desk.wm.window(id).expect("window").title().len(), 256);
         desk.wm.set_title(id, "\u{e9}".repeat(10_000));
         assert_eq!(desk.wm.window(id).expect("window").title().len(), 256);
-        desk.wm.set_clock("9".repeat(10_000), "9".repeat(10_000));
+        desk.wm.set_clock("9".repeat(10_000), "9".repeat(10_000), 0);
         assert_eq!(desk.wm.clock().len(), 256);
     }
 
@@ -6790,7 +6891,8 @@ mod tests {
     fn a_press_a_key_or_a_closed_window_puts_the_tooltip_away() {
         let mut desk = Desk::new(Theme::default());
         let id = desk.wm.add_window("One");
-        desk.wm.set_clock("09:41", "Friday, 11 December 2026");
+        desk.wm
+            .set_clock("09:41", "Friday, 11 December 2026", 20_798);
         settle(&mut desk);
         let layout = desk.wm.taskbar_layout().expect("taskbar");
         let (mode, clock) = (layout.mode.expect("mode"), layout.clock.expect("clock"));
@@ -7563,5 +7665,483 @@ mod tests {
         desk.key("AltLeft", false);
         assert_eq!(desk.wm.focused(), Some(third));
         assert_idle(&mut desk);
+    }
+
+    // ---- The Control Center ------------------------------------------------
+
+    /// 11 December 2026, a Friday.
+    const TODAY: i64 = 20_798;
+
+    impl Desk {
+        fn clock(&self) -> (i32, i32) {
+            middle(
+                self.wm
+                    .taskbar_layout()
+                    .and_then(|layout| layout.clock)
+                    .expect("clock"),
+            )
+        }
+
+        /// Clicks the clock, which opens the Control Center on this month.
+        fn open_control_center(&mut self) -> ControlCenterLayout {
+            let (x, y) = self.clock();
+            self.click(x, y);
+            self.wm.control_center_layout().expect("open")
+        }
+
+        fn click_control(&mut self, part: ControlPart) -> Option<ShellAction> {
+            let layout = self.wm.control_center_layout().expect("open");
+            let (x, y) = middle(layout.part(part));
+            self.move_to(x, y);
+            self.click(x, y)
+        }
+
+        fn shown_month(&self) -> String {
+            self.wm.control_center().expect("open").month().label()
+        }
+
+        fn chord(&mut self, modifiers: &[&str], code: &str) -> Option<ShellAction> {
+            for modifier in modifiers {
+                self.key(modifier, true);
+            }
+            let action = self.key(code, true);
+            self.key(code, false);
+            for modifier in modifiers.iter().rev() {
+                self.key(modifier, false);
+            }
+            action
+        }
+    }
+
+    fn calendar_desk(theme: Theme) -> Desk {
+        let mut desk = Desk::new(theme);
+        desk.wm
+            .set_clock("09:41", "Friday, 11 December 2026", TODAY);
+        desk
+    }
+
+    #[test]
+    fn the_clock_toggles_the_control_center_at_the_right_just_off_the_taskbar() {
+        let mut desk = calendar_desk(Theme::default());
+        let (x, y) = desk.clock();
+        desk.move_to(x, y);
+        assert_eq!(desk.wm.cursor(), "pointer");
+        let layout = desk.open_control_center();
+        assert_eq!(desk.shown_month(), "December 2026");
+        let work = desk.wm.work_area();
+        assert_eq!(layout.card.right(), work.right() - MENU_MARGIN);
+        assert_eq!(layout.card.bottom(), work.bottom() - MENU_MARGIN);
+        assert_eq!(
+            (layout.card.width(), layout.card.height()),
+            CONTROL_CENTER_SIZE
+        );
+        assert!(
+            layout
+                .parts()
+                .iter()
+                .all(|(_, part)| layout.card.contains(part.x(), part.y()))
+        );
+        assert!(layout.footer.bottom() <= layout.card.bottom());
+        assert_eq!(desk.wm.tooltip(), None, "the clock's tooltip gives way");
+
+        // The second click closes it.
+        desk.click(x, y);
+        assert!(desk.wm.control_center().is_none());
+
+        // Under a taskbar at the top.
+        let mut desk = calendar_desk(Theme::Config(Box::new(ThemeConfig {
+            taskbar: Some(TaskbarPosition::Top),
+            ..ThemeConfig::default()
+        })));
+        let layout = desk.open_control_center();
+        assert_eq!(layout.card.y(), desk.wm.work_area().y() + MENU_MARGIN);
+    }
+
+    #[test]
+    fn a_press_off_it_escape_or_another_popover_closes_the_control_center() {
+        let mut desk = calendar_desk(Theme::default());
+        desk.wm.add_window("Browser");
+
+        desk.open_control_center();
+        assert_eq!(desk.down(10, 10), None, "the press goes on to the desktop");
+        assert!(desk.wm.control_center().is_none());
+
+        desk.open_control_center();
+        desk.key("Escape", true);
+        assert!(desk.wm.control_center().is_none());
+
+        desk.open_control_center();
+        let (x, y) = middle(desk.wm.taskbar_layout().expect("taskbar").launcher);
+        desk.click(x, y);
+        assert!(desk.wm.launcher_menu().is_some());
+        assert!(desk.wm.control_center().is_none());
+        desk.open_control_center();
+        assert!(desk.wm.launcher_menu().is_none(), "only one is ever open");
+
+        let bar = desk.wm.taskbar_layout().expect("taskbar").bar;
+        desk.press(bar.x() + bar.width() / 2, bar.y() + 10, MouseButton::Right);
+        assert!(desk.wm.context_menu().is_some());
+        assert!(desk.wm.control_center().is_none());
+        desk.key("Escape", true);
+
+        desk.open_control_center();
+        desk.chord(&["AltLeft"], "Tab");
+        assert!(desk.wm.control_center().is_none());
+    }
+
+    #[test]
+    fn the_calendar_steps_through_months_and_today_brings_this_one_back() {
+        let mut desk = calendar_desk(Theme::default());
+        desk.open_control_center();
+        desk.click_control(ControlPart::NextMonth);
+        assert_eq!(desk.shown_month(), "January 2027");
+        desk.click_control(ControlPart::NextMonth);
+        assert_eq!(desk.shown_month(), "February 2027");
+        for _ in 0..4 {
+            desk.click_control(ControlPart::PreviousMonth);
+        }
+        assert_eq!(desk.shown_month(), "October 2026");
+        desk.click_control(ControlPart::Today);
+        assert_eq!(desk.shown_month(), "December 2026");
+
+        // A button acts on release over it: pressed and slid off, it is
+        // let go.
+        let layout = desk.wm.control_center_layout().expect("open");
+        let (x, y) = middle(layout.part(ControlPart::NextMonth));
+        desk.down(x, y);
+        assert_eq!(desk.wm.pressed_control(), Some(ControlPart::NextMonth));
+        desk.move_to(x, y + 100);
+        assert_eq!(desk.wm.pressed_control(), None);
+        desk.up(x, y + 100);
+        assert_eq!(desk.shown_month(), "December 2026");
+        assert!(desk.wm.control_center().is_some());
+        assert_eq!(desk.wm.cursor(), "default", "over a day");
+        desk.move_to(x, y);
+        assert_eq!(desk.wm.cursor(), "pointer");
+        assert_eq!(
+            desk.wm.control_center().and_then(ControlCenter::hovered),
+            Some(ControlPart::NextMonth)
+        );
+    }
+
+    #[test]
+    fn the_calendar_follows_the_clock_into_a_new_month() {
+        let mut desk = calendar_desk(Theme::default());
+        desk.open_control_center();
+        desk.wm.take_damage();
+        desk.wm
+            .set_clock("09:42", "Friday, 11 December 2026", TODAY);
+        assert!(
+            desk.wm.take_damage().iter().all(|rect| rect.height() < 60),
+            "the clock alone"
+        );
+        // 1 January 2027.
+        desk.wm
+            .set_clock("00:00", "Friday, 1 January 2027", TODAY + 21);
+        assert_eq!(desk.shown_month(), "January 2027");
+        assert_eq!(desk.wm.today(), TODAY + 21);
+        let card = desk.wm.control_center_layout().expect("open").card;
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.contains(card.x(), card.y()))
+        );
+
+        // Open on another month, it stays there.
+        desk.click_control(ControlPart::PreviousMonth);
+        desk.wm
+            .set_clock("00:00", "Saturday, 2 January 2027", TODAY + 22);
+        assert_eq!(desk.shown_month(), "December 2026");
+    }
+
+    #[test]
+    fn the_quick_controls_switch_the_scheme_and_the_sound_live() {
+        let mut desk = calendar_desk(Theme::Mode(ColorScheme::Light));
+        desk.open_control_center();
+        assert_eq!(
+            desk.click_control(ControlPart::Appearance),
+            Some(ShellAction::SetColorScheme(ColorScheme::Dark))
+        );
+        desk.wm.set_theme(Theme::Mode(ColorScheme::Dark));
+        assert!(
+            desk.wm.control_center().is_some(),
+            "it stays open, restyled"
+        );
+        assert_eq!(
+            desk.click_control(ControlPart::Appearance),
+            Some(ShellAction::SetColorScheme(ColorScheme::Light))
+        );
+
+        assert!(!desk.wm.is_muted());
+        desk.wm.take_damage();
+        assert_eq!(
+            desk.click_control(ControlPart::Audio),
+            Some(ShellAction::SetMuted(true))
+        );
+        assert!(desk.wm.is_muted());
+        let card = desk.wm.control_center_layout().expect("open").card;
+        assert!(
+            desk.wm
+                .take_damage()
+                .iter()
+                .any(|rect| rect.contains(card.x(), card.y()))
+        );
+        assert_eq!(
+            desk.click_control(ControlPart::Audio),
+            Some(ShellAction::SetMuted(false))
+        );
+        assert!(!desk.wm.is_muted());
+    }
+
+    #[test]
+    fn the_open_control_center_runs_nothing_by_itself() {
+        let mut desk = calendar_desk(Theme::default());
+        desk.open_control_center();
+        assert!(!desk.wm.has_active_animations());
+        assert_idle(&mut desk);
+        assert!(desk.wm.control_center().is_some());
+    }
+
+    // ---- Screenshots ---------------------------------------------------------
+
+    #[test]
+    fn print_screen_takes_the_whole_screen_at_once() {
+        let mut desk = Desk::new(Theme::default());
+        assert_eq!(
+            desk.chord(&[], "PrintScreen"),
+            Some(ShellAction::Screenshot(None))
+        );
+        assert!(!desk.wm.is_selecting_region());
+    }
+
+    #[test]
+    fn the_control_centers_screenshot_closes_it_and_starts_a_region() {
+        let mut desk = calendar_desk(Theme::default());
+        desk.open_control_center();
+        assert_eq!(desk.click_control(ControlPart::Screenshot), None);
+        assert!(desk.wm.control_center().is_none());
+        assert!(desk.wm.is_selecting_region());
+        assert_eq!(desk.wm.cursor(), "crosshair");
+    }
+
+    #[test]
+    fn ctrl_shift_4_selects_a_region_that_the_apps_beneath_never_see() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Browser");
+        let client = desk.wm.client_area(id).expect("client");
+        let (x, y) = (client.x() + 20, client.y() + 20);
+        assert_eq!(desk.move_to(x, y), Some(desk.to_app(id, x, y)));
+
+        // The key, whichever character Shift makes it type.
+        desk.key("ControlLeft", true);
+        desk.key("ShiftLeft", true);
+        assert_eq!(desk.key("Digit4", true), None);
+        assert!(desk.wm.is_selecting_region());
+        assert_eq!(desk.wm.cursor(), "crosshair");
+        assert_eq!(desk.wm.take_damage(), [Rect::new_clamped(0, 0, 1280, 800)]);
+
+        assert_eq!(desk.down(x, y), None);
+        assert_eq!(desk.move_to(x + 200, y + 100), None);
+        assert_eq!(
+            desk.wm.region_selection(),
+            Some(Rect::new_clamped(x, y, 200, 100))
+        );
+        let badge = desk.wm.region_badge(REGION_BADGE_MAX_WIDTH).expect("badge");
+        assert_eq!(badge.y(), y + 100 + 8, "under the selection");
+        assert_eq!(badge.right(), x + 200, "at its right edge");
+        // Redrawn where it was and is, never the whole screen.
+        desk.move_to(x + 220, y + 110);
+        let damage = desk.wm.take_damage();
+        assert!(damage.iter().all(|rect| rect.width() < 400), "{damage:?}");
+        assert_eq!(
+            desk.wm.handle_input(
+                &InputEvent::Wheel {
+                    x: 5,
+                    y: 5,
+                    dx: 0,
+                    dy: 3,
+                    continuous: false
+                },
+                desk.now
+            ),
+            None
+        );
+
+        assert_eq!(
+            desk.up(x + 240, y + 120),
+            Some(ShellAction::Screenshot(Some(Rect::new_clamped(
+                x, y, 240, 120
+            ))))
+        );
+        assert!(!desk.wm.is_selecting_region());
+        assert_eq!(desk.wm.cursor(), "default", "over the window's app");
+        // The releases of the keys the app saw pressed still reach it.
+        assert_eq!(
+            desk.key("ShiftLeft", false),
+            Some(ShellAction::Key { window: id })
+        );
+        assert_eq!(
+            desk.key("ControlLeft", false),
+            Some(ShellAction::Key { window: id })
+        );
+        assert_eq!(desk.wm.take_damage(), [Rect::new_clamped(0, 0, 1280, 800)]);
+    }
+
+    #[test]
+    fn a_region_is_kept_on_the_screen_and_its_badge_never_leaves_it() {
+        let mut desk = Desk::new(Theme::default());
+        desk.chord(&["ControlRight", "ShiftRight"], "Digit4");
+        desk.down(1200, 700);
+        desk.move_to(4000, 4000);
+        assert_eq!(
+            desk.wm.region_selection(),
+            Some(Rect::new_clamped(1200, 700, 80, 100))
+        );
+        let badge = desk.wm.region_badge(REGION_BADGE_MAX_WIDTH).expect("badge");
+        let screen = Rect::new_clamped(0, 0, 1280, 800);
+        assert_eq!(badge.intersect(screen), Some(badge));
+        assert!(badge.y() < 700, "over the selection, with no room under it");
+        // Dragged up and left of where it started, it is the same.
+        desk.move_to(1100, 600);
+        assert_eq!(
+            desk.wm.region_selection(),
+            Some(Rect::new_clamped(1100, 600, 100, 100))
+        );
+        // Filling the screen, the badge is inside it.
+        desk.move_to(0, 0);
+        let badge = desk.wm.region_badge(REGION_BADGE_MAX_WIDTH).expect("badge");
+        assert_eq!(badge.intersect(screen), Some(badge));
+        assert_eq!(
+            desk.up(0, 0),
+            Some(ShellAction::Screenshot(Some(Rect::new_clamped(
+                0, 0, 1200, 700
+            ))))
+        );
+    }
+
+    #[test]
+    fn escape_a_secondary_press_or_a_slip_cancels_a_region_screenshot() {
+        let mut desk = Desk::new(Theme::default());
+        let start = |desk: &mut Desk| {
+            desk.chord(&["ControlLeft", "ShiftLeft"], "Digit4");
+            assert!(desk.wm.is_selecting_region());
+        };
+
+        start(&mut desk);
+        desk.down(100, 100);
+        desk.move_to(300, 300);
+        assert_eq!(desk.key("Escape", true), None);
+        assert!(!desk.wm.is_selecting_region());
+        assert_eq!(desk.up(300, 300), None, "nothing taken");
+
+        start(&mut desk);
+        assert_eq!(desk.press(100, 100, MouseButton::Right), None);
+        assert!(!desk.wm.is_selecting_region());
+
+        start(&mut desk);
+        desk.down(100, 100);
+        desk.move_to(103, 140);
+        assert_eq!(desk.up(103, 140), None, "under 4 pixels across");
+        assert!(!desk.wm.is_selecting_region());
+
+        // `PrintScreen` midway takes the whole screen, without the overlay.
+        start(&mut desk);
+        desk.down(100, 100);
+        assert_eq!(
+            desk.key("PrintScreen", true),
+            Some(ShellAction::Screenshot(None))
+        );
+        assert!(!desk.wm.is_selecting_region());
+
+        // Someone else taking over ends it.
+        start(&mut desk);
+        desk.wm.reset_input();
+        assert!(!desk.wm.is_selecting_region());
+        assert_eq!(desk.wm.cursor(), "default");
+    }
+
+    #[test]
+    fn sliding_off_a_held_control_center_button_damages_and_updates_hover_on_release() {
+        let mut desk = calendar_desk(Theme::default());
+        desk.open_control_center();
+        let layout = desk.wm.control_center_layout().expect("open");
+        let audio = layout.part(ControlPart::Audio);
+        let appearance = layout.part(ControlPart::Appearance);
+        let (ax, ay) = (
+            audio.x() + audio.width() / 2,
+            audio.y() + audio.height() / 2,
+        );
+        let (tx, ty) = (
+            appearance.x() + appearance.width() / 2,
+            appearance.y() + appearance.height() / 2,
+        );
+
+        desk.move_to(ax, ay);
+        desk.down(ax, ay);
+        assert_eq!(desk.wm.pressed_control(), Some(ControlPart::Audio));
+        let _ = desk.wm.take_damage();
+
+        // Sliding off the held button clears pressed state and queues popup damage.
+        desk.move_to(tx, ty);
+        assert_eq!(desk.wm.pressed_control(), None);
+        assert!(
+            !desk.wm.take_damage().is_empty(),
+            "sliding off a held control button must redraw it"
+        );
+
+        // Releasing over another button does not trigger Audio and refreshes hover.
+        assert_eq!(desk.up(tx, ty), None);
+        assert_eq!(
+            desk.wm.control_center().and_then(ControlCenter::hovered),
+            Some(ControlPart::Appearance)
+        );
+
+        // Hiding the clock via live theme update closes the Control Center.
+        desk.wm.set_theme(Theme::Config(Box::new(ThemeConfig {
+            clock: Some(false),
+            ..ThemeConfig::default()
+        })));
+        assert!(desk.wm.control_center().is_none());
+    }
+
+    #[test]
+    fn control_center_keeps_quick_controls_on_screen_for_short_viewports() {
+        // Medium-short viewport: day rows compress so calendar and controls all fit.
+        let mut medium = Desk::new(Theme::default());
+        medium.wm.resize_viewport(800, 380);
+        let layout = medium.open_control_center();
+        let work = medium.wm.work_area();
+        assert_eq!(layout.card.intersect(work), Some(layout.card));
+        let cal = layout.calendar.expect("calendar still fits compressed");
+        assert!(cal.day_height < DAY_CELL.1);
+        for part in [
+            ControlPart::Appearance,
+            ControlPart::Audio,
+            ControlPart::Screenshot,
+        ] {
+            let rect = layout.part(part);
+            assert_eq!(rect.intersect(work), Some(rect), "{part:?} on screen");
+        }
+
+        // Very short viewport (800x300): drops calendar grid so quick controls fit.
+        let mut short = Desk::new(Theme::default());
+        short.wm.resize_viewport(800, 300);
+        let layout = short.open_control_center();
+        let work = short.wm.work_area();
+        assert_eq!(layout.card.intersect(work), Some(layout.card));
+        assert!(layout.calendar.is_none());
+        for part in [
+            ControlPart::Appearance,
+            ControlPart::Audio,
+            ControlPart::Screenshot,
+        ] {
+            let rect = layout.part(part);
+            assert_eq!(rect.intersect(work), Some(rect), "{part:?} on screen");
+        }
+        assert_eq!(
+            short.click_control(ControlPart::Audio),
+            Some(ShellAction::SetMuted(true))
+        );
     }
 }

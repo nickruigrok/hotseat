@@ -1710,6 +1710,7 @@ impl WindowManager {
         highlight_first: bool,
     ) {
         self.close_context_menu();
+        self.close_control_center();
         let lines = grouped(groups);
         let work = self.work_area();
         let entries: Vec<MenuEntry<'_, usize>> = (0..)

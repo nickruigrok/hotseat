@@ -500,6 +500,21 @@ impl DesktopDir {
         claim(UNTITLED, false, |name| self.write_new(&dir, name, &[]))
     }
 
+    /// Saves the PNG `png` as `stem.png`, or the first free
+    /// `stem 2.png`, `stem 3.png`...; returns its name. The desktop's
+    /// folder is made if it isn't there.
+    ///
+    /// # Errors
+    ///
+    /// When it can't be saved.
+    pub fn save_png(&self, stem: &str, png: &[u8]) -> io::Result<String> {
+        let stem = plain_name(stem)?;
+        let filename = format!("{stem}.png");
+        let _ = plain_name(&filename)?;
+        let dir = self.open(true)?;
+        claim(&filename, false, |name| self.write_new(&dir, name, png))
+    }
+
     /// Renames `from` to `to`, both plain names in the folder, never
     /// replacing what is called `to`.
     ///
@@ -1483,6 +1498,36 @@ mod tests {
     }
 
     #[test]
+    fn screenshots_are_saved_numbered_readable_and_never_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = Home::new("screenshot");
+        let desktop = home.desktop_dir();
+        let stem = "Screenshot 2026-12-11 at 14.05.09";
+        // The desktop's folder is made for the first.
+        assert_eq!(
+            desktop.save_png(stem, b"first").expect("saved"),
+            "Screenshot 2026-12-11 at 14.05.09.png"
+        );
+        assert_eq!(
+            desktop.save_png(stem, b"second").expect("saved"),
+            "Screenshot 2026-12-11 at 14.05.09 2.png"
+        );
+        let target = home.outside().join("kept");
+        fs::write(&target, "kept").expect("writes");
+        symlink(&target, home.desktop().join(format!("{stem} 3.png"))).expect("symlink");
+        assert_eq!(
+            desktop.save_png(stem, b"fourth").expect("saved"),
+            "Screenshot 2026-12-11 at 14.05.09 4.png"
+        );
+        assert_eq!(fs::read_to_string(&target).expect("kept"), "kept");
+        let saved = home.desktop().join(format!("{stem} 4.png"));
+        assert_eq!(fs::read(&saved).expect("saved"), b"fourth");
+        let mode = fs::metadata(&saved).expect("saved").permissions().mode();
+        assert_eq!(mode & 0o777 & !0o022, 0o644 & !0o022, "{mode:o}");
+    }
+
+    #[test]
     fn a_terminal_opens_only_in_a_real_folder_in_the_home() {
         let home = Home::new("terminal");
         home.with(&[("notes.md", "notes")]);
@@ -2243,5 +2288,15 @@ mod tests {
         assert!(!files.join("a.txt").exists());
         assert!(home.0.join("home/.local/share/Trash/files/a.txt").is_file());
         assert!(home.outside().join("x.txt").is_file());
+    }
+
+    #[test]
+    fn save_png_rejects_path_separators() {
+        let home = Home::new("save-png-plain");
+        let desktop = home.desktop_dir();
+        for bad in ["../escape", "sub/shot", ""] {
+            let err = desktop.save_png(bad, b"png").expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
     }
 }

@@ -30,6 +30,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2278,7 +2279,8 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         .a11y
         .clone()
         .unwrap_or_else(|| Arc::new(AtSpi::new(config.runtime_dir.join(init::SESSION_BUS))));
-    let mut session = Session::new(Arc::new(Arbiter::default()), audio_switch(&encoder, config))
+    let audio = audio_switch(&encoder, &compositor.mute_flag(), config);
+    let mut session = Session::new(Arc::new(Arbiter::default()), audio)
         .with_jobs(jobs_out)
         .with_a11y(a11y)
         .with_shell(config.files(), chosen_theme, saves);
@@ -2595,10 +2597,16 @@ fn bind_x11(xwayland: &XWaylandConfig, user: Option<SeatUser>) -> Option<(X11Soc
     }
 }
 
-/// Turns the virtual speaker on and off: a no-op where there is none.
+/// Turns the virtual speaker on and off, silent while `muted` is set: a
+/// no-op where there is none.
 #[cfg(target_os = "linux")]
-fn audio_switch(encoder: &Arc<EncoderPipeline>, config: &GuestConfig) -> Box<dyn FnMut(bool)> {
+fn audio_switch(
+    encoder: &Arc<EncoderPipeline>,
+    muted: &Arc<AtomicBool>,
+    config: &GuestConfig,
+) -> Box<dyn FnMut(bool)> {
     let encoder = Arc::clone(encoder);
+    let muted = Arc::clone(muted);
     let runtime_dir = config.runtime_dir.clone();
     let home = config.home.clone();
     let user = config.user;
@@ -2609,6 +2617,7 @@ fn audio_switch(encoder: &Arc<EncoderPipeline>, config: &GuestConfig) -> Box<dyn
         } else if speaker.is_none() {
             speaker = Some(crate::audio::Speaker::start(
                 Arc::clone(&encoder),
+                Arc::clone(&muted),
                 &runtime_dir,
                 &home,
                 user,
@@ -2618,7 +2627,11 @@ fn audio_switch(encoder: &Arc<EncoderPipeline>, config: &GuestConfig) -> Box<dyn
 }
 
 #[cfg(not(target_os = "linux"))]
-fn audio_switch(_encoder: &Arc<EncoderPipeline>, _config: &GuestConfig) -> Box<dyn FnMut(bool)> {
+fn audio_switch(
+    _encoder: &Arc<EncoderPipeline>,
+    _muted: &Arc<AtomicBool>,
+    _config: &GuestConfig,
+) -> Box<dyn FnMut(bool)> {
     Box::new(|on| {
         if on {
             tracing::info!("the virtual speaker needs Linux; the Seat stays silent");

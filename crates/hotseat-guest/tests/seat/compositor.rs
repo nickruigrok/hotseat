@@ -14,12 +14,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, SendError, Sender, bounded, unbounded};
+use hotseat_guest::damage::Rect;
 use hotseat_guest::encoder::EncoderPipeline;
 use hotseat_guest::file_uri;
 use hotseat_guest::files_app::FilesView;
 use hotseat_guest::settings::SettingsView;
-use hotseat_guest::shell::DesktopDir;
-use hotseat_guest::shell::wm::{DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH};
+use hotseat_guest::shell::wm::{ControlPart, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH};
+use hotseat_guest::shell::{DesktopDir, WindowManager};
 use hotseat_guest::shell_ipc::ShellInfo;
 use hotseat_guest::ui::tokens::{CARD_INSET, TITLEBAR_HEIGHT};
 use hotseat_guest::ui::window;
@@ -3328,6 +3329,7 @@ fn an_app_names_a_standard_cursor_and_viewers_get_its_css_name() {
     assert_eq!(css_cursors(&seat), Vec::<String>::new());
     // Off the app, the shell's cursor shows again.
     seat.input(InputEvent::PointerMove { x: 1, y: 1 });
+    client.roundtrip();
     assert_eq!(css_cursors(&seat), ["default"]);
 }
 
@@ -3489,4 +3491,289 @@ fn a_built_in_app_draws_redraws_on_a_click_and_exits_on_close() {
         assert_eq!(app.join().expect("no panic"), Ok(()));
     }
     assert_eq!(sizes[0], sizes[1], "the same window in screen pixels");
+}
+
+/// The screenshots saved on `home`'s desktop, by name.
+fn screenshots(home: &DesktopHome) -> Vec<(String, Vec<u8>)> {
+    let mut shots: Vec<(String, Vec<u8>)> = std::fs::read_dir(home.0.join("Desktop"))
+        .expect("desktop")
+        .map(|entry| entry.expect("entry").path())
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_owned();
+            let shot = name.starts_with("Screenshot ")
+                && path.extension().is_some_and(|extension| extension == "png");
+            shot.then(|| (name, std::fs::read(&path).expect("reads")))
+        })
+        .collect();
+    shots.sort();
+    shots
+}
+
+/// The image the host heard was copied, waiting a little for it.
+fn copied_image(seat: &Seat) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        seat.with(|_| ());
+        let copied = seat.messages.try_iter().find_map(|message| match message {
+            GuestMessage::Stream(StreamFrame::Clipboard { mime, data }) if mime == "image/png" => {
+                Some(data)
+            }
+            _ => None,
+        });
+        if copied.is_some() {
+            return copied;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+#[test]
+fn print_screen_saves_the_whole_screen_to_the_desktop_and_copies_it() {
+    let viewport = Viewport::default();
+    let seat = Seat::start(viewport);
+    let home = DesktopHome::new();
+    home.show(&seat);
+    key(&seat, "PrintScreen", true);
+    key(&seat, "PrintScreen", false);
+
+    let shots = screenshots(&home);
+    let [(name, png)] = shots.as_slice() else {
+        panic!("one screenshot: {shots:?}");
+    };
+    assert_eq!(
+        name.len(),
+        "Screenshot 2026-12-11 at 14.05.09.png".len(),
+        "{name}"
+    );
+    let image = tiny_skia::Pixmap::decode_png(png).expect("a PNG");
+    assert_eq!(
+        (image.width(), image.height()),
+        (u32::from(viewport.width), u32::from(viewport.height))
+    );
+    assert!(image.pixels().iter().all(|pixel| pixel.alpha() == 255));
+    assert_eq!(copied_image(&seat).as_ref(), Some(png));
+    assert_eq!(toast(&seat).as_deref(), Some("Saved screenshot to Desktop"));
+    // The desktop shows it at once, and a paste in an app pastes it.
+    assert_eq!(
+        seat.with(|compositor| compositor.clipboard()),
+        None,
+        "an image"
+    );
+}
+
+#[test]
+fn a_region_screenshot_is_the_screen_without_its_overlay_at_the_screens_full_scale() {
+    let viewport = Viewport {
+        width: 800,
+        height: 600,
+        dpr: 2.0,
+    };
+    let seat = Seat::start(viewport);
+    let home = DesktopHome::new();
+    home.show(&seat);
+    // The whole screen first, with no overlay at all.
+    key(&seat, "PrintScreen", true);
+    key(&seat, "PrintScreen", false);
+    let shots = screenshots(&home);
+    let [(_, whole)] = shots.as_slice() else {
+        panic!("one screenshot: {shots:?}");
+    };
+    let whole = tiny_skia::Pixmap::decode_png(whole).expect("a PNG");
+    assert_eq!((whole.width(), whole.height()), (1600, 1200), "at 2x");
+
+    // A region with no room for its size badge over or under it, which so
+    // shows inside it, over the taskbar.
+    key(&seat, "ControlLeft", true);
+    key(&seat, "ShiftLeft", true);
+    key(&seat, "Digit4", true);
+    let button = MouseButton::Left;
+    seat.input(InputEvent::PointerDown {
+        x: 200,
+        y: 10,
+        button,
+    });
+    seat.input(InputEvent::PointerMove { x: 450, y: 300 });
+    seat.input(InputEvent::PointerMove { x: 700, y: 590 });
+    // The screen is drawn with the overlay before it is let go.
+    seat.with(|compositor| compositor.screenshot().map(drop))
+        .expect("drawn");
+    seat.input(InputEvent::PointerUp {
+        x: 700,
+        y: 590,
+        button,
+    });
+    key(&seat, "Digit4", false);
+    key(&seat, "ShiftLeft", false);
+    key(&seat, "ControlLeft", false);
+    let shots = screenshots(&home);
+    let taken = shots
+        .iter()
+        .map(|(_, png)| tiny_skia::Pixmap::decode_png(png).expect("a PNG"))
+        .find(|image| image.width() != whole.width())
+        .expect("the region");
+    assert_eq!(
+        (taken.width(), taken.height()),
+        (1000, 1160),
+        "every pixel at 2x"
+    );
+
+    // Where the badge showed, along the taskbar, below the first one's
+    // toast: as the whole screen showed it.
+    let band = |image: &tiny_skia::Pixmap, (x, y): (i32, i32)| {
+        let area = tiny_skia::IntRect::from_xywh(2 * x, 2 * y, 2 * 500, 2 * 40).expect("area");
+        image.clone_rect(area).expect("inside").data().to_vec()
+    };
+    assert!(
+        band(&taken, (0, 548 - 10)) == band(&whole, (200, 548)),
+        "no scrim, border or badge in the screenshot"
+    );
+}
+
+#[test]
+fn a_tiny_drag_or_escape_saves_no_screenshot() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    home.show(&seat);
+    let button = MouseButton::Left;
+    for cancel in [true, false] {
+        key(&seat, "ControlLeft", true);
+        key(&seat, "ShiftLeft", true);
+        key(&seat, "Digit4", true);
+        seat.input(InputEvent::PointerDown {
+            x: 300,
+            y: 300,
+            button,
+        });
+        seat.input(InputEvent::PointerMove { x: 302, y: 400 });
+        if cancel {
+            key(&seat, "Escape", true);
+        }
+        seat.input(InputEvent::PointerUp {
+            x: 302,
+            y: 400,
+            button,
+        });
+        key(&seat, "ShiftLeft", false);
+        key(&seat, "ControlLeft", false);
+    }
+    assert_eq!(screenshots(&home), []);
+    assert_eq!(copied_image(&seat), None);
+    assert_eq!(toast(&seat), None);
+}
+
+/// Clicks the middle of `rect` on the Seat.
+fn click_rect(seat: &Seat, rect: Rect) {
+    let x = u16::try_from(rect.x() + rect.width() / 2).expect("x");
+    let y = u16::try_from(rect.y() + rect.height() / 2).expect("y");
+    let button = MouseButton::Left;
+    seat.input(InputEvent::PointerMove { x, y });
+    seat.input(InputEvent::PointerDown { x, y, button });
+    seat.input(InputEvent::PointerUp { x, y, button });
+}
+
+#[test]
+fn the_control_center_mutes_the_speaker_and_switches_the_scheme_as_settings_does() {
+    let viewport = Viewport::default();
+    let seat = Seat::start(viewport);
+    // Where the guest draws the clock and the Control Center.
+    let mut desk = WindowManager::new(
+        viewport.width,
+        viewport.height,
+        Theme::default(),
+        SeatMode::Agent,
+    );
+    let clock = desk
+        .taskbar_layout()
+        .and_then(|layout| layout.clock)
+        .expect("clock");
+    let at = |rect: Rect| InputEvent::PointerDown {
+        x: u16::try_from(rect.x() + 1).expect("x"),
+        y: u16::try_from(rect.y() + 1).expect("y"),
+        button: MouseButton::Left,
+    };
+    desk.handle_input(&at(clock), Instant::now());
+    let layout = desk.control_center_layout().expect("open");
+
+    let muted = seat.with(|compositor| compositor.mute_flag());
+    click_rect(&seat, clock);
+    click_rect(&seat, layout.part(ControlPart::Audio));
+    assert!(
+        muted.load(Ordering::Acquire),
+        "the speaker is muted at once"
+    );
+    click_rect(&seat, layout.part(ControlPart::Audio));
+    assert!(!muted.load(Ordering::Acquire));
+
+    click_rect(&seat, layout.part(ControlPart::Appearance));
+    assert_eq!(
+        seat.with(Compositor::take_theme_choice),
+        Some(Theme::Mode(ColorScheme::Dark)),
+        "for the session to show and save, as Settings' choice is"
+    );
+}
+
+#[test]
+fn ctrl_shift_4_over_an_app_switches_cursor_to_crosshair_immediately() {
+    use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
+    use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let _surface = open_red_window(&mut client);
+    let window = only_window(&seat);
+    let (x, y) = at(&window, 20, 20);
+
+    let qh = client.queue.handle();
+    let manager: WpCursorShapeManagerV1 = client
+        .globals
+        .bind(&qh, 1..=1, ())
+        .expect("wp_cursor_shape_manager_v1");
+    let pointer = client.seat.get_pointer(&qh, ());
+    let device = manager.get_pointer(&pointer, &qh, ());
+    let css_cursors = |seat: &Seat| {
+        seat.with(|_| ());
+        seat.messages
+            .try_iter()
+            .filter_map(|message| match message {
+                GuestMessage::Stream(StreamFrame::Cursor {
+                    image: CursorImage::Css(name),
+                    ..
+                }) => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Pointer enters the app, which sets a text I-beam cursor shape.
+    seat.input(InputEvent::PointerMove { x, y });
+    client.roundtrip();
+    css_cursors(&seat);
+    device.set_shape(client.app.enter_serial, Shape::Text);
+    client.roundtrip();
+    assert_eq!(css_cursors(&seat), ["text"]);
+
+    // Pressing Ctrl+Shift+4 leaves the app immediately so crosshair shows before moving.
+    client.app.pointer.clear();
+    key(&seat, "ControlLeft", true);
+    key(&seat, "ShiftLeft", true);
+    key(&seat, "Digit4", true);
+    client.roundtrip();
+    assert!(
+        !client.app.pointer.is_empty()
+            && client
+                .app
+                .pointer
+                .iter()
+                .all(|event| matches!(event, PointerEvent::Leave)),
+        "pointer left the app: {:?}",
+        client.app.pointer
+    );
+    assert_eq!(css_cursors(&seat), ["crosshair"]);
+
+    key(&seat, "Escape", true);
+    key(&seat, "Escape", false);
+    key(&seat, "Digit4", false);
+    key(&seat, "ShiftLeft", false);
+    key(&seat, "ControlLeft", false);
 }

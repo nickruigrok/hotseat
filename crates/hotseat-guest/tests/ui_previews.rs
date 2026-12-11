@@ -181,7 +181,7 @@ const CROWD: [(&str, &str); 6] = [
 fn desktop(scheme: ColorScheme, start: Start, extra: &[(&str, &str)]) -> Pixmap {
     let (width, height) = (1440, 900);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Agent);
-    wm.set_clock("09:41", "Friday, 11 December 2026");
+    wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
     wm.set_apps(vec![
         app("chromium", "Chromium", "Browse the web"),
         app("hotseat-files", "Files", "Your files folder"),
@@ -429,7 +429,7 @@ fn files(
 fn desktop_files(home: &SampleHome, scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Agent);
-    wm.set_clock("09:41", "Friday, 11 December 2026");
+    wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
     for (title, app_id) in [
         ("New Tab - Chromium", "chromium"),
         ("seat@hotseat: ~", "foot"),
@@ -466,7 +466,7 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
     wm.measure_menus_with(text());
-    wm.set_clock("09:41", "Friday, 11 December 2026");
+    wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
     wm.set_apps(vec![
         app("chromium", "Chromium", "Browse the web"),
         handler(
@@ -581,7 +581,7 @@ fn desktop_drag(scheme: ColorScheme) -> Pixmap {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
     wm.measure_menus_with(text());
-    wm.set_clock("09:41", "Friday, 11 December 2026");
+    wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
     let item = |name: &str, kind: DesktopKind| DesktopItem::new(name, kind);
     wm.set_desktop(
         PathBuf::from("/home/seat/Desktop"),
@@ -642,7 +642,7 @@ fn taskbar_desk(scheme: ColorScheme) -> WindowManager {
     let (width, height) = (1280, 800);
     let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
     wm.measure_menus_with(text());
-    wm.set_clock("09:41", "Friday, 11 December 2026");
+    wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
     wm.set_apps(vec![
         app("chromium", "Chromium", "Browse the web"),
         app("hotseat-files", "Files", "Your files folder"),
@@ -761,6 +761,60 @@ fn desktop_properties(scheme: ColorScheme) -> Pixmap {
     render_all(&wm)
 }
 
+/// The clock clicked: the Control Center open on this month, the pointer
+/// on its Screenshot button.
+fn control_center(scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    let now = Instant::now();
+    let clock = wm
+        .taskbar_layout()
+        .and_then(|layout| layout.clock)
+        .expect("clock");
+    click(&mut wm, clock, MouseButton::Left, now);
+    let layout = wm
+        .control_center_layout()
+        .expect("the Control Center is open");
+    let screenshot = layout.screenshot;
+    let x = u16::try_from(screenshot.x() + screenshot.width() / 2).expect("x");
+    let y = u16::try_from(screenshot.y() + screenshot.height() / 2).expect("y");
+    wm.handle_input(&InputEvent::PointerMove { x, y }, now);
+    wm.finish_animations();
+    render_all(&wm)
+}
+
+/// `Ctrl+Shift+4`, then a drag selecting a region over the windows, its
+/// size in the badge under it.
+fn screenshot_region(scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    let now = Instant::now();
+    let key = |wm: &mut WindowManager, code: &str, down: bool| {
+        let code = code.to_owned();
+        let event = if down {
+            InputEvent::KeyDown { keysym: 0, code }
+        } else {
+            InputEvent::KeyUp { keysym: 0, code }
+        };
+        wm.handle_input(&event, now);
+    };
+    key(&mut wm, "ControlLeft", true);
+    key(&mut wm, "ShiftLeft", true);
+    key(&mut wm, "Digit4", true);
+    assert!(wm.is_selecting_region());
+    let button = MouseButton::Left;
+    wm.handle_input(
+        &InputEvent::PointerDown {
+            x: 320,
+            y: 180,
+            button,
+        },
+        now,
+    );
+    wm.handle_input(&InputEvent::PointerMove { x: 960, y: 580 }, now);
+    assert_eq!(wm.cursor(), "crosshair");
+    wm.finish_animations();
+    render_all(&wm)
+}
+
 #[test]
 fn render_ui_previews() {
     let out = std::env::var_os("HOTSEAT_RENDER_PREVIEWS_DIR").map(PathBuf::from);
@@ -828,6 +882,11 @@ fn render_ui_previews() {
         previews.push((
             format!("desktop-properties-{name}.png"),
             desktop_properties(scheme),
+        ));
+        previews.push((format!("control-center-{name}.png"), control_center(scheme)));
+        previews.push((
+            format!("screenshot-region-{name}.png"),
+            screenshot_region(scheme),
         ));
         for (file, pixmap) in previews {
             let first = pixmap.pixels().first().copied();

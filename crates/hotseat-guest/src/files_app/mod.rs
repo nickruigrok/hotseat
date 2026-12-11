@@ -26,6 +26,7 @@ use thiserror::Error;
 pub use view::FilesView;
 
 use crate::apps;
+use crate::calendar::civil_from_days;
 use crate::files::open_dir;
 use crate::shell_ipc::{self, ShellClient, ShellRequest};
 use crate::trash;
@@ -541,26 +542,6 @@ pub(crate) fn items(count: usize) -> String {
     } else {
         format!("{count} items")
     }
-}
-
-/// The proleptic Gregorian date `days` after 1 January 1970, as year,
-/// month and day (Howard Hinnant's `civil_from_days`).
-pub(crate) const fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days.saturating_add(719_468);
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
-    (year, month, day)
 }
 
 /// The `n`th name to try for `name`: itself, then "report 2.pdf",

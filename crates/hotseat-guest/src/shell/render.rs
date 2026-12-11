@@ -11,7 +11,9 @@
 //! drawn: they are small, so it is cheap. Window and popup shadows are
 //! blurred once per corner radius and scheme, and drawn as nine slices.
 //! The desktop's icons, on the wallpaper under the windows, and its
-//! context menus are drawn in [`desktop`].
+//! context menus are drawn in [`desktop`]; the clock's Control Center in
+//! [`control_center`], and a region screenshot's overlay in
+//! [`screenshot`].
 //!
 //! A new wallpaper or scheme crossfades over the old one, and a new accent
 //! eases in, while the compositor ticks the renderer; drawn without a
@@ -29,7 +31,9 @@
 //! screen's scale, 1 or 2 buffer pixels to each, with the wallpaper, its
 //! glass and the apps' pixels at that scale too, so a 2x screen is sharp.
 
+mod control_center;
 mod desktop;
+mod screenshot;
 
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -587,6 +591,7 @@ impl ShellRenderer {
             .map(|(_, layout)| layout.card)
             .into_iter()
             .chain(wm.switcher_layout().map(|(card, _)| card))
+            .chain(wm.control_center_layout().map(|layout| layout.card))
             .collect();
         self.glass.keep(&open);
         rects
@@ -694,8 +699,10 @@ fn popup_areas(wm: &WindowManager) -> impl Iterator<Item = Rect> {
     let switcher = wm
         .switcher_layout()
         .map(|(card, _)| card.outset(SHADOW_EXTENT));
+    let control_center = wm.control_center_layout().map(|layout| layout.area());
     menu.into_iter()
         .chain(switcher)
+        .chain(control_center)
         .chain(desktop::context_menu_area(wm))
 }
 
@@ -1472,11 +1479,13 @@ fn draw_scene(
     if wm.drawn_switcher().is_some() {
         draw_switcher(canvas, wm, shadows.popup(), glass, labels);
     }
+    control_center::draw_control_center(canvas, wm, shadows.popup(), glass, labels);
     desktop::draw_context_menu(canvas, wm, labels);
     draw_drag_ghost(canvas, wm, labels);
     draw_properties(canvas, wm, labels);
     draw_toast(canvas, wm, labels);
     draw_tooltip(canvas, wm, labels);
+    screenshot::draw_region_screenshot(canvas, wm, labels);
 }
 
 /// The toast at the foot of the work area, over everything, at the
@@ -1975,15 +1984,21 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
         draw_mode(canvas, wm, mode, labels);
     }
     if let Some(clock) = layout.clock {
-        if wm.hover() == Some(Hover::Clock) {
+        // Lit in the accent while its Control Center is open, as the
+        // launcher is while the Start menu is.
+        let open = wm.control_center().is_some();
+        if open {
+            canvas.fill_round(clock, item, with_alpha(palette.accent, ACCENT_SOFT));
+        } else if wm.hover() == Some(Hover::Clock) {
             canvas.fill_round(clock, item, palette.hover);
         }
-        if let Some(label) = labels.get(
-            wm.clock(),
-            CAPTION_STRONG.tabular(),
-            with_alpha(palette.text, 230),
-            clock.width(),
-        ) {
+        let color = if open {
+            palette.accent
+        } else {
+            with_alpha(palette.text, 230)
+        };
+        if let Some(label) = labels.get(wm.clock(), CAPTION_STRONG.tabular(), color, clock.width())
+        {
             let x = clock.x() + (clock.width() - label.width()) / 2;
             canvas.label_centered(label, x, clock.y() + clock.height() / 2);
         }
@@ -2505,7 +2520,7 @@ mod tests {
         let red = ColorU8::from_rgba(220, 20, 20, 255);
         // Larger than the client area: the rest must not spill out.
         wm.commit_client_buffer(id, solid_buffer(2000, 2000, red), &[]);
-        wm.set_clock("09:41", "Friday, 11 December 2026");
+        wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
         let mut renderer = renderer(&wm);
         let damage = wm.take_damage();
         renderer.render(&wm, &damage);
@@ -3325,7 +3340,7 @@ mod tests {
     fn the_mode_pill_and_the_clock_stand_apart_in_both_schemes() {
         for scheme in [ColorScheme::Light, ColorScheme::Dark] {
             let mut wm = WindowManager::new(800, 600, Theme::Mode(scheme), SeatMode::Agent);
-            wm.set_clock("09:41", "Friday, 11 December 2026");
+            wm.set_clock("09:41", "Friday, 11 December 2026", 20_798);
             let mut incremental = renderer(&wm);
             let damage = wm.take_damage();
             incremental.render(&wm, &damage);
