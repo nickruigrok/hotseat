@@ -51,6 +51,7 @@ use std::time::Duration;
 
 use hotseat_proto::{ColorScheme, Theme, ThemeConfig, ThemePalette, Viewport};
 use rustix::fs::{AtFlags, Mode, OFlags};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -87,7 +88,6 @@ const KEPT_LINE_BYTES: usize = 4096;
 /// Where in the home the saved theme is kept.
 const SETTINGS_DIRS: [&str; 2] = [".config", "hotseat"];
 const SETTINGS_FILE: &str = "settings.json";
-const SETTINGS_TEMP: &str = "settings.json.tmp";
 
 /// A request to the desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,17 +263,42 @@ pub fn yield_to_host(chosen: &Theme, update: &Theme) -> Theme {
 // ---- The saved theme ---------------------------------------------------------
 
 /// The choices saved in `home`, if there is a valid file of them the
-/// apps' `user` owns, without the host's own fields ([`chosen`]). Read
-/// without following symbolic links, so a link in the home can't point the
-/// guest at a file of root's, and without waiting on anything but a
-/// regular file.
+/// apps' `user` owns ([`load_config`]), without the host's own fields
+/// ([`chosen`]).
 #[must_use]
 pub fn load_theme(home: &Path, user: Option<SeatUser>) -> Option<Theme> {
+    load_config::<Theme>(home, user, SETTINGS_FILE, MAX_LINE_BYTES)
+        .as_ref()
+        .map(chosen)
+}
+
+/// Saves `theme` in `home` for the next boot ([`save_config`]).
+///
+/// # Errors
+///
+/// When the folder or file can't be written.
+pub fn save_theme(home: &Path, user: Option<SeatUser>, theme: &Theme) -> io::Result<()> {
+    save_config(home, user, SETTINGS_FILE, theme)
+}
+
+// ---- The person's config files ----------------------------------------------
+
+/// The value saved as JSON in the file `name` of the settings folder in
+/// `home`, if it is a regular file the apps' `user` owns, at most `max`
+/// bytes long and valid. Read without following symbolic links, so a link
+/// in the home can't point the guest at a file of root's, and without
+/// waiting on anything but a regular file.
+pub(crate) fn load_config<T: DeserializeOwned>(
+    home: &Path,
+    user: Option<SeatUser>,
+    name: &str,
+    max: usize,
+) -> Option<T> {
     let dir = settings_dir(home, user, false).ok()?;
     let file = File::from(
         rustix::fs::openat(
             &dir,
-            SETTINGS_FILE,
+            name,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
@@ -285,44 +310,54 @@ pub fn load_theme(home: &Path, user: Option<SeatUser>) -> Option<Theme> {
         return None;
     }
     let mut json = Vec::new();
-    file.take(u64::try_from(MAX_LINE_BYTES).ok()? + 1)
+    file.take(u64::try_from(max).ok()? + 1)
         .read_to_end(&mut json)
         .ok()?;
-    let theme = (json.len() <= MAX_LINE_BYTES)
+    let value = (json.len() <= max)
         .then(|| serde_json::from_slice(&json).ok())
         .flatten();
-    if theme.is_none() {
-        tracing::warn!("the saved desktop settings aren't valid; they are ignored");
+    if value.is_none() {
+        tracing::warn!(
+            file = name,
+            "a saved desktop file isn't valid; it is ignored"
+        );
     }
-    theme.as_ref().map(chosen)
+    value
 }
 
-/// Saves `theme` in `home` for the next boot: written to a new file the
-/// apps' `user` owns, then renamed over the last, and never through a
-/// symbolic link, as the guest writes as root into the user's home.
+/// Saves `value` as JSON in the file `name` of the settings folder in
+/// `home`: written to a new file the apps' `user` owns, then renamed over
+/// the last, and never through a symbolic link, as the guest writes as
+/// root into the user's home.
 ///
 /// # Errors
 ///
 /// When the folder or file can't be written.
-pub fn save_theme(home: &Path, user: Option<SeatUser>, theme: &Theme) -> io::Result<()> {
-    let json = serde_json::to_vec(theme)?;
+pub(crate) fn save_config<T: Serialize>(
+    home: &Path,
+    user: Option<SeatUser>,
+    name: &str,
+    value: &T,
+) -> io::Result<()> {
+    let json = serde_json::to_vec(value)?;
+    let temp = format!("{name}.tmp");
     let dir = settings_dir(home, user, true)?;
-    match rustix::fs::unlinkat(&dir, SETTINGS_TEMP, AtFlags::empty()) {
+    match rustix::fs::unlinkat(&dir, temp.as_str(), AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => {}
         Err(error) => return Err(error.into()),
     }
     let file = File::from(rustix::fs::openat(
         &dir,
-        SETTINGS_TEMP,
+        temp.as_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?);
     let saved = write_settings(&file, &json, user).and_then(|()| {
-        rustix::fs::renameat(&dir, SETTINGS_TEMP, &dir, SETTINGS_FILE).map_err(io::Error::from)
+        rustix::fs::renameat(&dir, temp.as_str(), &dir, name).map_err(io::Error::from)
     });
     if saved.is_err() {
         // Best effort: the next save removes it too.
-        let _ = rustix::fs::unlinkat(&dir, SETTINGS_TEMP, AtFlags::empty());
+        let _ = rustix::fs::unlinkat(&dir, temp.as_str(), AtFlags::empty());
     }
     saved
 }
@@ -814,7 +849,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".config/hotseat")).expect("dir");
         let target = elsewhere.join("target");
         std::fs::write(&target, "kept").expect("target");
-        for name in [SETTINGS_TEMP, SETTINGS_FILE] {
+        for name in ["settings.json.tmp", SETTINGS_FILE] {
             let link = home.join(".config/hotseat").join(name);
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&target, &link).expect("link");
@@ -904,7 +939,7 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert!(!home.join(".config/hotseat").join(SETTINGS_TEMP).exists());
+        assert!(!home.join(".config/hotseat/settings.json.tmp").exists());
 
         // Folders someone else owns are neither read nor written.
         let other = SeatUser {

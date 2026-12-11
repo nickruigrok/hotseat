@@ -212,17 +212,14 @@ impl FilesRoot {
     /// left out; `None` when none is left.
     #[must_use]
     pub fn uri_list(&self, paths: &[String]) -> Option<Vec<u8>> {
-        let mut list = Vec::new();
-        for path in paths {
-            let Ok(segments) = file_path_segments(path) else {
-                continue;
-            };
-            let path: PathBuf = std::iter::once(self.dir.as_os_str())
-                .chain(segments.iter().map(OsStr::new))
-                .collect();
-            list.extend_from_slice(file_uri::encode(&path).as_bytes());
-            list.extend_from_slice(b"\r\n");
-        }
+        let list = file_uri::uri_list(paths.iter().filter_map(|path| {
+            let segments = file_path_segments(path).ok()?;
+            Some(
+                std::iter::once(self.dir.as_os_str())
+                    .chain(segments.iter().map(OsStr::new))
+                    .collect::<PathBuf>(),
+            )
+        }));
         (!list.is_empty()).then_some(list)
     }
 

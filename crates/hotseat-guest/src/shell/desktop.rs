@@ -10,13 +10,14 @@
 //! regular file the apps' user owns, and a link is shown only when it
 //! resolves inside the folder, as what it points at.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, fchown};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use hotseat_proto::{FileOutcome, MAX_FILE_SEGMENT_LEN, file_path_segments};
 use rustix::fs::{
@@ -24,11 +25,13 @@ use rustix::fs::{
     statat, unlinkat,
 };
 use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
 
 use crate::apps::{self, AppEntry};
 use crate::files::FilesRoot;
 use crate::files_app::{Kind, MAX_NAME_ATTEMPTS, nth_name};
 use crate::init::SeatUser;
+use crate::shell_ipc;
 use crate::trash::{self, remove_at};
 use crate::ui::icons::Glyph;
 
@@ -45,6 +48,10 @@ const NEW_FOLDER: &str = "New folder";
 const SHORTCUT: &str = ".desktop";
 /// The Trash's icon's name: never a file's, so no file can take its place.
 pub const TRASH_ITEM_NAME: &str = "\0trash";
+/// Where the icons' places are kept in the person's settings folder, and
+/// the longest such file read: room for every icon's place many times.
+const LAYOUT_FILE: &str = "desktop.json";
+const MAX_LAYOUT_BYTES: usize = 256 * 1024;
 /// Folders and files made here, as the apps' user would make them.
 const FOLDER_MODE: Mode = Mode::from_raw_mode(0o755);
 const FILE_MODE: Mode = Mode::from_raw_mode(0o644);
@@ -71,16 +78,28 @@ pub struct DesktopItem {
     /// Its file name in the folder.
     pub name: String,
     pub kind: DesktopKind,
+    /// When it last changed, in seconds since the epoch, and its size in
+    /// bytes, as `Sort by` orders icons.
+    pub modified: i64,
+    pub size: u64,
 }
 
 impl DesktopItem {
+    /// The icon of `name`, a `kind`, with no time or size known.
+    #[must_use]
+    pub fn new(name: &str, kind: DesktopKind) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind,
+            modified: 0,
+            size: 0,
+        }
+    }
+
     /// The Trash's icon, `full` or not.
     #[must_use]
     pub fn trash(full: bool) -> Self {
-        Self {
-            name: TRASH_ITEM_NAME.to_owned(),
-            kind: DesktopKind::Trash { full },
-        }
+        Self::new(TRASH_ITEM_NAME, DesktopKind::Trash { full })
     }
 
     /// What its icon says: a shortcut's app name, the Trash's, or the
@@ -103,6 +122,13 @@ impl DesktopItem {
     pub const fn is_trash(&self) -> bool {
         matches!(self.kind, DesktopKind::Trash { .. })
     }
+}
+
+/// Where the icons sit on the desktop's grid, by file name: each its
+/// `[column, row]`, as kept in `~/.config/hotseat/desktop.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopLayout {
+    pub slots: BTreeMap<String, [u16; 2]>,
 }
 
 /// When the folder or any `.desktop` entry in it last changed, to tell that
@@ -218,13 +244,14 @@ impl DesktopDir {
             else {
                 continue;
             };
-            if let Some((kind, shortcut_stat)) = self.kind_of(&dir, entry.file_name(), name) {
+            if let Some((kind, stat)) = self.kind_of(&dir, entry.file_name(), name) {
                 if name.ends_with(SHORTCUT) {
-                    shortcut_stats.push((name.to_owned(), shortcut_stat));
+                    shortcut_stats.push((name.to_owned(), stat));
                 }
                 items.push(DesktopItem {
-                    name: name.to_owned(),
-                    kind,
+                    modified: stat.map_or(0, |stat| stat.st_mtime),
+                    size: stat.map_or(0, |stat| u64::try_from(stat.st_size).unwrap_or(0)),
+                    ..DesktopItem::new(name, kind)
                 });
             }
         }
@@ -263,7 +290,7 @@ impl DesktopDir {
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => Some((DesktopKind::Folder, Some(stat))),
             FileType::RegularFile => {
-                let (app, file_stat) = self.shortcut(dir, raw, name);
+                let (app, file_stat) = self.shortcut(dir, name);
                 let kind = app.map_or_else(
                     || file_kind(name),
                     |app| DesktopKind::Shortcut(Box::new(app)),
@@ -275,45 +302,78 @@ impl DesktopDir {
         }
     }
 
-    /// The app the shortcut `name` starts: a regular file the apps' user
-    /// owns, read without following a link or waiting on a FIFO. Also
-    /// returns the `fstat` of the opened descriptor so stamping matches the
-    /// exact bytes parsed.
-    fn shortcut(
-        &self,
-        dir: &OwnedFd,
-        raw: &CStr,
-        name: &str,
-    ) -> (Option<AppEntry>, Option<rustix::fs::Stat>) {
-        let Some(id) = name.strip_suffix(SHORTCUT).filter(|id| !id.is_empty()) else {
+    /// The app the shortcut `name` in `dir` starts, and the `fstat` of
+    /// the file read ([`apps::read_shortcut`]).
+    fn shortcut(&self, dir: &OwnedFd, name: &str) -> (Option<AppEntry>, Option<rustix::fs::Stat>) {
+        if !name.ends_with(SHORTCUT) {
             return (None, None);
-        };
-        let Ok(fd) = openat(
-            dir,
-            raw,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) else {
-            return (None, None);
-        };
-        let Ok(stat) = fstat(&fd) else {
-            return (None, None);
-        };
-        if let Some(owner) = self.owner
-            && stat.st_uid != owner.uid
-        {
-            return (None, Some(stat));
         }
-        let app = apps::read_entry_file(File::from(fd)).and_then(|text| {
-            apps::parse_untrusted_entry(
-                id,
-                &text,
-                &self.icon_dirs,
-                &self.browser,
-                self.owner.map(|owner| owner.uid),
-            )
-        });
-        (app, Some(stat))
+        apps::read_shortcut(
+            dir,
+            Path::new(name),
+            &self.icon_dirs,
+            &self.browser,
+            self.owner.map(|owner| owner.uid),
+        )
+    }
+
+    /// The app the shortcut at the absolute `path` starts, read as the
+    /// desktop reads its own ([`apps::read_shortcut`]): what opening it
+    /// from Files launches. Only a path in the apps' home is read, walked
+    /// from the home one plain segment at a time through folders the apps'
+    /// user owns, never through a link, so a link swapped in for a folder
+    /// can't point the root guest at a file elsewhere.
+    #[must_use]
+    pub fn shortcut_at(&self, path: &Path) -> Option<AppEntry> {
+        let mut segments = path.strip_prefix(&self.home).ok()?.components();
+        let Component::Normal(name) = segments.next_back()? else {
+            return None;
+        };
+        let mut dir = self.owned_dir(CWD, &self.home)?;
+        for segment in segments {
+            let Component::Normal(segment) = segment else {
+                return None;
+            };
+            dir = self.owned_dir(&dir, segment)?;
+        }
+        apps::read_shortcut(
+            &dir,
+            Path::new(name),
+            &self.icon_dirs,
+            &self.browser,
+            self.owner.map(|owner| owner.uid),
+        )
+        .0
+    }
+
+    /// The folder `path` in `at`, opened refusing a link, when the apps'
+    /// user owns it (or anyone, when the guest isn't root).
+    fn owned_dir(&self, at: impl AsFd, path: impl rustix::path::Arg) -> Option<OwnedFd> {
+        let dir = open_dir(at, path).ok()?;
+        if let Some(owner) = self.owner
+            && fstat(&dir).ok()?.st_uid != owner.uid
+        {
+            return None;
+        }
+        Some(dir)
+    }
+
+    /// Where the icons sat when last arranged, from the person's settings
+    /// folder; none when there is no valid file of them.
+    #[must_use]
+    pub fn load_layout(&self) -> DesktopLayout {
+        shell_ipc::load_config(&self.home, self.owner, LAYOUT_FILE, MAX_LAYOUT_BYTES)
+            .unwrap_or_default()
+    }
+
+    /// Keeps where the icons sit for the next boot, in the person's
+    /// settings folder ([`shell_ipc::save_config`]).
+    ///
+    /// # Errors
+    ///
+    /// When the folder or file can't be written.
+    pub fn save_layout(&self, layout: &DesktopLayout) -> io::Result<()> {
+        shell_ipc::save_config(&self.home, self.owner, LAYOUT_FILE, layout)
     }
 
     /// What the link `name` points at, when it is a folder or a regular
@@ -403,6 +463,46 @@ impl DesktopDir {
     pub fn trash(&self, name: &str) -> io::Result<()> {
         let path = self.dir.join(plain_name(name)?);
         trash::move_to_trash(&self.home, &path).map(drop)
+    }
+
+    /// Moves the icons `names` into the desktop's folder `folder`, each
+    /// under its own name or the first free numbered one: renamed within
+    /// the Seat user's files, so who owns them stays, never through a link
+    /// and never the folder into itself. Returns how many moved; the
+    /// Trash's icon and names that aren't plain are skipped.
+    ///
+    /// # Errors
+    ///
+    /// When the desktop or `folder` can't be opened.
+    pub fn move_into_folder(&self, names: &[String], folder: &str) -> io::Result<usize> {
+        let folder = plain_name(folder)?;
+        let desktop = self.open(false)?;
+        let target = open_dir(&desktop, folder)?;
+        let mut moved = 0;
+        for name in names {
+            let Ok(name) = plain_name(name) else {
+                continue;
+            };
+            if name == folder {
+                continue;
+            }
+            let is_folder = statat(&desktop, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory);
+            let renamed = claim(name, is_folder, |candidate| {
+                Ok(renameat_with(
+                    &desktop,
+                    name,
+                    &target,
+                    candidate,
+                    RenameFlags::NOREPLACE,
+                )?)
+            });
+            match renamed {
+                Ok(_) => moved += 1,
+                Err(error) => tracing::warn!(%error, "couldn't move an icon into a folder"),
+            }
+        }
+        Ok(moved)
     }
 
     /// Whether anything is in the Trash.
@@ -911,13 +1011,14 @@ mod tests {
             owner: Some(someone),
             ..home.desktop_dir()
         };
-        let items = desktop.scan();
+        let items: Vec<(String, DesktopKind)> = desktop
+            .scan()
+            .into_iter()
+            .map(|item| (item.name, item.kind))
+            .collect();
         assert_eq!(
             items,
-            [DesktopItem {
-                name: "editor.desktop".to_owned(),
-                kind: DesktopKind::File(Glyph::File),
-            }],
+            [("editor.desktop".to_owned(), DesktopKind::File(Glyph::File))],
             "a FIFO is left out, and someone else's shortcut is a plain file"
         );
     }
@@ -1174,6 +1275,126 @@ mod tests {
             assert!(
                 desktop
                     .receive_dropped_files(&files, &paths, Some(refused))
+                    .is_err(),
+                "{refused}"
+            );
+        }
+        assert_eq!(fs::read_dir(home.outside()).expect("lists").count(), 0);
+    }
+
+    #[test]
+    fn where_icons_sit_is_saved_and_read_back_and_a_bad_file_is_ignored() {
+        let home = Home::new("layout");
+        let desktop = home.desktop_dir();
+        assert_eq!(desktop.load_layout(), DesktopLayout::default(), "none yet");
+        let layout = DesktopLayout {
+            slots: [
+                ("Trash".to_owned(), [0, 0]),
+                ("notes.md".to_owned(), [3, 2]),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        desktop.save_layout(&layout).expect("saves");
+        let file = home.0.join("home/.config/hotseat/desktop.json");
+        assert_eq!(
+            fs::read_to_string(&file).expect("written"),
+            r#"{"slots":{"Trash":[0,0],"notes.md":[3,2]}}"#
+        );
+        assert_eq!(desktop.load_layout(), layout);
+
+        for corrupt in ["{", r#"{"slots":{"a":[1]}}"#, r#"{"slots":{"a":[-1,0]}}"#] {
+            fs::write(&file, corrupt).expect("writes");
+            assert_eq!(desktop.load_layout(), DesktopLayout::default(), "{corrupt}");
+        }
+        let oversized = format!(
+            r#"{{"slots":{{"{}":[0,0]}}}}"#,
+            "a".repeat(MAX_LAYOUT_BYTES)
+        );
+        fs::write(&file, oversized).expect("writes");
+        assert_eq!(desktop.load_layout(), DesktopLayout::default(), "too large");
+
+        // A link is never read, and saving replaces it rather than writing
+        // through it.
+        fs::write(
+            home.outside().join("desktop.json"),
+            r#"{"slots":{"x":[1,1]}}"#,
+        )
+        .expect("writes");
+        fs::remove_file(&file).expect("removes");
+        symlink(home.outside().join("desktop.json"), &file).expect("symlink");
+        assert_eq!(desktop.load_layout(), DesktopLayout::default(), "a link");
+        desktop.save_layout(&layout).expect("saves");
+        assert!(!fs::symlink_metadata(&file).expect("there").is_symlink());
+        assert_eq!(
+            fs::read_to_string(home.outside().join("desktop.json")).expect("kept"),
+            r#"{"slots":{"x":[1,1]}}"#
+        );
+    }
+
+    #[test]
+    fn a_shortcut_opened_by_path_is_read_only_inside_the_home_never_through_a_link() {
+        let home = Home::new("shortcut-at");
+        let entry = "[Desktop Entry]\nType=Application\nName=Text Editor\nExec=gnome-text-editor\n";
+        home.with(&[("editor.desktop", entry)]);
+        fs::create_dir_all(home.desktop().join("Apps/More")).expect("folder");
+        fs::write(home.desktop().join("Apps/More/editor.desktop"), entry).expect("writes");
+        fs::write(home.outside().join("editor.desktop"), entry).expect("writes");
+        symlink(home.outside(), home.desktop().join("out")).expect("symlink");
+        let desktop = home.desktop_dir();
+        let name = |path: PathBuf| desktop.shortcut_at(&path).map(|app| app.name);
+
+        assert_eq!(
+            name(home.desktop().join("editor.desktop")).as_deref(),
+            Some("Text Editor")
+        );
+        assert_eq!(
+            name(home.desktop().join("Apps/More/editor.desktop")).as_deref(),
+            Some("Text Editor"),
+            "nested in the home"
+        );
+        assert_eq!(name(home.outside().join("editor.desktop")), None, "outside");
+        assert_eq!(
+            name(home.desktop().join("../../outside/editor.desktop")),
+            None,
+            "climbing out"
+        );
+        assert_eq!(
+            name(home.desktop().join("out/editor.desktop")),
+            None,
+            "through a linked folder"
+        );
+        assert_eq!(name(PathBuf::from("editor.desktop")), None, "relative");
+    }
+
+    #[test]
+    fn icons_move_into_a_folder_under_free_names_and_never_out() {
+        let home = Home::new("move-into");
+        home.with(&[("a.txt", "new"), ("b.txt", "b")]);
+        fs::create_dir_all(home.desktop().join("Projects/Sub")).expect("folder");
+        fs::create_dir_all(home.desktop().join("Sub")).expect("folder");
+        fs::write(home.desktop().join("Projects/a.txt"), "old").expect("writes");
+        symlink(home.outside(), home.desktop().join("out")).expect("symlink");
+        let desktop = home.desktop_dir();
+        let names =
+            ["a.txt", "b.txt", "Sub", "Projects", "../x", TRASH_ITEM_NAME].map(str::to_owned);
+
+        assert_eq!(
+            desktop.move_into_folder(&names, "Projects").expect("moves"),
+            3
+        );
+        assert_eq!(home.names(), ["Projects", "out"]);
+        let inside = |name: &str| home.desktop().join("Projects").join(name);
+        assert_eq!(fs::read_to_string(inside("a.txt")).expect("kept"), "old");
+        assert_eq!(fs::read_to_string(inside("a 2.txt")).expect("moved"), "new");
+        assert_eq!(fs::read_to_string(inside("b.txt")).expect("moved"), "b");
+        assert!(inside("Sub").is_dir() && inside("Sub 2").is_dir());
+
+        home.with(&[("c.txt", "")]);
+        for refused in ["out", "c.txt", "..", "missing"] {
+            assert!(
+                desktop
+                    .move_into_folder(&["c.txt".to_owned()], refused)
                     .is_err(),
                 "{refused}"
             );

@@ -19,6 +19,7 @@ use super::{
     Column, Entry, copy_into, list, list_trash, modified_label, move_into, move_into_as,
     new_folder, remove, rename, size_label, sort,
 };
+use crate::apps;
 use crate::damage::Rect;
 use crate::shell::{ShellStyle, to_f32, to_i32};
 use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
@@ -590,6 +591,8 @@ pub struct FilesView {
     style: ShellStyle,
     client: Option<ShellClient>,
     home: PathBuf,
+    /// Where shortcuts' icons are found.
+    icon_dirs: Vec<PathBuf>,
     dir: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
@@ -659,6 +662,7 @@ impl FilesView {
             style: ShellStyle::resolve(&info.theme),
             info,
             client: None,
+            icon_dirs: apps::default_icon_dirs(&home),
             home,
             dir: dir.clone(),
             back: Vec::new(),
@@ -750,7 +754,7 @@ impl FilesView {
         if *path == self.place_path(Place::Trash) {
             list_trash(&self.home)
         } else {
-            list(path)
+            list(path, &self.icon_dirs)
         }
     }
 
@@ -1450,10 +1454,12 @@ impl FilesView {
         let Some(entry) = self.entry(name) else {
             return;
         };
-        let mut field = TextField::new(&entry.label);
-        let stem = match entry.label.rfind('.') {
+        // The file is renamed, whatever it shows as.
+        let shown = entry.name.to_string_lossy();
+        let mut field = TextField::new(&shown);
+        let stem = match shown.rfind('.') {
             Some(dot) if dot > 0 && !entry.is_folder() => dot,
-            _ => entry.label.len(),
+            _ => shown.len(),
         };
         field.select(0..stem);
         self.rename = Some(Rename {
@@ -3027,13 +3033,19 @@ impl FilesView {
         let palette = ui.palette;
         let fade = |color| fade(color, cut);
         let content_x = layout.content.0 - layout.list.x();
-        let glyph = entry.kind.glyph();
-        let glyph_color = if entry.is_folder() {
-            palette.accent
+        if let Some(icon) = &entry.icon {
+            let square = Rect::new_clamped(content_x, center_y - ICON / 2, ICON, ICON);
+            // Faded by half when cut, as a glyph is.
+            ui.app_icon_faded(icon, square, if cut { 0.5 } else { 1.0 });
         } else {
-            palette.text_muted
-        };
-        ui.glyph(glyph, (content_x + ICON / 2, center_y), fade(glyph_color));
+            let glyph_color = if entry.is_folder() {
+                palette.accent
+            } else {
+                palette.text_muted
+            };
+            let center = (content_x + ICON / 2, center_y);
+            ui.glyph(entry.kind.glyph(), center, fade(glyph_color));
+        }
         let renaming = self
             .rename
             .as_ref()

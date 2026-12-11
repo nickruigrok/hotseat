@@ -192,7 +192,19 @@ impl AppIcon {
         dark: bool,
         transform: Transform,
     ) {
-        offscreen(pixmap, rect, transform, |icon| {
+        self.draw_faded(pixmap, labels, rect, (dark, 1.0), transform);
+    }
+
+    /// Draws the icon as [`AppIcon::draw`] does, at `opacity`.
+    pub fn draw_faded(
+        &self,
+        pixmap: &mut Pixmap,
+        labels: &mut LabelCache,
+        rect: Rect,
+        (dark, opacity): (bool, f32),
+        transform: Transform,
+    ) {
+        offscreen(pixmap, rect, transform, opacity, |icon| {
             self.paint(icon, labels, dark);
         });
     }
@@ -340,6 +352,7 @@ fn offscreen(
     pixmap: &mut Pixmap,
     rect: Rect,
     transform: Transform,
+    opacity: f32,
     paint: impl FnOnce(&mut Pixmap),
 ) {
     let scale = to_i32(transform.sx.round()).max(1);
@@ -354,7 +367,7 @@ fn offscreen(
     paint(&mut layer);
     let x = shown.x() + to_i32(transform.tx);
     let y = shown.y() + to_i32(transform.ty);
-    draw::blit(pixmap, &layer, x, y);
+    draw::blit_faded(pixmap, &layer, (x, y), opacity);
 }
 
 /// Paths drawn on an icon's grid.
@@ -630,7 +643,7 @@ fn fnv1a(text: &str) -> u32 {
 pub fn launcher_glyph(pixmap: &mut Pixmap, button: Rect, color: ColorU8, t: Transform) {
     let middle = (to_f32(button.width()) / 2.0, to_f32(button.height()) / 2.0);
     let scale = t.sx.round().max(1.0);
-    offscreen(pixmap, button, t, |layer| {
+    offscreen(pixmap, button, t, 1.0, |layer| {
         for row in [-5.0, 0.0, 5.0] {
             for column in [-5.0, 0.0, 5.0] {
                 let center = (middle.0 + column, middle.1 + row);

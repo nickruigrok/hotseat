@@ -1,6 +1,7 @@
 //! A real Wayland app against the compositor: windows, pixels, input,
 //! decorations and the clipboard, over the compositor's socket.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::{ControlFlow, Range};
@@ -15,10 +16,12 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use hotseat_guest::encoder::EncoderPipeline;
 use hotseat_guest::settings::SettingsView;
+use hotseat_guest::shell::DesktopDir;
+use hotseat_guest::shell::wm::{DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH};
 use hotseat_guest::shell_ipc::ShellInfo;
-use hotseat_guest::ui::tokens::TITLEBAR_HEIGHT;
+use hotseat_guest::ui::tokens::{CARD_INSET, TITLEBAR_HEIGHT};
 use hotseat_guest::ui::window;
-use hotseat_guest::wayland::{Compositor, CompositorError, Desktop};
+use hotseat_guest::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
 use hotseat_proto::CursorImage;
 use hotseat_proto::{
     ActionData, ColorScheme, GuestMessage, InputEvent, MAX_FILE_BYTES, MouseButton, SeatMode,
@@ -46,6 +49,9 @@ pub(crate) struct Seat {
     pub(crate) socket: PathBuf,
     stream: Receiver<StreamFrame>,
     messages: Receiver<GuestMessage>,
+    /// What the compositor started: `browser` or a program and its
+    /// arguments.
+    launched: Receiver<String>,
 }
 
 impl Seat {
@@ -59,6 +65,7 @@ impl Seat {
         let (jobs, jobs_in) = unbounded::<Job>();
         let (wake, wake_in) = UnixStream::pair().expect("wake pair");
         let (messages_out, messages) = unbounded();
+        let (launched_out, launched) = unbounded();
         let (ready, ready_in) = bounded(1);
         let (pipeline, stream) = EncoderPipeline::spawn(Instant::now()).expect("encoder");
         let path = socket.clone();
@@ -74,7 +81,18 @@ impl Seat {
                 Box::new(move |message| {
                     let _ = messages_out.send(message);
                 }),
-                Box::new(|_| Ok(())),
+                Box::new(move |request| {
+                    let started = match request {
+                        LaunchRequest::Browser(_) => "browser".to_owned(),
+                        LaunchRequest::Program { program, args } => std::iter::once(program)
+                            .chain(args.iter().map(OsString::as_os_str))
+                            .map(|part| part.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    };
+                    let _ = launched_out.send(started);
+                    Ok(())
+                }),
             )
             .expect("compositor");
             ready.send(()).expect("ready");
@@ -93,6 +111,7 @@ impl Seat {
             socket,
             stream,
             messages,
+            launched,
         }
     }
 
@@ -1033,6 +1052,171 @@ fn files_dropped_on_a_window_reach_its_app_to_copy() {
     offer.finish();
     client.roundtrip();
     assert_eq!(client.app.drag.last(), Some(&DragEvent::Leave));
+}
+
+/// A home of its own with `Desktop/notes.md`, removed when dropped.
+struct DesktopHome(PathBuf);
+
+impl DesktopHome {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "hotseat-seat-desktop-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Desktop")).expect("desktop");
+        std::fs::write(home.join("Desktop/notes.md"), "notes").expect("writes");
+        Self(home)
+    }
+
+    /// Shows its desktop on `seat`.
+    fn show(&self, seat: &Seat) {
+        let home = self.0.clone();
+        seat.with(move |compositor| {
+            compositor.set_desktop(DesktopDir::new(&home, None, Vec::new(), "chromium".into()));
+        });
+    }
+}
+
+impl Drop for DesktopHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The middle of the desktop icon in the first column's `row`th cell.
+fn desktop_icon(row: i32) -> (u16, u16) {
+    let x = CARD_INSET + DESKTOP_TILE_WIDTH / 2;
+    let y = CARD_INSET + row * (DESKTOP_TILE_HEIGHT + 8) + 30;
+    (
+        u16::try_from(x).expect("on screen"),
+        u16::try_from(y).expect("on screen"),
+    )
+}
+
+fn key(seat: &Seat, code: &str, down: bool) {
+    let code = code.to_owned();
+    seat.input(if down {
+        InputEvent::KeyDown { keysym: 0, code }
+    } else {
+        InputEvent::KeyUp { keysym: 0, code }
+    });
+}
+
+fn chord(seat: &Seat, modifier: &str, code: &str) {
+    key(seat, modifier, true);
+    key(seat, code, true);
+    key(seat, code, false);
+    key(seat, modifier, false);
+}
+
+#[test]
+fn a_desktop_icon_dragged_onto_a_window_drops_there_as_its_file() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    home.show(&seat);
+    let mut client = Client::connect(&seat.socket);
+    open_red_window(&mut client);
+    let _device = data_device(&mut client);
+    client.roundtrip();
+    // Snapped to the right half, clear of the icons.
+    chord(&seat, "MetaLeft", "ArrowRight");
+    client.roundtrip();
+    let window = only_window(&seat);
+    assert!(window.x > 200, "{window:?}");
+
+    // The Trash first, then the file: pressed, carried and let go over
+    // the window.
+    let (x, y) = desktop_icon(1);
+    let button = MouseButton::Left;
+    seat.input(InputEvent::PointerDown { x, y, button });
+    let (to_x, to_y) = at(&window, 30, 40);
+    seat.input(InputEvent::PointerMove {
+        x: x + 20,
+        y: y + 20,
+    });
+    seat.input(InputEvent::PointerMove { x: to_x, y: to_y });
+    seat.input(InputEvent::PointerUp {
+        x: to_x,
+        y: to_y,
+        button,
+    });
+    client.roundtrip();
+    assert_eq!(client.app.offered, ["text/uri-list"]);
+    let offer = client.app.drag_offer.clone().expect("a drag offer");
+    offer.accept(client.app.drag_serial, Some("text/uri-list".to_owned()));
+    offer.set_actions(
+        wl_data_device_manager::DndAction::Copy,
+        wl_data_device_manager::DndAction::Copy,
+    );
+    client.roundtrip();
+    let expected = format!("file://{}\r\n", home.0.join("Desktop/notes.md").display());
+    assert_eq!(
+        String::from_utf8(paste(&mut client, &offer, "text/uri-list")).expect("utf-8"),
+        expected
+    );
+    offer.finish();
+    client.roundtrip();
+    assert!(
+        home.0.join("Desktop/notes.md").exists(),
+        "copied, not moved"
+    );
+}
+
+#[test]
+fn a_desktop_rename_copies_to_the_host_and_pastes_its_clipboard() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    home.show(&seat);
+    let mut client = Client::connect(&seat.socket);
+    let (x, y) = desktop_icon(1);
+    let button = MouseButton::Left;
+    seat.input(InputEvent::PointerDown { x, y, button });
+    seat.input(InputEvent::PointerUp { x, y, button });
+    key(&seat, "F2", true);
+    key(&seat, "F2", false);
+    // The name's stem is selected: copied, the host hears it.
+    chord(&seat, "ControlLeft", "KeyC");
+    assert_eq!(
+        copied(&seat, &mut client).map(|(_, text)| text),
+        Some(b"notes".to_vec())
+    );
+    // The host's text pastes in its place, and Enter renames the file.
+    seat.with(|compositor| compositor.set_clipboard(b"draft\nignored"));
+    chord(&seat, "ControlLeft", "KeyV");
+    key(&seat, "Enter", true);
+    key(&seat, "Enter", false);
+    assert!(home.0.join("Desktop/draft.md").exists());
+    assert!(!home.0.join("Desktop/notes.md").exists());
+}
+
+#[test]
+fn a_shortcut_opened_from_files_starts_its_app_as_the_desktop_does() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    home.show(&seat);
+    let files = home.0.join("Files");
+    std::fs::create_dir_all(&files).expect("files");
+    let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=App\nExec={exec}\n");
+    std::fs::write(
+        files.join("calc.desktop"),
+        entry("gnome-calculator --mode basic"),
+    )
+    .expect("writes");
+    std::fs::write(files.join("web.desktop"), entry("chromium %U")).expect("writes");
+    let open = |name: &str| {
+        let path = files.join(name);
+        seat.with(move |compositor| compositor.open_file(&path, None))
+            .expect("opens");
+        seat.launched
+            .recv_timeout(Duration::from_secs(1))
+            .expect("started")
+    };
+    assert_eq!(open("calc.desktop"), "gnome-calculator --mode basic");
+    // The browser starts as the Seat's, with its flags.
+    assert_eq!(open("web.desktop"), "browser");
 }
 
 #[test]

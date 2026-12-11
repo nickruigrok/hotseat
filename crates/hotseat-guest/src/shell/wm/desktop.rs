@@ -1,29 +1,37 @@
-//! The desktop under the windows: the icons of `Desktop` in a grid from
-//! the work area's top-left corner, down then across, selected, opened,
-//! renamed in place and deleted with the pointer and the keyboard; and the
-//! context menus of the desktop, its icons and the Start menu's apps.
+//! The desktop under the windows: the icons of `Desktop` on a grid from
+//! the work area's top-left corner, each in the cell it was put in or the
+//! first free one, down then across; selected, marked with a marquee,
+//! dragged, opened, renamed in place and deleted with the pointer and the
+//! keyboard; and the context menus of the desktop, its icons and the Start
+//! menu's apps. Where the icons sit and how they are dragged is in
+//! [`grid`].
 
-use std::collections::VecDeque;
+mod grid;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hotseat_proto::MouseButton;
 
-use super::{DOUBLE_CLICK, Hit, Hover, SHADOW_EXTENT, ShellAction, WindowManager, typed_char};
+pub use self::grid::{Cell, DragGhost, DropMark, GHOST_EXTENT, SortKey};
+use super::{
+    DOUBLE_CLICK, Drag, Hit, Hover, SHADOW_EXTENT, ShellAction, WindowManager, typed_char,
+};
 use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::mime::{self, FileHandler, MimeApps};
 use crate::shell::desktop::{DesktopItem, DesktopKind};
-use crate::shell::text::TextRenderer;
+use crate::shell::text::{TextRenderer, TextStyle};
 use crate::ui::draw::FOCUS_HALO;
 use crate::ui::icons::AppIcon;
-use crate::ui::motion::{FAST, Tween};
+use crate::ui::motion::{FAST, RectTween, Tween};
 use crate::ui::open_with::{self, Choice, OpenWith, SubmenuAim};
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_INSET, MENU_RISE};
 use crate::ui::widgets::{
-    MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind,
+    MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind, caret_at,
     menu_card_rect, menu_heights, menu_row_rect, menu_row_rect_scrolled, menu_step, menu_width_by,
     submenu_card_rect,
 };
@@ -46,10 +54,15 @@ pub const DESKTOP_ICON_TOP: i32 = 8;
 /// selection plate, and each line's height.
 pub const DESKTOP_LABEL_TOP: i32 = 57;
 pub const DESKTOP_LINE: i32 = 16;
+/// The labels' style: semibold so white text stays smooth and easy to read
+/// over any wallpaper; names are edited in it too.
+pub const DESKTOP_LABEL: TextStyle = TextStyle::new(12.5, 600);
 /// The box a name is edited in, centered on the label's first line, inset
-/// from its tile's sides so its focus halo stays inside the tile.
+/// from its tile's sides so its focus halo stays inside the tile, and its
+/// text's inset from its sides, as Files' rename box.
 const RENAME_HEIGHT: i32 = 24;
 const RENAME_INSET: i32 = FOCUS_HALO;
+pub const RENAME_PADDING: i32 = 6;
 /// How far the name box sits below the label's line, clear of the icon's
 /// selection plate.
 const RENAME_DROP: i32 = 2;
@@ -60,18 +73,34 @@ pub(super) struct Desktop {
     /// The folder shown, once the compositor has one.
     dir: Option<PathBuf>,
     items: Vec<DesktopItem>,
-    /// The selected icon, by its file name, so it stays selected when the
+    /// Each icon's cell, by its index in `items`: its slot when that is
+    /// free and on screen, or else the first free cell.
+    cells: Vec<Cell>,
+    /// Where each icon was put, by file name: where the person arranged
+    /// it, or the first free cell when it appeared. A slot below the
+    /// screen's last row is kept while the icon shows elsewhere.
+    slots: HashMap<String, Cell>,
+    /// Whether the person arranged the icons since the slots were saved.
+    arranged: bool,
+    /// Icons gliding into their cells, by file name.
+    glides: Vec<(String, RectTween)>,
+    /// The selected icons, by file name, so they stay selected when the
     /// folder is listed again.
-    selected: Option<String>,
+    selected: HashSet<String>,
+    /// Where `Shift` selects from and the arrow keys move from: the icon
+    /// last clicked or moved to.
+    anchor: Option<String>,
+    /// Where a drag over the desktop would drop now.
+    drop: Option<DropMark>,
     rename: Option<Rename>,
     menu: Option<ContextMenu>,
     /// The menu just closed, kept only while it fades out, and how shown
     /// the menu is, from 0 to 1.
     closing_menu: Option<ContextMenu>,
     menu_shown: Tween,
-    /// The pointer on its way to the open `Open with` submenu.
+    /// The pointer on its way to the open submenu.
     aim: SubmenuAim,
-    /// What menus' text is measured with, to size their cards.
+    /// What menus' and names' text is measured with.
     text: MenuText,
     /// The first column of icons currently shown on screen.
     scroll_column: usize,
@@ -96,7 +125,13 @@ impl Default for Desktop {
         Self {
             dir: None,
             items: Vec::new(),
-            selected: None,
+            cells: Vec::new(),
+            slots: HashMap::new(),
+            arranged: false,
+            glides: Vec::new(),
+            selected: HashSet::new(),
+            anchor: None,
+            drop: None,
             rename: None,
             menu: None,
             closing_menu: None,
@@ -136,10 +171,16 @@ struct Rename {
 pub enum MenuCommand {
     /// Makes a folder on the desktop.
     NewFolder,
+    /// Shows the orders the icons sort in, in a submenu.
+    SortBy,
+    /// Packs the icons into the first cells, in their order on the grid.
+    CleanUp,
     /// Opens the desktop's folder in Files.
     OpenInFiles,
     /// Lists the desktop's folder again.
     Refresh,
+    /// Opens Settings, where the desktop's look is chosen.
+    Appearance,
     /// Opens the icon.
     Open,
     /// Shows the apps that open the icon's file in a submenu.
@@ -166,8 +207,11 @@ impl MenuCommand {
     pub const fn label(self) -> &'static str {
         match self {
             Self::NewFolder => "New folder",
+            Self::SortBy => "Sort by",
+            Self::CleanUp => "Clean up",
             Self::OpenInFiles => "Open in Files",
             Self::Refresh => "Refresh",
+            Self::Appearance => "Appearance…",
             Self::Open => "Open",
             Self::OpenWith => open_with::OPEN_WITH,
             Self::Rename => "Rename",
@@ -189,7 +233,13 @@ impl MenuCommand {
             Self::Rename => Some("F2"),
             Self::MoveToTrash => Some("Del"),
             Self::Cancel => Some("Esc"),
-            Self::OpenInFiles | Self::OpenWith | Self::AddToDesktop | Self::EmptyTrash => None,
+            Self::SortBy
+            | Self::CleanUp
+            | Self::OpenInFiles
+            | Self::Appearance
+            | Self::OpenWith
+            | Self::AddToDesktop
+            | Self::EmptyTrash => None,
         }
     }
 
@@ -200,6 +250,12 @@ impl MenuCommand {
             self,
             Self::ConfirmDelete | Self::EmptyTrash | Self::ConfirmEmptyTrash
         )
+    }
+
+    /// Whether it opens a submenu rather than doing something.
+    #[must_use]
+    pub const fn opens_submenu(self) -> bool {
+        matches!(self, Self::OpenWith | Self::SortBy)
     }
 }
 
@@ -240,7 +296,7 @@ impl MenuLine {
                 shortcut: command.shortcut(),
                 checked: None,
                 danger: command.danger(),
-                submenu: *command == MenuCommand::OpenWith,
+                submenu: command.opens_submenu(),
                 action: index,
             }),
             Self::Caption(text) => MenuEntry::Caption(text),
@@ -249,10 +305,10 @@ impl MenuLine {
     }
 }
 
-/// What sizes menu cards to their text: the theme's font, as the shell
-/// renderer draws it, loaded when a menu first opens and again when the
-/// theme's font changes; or a font the caller chose, as it chose the
-/// renderer's.
+/// What sizes menu cards to their text and places a click in a name being
+/// edited: the theme's font, as the shell renderer draws it, loaded when
+/// first needed and again when the theme's font changes; or a font the
+/// caller chose, as it chose the renderer's.
 #[derive(Debug)]
 enum MenuText {
     Unloaded,
@@ -261,17 +317,27 @@ enum MenuText {
 }
 
 impl MenuText {
-    /// A menu card's width for `entries`, measured in `font` unless fixed.
-    fn width(&mut self, font: Option<&String>, entries: &[MenuEntry<'_, usize>]) -> i32 {
-        if !matches!(self, Self::Fixed(_))
-            && !matches!(self, Self::Themed(loaded, _) if loaded.as_ref() == font)
-        {
+    /// The renderer for `font`, unless fixed.
+    fn renderer(&mut self, font: Option<&String>) -> Option<&mut TextRenderer> {
+        let stale = match self {
+            Self::Unloaded => true,
+            Self::Themed(loaded, _) => loaded.as_ref() != font,
+            Self::Fixed(_) => false,
+        };
+        if stale {
             *self = Self::Themed(font.cloned(), TextRenderer::new(font.map(String::as_str)));
         }
-        let (Self::Themed(_, text) | Self::Fixed(text)) = self else {
-            return MENU_WIDTH.0;
-        };
-        menu_width_by(entries, |label, style| text.label_width(label, style))
+        match self {
+            Self::Themed(_, text) | Self::Fixed(text) => Some(text),
+            Self::Unloaded => None,
+        }
+    }
+
+    /// A menu card's width for `entries`, measured in `font` unless fixed.
+    fn width(&mut self, font: Option<&String>, entries: &[MenuEntry<'_, usize>]) -> i32 {
+        self.renderer(font).map_or(MENU_WIDTH.0, |text| {
+            menu_width_by(entries, |label, style| text.label_width(label, style))
+        })
     }
 }
 
@@ -283,9 +349,152 @@ enum MenuTarget {
     App(AppEntry),
 }
 
+/// The desktop's `Sort by` submenu: the orders the icons sort in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SortBy {
+    open: bool,
+    hovered: Option<usize>,
+}
+
+impl SortBy {
+    fn entries<A>(action: impl Fn(usize) -> A) -> Vec<MenuEntry<'static, A>> {
+        SortKey::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                MenuEntry::Item(MenuItem {
+                    label: key.label(),
+                    shortcut: None,
+                    checked: None,
+                    danger: false,
+                    submenu: false,
+                    action: action(index),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The submenu beside a context menu: a file's `Open with`, or the
+/// desktop's `Sort by`, shut until its item is pointed at or chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Submenu {
+    OpenWith(OpenWith),
+    SortBy(SortBy),
+}
+
+impl Submenu {
+    /// Whether it is shown.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        match self {
+            Self::OpenWith(open_with) => open_with.is_open(),
+            Self::SortBy(sort) => sort.open,
+        }
+    }
+
+    /// Whether the keyboard is in it: it is open with a line lit.
+    #[must_use]
+    pub const fn is_focused(&self) -> bool {
+        match self {
+            Self::OpenWith(open_with) => open_with.is_focused(),
+            Self::SortBy(sort) => sort.open && sort.hovered.is_some(),
+        }
+    }
+
+    /// The lit line, by index.
+    #[must_use]
+    pub const fn hovered(&self) -> Option<usize> {
+        match self {
+            Self::OpenWith(open_with) => open_with.hovered(),
+            Self::SortBy(sort) => sort.hovered,
+        }
+    }
+
+    /// How far down it is scrolled.
+    #[must_use]
+    pub const fn scroll_offset(&self) -> i32 {
+        match self {
+            Self::OpenWith(open_with) => open_with.scroll_offset(),
+            Self::SortBy(_) => 0,
+        }
+    }
+
+    /// Its lines, each item's action `action` of its index.
+    pub fn entries<A>(&self, action: impl Fn(usize) -> A) -> Vec<MenuEntry<'_, A>> {
+        match self {
+            Self::OpenWith(open_with) => open_with.entries(action),
+            Self::SortBy(_) => SortBy::entries(action),
+        }
+    }
+
+    /// Each of its lines' heights.
+    #[must_use]
+    pub fn heights(&self) -> Vec<i32> {
+        menu_heights(&self.entries(|index| index))
+    }
+
+    /// Shows it; with its first item lit when opened from the `keyboard`.
+    fn open(&mut self, keyboard: bool) {
+        match self {
+            Self::OpenWith(open_with) => open_with.open(keyboard),
+            Self::SortBy(sort) => {
+                sort.open = true;
+                sort.hovered = keyboard.then_some(0);
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Self::OpenWith(open_with) => open_with.close(),
+            Self::SortBy(sort) => *sort = SortBy::default(),
+        }
+    }
+
+    /// Lights line `index` when it is an item.
+    fn hover(&mut self, index: usize) {
+        match self {
+            Self::OpenWith(open_with) => {
+                open_with.hover(index);
+            }
+            Self::SortBy(sort) => {
+                if index < SortKey::ALL.len() {
+                    sort.hovered = Some(index);
+                }
+            }
+        }
+    }
+
+    /// Lights the item after or before the lit one.
+    fn step(&mut self, down: bool) {
+        match self {
+            Self::OpenWith(open_with) => open_with.step(down),
+            Self::SortBy(sort) => {
+                let items: Vec<usize> = (0..SortKey::ALL.len()).collect();
+                sort.hovered = menu_step(&items, sort.hovered, down);
+            }
+        }
+    }
+
+    /// Scrolls by `delta` pixels inside a card `card_height` tall.
+    fn scroll(&mut self, delta: i32, card_height: i32) {
+        if let Self::OpenWith(open_with) = self {
+            open_with.scroll(delta, card_height);
+        }
+    }
+
+    /// Scrolls the lit line into a card `card_height` tall.
+    fn keep_hovered_in_view(&mut self, card_height: i32) {
+        if let Self::OpenWith(open_with) = self {
+            open_with.keep_hovered_in_view(card_height);
+        }
+    }
+}
+
 /// An open context menu, or a delete's confirmation: a card of lines in
-/// groups at the pointer, kept in the work area, and a file's `Open with`
-/// submenu beside it.
+/// groups at the pointer, kept in the work area, and the submenu of its
+/// item that has one beside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextMenu {
     /// The card.
@@ -294,9 +503,9 @@ pub struct ContextMenu {
     pub lines: Vec<MenuLine>,
     /// The item the pointer or the arrow keys are on, by its line.
     pub hovered: Option<usize>,
-    /// The submenu of the apps that open the file it is on, if any, and
-    /// its card's width.
-    pub open_with: Option<OpenWith>,
+    /// The submenu of its `Open with` or `Sort by` item, if any, and its
+    /// card's width.
+    pub submenu: Option<Submenu>,
     submenu_width: i32,
     /// Where it was opened, and the work area it is kept in.
     at: (i32, i32),
@@ -337,35 +546,32 @@ impl ContextMenu {
             .flatten()
     }
 
-    /// The open `Open with` submenu's card, beside its item's row.
+    /// The open submenu's card, beside its item's row.
     #[must_use]
     pub fn submenu(&self) -> Option<Rect> {
-        let open_with = self
-            .open_with
-            .as_ref()
-            .filter(|open_with| open_with.is_open())?;
-        let line = self.open_with_line()?;
+        let submenu = self.submenu.as_ref().filter(|submenu| submenu.is_open())?;
+        let line = self.submenu_line()?;
         Some(submenu_card_rect(
             self.rect,
             self.row(line)?,
             self.bounds,
             self.submenu_width,
-            &open_with.heights(),
+            &submenu.heights(),
         ))
     }
 
     /// The open submenu's `index`th line's visible row, when it is an item.
     #[must_use]
     pub fn submenu_item(&self, index: usize) -> Option<Rect> {
-        let open_with = self.open_with.as_ref()?;
-        let entries = open_with.entries(|index| index);
+        let submenu = self.submenu.as_ref()?;
+        let entries = submenu.entries(|index| index);
         matches!(entries.get(index), Some(MenuEntry::Item(_)))
             .then(|| {
                 menu_row_rect_scrolled(
                     self.submenu()?,
                     &menu_heights(&entries),
                     index,
-                    open_with.scroll_offset(),
+                    submenu.scroll_offset(),
                 )
             })
             .flatten()
@@ -384,11 +590,11 @@ impl ContextMenu {
         self.rect.contains(x, y) || self.submenu().is_some_and(|submenu| submenu.contains(x, y))
     }
 
-    /// The line of its `Open with` item.
-    fn open_with_line(&self) -> Option<usize> {
+    /// The line of the item that opens its submenu.
+    fn submenu_line(&self) -> Option<usize> {
         self.lines
             .iter()
-            .position(|line| *line == MenuLine::Item(MenuCommand::OpenWith))
+            .position(|line| matches!(line, MenuLine::Item(command) if command.opens_submenu()))
     }
 
     /// The lines that are items, by index.
@@ -407,7 +613,7 @@ impl ContextMenu {
 
     /// The open submenu's item at `x`, `y`.
     fn submenu_item_at(&self, x: i32, y: i32) -> Option<usize> {
-        let count = self.open_with.as_ref()?.heights().len();
+        let count = self.submenu.as_ref()?.heights().len();
         (0..count).find(|&index| {
             self.submenu_item(index)
                 .is_some_and(|row| row.contains(x, y))
@@ -444,29 +650,44 @@ pub enum DesktopDrop {
 impl WindowManager {
     // ---- State the compositor and the renderer read ---------------------
 
-    /// Shows the icons of `items`, in `dir`: the selection, a rename and a
-    /// menu stay while what they are on does.
+    /// Shows the icons of `items`, in `dir`, each in its cell: the
+    /// selection, a rename and a menu stay while what they are on does.
     pub fn set_desktop(&mut self, dir: PathBuf, items: Vec<DesktopItem>) {
         if self.desktop.dir.as_ref() == Some(&dir) && self.desktop.items == items {
             return;
+        }
+        // A drag whose icon went drops what it carried, while what it drew
+        // can still be found to be redrawn.
+        if let Some(Drag::DesktopItems { pressed, .. }) = &self.drag
+            && !items.iter().any(|item| &item.name == pressed)
+        {
+            self.end_desktop_drag();
+            self.drag = None;
         }
         self.damage_desktop();
         self.desktop.dir = Some(dir);
         self.desktop.items = items;
         self.show_handler_icons();
-        let listed = |name: &str, items: &[DesktopItem]| items.iter().any(|item| item.name == name);
+        let names: HashSet<String> = self
+            .desktop
+            .items
+            .iter()
+            .map(|item| item.name.clone())
+            .collect();
         let desktop = &mut self.desktop;
+        desktop.selected.retain(|name| names.contains(name));
+        desktop.glides.retain(|(name, _)| names.contains(name));
         if desktop
-            .selected
-            .as_deref()
-            .is_some_and(|name| !listed(name, &desktop.items))
+            .anchor
+            .as_ref()
+            .is_some_and(|name| !names.contains(name))
         {
-            desktop.selected = None;
+            desktop.anchor = None;
         }
         if desktop
             .rename
             .as_ref()
-            .is_some_and(|rename| !listed(&rename.name, &desktop.items))
+            .is_some_and(|rename| !names.contains(&rename.name))
         {
             desktop.rename = None;
         }
@@ -474,12 +695,12 @@ impl WindowManager {
             target: MenuTarget::Item(name),
             ..
         }) = &desktop.menu
-            && !listed(name, &desktop.items)
+            && !names.contains(name)
         {
             self.close_context_menu();
         }
         self.desktop.last_click = None;
-        self.clamp_desktop_scroll();
+        self.layout_desktop();
         if matches!(self.hover, Some(Hover::DesktopIcon(_))) {
             self.hover = None;
         }
@@ -491,7 +712,7 @@ impl WindowManager {
         }
     }
 
-    /// The icons, in the grid's order.
+    /// The icons, in the order the folder listed them.
     #[must_use]
     pub fn desktop_items(&self) -> &[DesktopItem] {
         if self.desktop_active() {
@@ -514,6 +735,22 @@ impl WindowManager {
     pub fn desktop_handler_icon(&self, index: usize) -> Option<&AppIcon> {
         self.desktop_items().get(index)?;
         self.desktop.handler_icons.get(index)?.as_ref()
+    }
+
+    /// The icon the `index`th item is drawn with: a shortcut's app's, a
+    /// folder, the Trash, or a page showing its default app or its kind.
+    #[must_use]
+    pub fn desktop_icon(&self, index: usize) -> Option<AppIcon> {
+        let item = self.desktop_items().get(index)?;
+        Some(match &item.kind {
+            DesktopKind::Shortcut(app) => AppIcon::for_app(app),
+            DesktopKind::Folder => AppIcon::Files,
+            DesktopKind::Trash { full } => AppIcon::Trash { full: *full },
+            DesktopKind::File(glyph) => match self.desktop_handler_icon(index) {
+                Some(app) => AppIcon::Document(Box::new(app.clone())),
+                None => AppIcon::File(*glyph),
+            },
+        })
     }
 
     /// Sets what opens which file ([`MimeApps`]).
@@ -565,129 +802,34 @@ impl WindowManager {
         }
     }
 
-    /// The `index`th icon's tile: down the work area's left column first,
-    /// then across, shifted by the current scroll column; `None` when the
-    /// icon sits in a column off screen.
+    /// Whether the `index`th icon is selected.
     #[must_use]
-    pub fn desktop_tile(&self, index: usize) -> Option<Rect> {
-        if index >= self.desktop_items().len() {
-            return None;
-        }
-        let rows = usize::try_from(self.desktop_rows()).ok()?;
-        let (column, row) = (index / rows, index % rows);
-        let visible = self.desktop_columns();
-        if column < self.desktop.scroll_column || column >= self.desktop.scroll_column + visible {
-            return None;
-        }
-        let shown = i32::try_from(column - self.desktop.scroll_column).ok()?;
-        let row = i32::try_from(row).ok()?;
-        let work = self.work_area();
-        Some(Rect::new_clamped(
-            work.x() + DESKTOP_MARGIN + shown * (DESKTOP_TILE_WIDTH + DESKTOP_GAP),
-            work.y() + DESKTOP_MARGIN + row * (DESKTOP_TILE_HEIGHT + DESKTOP_GAP),
-            DESKTOP_TILE_WIDTH,
-            DESKTOP_TILE_HEIGHT,
-        ))
+    pub fn desktop_is_selected(&self, index: usize) -> bool {
+        self.desktop_items()
+            .get(index)
+            .is_some_and(|item| self.desktop.selected.contains(&item.name))
     }
 
-    /// How many icon columns fit inside the work area at once.
-    fn desktop_columns(&self) -> usize {
-        let work = self.work_area();
-        let room = work.width() - 2 * DESKTOP_MARGIN + DESKTOP_GAP;
-        let step = DESKTOP_TILE_WIDTH + DESKTOP_GAP;
-        usize::try_from((room / step).max(1)).unwrap_or(1)
-    }
-
-    fn max_desktop_scroll(&self) -> usize {
-        let count = self.desktop_items().len();
-        let rows = usize::try_from(self.desktop_rows()).unwrap_or(1);
-        let total_columns = count.div_ceil(rows);
-        total_columns.saturating_sub(self.desktop_columns())
-    }
-
-    pub(super) fn clamp_desktop_scroll(&mut self) {
-        let clamped = self.desktop.scroll_column.min(self.max_desktop_scroll());
-        if clamped != self.desktop.scroll_column {
-            self.damage_desktop();
-            self.desktop.scroll_column = clamped;
-            self.damage_desktop();
-        }
-        if let Some(name) = self
-            .desktop
-            .rename
-            .as_ref()
-            .map(|rename| rename.name.clone())
-        {
-            let index = self
-                .desktop_items()
-                .iter()
-                .position(|item| item.name == name);
-            if let Some(index) = index {
-                self.reveal_desktop_item(index);
-            }
-            if self.desktop_rename().is_none() {
-                let action = self.commit_rename();
-                self.defer_action(action);
-            }
-        }
-    }
-
-    fn reveal_desktop_item(&mut self, index: usize) {
-        let rows = usize::try_from(self.desktop_rows()).unwrap_or(1);
-        let column = index / rows;
-        let visible = self.desktop_columns();
-        let next = if column < self.desktop.scroll_column {
-            column
-        } else if column >= self.desktop.scroll_column + visible {
-            column + 1 - visible
-        } else {
-            return;
-        };
-        let next = next.min(self.max_desktop_scroll());
-        if next != self.desktop.scroll_column {
-            self.damage_desktop();
-            self.desktop.scroll_column = next;
-            self.damage_desktop();
-            let (x, y) = self.pointer;
-            if self.drag.is_none() {
-                let hit = self.hit_test(x, y);
-                self.update_hover(hit);
-            }
-        }
-    }
-
-    /// Scrolls the desktop grid one column forward or backward when there
-    /// are more columns than fit on screen.
-    pub(super) fn scroll_desktop(&mut self, forward: bool) {
-        self.close_context_menu();
-        if self.desktop.rename.is_some() {
-            let action = self.commit_rename();
-            self.defer_action(action);
-        }
-        let next = if forward {
-            (self.desktop.scroll_column + 1).min(self.max_desktop_scroll())
-        } else {
-            self.desktop.scroll_column.saturating_sub(1)
-        };
-        if next != self.desktop.scroll_column {
-            self.damage_desktop();
-            self.desktop.scroll_column = next;
-            self.damage_desktop();
-            let (x, y) = self.pointer;
-            if self.drag.is_none() {
-                let hit = self.hit_test(x, y);
-                self.update_hover(hit);
-            }
-        }
-    }
-
-    /// The selected icon.
+    /// The selected icon the keyboard is on: the one last clicked or moved
+    /// to, while it is selected.
     #[must_use]
     pub fn desktop_selected(&self) -> Option<usize> {
-        let name = self.desktop.selected.as_deref()?;
-        self.desktop_items()
-            .iter()
-            .position(|item| item.name == name)
+        let name = self
+            .desktop
+            .anchor
+            .as_ref()
+            .filter(|name| self.desktop.selected.contains(*name))?;
+        self.desktop_index(name)
+    }
+
+    /// The selected icons' file names, in their order on the grid.
+    #[must_use]
+    pub fn desktop_selection(&self) -> Vec<&str> {
+        self.desktop_grid_order()
+            .into_iter()
+            .filter(|&index| self.desktop_is_selected(index))
+            .map(|index| self.desktop.items[index].name.as_str())
+            .collect()
     }
 
     /// The icon being renamed, the box its name is edited in, and the
@@ -695,10 +837,7 @@ impl WindowManager {
     #[must_use]
     pub fn desktop_rename(&self) -> Option<(usize, Rect, &TextField)> {
         let rename = self.desktop.rename.as_ref()?;
-        let index = self
-            .desktop_items()
-            .iter()
-            .position(|item| item.name == rename.name)?;
+        let index = self.desktop_index(&rename.name)?;
         Some((index, self.rename_rect(index)?, &rename.field))
     }
 
@@ -735,9 +874,10 @@ impl WindowManager {
         }
     }
 
-    /// Selects the icon called `name`, as after it was made or renamed.
+    /// Selects only the icon called `name`, as after it was made or
+    /// renamed.
     pub fn select_desktop_item(&mut self, name: &str) {
-        if self.desktop_items().iter().any(|item| item.name == name) {
+        if self.desktop_index(name).is_some() {
             self.select_desktop(Some(name.to_owned()));
         }
     }
@@ -745,11 +885,7 @@ impl WindowManager {
     /// Selects the icon called `name` and edits its name in place, the
     /// part before its extension selected; shortcuts keep their names.
     pub fn begin_desktop_rename(&mut self, name: &str) {
-        let Some(index) = self
-            .desktop_items()
-            .iter()
-            .position(|item| item.name == name)
-        else {
+        let Some(index) = self.desktop_index(name) else {
             return;
         };
         let item = &self.desktop.items[index];
@@ -773,10 +909,25 @@ impl WindowManager {
         self.damage_desktop_item(index);
     }
 
-    /// The selected icon's file name, if one is selected.
+    /// Puts `text` in place of the selection of the name being edited, as
+    /// a paste from the clipboard.
+    pub fn paste_into_desktop_rename(&mut self, text: &str) {
+        let rect = self.desktop_rename().map(|(_, rect, _)| rect);
+        let Some(rename) = &mut self.desktop.rename else {
+            return;
+        };
+        if rename.field.insert(text)
+            && let Some(rect) = rect
+        {
+            self.damage.add(rect);
+        }
+    }
+
+    /// The selected icon the keyboard is on's file name, if any.
     #[must_use]
     pub fn desktop_selected_name(&self) -> Option<&str> {
-        self.desktop.selected.as_deref()
+        let index = self.desktop_selected()?;
+        Some(self.desktop.items[index].name.as_str())
     }
 
     /// A rename a press elsewhere committed, to carry out besides what the
@@ -797,6 +948,13 @@ impl WindowManager {
     /// windows.
     pub(super) fn desktop_active(&self) -> bool {
         self.desktop.dir.is_some() && !self.is_borderless()
+    }
+
+    /// The icon called `name`, by its index.
+    fn desktop_index(&self, name: &str) -> Option<usize> {
+        self.desktop_items()
+            .iter()
+            .position(|item| item.name == name)
     }
 
     /// The icon at `x`, `y`.
@@ -822,9 +980,7 @@ impl WindowManager {
         }
         self.damage_taskbar();
         // The selection takes the accent.
-        if let Some(index) = self.desktop_selected() {
-            self.damage_desktop_item(index);
-        }
+        self.damage_desktop_selection();
     }
 
     /// A window takes the keyboard: a rename in progress is committed.
@@ -833,9 +989,7 @@ impl WindowManager {
         self.desktop.focused = false;
         if was_focused {
             // The selection turns neutral.
-            if let Some(index) = self.desktop_selected() {
-                self.damage_desktop_item(index);
-            }
+            self.damage_desktop_selection();
             if self.desktop.rename.is_some() {
                 let action = self.commit_rename();
                 self.defer_action(action);
@@ -844,7 +998,9 @@ impl WindowManager {
     }
 
     /// A press that reached the desktop: its icon, or the desktop around
-    /// them.
+    /// them. The primary button selects as `Ctrl` and `Shift` say and
+    /// starts what a drag from there does: moving the selection from an
+    /// icon, or a marquee from around them.
     pub(super) fn press_desktop(
         &mut self,
         hit: Hit,
@@ -863,86 +1019,120 @@ impl WindowManager {
         let item = index
             .and_then(|index| self.desktop.items.get(index))
             .cloned();
-        self.select_desktop(item.as_ref().map(|item| item.name.clone()));
         match button {
             MouseButton::Right => {
-                let item_line = |command| vec![MenuLine::Item(command)];
-                let (groups, target, open_with) = match item {
-                    Some(DesktopItem {
-                        name,
-                        kind: DesktopKind::Trash { full },
-                    }) => {
-                        let empty = if full {
-                            item_line(MenuCommand::EmptyTrash)
-                        } else {
-                            Vec::new()
-                        };
-                        let groups = vec![item_line(MenuCommand::Open), empty];
-                        (groups, MenuTarget::Item(name), None)
+                // A menu on a selected icon acts on the selection.
+                match &item {
+                    Some(item) if self.desktop.selected.contains(&item.name) => {
+                        self.desktop.anchor = Some(item.name.clone());
                     }
-                    Some(item) => {
-                        let change = if matches!(item.kind, DesktopKind::Shortcut(_)) {
-                            item_line(MenuCommand::MoveToTrash)
-                        } else {
-                            vec![
-                                MenuLine::Item(MenuCommand::Rename),
-                                MenuLine::Item(MenuCommand::MoveToTrash),
-                            ]
-                        };
-                        let mut open = item_line(MenuCommand::Open);
-                        let mut open_with = None;
-                        if matches!(item.kind, DesktopKind::File(_))
-                            && let Some(dir) = &self.desktop.dir
-                        {
-                            let path = dir.join(&item.name);
-                            let apps = self.file_handlers(&path);
-                            open_with = OpenWith::new(
-                                &path,
-                                apps.into_iter().map(FileHandler::from).collect(),
-                            );
-                        }
-                        if open_with.is_some() {
-                            open.push(MenuLine::Item(MenuCommand::OpenWith));
-                        }
-                        (vec![open, change], MenuTarget::Item(item.name), open_with)
-                    }
-                    None => (
-                        vec![
-                            item_line(MenuCommand::NewFolder),
-                            vec![
-                                MenuLine::Item(MenuCommand::OpenInFiles),
-                                MenuLine::Item(MenuCommand::Refresh),
-                            ],
-                        ],
-                        MenuTarget::Desktop,
-                        None,
-                    ),
-                };
-                self.open_context_menu((x, y), groups, target, open_with, false);
+                    _ => self.select_desktop(item.as_ref().map(|item| item.name.clone())),
+                }
+                let (groups, target, submenu) = self.desktop_menu(item);
+                self.open_context_menu((x, y), groups, target, submenu, false);
                 None
             }
             MouseButton::Left => {
-                let Some(index) = index else {
+                let (ctrl, shift) = (self.modifiers.ctrl.held(), self.modifiers.shift.held());
+                let Some((index, item)) = index.zip(item) else {
                     self.desktop.last_click = None;
+                    self.start_marquee((x, y), ctrl || shift);
                     return None;
                 };
+                let collapse = !ctrl && !shift && self.desktop.selected.contains(&item.name);
+                if ctrl {
+                    self.toggle_desktop_selection(&item.name);
+                } else if shift {
+                    self.select_desktop_range(index);
+                } else if !collapse {
+                    self.select_desktop(Some(item.name.clone()));
+                }
                 let double = self.desktop.last_click.take().is_some_and(|(at, last)| {
                     last == index && now.saturating_duration_since(at) <= DOUBLE_CLICK
                 });
-                if double {
+                if double && !ctrl && !shift {
+                    self.select_desktop(Some(item.name.clone()));
                     return self.open_desktop_item(index);
                 }
                 self.desktop.last_click = Some((now, index));
+                if self.desktop.selected.contains(&item.name) {
+                    self.start_item_drag((x, y), index, collapse);
+                }
                 None
             }
             MouseButton::Middle => None,
         }
     }
 
-    /// A press while a name is edited or a context menu is open: the box
-    /// the name is edited in keeps it, and the menu takes it; anywhere
-    /// else it commits the name and closes the menu, and goes on to do
-    /// what it does.
+    /// The groups of lines, target and submenu of the context menu on
+    /// `item`, or on the desktop around the icons.
+    fn desktop_menu(
+        &self,
+        item: Option<DesktopItem>,
+    ) -> (Vec<Vec<MenuLine>>, MenuTarget, Option<Submenu>) {
+        let item_line = |command| vec![MenuLine::Item(command)];
+        match item {
+            Some(DesktopItem {
+                name,
+                kind: DesktopKind::Trash { full },
+                ..
+            }) => {
+                let empty = if full {
+                    item_line(MenuCommand::EmptyTrash)
+                } else {
+                    Vec::new()
+                };
+                let groups = vec![item_line(MenuCommand::Open), empty];
+                (groups, MenuTarget::Item(name), None)
+            }
+            Some(item) => {
+                let change = if matches!(item.kind, DesktopKind::Shortcut(_)) {
+                    item_line(MenuCommand::MoveToTrash)
+                } else {
+                    vec![
+                        MenuLine::Item(MenuCommand::Rename),
+                        MenuLine::Item(MenuCommand::MoveToTrash),
+                    ]
+                };
+                let mut open = item_line(MenuCommand::Open);
+                let mut open_with = None;
+                if matches!(item.kind, DesktopKind::File(_))
+                    && let Some(dir) = &self.desktop.dir
+                {
+                    let path = dir.join(&item.name);
+                    let apps = self.file_handlers(&path);
+                    open_with =
+                        OpenWith::new(&path, apps.into_iter().map(FileHandler::from).collect());
+                }
+                if open_with.is_some() {
+                    open.push(MenuLine::Item(MenuCommand::OpenWith));
+                }
+                let submenu = open_with.map(Submenu::OpenWith);
+                (vec![open, change], MenuTarget::Item(item.name), submenu)
+            }
+            None => (
+                vec![
+                    item_line(MenuCommand::NewFolder),
+                    vec![
+                        MenuLine::Item(MenuCommand::SortBy),
+                        MenuLine::Item(MenuCommand::CleanUp),
+                    ],
+                    vec![
+                        MenuLine::Item(MenuCommand::OpenInFiles),
+                        MenuLine::Item(MenuCommand::Refresh),
+                    ],
+                    item_line(MenuCommand::Appearance),
+                ],
+                MenuTarget::Desktop,
+                Some(Submenu::SortBy(SortBy::default())),
+            ),
+        }
+    }
+
+    /// A press while a name is edited or a context menu is open: in the
+    /// box the name is edited in it places the caret, and the menu takes
+    /// it; anywhere else it commits the name and closes the menu, and goes
+    /// on to do what it does.
     pub(super) fn press_desktop_popups(
         &mut self,
         hit: Hit,
@@ -950,10 +1140,12 @@ impl WindowManager {
         button: MouseButton,
     ) -> ControlFlow<Option<ShellAction>> {
         if self.desktop.rename.is_some() {
-            if self
-                .desktop_rename()
-                .is_some_and(|(_, field, _)| field.contains(x, y))
+            if let Some((_, field, _)) = self.desktop_rename()
+                && field.contains(x, y)
             {
+                if button == MouseButton::Left {
+                    self.place_rename_caret(field, x);
+                }
                 return ControlFlow::Break(None);
             }
             let action = self.commit_rename();
@@ -966,6 +1158,30 @@ impl WindowManager {
             self.close_context_menu();
         }
         ControlFlow::Continue(())
+    }
+
+    /// Puts the caret of the name being edited in the box `field` where a
+    /// click at screen `x` lands: the character boundary nearest it, as
+    /// the name is drawn.
+    fn place_rename_caret(&mut self, field: Rect, x: i32) {
+        let font = self.style.font.clone();
+        let desktop = &mut self.desktop;
+        let (Some(rename), Some(text)) =
+            (&mut desktop.rename, desktop.text.renderer(font.as_ref()))
+        else {
+            return;
+        };
+        let inner = field.width() - 2 * RENAME_PADDING;
+        let caret = caret_at(
+            &rename.field,
+            x - field.x() - RENAME_PADDING,
+            inner,
+            |bytes| text.cursor_x(rename.field.text(), bytes, DESKTOP_LABEL),
+        );
+        if rename.field.selection() != (caret..caret) {
+            rename.field.select(caret..caret);
+            self.damage.add(field);
+        }
     }
 
     /// The action opening the `index`th icon: an app starts, a folder and
@@ -981,12 +1197,34 @@ impl WindowManager {
         })
     }
 
+    /// What a command on the icon called `name` acts on: the selection, in
+    /// its order on the grid, when the icon is in it, or else the icon;
+    /// never the Trash.
+    fn desktop_targets(&self, name: &str) -> Vec<String> {
+        let names: Vec<String> = if self.desktop.selected.contains(name) {
+            self.desktop_selection()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            vec![name.to_owned()]
+        };
+        names
+            .into_iter()
+            .filter(|name| {
+                self.desktop_index(name)
+                    .is_some_and(|index| !self.desktop.items[index].is_trash())
+            })
+            .collect()
+    }
+
     /// A key while the desktop has the keyboard: the arrows move the
     /// selection through the grid, `Enter` opens it, `F2` renames it,
-    /// `Delete` moves it to the Trash, `Shift+Delete` asks to delete it
-    /// for good and `Escape` clears it; `Ctrl+Shift+N`
-    /// makes a folder and `F5` or `Ctrl+R` lists the folder again, the
-    /// keys its menus show. While a name is edited, keys edit it.
+    /// `Ctrl+A` selects every icon, `Delete` moves the selection to the
+    /// Trash, `Shift+Delete` asks to delete it for good and `Escape` clears
+    /// it; `Ctrl+Shift+N` makes a folder and `F5` or `Ctrl+R` lists the
+    /// folder again, the keys its menus show. While a name is edited, keys
+    /// edit it.
     pub(super) fn desktop_key(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
         if self.desktop.rename.is_some() {
             return self.rename_key(code, keysym);
@@ -999,6 +1237,10 @@ impl WindowManager {
         match code {
             "KeyN" if ctrl && shift => return Some(ShellAction::DesktopNewFolder),
             "KeyR" if ctrl && !shift => return Some(ShellAction::DesktopRefresh),
+            "KeyA" if ctrl && !shift => {
+                self.select_all_desktop();
+                return None;
+            }
             _ if ctrl => return None,
             "F5" => return Some(ShellAction::DesktopRefresh),
             _ => {}
@@ -1012,25 +1254,25 @@ impl WindowManager {
                 .desktop_selected()
                 .and_then(|index| self.open_desktop_item(index)),
             "F2" => {
-                if let Some(name) = self.desktop.selected.clone() {
+                if let Some(name) = self.desktop_selected_name().map(str::to_owned) {
                     self.begin_desktop_rename(&name);
                 }
                 None
             }
             "Delete" => {
-                let index = self.desktop_selected()?;
-                let item = self.desktop.items.get(index)?;
-                if item.is_trash() {
+                let name = self.desktop_selection().first()?.to_string();
+                let names = self.desktop_targets(&name);
+                if names.is_empty() {
                     return None;
                 }
-                let name = item.name.clone();
                 if !shift {
-                    return Some(ShellAction::DesktopTrash(name));
+                    return Some(ShellAction::DesktopTrash(names));
                 }
+                let index = self.desktop_index(&names[0])?;
                 self.reveal_desktop_item(index);
                 // Beside the tile, clear of its icon and label.
                 let tile = self.desktop_tile(index)?;
-                self.confirm_desktop_delete((tile.right() + MENU_PADDING, tile.y()), name);
+                self.confirm_desktop_delete((tile.right() + MENU_PADDING, tile.y()), &name);
                 None
             }
             "Escape" => {
@@ -1042,7 +1284,8 @@ impl WindowManager {
     }
 
     /// Edits the name being renamed: `Enter` commits it and `Escape`
-    /// gives up; the rest edit the text.
+    /// gives up; `Ctrl+C`, `Ctrl+X` and `Ctrl+V` copy, cut and paste
+    /// through the clipboard; the rest edit the text.
     fn rename_key(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
         match code {
             "Enter" | "NumpadEnter" => return self.commit_rename(),
@@ -1054,6 +1297,25 @@ impl WindowManager {
         }
         let modifiers = self.modifiers;
         let (shift, ctrl) = (modifiers.shift.held(), modifiers.ctrl.held());
+        let rect = self.desktop_rename().map(|(_, rect, _)| rect);
+        let chord = ctrl && !shift && !modifiers.alt.held() && !modifiers.logo.held();
+        if chord && matches!(code, "KeyC" | "KeyX" | "KeyV") {
+            if code == "KeyV" {
+                return Some(ShellAction::PasteIntoRename);
+            }
+            let field = &mut self.desktop.rename.as_mut()?.field;
+            let selected = field.text().get(field.selection())?.to_owned();
+            if selected.is_empty() {
+                return None;
+            }
+            if code == "KeyX"
+                && field.insert("")
+                && let Some(rect) = rect
+            {
+                self.damage.add(rect);
+            }
+            return Some(ShellAction::CopyText(selected));
+        }
         let key = match code {
             "Backspace" => Some(KEY_BACKSPACE),
             "Delete" => Some(KEY_DELETE),
@@ -1067,7 +1329,6 @@ impl WindowManager {
         let typed = (!ctrl && !modifiers.alt.held() && !modifiers.logo.held())
             .then(|| typed_char(keysym, code, shift))
             .flatten();
-        let rect = self.desktop_rename().map(|(_, rect, _)| rect);
         let field = &mut self.desktop.rename.as_mut()?.field;
         let changed = match (key, typed) {
             (Some(key), _) => {
@@ -1106,39 +1367,93 @@ impl WindowManager {
         }
     }
 
-    /// Moves the selection a tile up, down, left or right, stopping at the
-    /// grid's edges; with nothing selected, it starts at the first icon.
+    /// Moves the selection to the next icon up, down, left or right on the
+    /// grid, past empty cells, stopping at the grid's edges; with nothing
+    /// selected, it starts at the first icon.
     fn move_desktop_selection(&mut self, code: &str) {
-        let count = self.desktop_items().len();
-        if count == 0 {
-            return;
-        }
-        let rows = usize::try_from(self.desktop_rows()).unwrap_or(1);
-        let next = self.desktop_selected().map_or(0, |index| match code {
-            "ArrowUp" if index % rows > 0 => index - 1,
-            "ArrowDown" if (index + 1) % rows > 0 && index + 1 < count => index + 1,
-            "ArrowLeft" if index >= rows => index - rows,
-            "ArrowRight" if index + rows < count => index + rows,
-            _ => index,
-        });
+        let next = match self.desktop_selected() {
+            Some(index) => self.desktop_neighbor(index, code).unwrap_or(index),
+            None => match self.desktop_grid_order().first() {
+                Some(&first) => first,
+                None => return,
+            },
+        };
         let name = self.desktop.items.get(next).map(|item| item.name.clone());
         self.select_desktop(name);
     }
 
+    /// Selects only the icon called `name`, the keyboard on it, or
+    /// nothing.
     fn select_desktop(&mut self, name: Option<String>) {
-        if self.desktop.selected == name {
-            if let Some(index) = self.desktop_selected() {
-                self.reveal_desktop_item(index);
-            }
-            return;
-        }
-        if let Some(index) = self.desktop_selected() {
-            self.damage_desktop_item(index);
-        }
-        self.desktop.selected = name;
-        if let Some(index) = self.desktop_selected() {
+        let selected: HashSet<String> = name.iter().cloned().collect();
+        self.desktop.anchor.clone_from(&name);
+        self.set_desktop_selection(selected);
+        if let Some(index) = name.and_then(|name| self.desktop_index(&name)) {
             self.reveal_desktop_item(index);
+        }
+    }
+
+    /// Adds the icon called `name` to the selection or takes it out, the
+    /// keyboard on it.
+    fn toggle_desktop_selection(&mut self, name: &str) {
+        let mut selected = self.desktop.selected.clone();
+        if !selected.remove(name) {
+            selected.insert(name.to_owned());
+        }
+        self.desktop.anchor = Some(name.to_owned());
+        self.set_desktop_selection(selected);
+    }
+
+    /// Selects the icons from the anchor to the `index`th, in their order
+    /// on the grid; from the first icon when there is no anchor.
+    fn select_desktop_range(&mut self, index: usize) {
+        let order = self.desktop_grid_order();
+        let anchor = self
+            .desktop
+            .anchor
+            .as_deref()
+            .and_then(|name| self.desktop_index(name))
+            .and_then(|anchor| order.iter().position(|&at| at == anchor))
+            .unwrap_or(0);
+        let Some(to) = order.iter().position(|&at| at == index) else {
+            return;
+        };
+        let selected = order[anchor.min(to)..=anchor.max(to)]
+            .iter()
+            .map(|&index| self.desktop.items[index].name.clone())
+            .collect();
+        self.set_desktop_selection(selected);
+    }
+
+    /// Selects every icon.
+    fn select_all_desktop(&mut self) {
+        let selected = self
+            .desktop_items()
+            .iter()
+            .map(|item| item.name.clone())
+            .collect();
+        self.set_desktop_selection(selected);
+    }
+
+    /// Makes `selected` the selection, redrawing the icons that changed.
+    fn set_desktop_selection(&mut self, selected: HashSet<String>) {
+        let changed: Vec<usize> = (0..self.desktop_items().len())
+            .filter(|&index| {
+                let name = &self.desktop.items[index].name;
+                self.desktop.selected.contains(name) != selected.contains(name)
+            })
+            .collect();
+        self.desktop.selected = selected;
+        for index in changed {
             self.damage_desktop_item(index);
+        }
+    }
+
+    pub(super) fn damage_desktop_selection(&mut self) {
+        for index in 0..self.desktop_items().len() {
+            if self.desktop_is_selected(index) {
+                self.damage_desktop_item(index);
+            }
         }
     }
 
@@ -1147,14 +1462,14 @@ impl WindowManager {
     /// Opens a context menu of `groups` of lines at `at`, a divider
     /// between groups, as wide as its text needs within the menus' widths
     /// and flipped to end at `at` when it would cross the work area's
-    /// edge, with the file's `open_with` submenu when it has one; its
-    /// first item lit when `highlight_first`.
+    /// edge, with its item's `submenu` when it has one; its first item lit
+    /// when `highlight_first`.
     fn open_context_menu(
         &mut self,
         at: (i32, i32),
         groups: Vec<Vec<MenuLine>>,
         target: MenuTarget,
-        open_with: Option<OpenWith>,
+        submenu: Option<Submenu>,
         highlight_first: bool,
     ) {
         self.close_context_menu();
@@ -1166,8 +1481,8 @@ impl WindowManager {
             .collect();
         let font = self.style.font.as_ref();
         let width = self.desktop.text.width(font, &entries).min(work.width());
-        let submenu_width = open_with.as_ref().map_or(0, |open_with| {
-            let entries = open_with.entries(|index| index);
+        let submenu_width = submenu.as_ref().map_or(0, |submenu| {
+            let entries = submenu.entries(|index| index);
             self.desktop.text.width(font, &entries).min(work.width())
         });
         let rect = menu_card_rect(at, work, width, &line_heights(&lines));
@@ -1180,7 +1495,7 @@ impl WindowManager {
             rect,
             lines,
             hovered,
-            open_with,
+            submenu,
             submenu_width,
             at,
             bounds: work,
@@ -1194,16 +1509,19 @@ impl WindowManager {
         self.damage_context_menu(rect);
     }
 
-    /// Asks before deleting the icon called `name` for good, in a menu at
-    /// `at` whose `Delete` is lit, as Files asks.
-    fn confirm_desktop_delete(&mut self, at: (i32, i32), name: String) {
-        let label = self
-            .desktop
-            .items
-            .iter()
-            .find(|item| item.name == name)
-            .map_or(name.as_str(), DesktopItem::label);
-        let question = format!("Permanently delete \"{label}\"?");
+    /// Asks before deleting what a command on the icon called `name` acts
+    /// on for good, in a menu at `at` whose `Delete` is lit, as Files asks.
+    fn confirm_desktop_delete(&mut self, at: (i32, i32), name: &str) {
+        let targets = self.desktop_targets(name);
+        let question = match targets.as_slice() {
+            [one] => {
+                let label = self
+                    .desktop_index(one)
+                    .map_or(one.as_str(), |index| self.desktop.items[index].label());
+                format!("Permanently delete \"{label}\"?")
+            }
+            many => format!("Permanently delete {} items?", many.len()),
+        };
         self.open_context_menu(
             at,
             vec![
@@ -1213,7 +1531,7 @@ impl WindowManager {
                     MenuLine::Item(MenuCommand::Cancel),
                 ],
             ],
-            MenuTarget::Item(name),
+            MenuTarget::Item(name.to_owned()),
             None,
             true,
         );
@@ -1236,8 +1554,9 @@ impl WindowManager {
         self.take_context_menu();
     }
 
-    /// Sizes menus to their text in `text`'s font, whatever the theme's,
-    /// as [`crate::shell::render::ShellRenderer::with_text`] draws them.
+    /// Sizes menus and places clicks in names in `text`'s font, whatever
+    /// the theme's, as [`crate::shell::render::ShellRenderer::with_text`]
+    /// draws them.
     pub fn measure_menus_with(&mut self, text: TextRenderer) {
         self.desktop.text = MenuText::Fixed(text);
     }
@@ -1266,14 +1585,14 @@ impl WindowManager {
         (shown > 0.0).then_some((menu, shown))
     }
 
-    /// Moves the context menu's fade on to `now` from the tick `before`,
-    /// redrawing it while it runs and on the frame it ends; whether it
-    /// still runs.
+    /// Moves the context menu's fade and the icons' glides on to `now`
+    /// from the tick `before`, redrawing them while they run and on the
+    /// frame they end; whether one still runs.
     pub(super) fn tick_desktop(&mut self, now: Instant, before: Instant) -> bool {
         if let Some((x, y)) = self.desktop.aim.take_expired(now) {
             self.hover_menu_item(x, y);
         }
-        let before = self.desktop.menu_shown.is_active(before);
+        let before_shown = self.desktop.menu_shown.is_active(before);
         let target = if self.desktop.menu.is_some() {
             1.0
         } else {
@@ -1287,20 +1606,23 @@ impl WindowManager {
             .as_ref()
             .or(self.desktop.closing_menu.as_ref());
         if let Some(area) = drawn.map(ContextMenu::area)
-            && (active || before)
+            && (active || before_shown)
         {
             self.damage_context_menu(area);
         }
         if self.desktop.menu.is_none() && !active {
             self.desktop.closing_menu = None;
         }
-        active || self.desktop.aim.is_holding()
+        let gliding = self.tick_desktop_glides(now, before);
+        active || gliding || self.desktop.aim.is_holding()
     }
 
-    /// Ends the context menu's fade where it is heading.
+    /// Ends the context menu's fade and the icons' glides where they are
+    /// heading.
     pub(super) fn finish_desktop_animations(&mut self) {
         self.desktop.aim.reset();
         self.desktop.menu_shown.finish();
+        self.desktop.glides.clear();
         if self.desktop.menu.is_none() {
             self.desktop.closing_menu = None;
         }
@@ -1318,50 +1640,53 @@ impl WindowManager {
     }
 
     /// A press on the open context menu: an item does what it says with
-    /// the primary button, and the menu closes; `Open with` opens its
-    /// submenu, whose items do what they say too.
+    /// the primary button, and the menu closes; `Open with` and `Sort by`
+    /// open their submenus, whose items do what they say too.
     pub(super) fn press_context_menu(
         &mut self,
         x: i32,
         y: i32,
         button: MouseButton,
     ) -> Option<ShellAction> {
+        // A press ends any aim at a submenu, as in Files.
+        self.desktop.aim.reset();
         if button != MouseButton::Left {
             return None;
         }
         let menu = self.desktop.menu.as_ref()?;
         if menu.submenu().is_some_and(|submenu| submenu.contains(x, y)) {
             let index = menu.submenu_item_at(x, y)?;
-            return self.choose_open_with(index);
+            return self.choose_submenu(index);
         }
         let index = menu.item_at(x, y)?;
         self.run_menu_item(index, false)
     }
 
-    /// Runs the menu's `index`th line, opening the `Open with` submenu
-    /// with its first item lit when from the `keyboard`.
+    /// Runs the menu's `index`th line, opening its submenu with its first
+    /// item lit when from the `keyboard`.
     fn run_menu_item(&mut self, index: usize, keyboard: bool) -> Option<ShellAction> {
         let menu = self.desktop.menu.clone()?;
         let Some(&MenuLine::Item(command)) = menu.lines.get(index) else {
             return None;
         };
-        if command == MenuCommand::OpenWith {
+        if command.opens_submenu() {
             self.set_menu_hover(Some(index));
-            self.update_open_with(|open_with| open_with.open(keyboard));
+            self.update_submenu(|submenu| submenu.open(keyboard));
             return None;
         }
         self.close_context_menu();
-        let item = |name: &str| {
-            self.desktop_items()
-                .iter()
-                .position(|item| item.name == name)
-        };
+        let item = |name: &str| self.desktop_index(name);
         match (command, menu.target) {
             (MenuCommand::NewFolder, _) => Some(ShellAction::DesktopNewFolder),
+            (MenuCommand::CleanUp, _) => {
+                self.clean_up_desktop();
+                None
+            }
             (MenuCommand::OpenInFiles, _) => {
                 Some(ShellAction::OpenDesktopFolder(self.desktop.dir.clone()?))
             }
             (MenuCommand::Refresh, _) => Some(ShellAction::DesktopRefresh),
+            (MenuCommand::Appearance, _) => Some(ShellAction::OpenSettings),
             (MenuCommand::Open, MenuTarget::Item(name)) => {
                 item(&name).and_then(|index| self.open_desktop_item(index))
             }
@@ -1370,10 +1695,12 @@ impl WindowManager {
                 None
             }
             (MenuCommand::MoveToTrash, MenuTarget::Item(name)) => {
-                Some(ShellAction::DesktopTrash(name))
+                let names = self.desktop_targets(&name);
+                (!names.is_empty()).then_some(ShellAction::DesktopTrash(names))
             }
             (MenuCommand::ConfirmDelete, MenuTarget::Item(name)) => {
-                Some(ShellAction::DesktopDelete(name))
+                let names = self.desktop_targets(&name);
+                (!names.is_empty()).then_some(ShellAction::DesktopDelete(names))
             }
             (MenuCommand::EmptyTrash, target) => {
                 self.open_context_menu(
@@ -1395,18 +1722,27 @@ impl WindowManager {
             }
             (MenuCommand::ConfirmEmptyTrash, _) => Some(ShellAction::EmptyTrash),
             (MenuCommand::AddToDesktop, MenuTarget::App(app)) => {
-                Some(ShellAction::AddToDesktop(app))
+                Some(ShellAction::AddToDesktop { app, at: None })
             }
             _ => None,
         }
     }
 
-    /// Chooses the `Open with` submenu's `index`th line: the file opens
-    /// with its app, or the app becomes the default for files of its type,
-    /// and the menu closes; `Change default…` turns the submenu into that
-    /// pick.
-    fn choose_open_with(&mut self, index: usize) -> Option<ShellAction> {
-        let choice = self.update_open_with(|open_with| open_with.choose(index))??;
+    /// Chooses the submenu's `index`th line, and the menu closes: the
+    /// icons sort in its order; or the file opens with its app, or the app
+    /// becomes the default for files of its type, where `Change default…`
+    /// turns the submenu into that pick.
+    fn choose_submenu(&mut self, index: usize) -> Option<ShellAction> {
+        if let Some(Submenu::SortBy(_)) = self.desktop.menu.as_ref()?.submenu {
+            let key = *SortKey::ALL.get(index)?;
+            self.take_context_menu();
+            self.sort_desktop(key);
+            return None;
+        }
+        let choice = self.update_submenu(|submenu| match submenu {
+            Submenu::OpenWith(open_with) => open_with.choose(index),
+            Submenu::SortBy(_) => None,
+        })??;
         let menu = self.take_context_menu()?;
         let MenuTarget::Item(name) = menu.target else {
             return None;
@@ -1418,19 +1754,19 @@ impl WindowManager {
         })
     }
 
-    /// Changes the open menu's `Open with` submenu with `change`, redrawing
-    /// where it was and is when that changed it.
-    fn update_open_with<R>(&mut self, change: impl FnOnce(&mut OpenWith) -> R) -> Option<R> {
+    /// Changes the open menu's submenu with `change`, redrawing where it
+    /// was and is when that changed it.
+    fn update_submenu<R>(&mut self, change: impl FnOnce(&mut Submenu) -> R) -> Option<R> {
         let menu = self.desktop.menu.as_mut()?;
-        let before = (menu.open_with.clone(), menu.submenu());
-        let open_with = menu.open_with.as_mut()?;
-        let result = change(open_with);
+        let before = (menu.submenu.clone(), menu.submenu());
+        let submenu = menu.submenu.as_mut()?;
+        let result = change(submenu);
         // Picking a default shows other lines, sized again.
-        let entries = open_with.entries(|index| index);
+        let entries = submenu.entries(|index| index);
         let width = self.desktop.text.width(self.style.font.as_ref(), &entries);
         menu.submenu_width = width.min(menu.bounds.width());
         let after = menu.submenu();
-        if before != (menu.open_with.clone(), after) {
+        if before != (menu.submenu.clone(), after) {
             for card in [before.1, after].into_iter().flatten() {
                 self.damage_context_menu(card);
             }
@@ -1447,8 +1783,8 @@ impl WindowManager {
     }
 
     /// Lights the context menu's item under the pointer, moved there at
-    /// `now`; off its items, the lit one stays, as in Files. `Open with`
-    /// opens its submenu, which stays open while the pointer is on either
+    /// `now`; off its items, the lit one stays, as in Files. An item with a
+    /// submenu opens it, which stays open while the pointer is on either
     /// or on its way from one to the other, and any other item shuts it.
     pub(super) fn hover_context_menu(&mut self, x: i32, y: i32, now: Instant) {
         let Some(menu) = &self.desktop.menu else {
@@ -1459,7 +1795,7 @@ impl WindowManager {
             Some(submenu) if submenu.contains(x, y) => {
                 self.desktop.aim.reset();
                 if let Some(index) = menu.submenu_item_at(x, y) {
-                    self.update_open_with(|open_with| open_with.hover(index));
+                    self.update_submenu(|submenu| submenu.hover(index));
                 }
                 return;
             }
@@ -1480,7 +1816,7 @@ impl WindowManager {
     }
 
     /// Lights the context menu's item at `x`, `y`, opening or shutting the
-    /// `Open with` submenu.
+    /// submenu.
     fn hover_menu_item(&mut self, x: i32, y: i32) {
         let Some(menu) = &self.desktop.menu else {
             return;
@@ -1488,13 +1824,13 @@ impl WindowManager {
         let Some(hovered) = menu.item_at(x, y) else {
             return;
         };
-        let on_open_with = menu.open_with_line() == Some(hovered);
+        let on_submenu = menu.submenu_line() == Some(hovered);
         self.set_menu_hover(Some(hovered));
-        self.update_open_with(|open_with| {
-            if on_open_with {
-                open_with.open(false);
+        self.update_submenu(|submenu| {
+            if on_submenu {
+                submenu.open(false);
             } else {
-                open_with.close();
+                submenu.close();
             }
         });
     }
@@ -1517,66 +1853,62 @@ impl WindowManager {
         }
     }
 
-    /// Scrolls the open `Open with` submenu when `(x, y)` is over it.
+    /// Scrolls the open submenu when `(x, y)` is over it.
     pub(super) fn scroll_context_menu(&mut self, x: i32, y: i32, delta: i32) {
-        let Some(submenu) = self
+        let Some(card) = self
             .desktop
             .menu
             .as_ref()
             .and_then(ContextMenu::submenu)
-            .filter(|submenu| submenu.contains(x, y))
+            .filter(|card| card.contains(x, y))
         else {
             return;
         };
-        self.update_open_with(|open_with| open_with.scroll(delta, submenu.height()));
+        self.update_submenu(|submenu| submenu.scroll(delta, card.height()));
     }
 
     /// A key while a context menu is open: the arrows move through its
     /// items, past its captions and dividers, `Enter` picks one and
-    /// `Escape` closes it. On `Open with`, the right arrow or `Enter`
-    /// opens its submenu, where the keys go until the left arrow shuts it.
+    /// `Escape` closes it. On an item with a submenu, the right arrow or
+    /// `Enter` opens it, where the keys go until the left arrow shuts it.
     pub(super) fn context_menu_key(&mut self, code: &str) -> Option<ShellAction> {
         self.desktop.menu.as_ref()?;
         self.desktop.aim.reset();
         let menu = self.desktop.menu.as_ref()?;
         let enter = matches!(code, "Enter" | "NumpadEnter");
         let down = code == "ArrowDown";
-        if let Some(open_with) = menu
-            .open_with
-            .as_ref()
-            .filter(|open_with| open_with.is_focused())
-        {
-            let hovered = open_with.hovered();
+        if let Some(submenu) = menu.submenu.as_ref().filter(|submenu| submenu.is_focused()) {
+            let hovered = submenu.hovered();
             match code {
                 "Escape" => self.close_context_menu(),
                 "ArrowLeft" => {
-                    self.update_open_with(OpenWith::close);
+                    self.update_submenu(Submenu::close);
                 }
                 "ArrowDown" | "ArrowUp" => {
                     let height = menu.submenu().map_or(0, Rect::height);
-                    self.update_open_with(|open_with| {
-                        open_with.step(down);
+                    self.update_submenu(|submenu| {
+                        submenu.step(down);
                         if height > 0 {
-                            open_with.keep_hovered_in_view(height);
+                            submenu.keep_hovered_in_view(height);
                         }
                     });
                 }
-                _ if enter => return self.choose_open_with(hovered?),
+                _ if enter => return self.choose_submenu(hovered?),
                 _ => {}
             }
             return None;
         }
         let items: Vec<usize> = menu.items().collect();
         let hovered = menu.hovered;
-        let on_open_with = hovered.is_some() && hovered == menu.open_with_line();
+        let on_submenu = hovered.is_some() && hovered == menu.submenu_line();
         match code {
             "Escape" => self.close_context_menu(),
             "ArrowDown" | "ArrowUp" => {
                 self.set_menu_hover(menu_step(&items, hovered, down));
-                self.update_open_with(OpenWith::close);
+                self.update_submenu(Submenu::close);
             }
-            "ArrowRight" if on_open_with => {
-                self.update_open_with(|open_with| open_with.open(true));
+            "ArrowRight" if on_submenu => {
+                self.update_submenu(|submenu| submenu.open(true));
             }
             _ if enter => return self.run_menu_item(hovered?, true),
             _ => {}
@@ -1593,12 +1925,6 @@ impl WindowManager {
 
     // ---- Layout and damage -------------------------------------------------
 
-    /// How many tiles a column of the grid holds, at least one.
-    fn desktop_rows(&self) -> i32 {
-        let room = self.work_area().height() - 2 * DESKTOP_MARGIN + DESKTOP_GAP;
-        (room / (DESKTOP_TILE_HEIGHT + DESKTOP_GAP)).max(1)
-    }
-
     /// The `index`th icon's name box, centered on its label's first line.
     fn rename_rect(&self, index: usize) -> Option<Rect> {
         let tile = self.desktop_tile(index)?;
@@ -1614,32 +1940,15 @@ impl WindowManager {
         if let Some(tile) = self.desktop_tile(index) {
             self.damage.add(tile);
         }
+        if let Some(drawn) = self.desktop_drawn_tile(index) {
+            self.damage.add(drawn);
+        }
     }
 
-    /// Redraws every visible icon: the visible grid's bounds.
+    /// Redraws every visible icon, each on its own.
     fn damage_desktop(&mut self) {
-        let count = self.desktop_items().len();
-        let rows = usize::try_from(self.desktop_rows()).unwrap_or(1);
-        let first = self.desktop.scroll_column.saturating_mul(rows);
-        if first >= count {
-            return;
-        }
-        let visible = self.desktop_columns();
-        let bottom = first.saturating_add(rows).min(count).saturating_sub(1);
-        let last = self
-            .desktop
-            .scroll_column
-            .saturating_add(visible)
-            .saturating_mul(rows)
-            .min(count)
-            .saturating_sub(1);
-        let corners = [first, bottom, last];
-        let bounds = corners
-            .into_iter()
-            .filter_map(|index| self.desktop_tile(index))
-            .reduce(Rect::union);
-        if let Some(bounds) = bounds {
-            self.damage.add(bounds);
+        for index in 0..self.desktop_items().len() {
+            self.damage_desktop_item(index);
         }
     }
 }
