@@ -16,10 +16,16 @@ const OWN: (u32, u32) = (500, 1000);
 struct Script {
     samples: VecDeque<Sample>,
     killed: Vec<(u32, u32, u64)>,
+    terminated: Vec<(u32, u32, u64)>,
     refuse: bool,
 }
 
 impl SystemSource for Script {
+    fn terminate(&mut self, pid: u32, uid: u32, started: u64) -> io::Result<()> {
+        self.terminated.push((pid, uid, started));
+        Ok(())
+    }
+
     fn sample(&mut self) -> Sample {
         if self.samples.len() > 1 {
             self.samples.pop_front().unwrap_or_default()
@@ -267,7 +273,7 @@ fn only_the_persons_own_other_processes_can_be_force_quit() {
     monitor.select(41);
     assert_eq!(monitor.notice(), None);
     render(&mut monitor);
-    // The chosen row holds the button.
+    // The footer holds the button.
     let (x, y) = (0..520)
         .step_by(2)
         .flat_map(|y| (0..780).step_by(2).map(move |x| (x, y)))
@@ -290,11 +296,149 @@ fn only_the_persons_own_other_processes_can_be_force_quit() {
     refusing.source.refuse = true;
     refusing.select(42);
     assert!(!refusing.force_quit());
+    assert_eq!(refusing.error(), Some("You aren't allowed to quit stuck."));
+    refusing.select(42);
     assert!(
-        refusing
-            .notice()
-            .is_some_and(|notice| notice.starts_with("Couldn't quit stuck"))
+        refusing.error().is_some(),
+        "kept while the same row is chosen"
     );
     assert!(refusing.on_key(KEY_ESC, true, 0));
     assert_eq!(refusing.take_request(), Some(Request::Close));
+}
+
+/// Where `action` is drawn, its middle.
+fn at(monitor: &ActivityMonitor<Script>, action: Action) -> Option<(i32, i32)> {
+    (0..520)
+        .step_by(2)
+        .flat_map(|y| (0..780).step_by(2).map(move |x| (x, y)))
+        .find(|&(x, y)| monitor.targets.at(x, y) == Some(action))
+}
+
+#[test]
+fn quitting_itself_or_the_first_process_is_dimmed_and_failures_show_until_dismissed() {
+    // 0 as the person's own: signalled, it would be the Monitor's group.
+    let processes = vec![
+        process(0, "idle", OWN.1, 0, 10),
+        process(1, "init", 0, 0, 10),
+        process(OWN.0, "monitor", OWN.1, 0, 10),
+        process(41, "editor", OWN.1, 0, 10),
+    ];
+    let mut monitor = monitor(vec![sample(0, 100, processes)]);
+    for pid in [0, 1, OWN.0] {
+        monitor.select(pid);
+        render(&mut monitor);
+        assert_eq!(at(&monitor, Action::Quit), None, "{pid}'s Quit is dimmed");
+        assert_eq!(at(&monitor, Action::ForceQuit), None);
+    }
+    monitor.select(41);
+    render(&mut monitor);
+    let (x, y) = at(&monitor, Action::Quit).expect("Quit");
+    monitor.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    monitor.on_pointer(PointerEvent::Release { x, y });
+    assert_eq!(
+        monitor.source.terminated,
+        [(41, OWN.1, 4100)],
+        "asked to quit"
+    );
+    assert_eq!(monitor.source.killed, []);
+
+    monitor.source.refuse = true;
+    monitor.select(41);
+    assert!(!monitor.force_quit());
+    assert_eq!(monitor.error(), Some("You aren't allowed to quit editor."));
+    render(&mut monitor);
+    let (x, y) = at(&monitor, Action::Dismiss).expect("the notice's close button");
+    monitor.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    monitor.on_pointer(PointerEvent::Release { x, y });
+    assert_eq!(monitor.error(), None);
+    assert!(!monitor.force_quit());
+    monitor.select(OWN.0);
+    assert_eq!(monitor.error(), None, "another row clears it");
+}
+
+#[test]
+fn a_rows_menu_quits_force_quits_or_copies_its_pid() {
+    let processes = vec![
+        process(OWN.0, "monitor", OWN.1, 0, 10),
+        process(41, "editor", OWN.1, 0, 10),
+        process(42, "viewer", OWN.1, 0, 10),
+    ];
+    let mut monitor = monitor(vec![sample(0, 100, processes)]);
+    let row =
+        |monitor: &ActivityMonitor<Script>, pid| at(monitor, Action::Select(pid)).expect("a row");
+
+    let (x, y) = row(&monitor, OWN.0);
+    assert!(monitor.on_pointer(PointerEvent::Menu { x, y }));
+    assert_eq!(monitor.selected(), Some(OWN.0), "the row is chosen");
+    assert_eq!(
+        monitor.menu_commands(),
+        [
+            (Command::Quit, false),
+            (Command::ForceQuit, false),
+            (Command::CopyPid, true)
+        ]
+    );
+    render(&mut monitor);
+    assert_eq!(
+        at(&monitor, Action::Menu(Command::ForceQuit)),
+        None,
+        "dimmed"
+    );
+    let (x, y) = at(&monitor, Action::Menu(Command::CopyPid)).expect("Copy PID");
+    monitor.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    monitor.on_pointer(PointerEvent::Release { x, y });
+    assert_eq!(
+        monitor.take_request(),
+        Some(Request::Copy(Copied::Text(OWN.0.to_string())))
+    );
+    assert_eq!(monitor.menu_commands(), [], "it closes");
+
+    render(&mut monitor);
+    let (x, y) = row(&monitor, 41);
+    monitor.on_pointer(PointerEvent::Menu { x, y });
+    render(&mut monitor);
+    let (x, y) = at(&monitor, Action::Menu(Command::ForceQuit)).expect("Force Quit");
+    monitor.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    monitor.on_pointer(PointerEvent::Release { x, y });
+    assert_eq!(monitor.source.killed, [(41, OWN.1, 4100)]);
+
+    // The pointer lights a line, Enter on the keypad runs it, and nothing
+    // beneath the menu lights or points.
+    render(&mut monitor);
+    let (x, y) = row(&monitor, 42);
+    monitor.on_pointer(PointerEvent::Menu { x, y });
+    render(&mut monitor);
+    let (x, y) = at(&monitor, Action::Quit).expect("Quit, under the menu");
+    monitor.on_pointer(PointerEvent::Motion { x, y });
+    assert_eq!(monitor.cursor(), "default");
+    let (x, y) = at(&monitor, Action::Menu(Command::CopyPid)).expect("Copy PID");
+    assert!(monitor.on_pointer(PointerEvent::Motion { x, y }), "lit");
+    assert_eq!(monitor.cursor(), "pointer");
+    assert!(monitor.on_key(KEY_KPENTER, true, 0));
+    assert_eq!(
+        monitor.take_request(),
+        Some(Request::Copy(Copied::Text("42".to_owned())))
+    );
+
+    // The keys walk it, past what is dimmed, and Escape closes it.
+    render(&mut monitor);
+    let (x, y) = row(&monitor, 42);
+    monitor.on_pointer(PointerEvent::Menu { x, y });
+    assert!(monitor.on_key(KEY_DOWN, true, 0));
+    assert!(monitor.on_key(KEY_ENTER, true, 0));
+    assert_eq!(monitor.source.terminated, [(42, OWN.1, 4200)]);
+    render(&mut monitor);
+    let (x, y) = row(&monitor, OWN.0);
+    monitor.on_pointer(PointerEvent::Menu { x, y });
+    assert!(monitor.on_key(KEY_DOWN, true, 0));
+    assert!(monitor.on_key(KEY_ENTER, true, 0));
+    assert_eq!(
+        monitor.take_request(),
+        Some(Request::Copy(Copied::Text(OWN.0.to_string()))),
+        "the only line that can be chosen"
+    );
+    monitor.on_pointer(PointerEvent::Menu { x, y });
+    assert!(monitor.on_key(KEY_ESC, true, 0));
+    assert_eq!(monitor.menu_commands(), []);
+    assert_eq!(monitor.take_request(), None, "Escape closed only the menu");
 }

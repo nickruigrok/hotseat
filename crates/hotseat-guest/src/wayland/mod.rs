@@ -642,14 +642,13 @@ impl Compositor {
         })
     }
 
-    /// Shows the file at `path` in the apps' home in Quick Look, run as
-    /// the apps' user: any file but a folder, reached through no link on
-    /// the way.
+    /// Shows the file or folder at `path` in the apps' home in Quick
+    /// Look, run as the apps' user, reached through no link on the way.
     ///
     /// # Errors
     ///
-    /// When the path isn't a file in the apps' home, or Quick Look can't
-    /// be started.
+    /// When the path isn't in the apps' home, or Quick Look can't be
+    /// started.
     pub fn preview(&mut self, path: &Path) -> io::Result<()> {
         let desktop = self.desktop.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "the home folder isn't known yet")
@@ -658,13 +657,7 @@ impl Compositor {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
         };
         let folder = desktop.home_folder(parent)?;
-        let stat = rustix::fs::statat(&folder, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a folder has no preview",
-            ));
-        }
+        rustix::fs::statat(&folder, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
         let leaf = parent.join(name);
         self.open_guest_app("preview", &[leaf.into()])
     }

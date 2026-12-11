@@ -1043,6 +1043,7 @@ mod tests {
             xwayland_active: false,
             files_dir: PathBuf::from("/home/seat/Files"),
             apps_count: 3,
+            browser: String::new(),
             version: "0.0.0".to_owned(),
         }
     }
@@ -1472,6 +1473,7 @@ mod tests {
                     | ShellRequest::OpenUrl { .. }
                     | ShellRequest::OpenTerminal { .. }
                     | ShellRequest::Preview { .. }
+                    | ShellRequest::Launch { .. }
                     | ShellRequest::Handlers { .. }
                     | ShellRequest::SetDefaultHandler { .. }
                     | ShellRequest::Notify { .. } => server_state.lock().expect("lock").clone(),

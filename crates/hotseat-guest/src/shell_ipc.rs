@@ -139,10 +139,15 @@ pub enum ShellRequest {
         /// Its address, checked as it is read.
         url: WebUrl,
     },
-    /// Shows a file in Quick Look.
+    /// Shows a file or a folder in Quick Look.
     Preview {
         /// Its absolute path, in the apps' home.
         path: PathBuf,
+    },
+    /// Starts an installed app, as the Start menu does.
+    Launch {
+        /// The app's desktop file id.
+        app_id: String,
     },
     /// Opens a terminal in a folder.
     OpenTerminal {
@@ -218,6 +223,10 @@ pub struct ShellInfo {
     pub files_dir: PathBuf,
     /// How many apps the Start menu offers.
     pub apps_count: usize,
+    /// The program the Seat starts as its browser, which the Start menu
+    /// offers whether or not a desktop entry names it, so the
+    /// Applications view in Files lists the same apps.
+    pub browser: String,
     /// The guest's version.
     pub version: String,
 }
@@ -717,6 +726,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_launch_names_an_installed_app_by_its_id_only() {
+        let request: ShellRequest =
+            serde_json::from_str(r#"{"type":"launch","appId":"foot"}"#).expect("parses");
+        assert_eq!(
+            request,
+            ShellRequest::Launch {
+                app_id: "foot".to_owned()
+            }
+        );
+        let with_program = r#"{"type":"launch","appId":"foot","program":"/bin/sh"}"#;
+        assert!(serde_json::from_str::<ShellRequest>(with_program).is_err());
+    }
+
+    #[test]
     fn requests_and_answers_read_as_documented() {
         let request: ShellRequest =
             serde_json::from_str(r#"{"type":"set_theme","theme":"dark"}"#).expect("parses");
@@ -1048,6 +1071,7 @@ mod tests {
             xwayland_active: false,
             files_dir: PathBuf::from("/home/seat/Files"),
             apps_count: 0,
+            browser: String::new(),
             version: "0.0.0".to_owned(),
         }
     }

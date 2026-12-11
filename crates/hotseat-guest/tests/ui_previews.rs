@@ -62,6 +62,7 @@ fn info(scheme: ColorScheme) -> ShellInfo {
         xwayland_active: false,
         files_dir: PathBuf::from("/home/seat/Files"),
         apps_count: 4,
+        browser: String::new(),
         version: "0.0.0".to_owned(),
     }
 }

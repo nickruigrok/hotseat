@@ -1,18 +1,27 @@
 //! Quick Look (`hotseat-guest preview <path>`): a file's look at a glance,
 //! opened with `Space` in Files or on the desktop and closed with `Space`
 //! or `Escape`. A picture shows in an [`ImageView`], text in a read-only
-//! [`TextView`] (its first part only, when long), and anything else as a
-//! card of its details; a button opens the file in the app that shows it
-//! whole. It runs as the apps' user, so it can reach only what that user
+//! [`TextView`] (its first part only, when long), a folder in Files' own
+//! table ([`FolderLook`]), and anything else as a card of its details,
+//! each under the same header naming it. A button there opens the item in
+//! the app that shows it whole. While open, it
+//! follows the selection in Files through its own socket ([`socket`]),
+//! changing in place to what is asked in the apps' home, reached through
+//! no link. It runs as the apps' user, so it can reach only what that user
 //! can.
+
+mod folder;
+mod socket;
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use tiny_skia::Pixmap;
 
 use crate::damage::Rect;
+use crate::files::open_home_folder;
 use crate::files_app::{Kind, Properties, label};
 use crate::mime::{self, IMAGE_VIEWER, TEXT_EDITOR};
 use crate::shell_ipc::ShellRequest;
@@ -27,6 +36,10 @@ use crate::ui::tokens::{PAGE_PADDING, TOOL_BUTTON, TOOLBAR_INSET};
 use crate::ui::widgets::Ui;
 use crate::ui::window::{AppView, PointerEvent, Request};
 use crate::wayland::keys::{CONTROL, KEY_ESC, KEY_SPACE, KEY_W};
+
+pub use folder::FolderLook;
+use folder::Pick;
+pub use socket::{Ask, Listener, SOCKET, notify_selection, send, toggle};
 
 /// The window's size when it opens.
 pub const WINDOW_SIZE: (u32, u32) = (760, 540);
@@ -52,6 +65,8 @@ pub enum Body {
     Image(ImageView),
     /// Text, only to read.
     Text(Box<TextView>),
+    /// A folder, in Files' table.
+    Folder(FolderLook),
     /// Its details, or none when it can't be read.
     Other(Option<Properties>),
 }
@@ -62,6 +77,7 @@ enum Action {
     Open,
     Close,
     Text(TextAction),
+    Folder(Pick),
 }
 
 /// Quick Look's window.
@@ -77,17 +93,68 @@ pub struct QuickLook {
     error: Option<String>,
     size: (i32, i32),
     modifiers: u32,
+    focused: bool,
     targets: Targets<Action>,
     requests: VecDeque<Request>,
+    /// Where Files tells it what is selected; none when it couldn't
+    /// listen, and then it shows only the item it opened on.
+    socket: Option<Listener>,
+    /// The apps' home: what Files asks to show is in it, reached through
+    /// no link, and a folder's place is shown from it.
+    home: PathBuf,
 }
 
-/// Shows the file at `path` in Quick Look until it is closed.
+/// Shows the item at `path` in Quick Look until it is closed, following
+/// the selection in Files while open.
 ///
 /// # Errors
 ///
 /// When the desktop or its compositor can't be reached.
 pub fn run(path: PathBuf) -> Result<(), AppError> {
-    shell_link::run(|link| QuickLook::new(link, path), WINDOW_SIZE)
+    shell_link::run(
+        |link| {
+            let look = QuickLook::new(link, path);
+            // Without its socket it still shows what it opened on.
+            let socket = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|dir| Listener::bind(&PathBuf::from(dir).join(SOCKET)));
+            match socket {
+                Some(Ok(listener)) => look.with_socket(listener),
+                _ => look,
+            }
+        },
+        WINDOW_SIZE,
+    )
+}
+
+/// The item at `path`: its details, under its name, and how it shows. A
+/// folder, no link, is listed at once and its size counted meanwhile
+/// ([`FolderLook::read`]), its shortcuts' icons found from `home`; its
+/// details are its own ([`FolderLook::summary`]).
+fn load(path: &Path, home: &Path) -> (String, Body) {
+    if let Ok(folder) = FolderLook::read(path, home) {
+        return (String::new(), Body::Folder(folder));
+    }
+    let properties = properties(path);
+    let details = properties
+        .as_ref()
+        .map(|found| format!("{} \u{00B7} {}", found.size, found.kind))
+        .unwrap_or_default();
+    let body = if is_image(path) {
+        Body::Image(ImageView::open(path))
+    } else if let Some(text) = mime::is_text(path)
+        .then(|| text_view::load(path, MAX_TEXT, true).ok())
+        .flatten()
+    {
+        let view = TextView::new(text.text, false);
+        Body::Text(Box::new(if text.truncated {
+            view.with_notice(PARTIAL_NOTICE)
+        } else {
+            view
+        }))
+    } else {
+        Body::Other(properties)
+    };
+    (details, body)
 }
 
 /// The file at `path`'s details, read without following it.
@@ -98,29 +165,12 @@ fn properties(path: &Path) -> Option<Properties> {
 }
 
 impl QuickLook {
-    /// Quick Look on the file at `path`.
+    /// Quick Look on the item at `path`, for the apps' user
+    /// ([`crate::init::seat_home`]).
     #[must_use]
     pub fn new(link: ShellLink, path: PathBuf) -> Self {
-        let properties = properties(&path);
-        let details = properties
-            .as_ref()
-            .map(|found| format!("{} \u{00B7} {}", found.size, found.kind))
-            .unwrap_or_default();
-        let body = if is_image(&path) {
-            Body::Image(ImageView::open(&path))
-        } else if let Some(text) = mime::is_text(&path)
-            .then(|| text_view::load(&path, MAX_TEXT, true).ok())
-            .flatten()
-        {
-            let view = TextView::new(text.text, false);
-            Body::Text(Box::new(if text.truncated {
-                view.with_notice(PARTIAL_NOTICE)
-            } else {
-                view
-            }))
-        } else {
-            Body::Other(properties)
-        };
+        let home = crate::init::seat_home(None);
+        let (details, body) = load(&path, &home);
         Self {
             link,
             title: label(&path),
@@ -130,9 +180,77 @@ impl QuickLook {
             error: None,
             size: (1, 1),
             modifiers: 0,
+            focused: false,
             targets: Targets::default(),
             requests: VecDeque::new(),
+            socket: None,
+            home,
         }
+    }
+
+    /// Shows only what is in `home` when Files asks, in place of the apps'
+    /// user's.
+    #[must_use]
+    pub fn with_home(mut self, home: PathBuf) -> Self {
+        self.home = home;
+        self
+    }
+
+    /// Follows the selection in Files told on `socket`.
+    #[must_use]
+    pub fn with_socket(mut self, socket: Listener) -> Self {
+        self.socket = Some(socket);
+        self
+    }
+
+    /// The item it shows.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Shows the item at `path` instead, in place: the window, its size
+    /// and its focus stay.
+    pub fn show(&mut self, path: PathBuf) {
+        let (details, mut body) = load(&path, &self.home);
+        if let Body::Text(view) = &mut body {
+            view.set_focused(self.focused);
+            view.set_modifiers(self.modifiers);
+        }
+        self.title = label(&path);
+        self.path = path;
+        self.details = details;
+        self.body = body;
+        self.error = None;
+    }
+
+    /// Answers what Files asked: `Space` on the item shown closes it, and
+    /// anything else shows the item asked about, when it is in the home,
+    /// reached through no link ([`QuickLook::reachable`]). Returns whether
+    /// it changed.
+    pub fn answer(&mut self, ask: Ask, path: PathBuf) -> bool {
+        if !self.reachable(&path) {
+            return false;
+        }
+        if path == self.path {
+            if ask == Ask::Toggle {
+                self.requests.push_back(Request::Close);
+            }
+            return false;
+        }
+        self.show(path);
+        true
+    }
+
+    /// Whether the item at `path` is in the home and reached from it
+    /// through no link, each folder on the way opened refusing one, as
+    /// the desktop's own Quick Look asks: the item itself may be a link,
+    /// shown as what it points at.
+    fn reachable(&self, path: &Path) -> bool {
+        let (Some(parent), Some(_)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        open_home_folder(&self.home, parent, |_| Ok(())).is_ok()
     }
 
     /// What it shows of the file.
@@ -148,6 +266,8 @@ impl QuickLook {
         match self.body {
             Body::Image(_) => ("Open in Image Viewer", Some(IMAGE_VIEWER)),
             Body::Text(_) => ("Open in Text Editor", Some(TEXT_EDITOR)),
+            // A folder opens in Files, its default app.
+            Body::Folder(_) => ("Open in Files", None),
             Body::Other(_) => ("Open", None),
         }
     }
@@ -179,11 +299,22 @@ impl QuickLook {
                     view.act(action, at);
                 }
             }
+            Action::Folder(pick) => {
+                if let Body::Folder(folder) = &mut self.body {
+                    folder.pick(pick, at);
+                }
+            }
         }
     }
 
-    /// The header: the name over its size and type, the open button and
-    /// the close button.
+    /// Where the body is: all under the header.
+    fn body_rect(&self) -> Rect {
+        let (width, height) = self.size;
+        Rect::new_clamped(0, HEADER, width, height - HEADER)
+    }
+
+    /// The header: the name over its details, the open button and the
+    /// close button.
     fn header(&self, ui: &mut Ui<'_, Action>) {
         let palette = ui.palette;
         let width = self.size.0;
@@ -207,7 +338,16 @@ impl QuickLook {
         );
         let left = PAGE_PADDING - 8;
         let room = right - left - GAP;
-        let under = self.error.as_deref().unwrap_or(&self.details);
+        let summary = match &self.body {
+            Body::Folder(folder) => folder.summary(),
+            _ => String::new(),
+        };
+        let details = if matches!(self.body, Body::Folder(_)) {
+            &summary
+        } else {
+            &self.details
+        };
+        let under = self.error.as_deref().unwrap_or(details);
         let color = if self.error.is_some() {
             palette.close
         } else {
@@ -234,10 +374,11 @@ impl AppView for QuickLook {
 
     fn render(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache, width: u32, height: u32) {
         self.on_resize(width, height);
-        let (width, height) = self.size;
+        let width = self.size.0;
         let palette = self.link.palette();
         let pane = pane::begin(pixmap, &palette, (self.size, labels.scale()), false);
         let mut hits = self.targets.begin();
+        let pointer = self.targets.pointer();
         {
             let mut ui = Ui::new(
                 pixmap,
@@ -245,15 +386,17 @@ impl AppView for QuickLook {
                 palette,
                 (0, 0),
                 pane.sheet,
-                self.targets.pointer(),
+                pointer,
                 &mut hits,
             )
             .with_pressed(self.targets.pressed());
             self.header(&mut ui);
-            let body = Rect::new_clamped(0, HEADER, width, height - HEADER);
+            let body = self.body_rect();
             match &mut self.body {
                 Body::Image(image) => image.render(&mut ui, body.inset(MARGIN)),
                 Body::Text(view) => view.render(&mut ui, body, Action::Text),
+                // Drawn below, its rows on a layer of their own.
+                Body::Folder(_) => {}
                 Body::Other(Some(properties)) => {
                     let glyph = Kind::of(OsStr::new(&properties.name)).glyph();
                     let icon =
@@ -279,6 +422,16 @@ impl AppView for QuickLook {
                 }
             }
         }
+        let body = self.body_rect();
+        if let Body::Folder(folder) = &mut self.body {
+            let frame = (pixmap, labels, palette);
+            folder.render(
+                frame,
+                (body, pointer, &mut hits),
+                self.focused,
+                Action::Folder,
+            );
+        }
         self.targets.end(hits);
     }
 
@@ -301,15 +454,17 @@ impl AppView for QuickLook {
         let moved = match &mut self.body {
             Body::Image(image) => image.on_pointer(event),
             Body::Text(view) => view.on_pointer(event),
-            Body::Other(_) => false,
+            Body::Folder(_) | Body::Other(_) => false,
         };
         moved || lit
     }
 
     fn on_scroll(&mut self, x: i32, y: i32, delta: (f32, f32), smooth: bool) -> bool {
+        let body = self.body_rect();
         match &mut self.body {
             Body::Image(image) => image.on_scroll(x, y, delta, self.modifiers & CONTROL != 0),
             Body::Text(view) => view.on_scroll(x, y, delta, smooth),
+            Body::Folder(folder) => folder.on_scroll(body, delta.1, smooth),
             Body::Other(_) => false,
         }
     }
@@ -318,9 +473,11 @@ impl AppView for QuickLook {
         if !pressed {
             return false;
         }
+        let body = self.body_rect();
         let taken = match &mut self.body {
             Body::Image(image) => image.key(key, modifiers),
             Body::Text(view) => view.on_key(key, modifiers),
+            Body::Folder(folder) => folder.key(body, key, modifiers),
             Body::Other(_) => false,
         };
         if taken {
@@ -349,6 +506,7 @@ impl AppView for QuickLook {
     }
 
     fn on_focus(&mut self, focused: bool) -> bool {
+        self.focused = focused;
         if let Body::Text(view) = &mut self.body {
             view.set_focused(focused);
         }
@@ -360,6 +518,10 @@ impl AppView for QuickLook {
             i32::try_from(width).unwrap_or(i32::MAX),
             i32::try_from(height).unwrap_or(i32::MAX),
         );
+        let body = self.body_rect();
+        if let Body::Folder(folder) = &mut self.body {
+            folder.clamp_scroll(body);
+        }
     }
 
     fn on_configure(&mut self) -> bool {
@@ -367,25 +529,56 @@ impl AppView for QuickLook {
     }
 
     fn cursor(&self) -> &'static str {
-        if self.targets.hovered().is_some() {
-            return "pointer";
+        match self.targets.hovered() {
+            // A row is pointed at as Files' are.
+            Some(Action::Folder(Pick::Row(_))) => return "default",
+            Some(_) => return "pointer",
+            None => {}
         }
         match &self.body {
             Body::Image(image) => image.cursor(),
             Body::Text(view) => view.cursor(self.targets.pointer()),
-            Body::Other(_) => None,
+            Body::Folder(_) | Body::Other(_) => None,
         }
         .unwrap_or("default")
     }
 
     fn animating(&self) -> bool {
-        matches!(&self.body, Body::Text(view) if view.animating())
+        match &self.body {
+            Body::Text(view) => view.animating(),
+            Body::Folder(folder) => folder.animating(),
+            Body::Image(_) | Body::Other(_) => false,
+        }
     }
 
     fn finish_animations(&mut self) {
-        if let Body::Text(view) = &mut self.body {
-            view.finish_animations();
+        match &mut self.body {
+            Body::Text(view) => view.finish_animations(),
+            Body::Folder(folder) => folder.finish_animations(),
+            Body::Image(_) | Body::Other(_) => {}
         }
+    }
+
+    fn watch_fds(&self) -> Vec<BorrowedFd<'_>> {
+        let counting = match &self.body {
+            Body::Folder(folder) => folder.wake_fd(),
+            _ => None,
+        };
+        self.socket
+            .iter()
+            .map(Listener::fd)
+            .chain(counting)
+            .collect()
+    }
+
+    fn on_watch(&mut self) -> bool {
+        let counted = match &mut self.body {
+            Body::Folder(folder) => folder.on_counted(),
+            _ => false,
+        };
+        let asked = self.socket.as_ref().and_then(Listener::drain);
+        let answered = asked.is_some_and(|(ask, path)| self.answer(ask, path));
+        counted || answered
     }
 
     fn take_request(&mut self) -> Option<Request> {

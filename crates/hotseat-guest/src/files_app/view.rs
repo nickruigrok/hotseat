@@ -1,8 +1,11 @@
-//! Files' window: places in a sidebar on the window's glass, the Trash
-//! last, and on the content sheet a toolbar, the folder's sortable list
-//! under a pinned header, and a status bar, drawn in the desktop's own
-//! theme. Rows drag onto folders, places and breadcrumbs, and `Ctrl+Z`
-//! takes back the last moves, renames and moves to the Trash.
+//! Files' window: in a sidebar on the window's glass, Home, the Favorites
+//! a person pins, reorders and removes, and the Trash last; on the content
+//! sheet a toolbar, the folder's sortable list under a pinned header, its
+//! folders opening in place, and a status bar, drawn in the desktop's own
+//! theme. Rows drag onto folders, places and breadcrumbs, and between the
+//! Favorites to pin them; `Ctrl+Z` takes back the last moves, renames and
+//! moves to the Trash. The Applications view lists the apps installed,
+//! each started with a double click.
 
 #[cfg(test)]
 mod tests;
@@ -14,32 +17,32 @@ use std::os::fd::BorrowedFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use tiny_skia::{Color, ColorU8, Pixmap, Transform};
+use tiny_skia::{Color, Pixmap, Transform};
 
+use super::bookmarks::{Favorite, MAX_FAVORITES, Roots};
+use super::table::{self, ICON, ICON_GAP, LIST_INSET, Press, ROW, RowLook, Selected, Table};
 use super::{
-    Column, Entry, Properties, UNKNOWN_SIZE, UNTITLED, copy_into, items, label, list, list_trash,
-    modified_label, move_into, move_into_as, new_folder, new_text_file, remove, rename, size_label,
-    sort,
+    Column, Entry, Properties, UNTITLED, arrange, copy_into, items, label, list, list_trash,
+    move_into, move_into_as, new_folder, new_text_file, remove, rename, size_label,
 };
-use crate::apps;
+use crate::apps::{self, AppSources};
 use crate::damage::Rect;
 use crate::file_uri::TOO_MANY;
 use crate::files::open_home_folder;
+use crate::preview_app;
 use crate::shell::{ShellStyle, to_f32, to_i32};
 use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
 use crate::trash;
-use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, LabelCache, STRONG, with_alpha};
-use crate::ui::icons::{Direction, Glyph};
+use crate::ui::draw::{self, BODY, CAPTION, LabelCache, STRONG};
+use crate::ui::icons::{self, Direction, Glyph};
 use crate::ui::motion::{FAST, SmoothScroll, Tween};
 use crate::ui::open_with::{self, Choice, OpenWith, SubmenuAim};
 use crate::ui::pane;
 use crate::ui::text_field::TextField;
-use crate::ui::tokens::{
-    CARD_RADIUS, CONTROL_RADIUS, DOUBLE_CLICK, DOUBLE_CLICK_SLOP, MENU_RISE, PILL_RADIUS,
-};
+use crate::ui::tokens::{CONTROL_RADIUS, MENU_RISE, PILL_RADIUS};
 use crate::ui::widgets::{
-    Dwell, MenuEntry, MenuItem, PropertiesLayout, Ui, draw_marquee, menu_heights, menu_row_rect,
-    menu_step, properties_layout,
+    Dwell, MenuEntry, MenuItem, NAV_ITEM_GAP, NAV_ITEM_HEIGHT, PropertiesLayout, Ui, draw_marquee,
+    menu_heights, menu_row_rect, menu_step, properties_layout,
 };
 use crate::ui::window::{AppView, Copied, DropAction, PointerEvent, Request};
 use crate::watch::DirWatch;
@@ -60,31 +63,13 @@ const TOOL_TOP: i32 = 10;
 /// The band a notice takes under the toolbar: 8, its 34, and 8.
 const NOTICE_BAND: i32 = 50;
 const NOTICE_HEIGHT: i32 = 34;
-/// The column header's height, its hairline on the last row, and the
-/// status bar's, its hairline on the first.
-const HEADER_HEIGHT: i32 = 32;
+/// The status bar's height, its hairline on the first row.
 const STATUS_HEIGHT: i32 = 28;
-/// The rows' inset from the sheet's sides, their text's padding inside
-/// them, and the list's padding above the first and below the last.
-const LIST_INSET: i32 = 8;
-const CELL_PADDING: i32 = 12;
-const LIST_PADDING: i32 = 4;
-/// A row, its icon and the gap after it, and the gap after a column.
-const ROW: i32 = 36;
-const ICON: i32 = 16;
-const ICON_GAP: i32 = 8;
+/// The gap after the breadcrumbs.
 const GUTTER: i32 = 12;
-/// The fixed columns' widths, and the least the name keeps.
-const MODIFIED_WIDTH: i32 = 132;
-const TYPE_WIDTH: i32 = 112;
-const SIZE_WIDTH: i32 = 88;
-const NAME_MIN: i32 = 180;
-/// The fixed columns shown, the first set that leaves the name enough.
-const COLUMN_SETS: [&[Column]; 3] = [
-    &[Column::Modified, Column::Type, Column::Size],
-    &[Column::Modified, Column::Size],
-    &[Column::Size],
-];
+/// How far into the gap between two Favorites, either way, a drop pins
+/// there rather than into the folder beside it.
+const PIN_SLOP: i32 = 5;
 /// The inline rename field's height.
 const FIELD_HEIGHT: i32 = 26;
 /// The search field's widest and narrowest, and the room the rest of the
@@ -96,13 +81,6 @@ const SEARCH_ROOM: i32 = 440;
 const CRUMB_PADDING: i32 = 6;
 const CRUMB_HEIGHT: i32 = 24;
 const CRUMB_SEPARATOR: i32 = 16;
-/// A selected row's accent tint.
-const SELECTED_ALPHA: u8 = 34;
-/// An empty folder's group: its chip, and its height, lifted a little
-/// above center to look centered.
-const EMPTY_CHIP: i32 = 40;
-const EMPTY_GROUP: i32 = 88;
-const EMPTY_LIFT: i32 = 8;
 /// How far a press on a row moves before it drags.
 const DRAG_THRESHOLD: i32 = 4;
 /// How far under the pointer the pill naming dragged files hangs.
@@ -110,53 +88,48 @@ const GHOST_DROP: i32 = 16;
 /// The most changes `Ctrl+Z` takes back.
 const UNDO_DEPTH: usize = 20;
 
-/// A place in the sidebar, in its order: the Trash alone after a divider.
+/// What the list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// The folder shown.
+    Folder,
+    /// The apps installed, in its place.
+    Applications,
+}
+
+/// Where Back and Forward go: a folder, the Trash's among them, or the
+/// apps installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Location {
+    Folder(PathBuf),
+    Applications,
+}
+
+/// A place in the sidebar, in its order: Home, always first; the
+/// Favorites, by their index; and the Trash alone after a divider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Home,
-    Desktop,
-    Downloads,
-    Files,
+    Favorite(usize),
     Trash,
 }
 
-impl Place {
-    const ALL: [Self; 5] = [
-        Self::Home,
-        Self::Desktop,
-        Self::Downloads,
-        Self::Files,
-        Self::Trash,
-    ];
-    /// How many come before the divider.
-    const FOLDERS: usize = 4;
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Home => "Home",
-            Self::Desktop => "Desktop",
-            Self::Downloads => "Downloads",
-            Self::Files => "Files",
-            Self::Trash => "Trash",
-        }
-    }
-
-    const fn glyph(self) -> Glyph {
-        match self {
-            Self::Home => Glyph::Home,
-            Self::Desktop => Glyph::Desktop,
-            Self::Downloads => Glyph::Download,
-            Self::Files => Glyph::Folder,
-            Self::Trash => Glyph::Trash,
-        }
-    }
-}
-
-/// Where dragged rows go.
+/// Where dragged rows go: into a folder or the Trash, or pinned among the
+/// Favorites before the one at an index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     Folder(PathBuf),
     Trash,
+    Pin(usize),
+}
+
+/// A press on a Favorite, which moves it among the others once it drags
+/// far enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reorder {
+    index: usize,
+    from: (i32, i32),
+    moving: bool,
 }
 
 /// A press on selected rows, which drags them once it moves far enough,
@@ -333,6 +306,11 @@ enum Focus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Place(Place),
+    /// The gap before the `i`th Favorite, or after the last, while
+    /// something that pins there is dragged.
+    PinGap(usize),
+    /// The `i`th row's disclosure chevron.
+    Disclose(usize),
     Back,
     Forward,
     Up,
@@ -381,13 +359,16 @@ enum Item {
     Refresh,
     OpenTrash,
     ConfirmEmptyTrash,
+    AddToSidebar,
+    OpenFavorite,
+    RemoveFromSidebar,
     Cancel,
 }
 
 impl Item {
     const fn label(self) -> &'static str {
         match self {
-            Self::Open | Self::OpenTrash => "Open",
+            Self::Open | Self::OpenTrash | Self::OpenFavorite => "Open",
             Self::OpenWith => open_with::OPEN_WITH,
             Self::Download => "Download to computer",
             Self::Cut => "Cut",
@@ -405,6 +386,8 @@ impl Item {
             Self::Properties => "Properties",
             Self::ToggleHidden => "Show hidden files",
             Self::Refresh => "Refresh",
+            Self::AddToSidebar => "Add to Sidebar",
+            Self::RemoveFromSidebar => "Remove from Sidebar",
             Self::Cancel => "Cancel",
         }
     }
@@ -418,7 +401,10 @@ impl Item {
             | Self::Restore
             | Self::EmptyTrash
             | Self::NewTextFile
-            | Self::OpenInTerminal => None,
+            | Self::OpenInTerminal
+            | Self::AddToSidebar
+            | Self::OpenFavorite
+            | Self::RemoveFromSidebar => None,
             Self::Properties => Some("Alt+Enter"),
             Self::Cut => Some("Ctrl+X"),
             Self::Copy => Some("Ctrl+C"),
@@ -445,6 +431,8 @@ impl Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Line {
     Item(Item),
+    /// An item that can't be chosen now, shown muted where it would be.
+    Dimmed(Item),
     Caption(String),
     Divider,
 }
@@ -458,6 +446,8 @@ struct Menu {
     highlight: Option<usize>,
     /// The row it was opened on.
     target: Option<OsString>,
+    /// The Favorite it was opened on, by its index.
+    favorite: Option<usize>,
     /// The submenu of the apps that open the file it is on, if any.
     open_with: Option<OpenWith>,
     /// Its card and its submenu's, once drawn.
@@ -480,6 +470,7 @@ impl Menu {
             lines,
             highlight: None,
             target,
+            favorite: None,
             open_with: None,
             card: None,
             submenu: None,
@@ -567,18 +558,14 @@ struct Layout {
     search: Rect,
     /// The breadcrumbs' room, from its left to its right.
     crumbs: (i32, i32),
-    /// The column header's top.
-    header: i32,
-    /// The scrolling list.
-    list: Rect,
-    /// The rows' text: from its left, and its width.
-    content: (i32, i32),
-    /// The columns shown, each with its left and width, Name first.
-    columns: Vec<(Column, i32, i32)>,
+    /// The column header over the scrolling list.
+    table: Table,
 }
 
 impl Layout {
-    fn new(size: (i32, i32), notice: bool) -> Self {
+    /// The parts of a window `size` big, with a `notice` under the
+    /// toolbar or none, its folders opening in place when `tree`.
+    fn new(size: (i32, i32), notice: bool, tree: bool) -> Self {
         let sheet = pane::sheet(size, true);
         let (sx, sw) = (sheet.x(), sheet.width());
         let tool = |x| Rect::new_clamped(x, TOOL_TOP, TOOL_BUTTON, TOOL_BUTTON);
@@ -595,19 +582,7 @@ impl Layout {
         let new_folder = tool(hidden.x() - pitch);
         let up = tool(back.x() + 2 * pitch);
         let header = TOOLBAR_HEIGHT + if notice { NOTICE_BAND } else { 0 };
-        let list_top = header + HEADER_HEIGHT;
-        let content = (sx + 20, sw - 40);
-        let widths = |set: &[Column]| set.iter().map(|&column| width(column)).sum::<i32>();
-        let set = COLUMN_SETS
-            .into_iter()
-            .find(|set| content.1 - widths(set) >= NAME_MIN)
-            .unwrap_or(COLUMN_SETS[2]);
-        let mut columns = vec![(Column::Name, content.0, content.1 - widths(set))];
-        let mut x = content.0 + content.1 - widths(set);
-        for &column in set {
-            columns.push((column, x, width(column)));
-            x += width(column);
-        }
+        let area = Rect::new_clamped(sx, header, sw, size.1 - STATUS_HEIGHT - header);
         Self {
             sheet,
             back,
@@ -617,37 +592,8 @@ impl Layout {
             hidden,
             search,
             crumbs: (up.right() + GUTTER, new_folder.x() - GUTTER),
-            header,
-            list: Rect::new_clamped(sx, list_top, sw, size.1 - STATUS_HEIGHT - list_top),
-            content,
-            columns,
+            table: Table::new(area, tree),
         }
-    }
-
-    /// The Name column's width.
-    fn name_width(&self) -> i32 {
-        self.columns.first().map_or(0, |&(_, _, width)| width)
-    }
-
-    /// A row's rectangle on the list's layer, scrolled by `scroll`.
-    fn row(&self, index: usize, scroll: i32) -> Rect {
-        let index = i32::try_from(index).unwrap_or(i32::MAX);
-        Rect::new_clamped(
-            LIST_INSET,
-            LIST_PADDING.saturating_add(index.saturating_mul(ROW)) - scroll,
-            self.list.width() - 2 * LIST_INSET,
-            ROW,
-        )
-    }
-}
-
-/// A fixed column's width.
-const fn width(column: Column) -> i32 {
-    match column {
-        Column::Name => 0,
-        Column::Modified => MODIFIED_WIDTH,
-        Column::Type => TYPE_WIDTH,
-        Column::Size => SIZE_WIDTH,
     }
 }
 
@@ -657,15 +603,24 @@ pub struct FilesView {
     info: ShellInfo,
     style: ShellStyle,
     client: Option<ShellClient>,
+    /// Where an open Quick Look listens, told of the selection.
+    quick_look: Option<PathBuf>,
     home: PathBuf,
-    /// Where shortcuts' icons are found.
-    icon_dirs: Vec<PathBuf>,
+    /// Where the Applications view finds the apps installed, as the
+    /// Start menu does, and shortcuts' and apps' icons.
+    apps: AppSources,
+    /// The sidebar's Favorites, as saved in the home.
+    favorites: Vec<Favorite>,
     dir: PathBuf,
+    /// Whether `dir` is listed, or the Applications view in its place.
+    listing: Listing,
+    /// The folders opened in place, by their path from `dir`.
+    expanded: HashSet<OsString>,
     /// `dir` watched, to show what changes in it at once, wherever it is
     /// changed.
     watch: DirWatch,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    back: Vec<Location>,
+    forward: Vec<Location>,
     /// What `dir` holds, sorted.
     entries: Vec<Entry>,
     /// The entries shown, by index, after hidden files and the search.
@@ -699,7 +654,7 @@ pub struct FilesView {
     scroll: SmoothScroll,
     size: (i32, i32),
     /// The last plain press on a row, where and when, for a double click.
-    last_press: Option<(OsString, (i32, i32), Instant)>,
+    last_press: Option<Press>,
     /// The menu as last drawn, kept to fade out once it closes, and how
     /// shown the menu is, from 0 to 1.
     drawn_menu: Option<Menu>,
@@ -717,6 +672,8 @@ pub struct FilesView {
     requests: VecDeque<Request>,
     /// A press on rows that may drag them.
     drag: Option<Drag>,
+    /// A press on a Favorite that may move it among the others.
+    reorder: Option<Reorder>,
     /// Files dragged over the window from outside it, or out of it and
     /// back: where they are, and the files when they are this window's.
     drag_over: Option<((i32, i32), Vec<PathBuf>)>,
@@ -738,13 +695,28 @@ impl FilesView {
         let dir = info.files_dir.clone();
         // A folder that can't be made says so when it is listed.
         let _ = std::fs::create_dir_all(&dir);
+        let roots = Roots {
+            home: home.clone(),
+            files: info.files_dir.clone(),
+        };
+        let apps = AppSources {
+            dirs: apps::default_dirs(&home),
+            icon_dirs: apps::default_icon_dirs(&home),
+            browser: info.browser.clone().into(),
+            home: home.clone(),
+            ..AppSources::default()
+        };
         let mut view = Self {
             style: ShellStyle::resolve(&info.theme),
             info,
             client: None,
-            icon_dirs: apps::default_icon_dirs(&home),
+            quick_look: None,
+            apps,
+            favorites: roots.load(),
             home,
             dir: dir.clone(),
+            listing: Listing::Folder,
+            expanded: HashSet::new(),
             watch: DirWatch::new(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -782,6 +754,7 @@ impl FilesView {
             menu_layer: None,
             requests: VecDeque::new(),
             drag: None,
+            reorder: None,
             drag_over: None,
             marquee: None,
             undo: Vec::new(),
@@ -796,7 +769,7 @@ impl FilesView {
     /// folder.
     #[must_use]
     pub fn at(mut self, dir: PathBuf) -> Self {
-        if dir == self.place_path(Place::Desktop) && !dir.exists() {
+        if dir == self.home.join("Desktop") && !dir.exists() {
             let _ = std::fs::create_dir_all(&dir);
         }
         let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
@@ -807,7 +780,40 @@ impl FilesView {
     /// Opens at the Trash instead of the files folder.
     #[must_use]
     pub fn trash(mut self) -> Self {
-        self.show(self.place_path(Place::Trash));
+        self.show(trash::files_dir(&self.home));
+        self
+    }
+
+    /// Lists in the Applications view the apps in `dirs` in place of
+    /// those installed ([`apps::default_dirs`]).
+    #[must_use]
+    pub fn with_apps_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.apps.dirs = dirs;
+        if self.in_applications() {
+            self.refresh();
+        }
+        self
+    }
+
+    /// Opens at the Applications view instead of the files folder.
+    #[must_use]
+    pub fn applications(mut self) -> Self {
+        self.open_applications(History::Push);
+        self
+    }
+
+    /// Opens the folder `rel`, in the folder shown, in place, as its
+    /// disclosure chevron does; a folder that doesn't open in place stays
+    /// as it is.
+    #[must_use]
+    pub fn expand(mut self, rel: &Path) -> Self {
+        if self
+            .entry(rel.as_os_str())
+            .is_some_and(|entry| entry.expandable() && self.tree_view())
+        {
+            self.expanded.insert(rel.as_os_str().to_owned());
+            self.refresh();
+        }
         self
     }
 
@@ -818,41 +824,106 @@ impl FilesView {
         self
     }
 
+    /// Tells the Quick Look listening at `socket`, while one is open, what
+    /// is selected, and hands it `Space`.
+    #[must_use]
+    pub fn with_quick_look(mut self, socket: PathBuf) -> Self {
+        self.quick_look = Some(socket);
+        self
+    }
+
     // ---- Places and navigation ----------------------------------------------
 
-    fn place_path(&self, place: Place) -> PathBuf {
-        match place {
-            Place::Home => self.home.clone(),
-            Place::Files => self.info.files_dir.clone(),
-            Place::Downloads => self.home.join("Downloads"),
-            Place::Desktop => self.home.join("Desktop"),
-            Place::Trash => trash::files_dir(&self.home),
+    /// The home and the files folder, where Favorites are kept.
+    fn roots(&self) -> Roots {
+        Roots {
+            home: self.home.clone(),
+            files: self.info.files_dir.clone(),
         }
+    }
+
+    /// The folder `place` opens, if it is one.
+    fn place_path(&self, place: Place) -> Option<PathBuf> {
+        match place {
+            Place::Home => Some(self.home.clone()),
+            Place::Trash => Some(trash::files_dir(&self.home)),
+            Place::Favorite(index) => match self.favorites.get(index)? {
+                Favorite::Folder { path, .. } => Some(path.clone()),
+                Favorite::Applications => None,
+            },
+        }
+    }
+
+    /// The sidebar's places, in its order.
+    fn places(&self) -> impl Iterator<Item = Place> {
+        std::iter::once(Place::Home)
+            .chain((0..self.favorites.len()).map(Place::Favorite))
+            .chain(std::iter::once(Place::Trash))
+    }
+
+    /// Whether the Applications view shows in place of the folder.
+    fn in_applications(&self) -> bool {
+        self.listing == Listing::Applications
     }
 
     /// Whether the Trash is shown.
     fn in_trash(&self) -> bool {
-        self.dir == self.place_path(Place::Trash)
+        !self.in_applications() && self.dir == trash::files_dir(&self.home)
+    }
+
+    /// Whether the list is a folder's, its folders opening in place: not
+    /// the Trash's or the apps'.
+    fn tree_view(&self) -> bool {
+        !self.in_applications() && !self.in_trash()
     }
 
     /// What `path` holds: the Trash's items as what they were called.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<Entry>> {
-        if *path == self.place_path(Place::Trash) {
-            list_trash(&self.home)
+        if *path == trash::files_dir(&self.home) {
+            list_trash(&self.home, &self.apps.icon_dirs)
         } else {
-            list(path, &self.icon_dirs)
+            list(path, &self.apps.icon_dirs)
         }
     }
 
-    /// The sidebar entry holding `dir` most closely, or none.
-    fn selected_place(&self) -> usize {
-        Place::ALL
+    /// What `path` holds, with what each folder opened in place holds
+    /// after it, and what is still opened in place of them: the Trash's
+    /// items as they are, none opening in place.
+    fn list_tree(&self, path: &Path) -> io::Result<(Vec<Entry>, HashSet<OsString>)> {
+        if *path == trash::files_dir(&self.home) {
+            return Ok((
+                list_trash(&self.home, &self.apps.icon_dirs)?,
+                HashSet::new(),
+            ));
+        }
+        table::list_tree(path, &self.expanded, &self.apps.icon_dirs)
+    }
+
+    /// The apps installed, as the Applications view lists them: those the
+    /// Start menu shows, read as it reads them, the Seat's browser first.
+    fn list_apps(&self) -> Vec<Entry> {
+        self.apps
+            .apps()
             .iter()
-            .enumerate()
-            .map(|(index, &place)| (index, self.place_path(place)))
+            .filter(|app| !app.no_display)
+            .map(Entry::app)
+            .collect()
+    }
+
+    /// The sidebar entry holding what is shown most closely, if any.
+    fn selected_place(&self) -> Option<Place> {
+        if self.in_applications() {
+            return self
+                .favorites
+                .iter()
+                .position(|favorite| *favorite == Favorite::Applications)
+                .map(Place::Favorite);
+        }
+        self.places()
+            .filter_map(|place| Some((place, self.place_path(place)?)))
             .filter(|(_, path)| self.dir.starts_with(path))
             .max_by_key(|(_, path)| path.components().count())
-            .map_or(usize::MAX, |(index, _)| index)
+            .map(|(place, _)| place)
     }
 
     /// Where Up stops: the Trash in it, the home when `dir` is in it, else
@@ -870,6 +941,9 @@ impl FilesView {
     /// The folders from the root to `dir`, each with its label: a place's
     /// name where it is one, else its own.
     fn crumbs(&self) -> Vec<(PathBuf, String)> {
+        if self.in_applications() {
+            return vec![(self.dir.clone(), "Applications".to_owned())];
+        }
         let root = self.root().to_path_buf();
         let mut paths = vec![root.clone()];
         if let Ok(rest) = self.dir.strip_prefix(&root) {
@@ -884,25 +958,50 @@ impl FilesView {
         paths
             .into_iter()
             .map(|path| {
-                let place = Place::ALL
-                    .into_iter()
-                    .find(|&place| self.place_path(place) == path);
-                let label = place.map_or_else(|| label(&path), |place| place.name().to_owned());
+                let label = self.place_label(&path);
                 (path, label)
             })
             .collect()
     }
 
-    /// Watches `dir` for changes, plus where a link leads when `dir` is or
-    /// goes through one: `DirWatch` never follows links itself, so Files
-    /// resolves the folder it opened as the user.
+    /// What the folder at `path` is called in the breadcrumbs: Home, the
+    /// Trash or a Favorite's label, or else its own name.
+    fn place_label(&self, path: &Path) -> String {
+        if path == self.home {
+            return "Home".to_owned();
+        }
+        if *path == trash::files_dir(&self.home) {
+            return "Trash".to_owned();
+        }
+        let roots = self.roots();
+        self.favorites
+            .iter()
+            .find(|favorite| matches!(favorite, Favorite::Folder { path: at, .. } if at == path))
+            .map_or_else(|| label(path), |favorite| roots.label(favorite))
+    }
+
+    /// Watches `dir` and the folders opened in place in it for changes,
+    /// plus where a link leads when `dir` is or goes through one:
+    /// `DirWatch` never follows links itself, so Files resolves the folder
+    /// it opened as the user. The Applications view watches where apps
+    /// are installed.
     fn watch_dir(&mut self) {
-        let mut paths = vec![self.dir.clone()];
+        if self.in_applications() {
+            self.watch.set_paths(self.apps.watched());
+            return;
+        }
+        let mut bases = vec![self.dir.clone()];
         if let Ok(real) = std::fs::canonicalize(&self.dir)
             && real != self.dir
         {
-            paths.push(real);
+            bases.push(real);
         }
+        let mut paths = bases.clone();
+        for rel in &self.expanded {
+            paths.extend(bases.iter().map(|base| base.join(rel)));
+        }
+        // In one order, so the same folders are never watched anew.
+        paths.sort();
         self.watch.set_paths(paths);
     }
 
@@ -912,6 +1011,8 @@ impl FilesView {
         match self.list_dir(&path) {
             Ok(entries) => {
                 self.dir = path;
+                self.listing = Listing::Folder;
+                self.expanded.clear();
                 self.watch_dir();
                 self.entries = entries;
                 self.search.clear();
@@ -935,43 +1036,66 @@ impl FilesView {
     fn go(&mut self, path: PathBuf, history: History) {
         self.commit_rename();
         self.menu = None;
-        let from = self.dir.clone();
+        let from = self.location();
         if !self.show(path) {
             return;
         }
-        match history {
-            History::Push => {
-                self.back.push(from.clone());
-                self.forward.clear();
-            }
-            History::Back => self.forward.push(from.clone()),
-            History::Forward => self.back.push(from.clone()),
-        }
-        let child = from
-            .strip_prefix(&self.dir)
-            .ok()
-            .and_then(|rest| rest.components().next())
-            .map(|child| child.as_os_str().to_owned());
+        let child = match &from {
+            Location::Folder(from) => from
+                .strip_prefix(&self.dir)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .map(|child| child.as_os_str().to_owned()),
+            Location::Applications => None,
+        };
+        self.remember(from, history);
         if let Some(child) = child {
             self.select_only(&child);
             self.reveal(&child);
         }
     }
 
+    /// Where the list is, as Back and Forward return to it.
+    fn location(&self) -> Location {
+        match self.listing {
+            Listing::Folder => Location::Folder(self.dir.clone()),
+            Listing::Applications => Location::Applications,
+        }
+    }
+
+    /// Notes `from`, just left, for Back or Forward as `history` says.
+    fn remember(&mut self, from: Location, history: History) {
+        match history {
+            History::Push => {
+                self.back.push(from);
+                self.forward.clear();
+            }
+            History::Back => self.forward.push(from),
+            History::Forward => self.back.push(from),
+        }
+    }
+
     fn go_back(&mut self) {
-        if let Some(path) = self.back.pop() {
-            self.go(path, History::Back);
+        if let Some(location) = self.back.pop() {
+            self.go_to(location, History::Back);
         }
     }
 
     fn go_forward(&mut self) {
-        if let Some(path) = self.forward.pop() {
-            self.go(path, History::Forward);
+        if let Some(location) = self.forward.pop() {
+            self.go_to(location, History::Forward);
+        }
+    }
+
+    fn go_to(&mut self, location: Location, history: History) {
+        match location {
+            Location::Folder(path) => self.go(path, history),
+            Location::Applications => self.open_applications(history),
         }
     }
 
     fn go_up(&mut self) {
-        if self.dir.as_path() == self.root() {
+        if self.in_applications() || self.dir.as_path() == self.root() {
             return;
         }
         if let Some(parent) = self.dir.parent() {
@@ -980,22 +1104,125 @@ impl FilesView {
     }
 
     fn go_place(&mut self, place: Place) {
-        if let Some(path) = self.place_dir(place) {
+        if place_is(&self.favorites, place, &Favorite::Applications) {
+            self.open_applications(History::Push);
+        } else if let Some(path) = self.place_dir(place) {
             self.go(path, History::Push);
         }
     }
 
     /// The folder of `place`, made first should it be one made on first
-    /// use; on failure, `None` with a notice.
+    /// use, the Desktop or Downloads; a Favorite only while it is a real
+    /// folder, reached through no link. On failure, `None` with a notice.
     fn place_dir(&mut self, place: Place) -> Option<PathBuf> {
-        let path = self.place_path(place);
-        if matches!(place, Place::Downloads | Place::Desktop)
+        let path = self.place_path(place)?;
+        let made_on_use = [self.home.join("Desktop"), self.home.join("Downloads")];
+        if made_on_use.contains(&path)
             && let Err(error) = std::fs::create_dir_all(&path)
         {
-            self.notice = failed("create", &[(place.name().to_owned(), error)]);
+            self.notice = failed("create", &[(label(&path), error)]);
+            return None;
+        }
+        if matches!(place, Place::Favorite(_)) && !self.pinnable(&path) {
+            self.notice = Some(format!("\"{}\" is no longer available.", label(&path)));
             return None;
         }
         Some(path)
+    }
+
+    /// Shows the apps installed in place of the folder, which Back returns
+    /// to.
+    fn open_applications(&mut self, history: History) {
+        self.commit_rename();
+        self.menu = None;
+        if !self.in_applications() {
+            self.remember(Location::Folder(self.dir.clone()), history);
+        }
+        self.listing = Listing::Applications;
+        self.expanded.clear();
+        self.entries = self.list_apps();
+        self.watch_dir();
+        self.search.clear();
+        self.notice = None;
+        self.focus = Focus::List;
+        self.drag = None;
+        self.clear_selection();
+        self.scroll.jump_to(0.0);
+        self.resort();
+    }
+
+    /// Whether `path` can be pinned to the sidebar: a real folder in the
+    /// home or the files folder, reached through no link on the way.
+    fn pinnable(&self, path: &Path) -> bool {
+        let roots = self.roots();
+        roots.hold(path)
+            && [&roots.home, &roots.files]
+                .into_iter()
+                .any(|root| open_home_folder(root, path, |_| Ok(())).is_ok())
+    }
+
+    /// Pins the folders among `paths` to the Favorites before the one at
+    /// `at`, or moves them there when they are pinned already, and saves
+    /// them; what isn't a folder [`FilesView::pinnable`] is left out.
+    fn pin(&mut self, paths: &[PathBuf], at: usize) {
+        let mut at = at.min(self.favorites.len());
+        let before = self.favorites.clone();
+        let pinned: Vec<&PathBuf> = paths.iter().filter(|path| self.pinnable(path)).collect();
+        for path in pinned {
+            let pinned = self.favorites.iter().position(
+                |favorite| matches!(favorite, Favorite::Folder { path: was, .. } if was == path),
+            );
+            let favorite = match pinned {
+                Some(index) => {
+                    if index < at {
+                        at -= 1;
+                    }
+                    self.favorites.remove(index)
+                }
+                None if self.favorites.len() >= MAX_FAVORITES => {
+                    self.notice = Some(format!(
+                        "The sidebar holds {MAX_FAVORITES} Favorites at most. Remove one to pin another."
+                    ));
+                    break;
+                }
+                None => Favorite::Folder {
+                    path: path.clone(),
+                    label: None,
+                },
+            };
+            self.favorites.insert(at, favorite);
+            at += 1;
+        }
+        if self.favorites != before {
+            self.save_favorites();
+        }
+    }
+
+    /// Moves the Favorite at `from` to before the one at `to`, and saves.
+    fn move_favorite(&mut self, from: usize, to: usize) {
+        if from >= self.favorites.len() || to == from || to == from + 1 {
+            return;
+        }
+        let favorite = self.favorites.remove(from);
+        let to = if to > from { to - 1 } else { to };
+        self.favorites
+            .insert(to.min(self.favorites.len()), favorite);
+        self.save_favorites();
+    }
+
+    /// Takes the Favorite at `index` out of the sidebar, and saves: only
+    /// the shortcut goes, never its folder.
+    fn remove_favorite(&mut self, index: usize) {
+        if index < self.favorites.len() {
+            self.favorites.remove(index);
+            self.save_favorites();
+        }
+    }
+
+    fn save_favorites(&mut self) {
+        if let Err(error) = self.roots().save(&self.favorites) {
+            self.notice = Some(format!("Couldn't save the sidebar: {}.", error.kind()));
+        }
     }
 
     /// Turns the breadcrumbs into a field holding the folder's path, all
@@ -1064,11 +1291,18 @@ impl FilesView {
     /// folder that is gone gives way to its nearest ancestor that lists,
     /// watched in its place.
     fn refresh(&mut self) {
+        if self.in_applications() {
+            self.entries = self.list_apps();
+            self.resort();
+            return;
+        }
         loop {
-            if let Ok(entries) = self.list_dir(&self.dir) {
+            if let Ok((entries, expanded)) = self.list_tree(&self.dir) {
                 self.entries = entries;
+                self.expanded = expanded;
                 break;
             }
+            self.expanded.clear();
             self.notice = Some(format!("\"{}\" is no longer available.", label(&self.dir)));
             self.clear_selection();
             match self.dir.parent().map(Path::to_path_buf) {
@@ -1084,7 +1318,8 @@ impl FilesView {
     }
 
     fn resort(&mut self) {
-        sort(&mut self.entries, self.sort.0, self.sort.1);
+        let entries = std::mem::take(&mut self.entries);
+        self.entries = arrange(entries, self.sort.0, self.sort.1);
         self.filter();
     }
 
@@ -1171,11 +1406,33 @@ impl FilesView {
         }
     }
 
-    /// The selected names, in the order shown.
+    /// The selected names, in the order shown, but for those inside a
+    /// selected folder: they go with it, so nothing is acted on twice.
     fn targets(&self) -> Vec<OsString> {
-        self.shown_names()
+        let mut targets: Vec<OsString> = Vec::new();
+        // A folder's own follow it in the order shown, so one inside a
+        // target comes right after it or after another inside it.
+        for name in self
+            .shown_names()
             .filter(|name| self.selected.contains(name))
-            .collect()
+        {
+            if !targets
+                .last()
+                .is_some_and(|last| Path::new(&name).starts_with(last))
+            {
+                targets.push(name);
+            }
+        }
+        targets
+    }
+
+    /// The name selected, when it alone is.
+    fn only_selected(&self) -> Option<OsString> {
+        let mut selected = self.selected.iter();
+        selected
+            .next()
+            .filter(|_| selected.next().is_none())
+            .cloned()
     }
 
     /// The paths of [`FilesView::targets`].
@@ -1195,15 +1452,7 @@ impl FilesView {
 
     /// Glides the list to show the `position`th row, if it doesn't.
     fn reveal_row(&mut self, position: usize) {
-        let layout = self.layout();
-        let row = layout.row(position, 0);
-        let height = layout.list.height();
-        let scroll = self.scroll_target();
-        let target = if row.y() - LIST_PADDING < scroll {
-            row.y() - LIST_PADDING
-        } else if row.bottom() + LIST_PADDING > scroll + height {
-            row.bottom() + LIST_PADDING - height
-        } else {
+        let Some(target) = self.layout().table.reveal(position, self.scroll_target()) else {
             return;
         };
         let target = to_f32(target).clamp(0.0, self.max_scroll());
@@ -1216,18 +1465,17 @@ impl FilesView {
     }
 
     fn layout(&self) -> Layout {
-        Layout::new(self.size, self.notice.is_some())
+        Layout::new(self.size, self.notice.is_some(), self.tree_view())
     }
 
     /// The list's height with every row shown.
     fn content_height(&self) -> i32 {
-        let rows = i32::try_from(self.shown.len()).unwrap_or(i32::MAX);
-        rows.saturating_mul(ROW).saturating_add(2 * LIST_PADDING)
+        Table::content_height(self.shown.len())
     }
 
     /// How far the list scrolls.
     fn max_scroll(&self) -> f32 {
-        to_f32((self.content_height() - self.layout().list.height()).max(0))
+        self.layout().table.max_scroll(self.shown.len())
     }
 
     /// Keeps the list within its length, at once.
@@ -1256,27 +1504,56 @@ impl FilesView {
         let Some(entry) = self.entry(&name) else {
             return;
         };
+        let label = entry.label.clone();
+        if self.in_applications() {
+            let app_id = name.to_string_lossy().into_owned();
+            self.request("open", &label, &ShellRequest::Launch { app_id });
+            return;
+        }
         let path = self.dir.join(&name);
         if entry.is_folder() {
             self.go(path, History::Push);
         } else {
-            let label = entry.label.clone();
             self.request("open", &label, &ShellRequest::Open { path, app_id });
         }
     }
 
-    /// Shows the one item selected in Quick Look, when it isn't a folder.
+    /// The one item selected, as Quick Look shows it: in a folder's list
+    /// or the Trash, not the apps'.
+    fn quick_look_path(&self) -> Option<PathBuf> {
+        if self.in_applications() {
+            return None;
+        }
+        self.only_selected().map(|name| self.dir.join(name))
+    }
+
+    /// Shows the one item selected in Quick Look: in the open one, in
+    /// place, or closing it when it shows that item already; else in a
+    /// new one.
     fn preview(&mut self) {
-        let targets = self.targets();
-        let [name] = targets.as_slice() else {
+        let Some(path) = self.quick_look_path() else {
             return;
         };
-        let Some(entry) = self.entry(name).filter(|entry| !entry.is_folder()) else {
+        if let Some(socket) = &self.quick_look
+            && preview_app::toggle(socket, &path)
+        {
             return;
-        };
-        let label = entry.label.clone();
-        let path = self.dir.join(name);
+        }
+        let label = label(&path);
         self.request("preview", &label, &ShellRequest::Preview { path });
+    }
+
+    /// Tells the open Quick Look, if any, of the item selected now, when it
+    /// isn't `before`'s: it shows it in place.
+    fn follow_selection(&self, before: Option<&Path>) {
+        let Some(path) = self.quick_look_path() else {
+            return;
+        };
+        if let Some(socket) = &self.quick_look
+            && before != Some(path.as_path())
+        {
+            preview_app::notify_selection(socket, &path);
+        }
     }
 
     /// The apps that open `name`, its default first, when it alone is
@@ -1298,7 +1575,7 @@ impl FilesView {
     /// The selected item's path in the files folder, joined with `/`, when
     /// it alone is selected and is a regular file the person can download.
     fn download_path(&self) -> Option<String> {
-        let [name] = self.targets().try_into().ok()?;
+        let name = self.only_selected()?;
         if !self.entry(&name)?.regular {
             return None;
         }
@@ -1624,8 +1901,9 @@ impl FilesView {
         self.notice = failed(verb, &failures);
         let made: Vec<OsString> = made
             .iter()
-            .filter(|path| path.parent() == Some(self.dir.as_path()))
-            .filter_map(|path| path.file_name().map(OsStr::to_owned))
+            .filter_map(|path| path.strip_prefix(&self.dir).ok())
+            .map(|rel| rel.as_os_str().to_owned())
+            .filter(|rel| self.position(rel).is_some())
             .collect();
         if let Some(first) = made.first() {
             self.select_only(first);
@@ -1685,7 +1963,7 @@ impl FilesView {
 
     /// Shows the Properties card of `name`, or the cursor's item.
     fn show_properties(&mut self, name: Option<OsString>) {
-        if self.in_trash() {
+        if !self.tree_view() {
             return;
         }
         let Some(name) = name.or_else(|| self.cursor.clone()) else {
@@ -1693,8 +1971,11 @@ impl FilesView {
         };
         // The folder is opened as it is listed, through any link to it;
         // the item itself is read without following it.
-        let read =
-            std::fs::File::open(&self.dir).and_then(|dir| Properties::read(dir, &name, &self.dir));
+        let path = self.dir.join(&name);
+        let (Some(folder), Some(leaf)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let read = std::fs::File::open(folder).and_then(|dir| Properties::read(dir, leaf, folder));
         match read {
             Ok(properties) => self.properties = Some(properties),
             Err(error) => {
@@ -1718,7 +1999,10 @@ impl FilesView {
             return;
         };
         // The file is renamed, whatever it shows as.
-        let shown = entry.name.to_string_lossy();
+        let shown = Path::new(&entry.name)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
         let mut field = TextField::new(&shown);
         let stem = match shown.rfind('.') {
             Some(dot) if dot > 0 && !entry.is_folder() => dot,
@@ -1739,16 +2023,28 @@ impl FilesView {
             return;
         };
         let typed = field.text();
-        if typed.trim().is_empty() || OsStr::new(typed) == name {
+        if typed.trim().is_empty() || Path::new(&name).file_name() == Some(OsStr::new(typed)) {
             return;
         }
         if typed.contains(['/', '\0']) || typed == "." || typed == ".." {
             self.notice = Some(format!("\"{typed}\" isn't a valid name."));
             return;
         }
-        let (from, to) = (self.dir.join(&name), self.dir.join(typed));
+        let from = self.dir.join(&name);
+        let to = from.with_file_name(typed);
         match rename(&from, &to) {
             Ok(()) => {
+                // What was open in place in it stays open under its new name.
+                let renamed = Path::new(&name).with_file_name(typed);
+                let moved = |open: OsString| match Path::new(&open).strip_prefix(&name) {
+                    Ok(rest) if rest.as_os_str().is_empty() => renamed.clone().into_os_string(),
+                    Ok(rest) => renamed.join(rest).into_os_string(),
+                    Err(_) => open,
+                };
+                self.expanded = std::mem::take(&mut self.expanded)
+                    .into_iter()
+                    .map(moved)
+                    .collect();
                 let id = file_id(&to);
                 self.push_undo(Undo::Rename(from, to.clone(), id));
                 self.finish("rename", (vec![to], Vec::new()));
@@ -1788,12 +2084,7 @@ impl FilesView {
     }
 
     fn sort_by(&mut self, column: Column) {
-        self.sort = if self.sort.0 == column {
-            (column, !self.sort.1)
-        } else {
-            // Newest and largest first; names and types from A.
-            (column, matches!(column, Column::Modified | Column::Size))
-        };
+        self.sort = table::sort_by(self.sort, column);
         self.resort();
     }
 
@@ -1802,6 +2093,9 @@ impl FilesView {
     /// The menu for a right click on the row of `target`, with an `Open
     /// with` submenu of `handlers`, its default first, when it has any.
     fn item_menu(&self, at: (i32, i32), target: OsString, handlers: Vec<FileHandler>) -> Menu {
+        if self.in_applications() {
+            return Menu::new(at, vec![vec![Line::Item(Item::Open)]], Some(target));
+        }
         if self.in_trash() {
             let restore = vec![Line::Item(Item::Restore)];
             let delete = vec![Line::Item(Item::DeletePermanently)];
@@ -1828,7 +2122,10 @@ impl FilesView {
             change.push(Line::Item(Item::Rename));
         }
         change.push(Line::Item(Item::MoveToTrash));
-        let properties = vec![Line::Item(Item::Properties)];
+        let mut properties = vec![Line::Item(Item::Properties)];
+        if self.selected.len() == 1 && self.can_add_to_sidebar(&self.dir.join(&target)) {
+            properties.insert(0, Line::Item(Item::AddToSidebar));
+        }
         let mut menu = Menu::new(at, vec![open, edit, change, properties], Some(target));
         menu.open_with = open_with;
         menu
@@ -1836,13 +2133,17 @@ impl FilesView {
 
     /// The menu for a right click on the list around the rows.
     fn background_menu(&self, at: (i32, i32)) -> Menu {
+        let refresh = vec![Line::Item(Item::Refresh)];
+        if self.in_applications() {
+            return Menu::new(at, vec![refresh], None);
+        }
         if self.in_trash() {
             let empty = if self.entries.is_empty() {
                 Vec::new()
             } else {
                 vec![Line::Item(Item::EmptyTrash)]
             };
-            return Menu::new(at, vec![empty, vec![Line::Item(Item::Refresh)]], None);
+            return Menu::new(at, vec![empty, refresh], None);
         }
         let mut make = vec![Line::Item(Item::NewFolder), Line::Item(Item::NewTextFile)];
         if self.clipboard.has_files() {
@@ -1863,16 +2164,36 @@ impl FilesView {
         open_home_folder(&self.home, path, |_| Ok(())).is_ok()
     }
 
+    /// Whether the folder at `path` can be added to the sidebar: a real
+    /// folder in the home or the files folder, not pinned yet.
+    fn can_add_to_sidebar(&self, path: &Path) -> bool {
+        let pinned = self
+            .favorites
+            .iter()
+            .any(|favorite| matches!(favorite, Favorite::Folder { path: at, .. } if at == path));
+        !pinned && self.pinnable(path)
+    }
+
     /// The menu for a right click on the sidebar's Trash: open it, and
-    /// empty it while anything is in it.
+    /// empty it, which can't be done while nothing is in it.
     fn trash_menu(&self, at: (i32, i32)) -> Menu {
         let open = vec![Line::Item(Item::OpenTrash)];
         let empty = if trash::is_empty(&self.home) {
-            Vec::new()
+            Line::Dimmed(Item::EmptyTrash)
         } else {
-            vec![Line::Item(Item::EmptyTrash)]
+            Line::Item(Item::EmptyTrash)
         };
-        Menu::new(at, vec![open, empty], None)
+        Menu::new(at, vec![open, vec![empty]], None)
+    }
+
+    /// The menu for a right click on the Favorite at `index`: open it, or
+    /// take it out of the sidebar.
+    fn favorite_menu(at: (i32, i32), index: usize) -> Menu {
+        let open = vec![Line::Item(Item::OpenFavorite)];
+        let remove = vec![Line::Item(Item::RemoveFromSidebar)];
+        let mut menu = Menu::new(at, vec![open, remove], None);
+        menu.favorite = Some(index);
+        menu
     }
 
     /// Asks before emptying the Trash, in a menu at `at`, unless nothing
@@ -1943,6 +2264,22 @@ impl FilesView {
             Item::Refresh => self.refresh(),
             Item::OpenTrash => self.go_place(Place::Trash),
             Item::ConfirmEmptyTrash => self.empty_trash(),
+            Item::AddToSidebar => {
+                if let Some(target) = menu.target {
+                    let at = self.favorites.len();
+                    self.pin(&[self.dir.join(target)], at);
+                }
+            }
+            Item::OpenFavorite => {
+                if let Some(index) = menu.favorite {
+                    self.go_place(Place::Favorite(index));
+                }
+            }
+            Item::RemoveFromSidebar => {
+                if let Some(index) = menu.favorite {
+                    self.remove_favorite(index);
+                }
+            }
             Item::Cancel => {}
         }
     }
@@ -2061,6 +2398,7 @@ impl FilesView {
 
     fn press(&mut self, (x, y): (i32, i32), modifiers: u32) {
         self.drag = None;
+        self.reorder = None;
         self.marquee = None;
         self.pressed = None;
         // The Properties card is modal: a press on its Close button or off
@@ -2119,9 +2457,20 @@ impl FilesView {
             Action::RenameField
             | Action::PathField
             | Action::CloseProperties
+            | Action::PinGap(_)
             | Action::Menu(_)
             | Action::Submenu(_) => {}
-            // A button acts when the pointer comes up on it.
+            // A Favorite moves among the others once it drags; let go on
+            // it, it opens, as a button acts when the pointer comes up on
+            // it.
+            Action::Place(Place::Favorite(index)) => {
+                self.pressed = Some(action);
+                self.reorder = Some(Reorder {
+                    index,
+                    from: (x, y),
+                    moving: false,
+                });
+            }
             _ => self.pressed = Some(action),
         }
     }
@@ -2151,7 +2500,13 @@ impl FilesView {
             }
             Action::Sort(column) => self.sort_by(column),
             Action::DismissNotice => self.notice = None,
-            Action::SearchField
+            Action::Disclose(position) => {
+                if let Some(name) = self.shown_at(position).map(|entry| entry.name.clone()) {
+                    self.toggle_open(&name);
+                }
+            }
+            Action::PinGap(_)
+            | Action::SearchField
             | Action::Row(_)
             | Action::Background
             | Action::RenameField
@@ -2172,7 +2527,7 @@ impl FilesView {
         if !keep {
             self.click_row(name.clone(), at, modifiers);
         }
-        if plain && !self.in_trash() && self.selected.contains(&name) {
+        if plain && self.tree_view() && self.selected.contains(&name) {
             self.drag = Some(Drag {
                 from: at,
                 paths: self.target_paths(),
@@ -2195,10 +2550,16 @@ impl FilesView {
                     .all(|path| trash::is_trashable(&self.home, path));
                 return trashable.then_some(Target::Trash);
             }
-            Some(Action::Place(place)) => self.place_path(place),
-            _ if self.in_trash() => return None,
+            // Only folders known to be pinnable pin: another app's files
+            // are known only once dropped.
+            Some(Action::PinGap(at)) => {
+                let pins = !paths.is_empty() && paths.iter().all(|path| self.pinnable(path));
+                return pins.then_some(Target::Pin(at));
+            }
+            Some(Action::Place(place)) => self.place_path(place)?,
+            _ if !self.tree_view() => return None,
             Some(Action::Crumb(depth)) => self.crumbs().into_iter().nth(depth)?.0,
-            Some(Action::Row(position))
+            Some(Action::Row(position) | Action::Disclose(position))
                 if self.shown_at(position).is_some_and(Entry::is_folder) =>
             {
                 let folder = self.dir.join(&self.shown_at(position)?.name);
@@ -2222,6 +2583,12 @@ impl FilesView {
     /// Returns whether all of them landed.
     fn drop_on(&mut self, action: Option<Action>, paths: &[PathBuf], how: DropAction) -> bool {
         match (self.drop_target(action, paths), how) {
+            // Pinned, the files themselves stay where they are: never
+            // taken, so an app moving them never deletes them.
+            (Some(Target::Pin(at)), _) => {
+                self.pin(paths, at);
+                false
+            }
             (Some(Target::Trash), DropAction::Move) => self.move_to_trash(paths),
             (Some(Target::Folder(dir)), _) => {
                 let ready = match action {
@@ -2241,7 +2608,7 @@ impl FilesView {
     /// The point `at` in the window on the list's content, where the rows
     /// are, scrolled with them.
     fn on_content(&self, (x, y): (i32, i32)) -> (i32, i32) {
-        let list = self.layout().list;
+        let list = self.layout().table.list();
         (x - list.x(), y - list.y() + self.scroll.offset())
     }
 
@@ -2277,7 +2644,7 @@ impl FilesView {
         let mut selected = marquee.base.clone();
         let layout = self.layout();
         let mut crossed: Vec<OsString> = (0..self.shown.len())
-            .filter(|&position| layout.row(position, 0).intersect(rect).is_some())
+            .filter(|&position| layout.table.row(position, 0).intersect(rect).is_some())
             .filter_map(|position| self.shown_at(position).map(|entry| entry.name.clone()))
             .collect();
         if !downward {
@@ -2295,6 +2662,13 @@ impl FilesView {
     /// still on it, a drag drops its rows there, and a press on rows that
     /// never moved selects its row alone if it kept several.
     fn release(&mut self, (x, y): (i32, i32)) -> bool {
+        let reorder = self.reorder.take();
+        if let Some(reorder) = reorder.filter(|reorder| reorder.moving) {
+            if let Some(Action::PinGap(to)) = self.hit_at(x, y) {
+                self.move_favorite(reorder.index, to);
+            }
+            return true;
+        }
         if let Some(pressed) = self.pressed.take() {
             if self.hit_at(x, y) == Some(pressed) {
                 self.activate(pressed, (x, y));
@@ -2334,11 +2708,7 @@ impl FilesView {
             self.cursor = Some(name);
         } else {
             let now = Instant::now();
-            let double = self.last_press.take().is_some_and(|(last, (x, y), when)| {
-                last == name
-                    && now.saturating_duration_since(when) < DOUBLE_CLICK
-                    && (at.0 - x).abs().max((at.1 - y).abs()) <= DOUBLE_CLICK_SLOP
-            });
+            let double = table::double_click(self.last_press.take(), &name, at, now);
             self.select_only(&name);
             if double {
                 self.open(Some(name));
@@ -2358,9 +2728,14 @@ impl FilesView {
         }
         self.menu = None;
         self.drag = None;
+        self.reorder = None;
         self.marquee = None;
         self.path = None;
-        let hovered = self.hovered();
+        // A folder's chevron is part of its row.
+        let hovered = match self.hovered() {
+            Some(Action::Disclose(position)) => Some(Action::Row(position)),
+            hovered => hovered,
+        };
         let row = self.row_name(hovered);
         self.commit_rename();
         self.focus = Focus::List;
@@ -2375,6 +2750,8 @@ impl FilesView {
             self.menu = Some(self.background_menu(at));
         } else if hovered == Some(Action::Place(Place::Trash)) {
             self.menu = Some(self.trash_menu(at));
+        } else if let Some(Action::Place(Place::Favorite(index))) = hovered {
+            self.menu = Some(Self::favorite_menu(at, index));
         }
     }
 
@@ -2545,22 +2922,30 @@ impl FilesView {
             modifiers & ALT != 0,
         );
         let trash = self.in_trash();
+        // The Trash's and the apps' items are neither changed nor previewed.
+        let fixed = !self.tree_view();
         match key {
             KEY_UP if alt => self.go_up(),
             KEY_LEFT if alt => self.go_back(),
             KEY_RIGHT if alt => self.go_forward(),
+            KEY_LEFT | KEY_RIGHT if !ctrl && !shift && self.tree_view() => {
+                self.disclose(key == KEY_RIGHT);
+            }
             KEY_UP | KEY_DOWN | KEY_HOME | KEY_END | KEY_PAGEUP | KEY_PAGEDOWN if !ctrl => {
                 self.step(key, shift);
             }
             KEY_ENTER | KEY_KPENTER if alt && !ctrl && !shift => self.show_properties(None),
             KEY_ENTER | KEY_KPENTER => self.open(None),
-            KEY_SPACE if !trash && !ctrl && !alt && self.focus == Focus::List => self.preview(),
+            KEY_SPACE if !self.in_applications() && !ctrl && !alt && self.focus == Focus::List => {
+                self.preview();
+            }
             KEY_BACKSPACE => self.go_up(),
-            KEY_F2 if !trash => {
-                if let [name] = self.targets().as_slice() {
-                    self.start_rename(&name.clone());
+            KEY_F2 if !fixed => {
+                if let Some(name) = self.only_selected() {
+                    self.start_rename(&name);
                 }
             }
+            KEY_DELETE if self.in_applications() => return false,
             KEY_DELETE if shift || trash => self.delete(&self.targets()),
             KEY_DELETE => {
                 self.move_to_trash(&self.target_paths());
@@ -2573,21 +2958,23 @@ impl FilesView {
                 }
             }
             KEY_ESC if self.drag.is_some() => self.drag = None,
+            KEY_ESC if self.reorder.is_some() => self.reorder = None,
             KEY_ESC if self.marquee.is_some() => self.marquee = None,
             KEY_ESC if !self.search.text().is_empty() => {
                 self.search.clear();
                 self.filter();
             }
             KEY_ESC => self.clear_selection(),
+            KEY_C if ctrl && self.in_applications() => return false,
             KEY_C if ctrl && shift => self.copy_paths(),
             KEY_C if ctrl => self.set_clipboard(false),
-            KEY_X if ctrl && !trash => self.set_clipboard(true),
+            KEY_X if ctrl && !fixed => self.set_clipboard(true),
             KEY_F if ctrl => {
                 self.focus = Focus::Search;
                 self.search.select_all();
             }
-            KEY_H if ctrl => self.toggle_hidden(),
-            KEY_N if ctrl && shift && !trash => self.create_folder(),
+            KEY_H if ctrl && self.tree_view() => self.toggle_hidden(),
+            KEY_N if ctrl && shift && !fixed => self.create_folder(),
             KEY_F5 => self.refresh(),
             KEY_R if ctrl => self.refresh(),
             KEY_TAB => self.focus = Focus::Search,
@@ -2596,24 +2983,51 @@ impl FilesView {
         true
     }
 
+    /// The right arrow, to `open`, or the left on the cursor's row: a
+    /// folder opens in place, or closes when open; on anything else, the
+    /// left arrow goes to the folder it is in.
+    fn disclose(&mut self, open: bool) {
+        let Some(entry) = self.cursor.as_deref().and_then(|name| self.entry(name)) else {
+            return;
+        };
+        let name = entry.name.clone();
+        let parent = entry.parent().as_os_str().to_owned();
+        let expanded = self.expanded.contains(&name);
+        if entry.expandable() && open != expanded {
+            self.toggle_open(&name);
+        } else if !open && !parent.is_empty() && self.position(&parent).is_some() {
+            self.select_only(&parent);
+            self.reveal(&parent);
+        }
+        self.keyboard = true;
+    }
+
+    /// Opens the folder `name` in place, or closes it with every folder
+    /// opened in it; a selection inside goes to it.
+    fn toggle_open(&mut self, name: &OsStr) {
+        self.commit_rename();
+        if self.expanded.contains(name) {
+            table::close(&mut self.expanded, name);
+            let held = self
+                .selected
+                .iter()
+                .any(|selected| selected != name && table::inside(selected, name));
+            if held {
+                self.select_only(name);
+            }
+        } else if self.entry(name).is_some_and(Entry::expandable) {
+            self.expanded.insert(name.to_owned());
+        }
+        self.refresh();
+    }
+
     /// Moves the cursor for an arrow, Home, End or a page key, selecting
     /// from the anchor with `extend`.
     fn step(&mut self, key: u32, extend: bool) {
-        let last = self.shown.len().saturating_sub(1);
-        if self.shown.is_empty() {
-            return;
-        }
-        let page = usize::try_from(self.layout().list.height() / ROW - 1)
-            .unwrap_or(1)
-            .max(1);
+        let page = self.layout().table.page();
         let current = self.cursor.as_deref().and_then(|name| self.position(name));
-        let target = match (key, current) {
-            (KEY_DOWN, None) | (KEY_HOME, _) => 0,
-            (KEY_UP, None) | (KEY_END, _) => last,
-            (KEY_DOWN, Some(at)) => (at + 1).min(last),
-            (KEY_UP, Some(at)) => at.saturating_sub(1),
-            (KEY_PAGEDOWN, at) => (at.unwrap_or(0) + page).min(last),
-            (_, at) => at.unwrap_or(0).saturating_sub(page),
+        let Some(target) = table::step(key, current, self.shown.len(), page) else {
+            return;
         };
         if extend {
             self.select_to(target);
@@ -2622,6 +3036,73 @@ impl FilesView {
         }
         self.keyboard = true;
         self.reveal_row(target);
+    }
+
+    /// What the pointer did, as [`AppView::on_pointer`] takes it.
+    fn pointer_event(&mut self, event: PointerEvent) -> bool {
+        match event {
+            PointerEvent::Motion { x, y } => {
+                let before = self.hovered();
+                self.pointer = Some((x, y));
+                let hovered = self.hovered();
+                let lit = self.hover_menu((x, y), hovered, Instant::now());
+                let marquee = self.marquee.is_some();
+                self.drag_marquee((x, y));
+                let dragging = self.drag.as_mut().is_some_and(|drag| {
+                    let far = (x - drag.from.0).abs().max((y - drag.from.1).abs());
+                    drag.moving |= far > DRAG_THRESHOLD;
+                    drag.moving
+                });
+                let reordering = self.reorder.as_mut().is_some_and(|reorder| {
+                    let far = (x - reorder.from.0).abs().max((y - reorder.from.1).abs());
+                    reorder.moving |= far > DRAG_THRESHOLD;
+                    reorder.moving
+                });
+                if reordering {
+                    // Moving, a Favorite no longer opens where it is let go.
+                    self.pressed = None;
+                }
+                let outside = x < 0 || y < 0 || x >= self.size.0 || y >= self.size.1;
+                if dragging
+                    && outside
+                    && let Some(drag) = self.drag.take()
+                {
+                    // On, out of the window: the compositor carries it.
+                    self.requests.push_back(Request::Drag(drag.paths));
+                }
+                let hid = self.tooltip.hover(self.tooltip_target(), Instant::now());
+                lit || marquee || dragging || reordering || hovered != before || hid
+            }
+            PointerEvent::Leave => {
+                // Held, the pointer leaves only once the press is over: a
+                // button pressed is let go without acting.
+                self.aim.reset();
+                let hid = self.tooltip.hover(None, Instant::now());
+                let dragged = self.drag.take().is_some() || self.reorder.take().is_some();
+                let marquee = self.marquee.take().is_some();
+                let pressed = self.pressed.take().is_some();
+                self.pointer.take().is_some() || dragged || marquee || pressed || hid
+            }
+            PointerEvent::Press { x, y, modifiers } => {
+                self.pointer = Some((x, y));
+                self.keyboard = false;
+                self.tooltip.cancel();
+                self.press((x, y), modifiers);
+                true
+            }
+            PointerEvent::Release { x, y } => {
+                self.pointer = Some((x, y));
+                self.release((x, y))
+            }
+            PointerEvent::Menu { x, y } => {
+                self.pointer = Some((x, y));
+                self.keyboard = false;
+                self.tooltip.cancel();
+                self.pressed = None;
+                self.context_menu((x, y));
+                true
+            }
+        }
     }
 }
 
@@ -2639,6 +3120,11 @@ type Failures = Vec<(String, io::Error)>;
 type Outcome = (Vec<PathBuf>, Failures);
 /// Items moved, each from where it was to where it went.
 type Moves = Vec<(PathBuf, PathBuf)>;
+
+/// Whether `place` is the Favorite `favorite`.
+fn place_is(favorites: &[Favorite], place: Place, favorite: &Favorite) -> bool {
+    matches!(place, Place::Favorite(index) if favorites.get(index) == Some(favorite))
+}
 
 /// Whether any of `paths` is a folder `dir` is, or is in.
 fn any_into_itself(paths: &[PathBuf], dir: &Path) -> bool {
@@ -2719,60 +3205,26 @@ impl AppView for FilesView {
     }
 
     fn on_pointer(&mut self, event: PointerEvent) -> bool {
-        match event {
-            PointerEvent::Motion { x, y } => {
-                let before = self.hovered();
-                self.pointer = Some((x, y));
-                let hovered = self.hovered();
-                let lit = self.hover_menu((x, y), hovered, Instant::now());
-                let marquee = self.marquee.is_some();
-                self.drag_marquee((x, y));
-                let dragging = self.drag.as_mut().is_some_and(|drag| {
-                    let far = (x - drag.from.0).abs().max((y - drag.from.1).abs());
-                    drag.moving |= far > DRAG_THRESHOLD;
-                    drag.moving
-                });
-                let outside = x < 0 || y < 0 || x >= self.size.0 || y >= self.size.1;
-                if dragging
-                    && outside
-                    && let Some(drag) = self.drag.take()
-                {
-                    // On, out of the window: the compositor carries it.
-                    self.requests.push_back(Request::Drag(drag.paths));
-                }
-                let hid = self.tooltip.hover(self.tooltip_target(), Instant::now());
-                lit || marquee || dragging || hovered != before || hid
-            }
-            PointerEvent::Leave => {
-                // Held, the pointer leaves only once the press is over: a
-                // button pressed is let go without acting.
-                self.aim.reset();
-                let hid = self.tooltip.hover(None, Instant::now());
-                let dragged = self.drag.take().is_some();
-                let marquee = self.marquee.take().is_some();
-                let pressed = self.pressed.take().is_some();
-                self.pointer.take().is_some() || dragged || marquee || pressed || hid
-            }
-            PointerEvent::Press { x, y, modifiers } => {
-                self.pointer = Some((x, y));
-                self.keyboard = false;
-                self.tooltip.cancel();
-                self.press((x, y), modifiers);
-                true
-            }
-            PointerEvent::Release { x, y } => {
-                self.pointer = Some((x, y));
-                self.release((x, y))
-            }
-            PointerEvent::Menu { x, y } => {
-                self.pointer = Some((x, y));
-                self.keyboard = false;
-                self.tooltip.cancel();
-                self.pressed = None;
-                self.context_menu((x, y));
-                true
-            }
+        let before = self.quick_look_path();
+        let redraw = self.pointer_event(event);
+        self.follow_selection(before.as_deref());
+        redraw
+    }
+
+    fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
+        if !pressed {
+            return false;
         }
+        // A tooltip put away is drawn away, without the key counting as
+        // taken: one the view leaves, such as Ctrl+V, still reaches the
+        // window.
+        if self.tooltip.cancel() {
+            self.requests.push_back(Request::Redraw);
+        }
+        let before = self.quick_look_path();
+        let taken = self.key_down(key, modifiers);
+        self.follow_selection(before.as_deref());
+        taken
     }
 
     fn on_scroll(&mut self, x: i32, y: i32, (_, delta): (f32, f32), smooth: bool) -> bool {
@@ -2795,19 +3247,6 @@ impl AppView for FilesView {
         }
         let target = (self.scroll.target() + delta).clamp(0.0, self.max_scroll());
         self.scroll.scroll(target, Instant::now(), smooth)
-    }
-
-    fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
-        if !pressed {
-            return false;
-        }
-        // A tooltip put away is drawn away, without the key counting as
-        // taken: one the view leaves, such as Ctrl+V, still reaches the
-        // window.
-        if self.tooltip.cancel() {
-            self.requests.push_back(Request::Redraw);
-        }
-        self.key_down(key, modifiers)
     }
 
     fn on_paste(&mut self, text: &str) -> bool {
@@ -2838,12 +3277,15 @@ impl AppView for FilesView {
     fn on_focus(&mut self, focused: bool) -> bool {
         self.focused = focused;
         if focused {
+            // Another Files window may have changed the sidebar.
+            self.favorites = self.roots().load();
             self.refresh_info();
             self.refresh();
         } else {
             self.menu = None;
             self.path = None;
             self.drag = None;
+            self.reorder = None;
             self.marquee = None;
             self.pressed = None;
             self.tooltip.hover(None, Instant::now());
@@ -2864,7 +3306,8 @@ impl AppView for FilesView {
             let text: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
             return self.on_paste(&text.join("\n"));
         }
-        if self.in_trash() {
+        // Nothing is made in the Trash or among the apps.
+        if !self.tree_view() {
             return false;
         }
         self.paste(cut, &paths);
@@ -2926,8 +3369,8 @@ impl AppView for FilesView {
         self.tooltip.wake(now) || changed
     }
 
-    fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
-        self.watch.fd()
+    fn watch_fds(&self) -> Vec<BorrowedFd<'_>> {
+        self.watch.fd().into_iter().collect()
     }
 
     fn on_watch(&mut self) -> bool {
@@ -3018,39 +3461,22 @@ impl FilesView {
             self.header(&mut ui, &layout);
             self.status(&mut ui, &layout);
         }
-        // The list's own layer, in the pixmap's pixels.
-        let shown = layout.list.scale(labels.scale());
-        let mut layer = self
-            .layer
-            .take()
-            .filter(|layer| {
-                (draw::pixmap_width(layer), draw::pixmap_height(layer))
-                    == (shown.width(), shown.height())
-            })
-            .or_else(|| {
-                let side = |pixels: i32| u32::try_from(pixels).unwrap_or(1);
-                Pixmap::new(side(shown.width()), side(shown.height()))
-            });
-        if let Some(layer) = &mut layer {
-            layer.fill(Color::TRANSPARENT);
-            let origin = (layout.list.x(), layout.list.y());
-            let mut ui = Ui::new(
-                layer,
-                labels,
-                palette,
-                origin,
-                layout.list,
-                pointer,
-                &mut hits,
-            );
-            self.list(&mut ui, &layout);
-            if let Some(marquee) = &self.marquee {
-                let rect = marquee.rect().translate(0, -self.scroll.offset());
-                let transform = ui.transform();
-                draw_marquee(ui.pixmap(), rect, palette.accent, transform);
-            }
-            draw::blit(pixmap, ui.pixmap(), shown.x(), shown.y());
-        }
+        // The list on a layer of its own, so its rows scroll under the
+        // header.
+        let mut layer = self.layer.take();
+        table::draw_list(
+            &mut layer,
+            (pixmap, labels, palette),
+            (layout.table.list(), pointer, &mut hits),
+            |ui| {
+                self.list(ui, &layout);
+                if let Some(marquee) = &self.marquee {
+                    let rect = marquee.rect().translate(0, -self.scroll.offset());
+                    let transform = ui.transform();
+                    draw_marquee(ui.pixmap(), rect, palette.accent, transform);
+                }
+            },
+        );
         self.layer = layer;
         let transform = {
             let mut ui = Ui::new(
@@ -3064,7 +3490,7 @@ impl FilesView {
             );
             pane.end_in(
                 &mut ui,
-                layout.list,
+                layout.table.list(),
                 self.scroll.offset(),
                 self.content_height(),
             );
@@ -3191,15 +3617,84 @@ impl FilesView {
         self.drawn_menu = Some(menu);
     }
 
-    /// The places, the Trash after a divider under the rest.
+    /// The places: Home, the Favorites, and the Trash after a divider
+    /// under the rest; while something that pins is dragged, the gaps
+    /// between the Favorites take it, the one it would go to lit.
     fn sidebar(&self, ui: &mut Ui<'_, Action>, width: i32) {
-        let places = Place::ALL.map(|place| (place.glyph(), place.name(), Action::Place(place)));
-        let (folders, trash) = places.split_at(Place::FOLDERS);
+        let roots = self.roots();
         let selected = self.selected_place();
-        let y = ui.sidebar(width, folders, selected);
+        let pitch = NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
+        let mut y = 8;
+        let item = |ui: &mut Ui<'_, Action>, y: &mut i32, place, text: &str, glyph| {
+            let rect = Rect::new_clamped(8, *y, width - 16, NAV_ITEM_HEIGHT);
+            let color = ui.nav_item(rect, text, selected == Some(place), Action::Place(place));
+            let center = (rect.x() + 20, rect.y() + NAV_ITEM_HEIGHT / 2);
+            if let Some(glyph) = glyph {
+                ui.glyph(glyph, center, color);
+            } else {
+                // The Applications view, drawn as the launcher's grid.
+                let square =
+                    Rect::new_clamped(center.0 - ICON / 2, center.1 - ICON / 2, ICON, ICON);
+                let transform = ui.transform();
+                icons::launcher_glyph(ui.pixmap(), square, color, transform);
+            }
+            *y += pitch;
+        };
+        item(ui, &mut y, Place::Home, "Home", Some(Glyph::Home));
+        let first = y;
+        for (index, favorite) in self.favorites.iter().enumerate() {
+            let text = roots.label(favorite);
+            item(
+                ui,
+                &mut y,
+                Place::Favorite(index),
+                &text,
+                roots.glyph(favorite),
+            );
+        }
         ui.divider(20, y + 3, width - 40);
-        let selected = selected.checked_sub(Place::FOLDERS).unwrap_or(usize::MAX);
-        ui.sidebar_from(y + 8, width, trash, selected);
+        let mut trash = y + 8;
+        item(ui, &mut trash, Place::Trash, "Trash", Some(Glyph::Trash));
+        if !self.pinning() {
+            return;
+        }
+        let dragged = self.dragged().map(|(at, _)| at).or(self.pointer);
+        let reordering = self.reorder.is_some_and(|reorder| reorder.moving);
+        for gap in 0..=self.favorites.len() {
+            let line = first + to_i32_from(gap) * pitch - NAV_ITEM_GAP / 2;
+            // A Favorite moving lands in the gap nearest, each row's upper
+            // half the gap above it and its lower half the one below;
+            // folders dragged drop into the rows, so pin only between.
+            let rect = if reordering {
+                Rect::new_clamped(8, line - pitch / 2, width - 16, pitch)
+            } else {
+                Rect::new_clamped(8, line - PIN_SLOP, width - 16, 2 * PIN_SLOP)
+            };
+            ui.hit(rect, Action::PinGap(gap));
+            let over = dragged.is_some_and(|(x, y)| rect.contains(x, y));
+            if over && self.gap_takes(gap) {
+                let accent = ui.palette.accent;
+                ui.fill(Rect::new_clamped(16, line - 1, width - 32, 2), 1.0, accent);
+            }
+        }
+    }
+
+    /// Whether a drag goes on that the gaps between the Favorites take: a
+    /// Favorite moving, or folders that pin.
+    fn pinning(&self) -> bool {
+        self.reorder.is_some_and(|reorder| reorder.moving)
+            || self.dragged().is_some_and(|(_, paths)| {
+                self.drop_target(Some(Action::PinGap(0)), paths).is_some()
+            })
+    }
+
+    /// Whether what is dragged lands in the gap before the Favorite at
+    /// `gap`: anywhere but where a moving Favorite already is.
+    fn gap_takes(&self, gap: usize) -> bool {
+        match self.reorder.filter(|reorder| reorder.moving) {
+            Some(reorder) => gap != reorder.index && gap != reorder.index + 1,
+            None => true,
+        }
     }
 
     /// The files dragged over the window and where: the window's own
@@ -3219,7 +3714,16 @@ impl FilesView {
             return;
         };
         let hit = hits.iter().rev().find(|(rect, _)| rect.contains(x, y));
-        if let Some(&(rect, action)) = hit
+        // Its row, under the chevron that hides it from the hits first.
+        let hit = hit.map(|&(rect, action)| match action {
+            Action::Disclose(position) => hits
+                .iter()
+                .find(|(_, hit)| *hit == Action::Row(position))
+                .copied()
+                .unwrap_or((rect, action)),
+            _ => (rect, action),
+        });
+        if let Some((rect, action)) = hit
             && matches!(action, Action::Row(_) | Action::Place(_) | Action::Crumb(_))
             && self.drop_target(Some(action), paths).is_some()
         {
@@ -3267,10 +3771,15 @@ impl FilesView {
             false,
             forward,
         );
-        let up = (self.dir.as_path() != self.root()).then_some(Action::Up);
+        let up =
+            (!self.in_applications() && self.dir.as_path() != self.root()).then_some(Action::Up);
         ui.tool_button(layout.up, Glyph::Up, false, up);
-        if self.in_trash() {
-            let mut left = layout.new_folder.right();
+        // Hidden files are a folder's: the Trash shows them all, the apps
+        // have none.
+        if self.in_applications() {
+            self.path_bar(ui, (layout.crumbs.0, layout.hidden.right() - GUTTER));
+        } else if self.in_trash() {
+            let mut left = layout.hidden.right();
             if !self.entries.is_empty() {
                 let width = ui.button_width("Empty Trash");
                 let button = Rect::new_clamped(left - width, TOOL_TOP, width, TOOL_BUTTON);
@@ -3282,9 +3791,9 @@ impl FilesView {
             self.path_bar(ui, layout.crumbs);
             let new_folder = Some(Action::NewFolder);
             ui.tool_button(layout.new_folder, Glyph::NewFolder, false, new_folder);
+            let hidden = Some(Action::ToggleHidden);
+            ui.tool_button(layout.hidden, Glyph::Eye, self.show_hidden, hidden);
         }
-        let hidden = Some(Action::ToggleHidden);
-        ui.tool_button(layout.hidden, Glyph::Eye, self.show_hidden, hidden);
         self.search_field(ui, layout.search);
         ui.divider(layout.sheet.x(), TOOLBAR_HEIGHT - 1, layout.sheet.width());
     }
@@ -3412,62 +3921,10 @@ impl FilesView {
         }
     }
 
-    /// The column header, pinned over the list: each column's label, the
-    /// sorted one's with a chevron, clickable to sort.
+    /// The column header, pinned over the list, each column clickable to
+    /// sort by it.
     fn header(&self, ui: &mut Ui<'_, Action>, layout: &Layout) {
-        let palette = ui.palette;
-        let top = layout.header;
-        let center_y = top + 15;
-        let last = layout.columns.len() - 1;
-        let content_right = layout.content.0 + layout.content.1;
-        for (index, &(column, x, width)) in layout.columns.iter().enumerate() {
-            let left = if index == 0 {
-                layout.sheet.x() + LIST_INSET
-            } else {
-                x
-            };
-            let right = if index == last {
-                layout.sheet.right() - LIST_INSET
-            } else {
-                x + width
-            };
-            let hovered = ui.hit(
-                Rect::new_clamped(left, top, right - left, HEADER_HEIGHT - 1),
-                Action::Sort(column),
-            );
-            let active = self.sort.0 == column;
-            let color = if active || hovered {
-                palette.text
-            } else {
-                palette.text_muted
-            };
-            let text = match column {
-                Column::Name => "Name",
-                Column::Modified => "Modified",
-                Column::Type => "Type",
-                Column::Size => "Size",
-            };
-            let text_width = ui.text_width(text, CAPTION_STRONG);
-            let (label_x, chevron_x) = if column == Column::Size {
-                (content_right - text_width, content_right - text_width - 7)
-            } else {
-                (x, x + text_width + 7)
-            };
-            ui.label_centered(text, (label_x, center_y), CAPTION_STRONG, color, text_width);
-            if active {
-                let direction = if self.sort.1 {
-                    Direction::Down
-                } else {
-                    Direction::Up
-                };
-                ui.glyph(Glyph::SmallChevron(direction), (chevron_x, center_y), color);
-            }
-        }
-        ui.divider(
-            layout.sheet.x(),
-            top + HEADER_HEIGHT - 1,
-            layout.sheet.width(),
-        );
+        layout.table.draw_header(ui, self.sort, Action::Sort);
     }
 
     /// The status bar: how many items and what is selected on the left,
@@ -3482,19 +3939,15 @@ impl FilesView {
         let mut left = items(shown);
         if !self.selected.is_empty() {
             left = format!("{} of {left} selected", self.selected.len());
-            let bytes: u64 = self
+            // Only what has a size counts: never a folder, nor an app.
+            let bytes = self
                 .selected
                 .iter()
                 .filter_map(|name| self.entry(name))
                 .filter(|entry| !entry.is_folder())
                 .filter_map(|entry| entry.size)
-                .sum();
-            let files = self
-                .selected
-                .iter()
-                .filter_map(|name| self.entry(name))
-                .any(|entry| !entry.is_folder());
-            if files {
+                .reduce(u64::saturating_add);
+            if let Some(bytes) = bytes {
                 left = format!("{left} · {}", size_label(bytes));
             }
         }
@@ -3503,7 +3956,7 @@ impl FilesView {
             let verb = if *cut { "cut" } else { "copied" };
             right.push(format!("{} {verb}", items(paths.len())));
         }
-        if self.show_hidden {
+        if self.show_hidden && self.tree_view() {
             right.push("Showing hidden files".to_owned());
         }
         let right = right.join(" · ");
@@ -3532,6 +3985,13 @@ impl FilesView {
         if !self.shown.is_empty() {
             return None;
         }
+        if self.in_applications() && self.search.text().is_empty() {
+            return Some((
+                Glyph::Search,
+                "No apps installed",
+                "Apps installed on the Seat show here.",
+            ));
+        }
         Some(match (self.search.text().is_empty(), self.in_trash()) {
             (false, _) => (
                 Glyph::Search,
@@ -3553,34 +4013,32 @@ impl FilesView {
 
     /// The list on its own layer: the rows in view, or the empty state.
     fn list(&mut self, ui: &mut Ui<'_, Action>, layout: &Layout) {
-        let (width, height) = (layout.list.width(), layout.list.height());
+        let table = &layout.table;
+        let (width, height) = (table.list().width(), table.list().height());
         ui.hit(Rect::new_clamped(0, 0, width, height), Action::Background);
         if let Some((glyph, title, subtitle)) = self.empty_state() {
-            empty_state(ui, (width, height), glyph, (title, subtitle));
+            ui.empty_state((width, height), glyph, (title, subtitle));
             return;
         }
-        let first = usize::try_from((self.scroll.offset() - LIST_PADDING) / ROW).unwrap_or(0);
-        let count = usize::try_from(height / ROW + 2).unwrap_or(0);
         let now = SystemTime::now();
-        for position in first..(first + count).min(self.shown.len()) {
-            self.row(ui, layout, position, now);
+        for position in table.visible(self.scroll.offset(), self.shown.len()) {
+            self.row(ui, table, position, now);
         }
+        let Some(name) = self.rename.as_ref().map(|rename| rename.name.clone()) else {
+            return;
+        };
+        let (Some(position), Some(entry)) = (self.position(&name), self.entry(&name)) else {
+            return;
+        };
+        let row = table.row(position, self.scroll.offset());
+        let (icon_x, indent) = (table.icon_x(entry), table.indent(entry));
         let Some(rename) = &mut self.rename else {
             return;
         };
-        let Some(position) = self
-            .shown
-            .iter()
-            .position(|&index| self.entries[index].name == rename.name)
-        else {
-            return;
-        };
-        let row = layout.row(position, self.scroll.offset());
-        let content_x = layout.content.0 - layout.list.x();
         let field = Rect::new_clamped(
-            content_x + ICON + ICON_GAP - 6,
+            icon_x + ICON + ICON_GAP - 6,
             row.y() + (ROW - FIELD_HEIGHT) / 2,
-            layout.name_width() - 24,
+            table.name_width() - 24 - indent,
             FIELD_HEIGHT,
         );
         ui.hit(field, Action::RenameField);
@@ -3589,192 +4047,47 @@ impl FilesView {
         ui.field_text(inner, &mut rename.field, true, "");
     }
 
-    /// The `position`th row shown, its icon, name and columns.
-    fn row(&self, ui: &mut Ui<'_, Action>, layout: &Layout, position: usize, now: SystemTime) {
-        let palette = ui.palette;
+    /// The `position`th row shown, as Files has it: selected, cut, opened
+    /// in place or under the keyboard's cursor.
+    fn row(&self, ui: &mut Ui<'_, Action>, table: &Table, position: usize, now: SystemTime) {
         let Some(entry) = self.shown_at(position) else {
             return;
         };
-        let rect = layout.row(position, self.scroll.offset());
-        let hovered = ui.hit(rect, Action::Row(position));
         let selected = |position: Option<usize>| {
             position
                 .and_then(|position| self.shown_at(position))
                 .is_some_and(|entry| self.selected.contains(&entry.name))
         };
-        let path = self.dir.join(&entry.name);
-        let cut = self.clipboard.is_cut(&path);
-        let fade = |color| fade(color, cut);
-        let radius = to_f32(CONTROL_RADIUS);
-        if selected(Some(position)) {
-            // Selected neighbours merge into one band.
-            let above = if selected(position.checked_sub(1)) {
-                0.0
-            } else {
-                radius
-            };
-            let below = if selected(Some(position + 1)) {
-                0.0
-            } else {
-                radius
-            };
-            let fill = if self.focused && self.focus == Focus::List {
-                with_alpha(palette.accent, SELECTED_ALPHA)
-            } else {
-                palette.pressed
-            };
-            let transform = ui.transform();
-            draw::fill_rounded(
-                ui.pixmap(),
-                rect,
-                [above, above, below, below],
-                fade(fill),
-                transform,
-            );
-        } else if hovered {
-            ui.fill(rect, radius, fade(palette.hover));
-        }
-        self.cells(ui, layout, entry, (rect.y() + ROW / 2, cut), now);
-        let ring =
-            self.keyboard && self.focus == Focus::List && self.cursor.as_ref() == Some(&entry.name);
-        if ring {
-            let transform = ui.transform();
-            draw::stroke_rounded(
-                ui.pixmap(),
-                rect,
-                [radius; 4],
-                2.0,
-                palette.accent,
-                transform,
-            );
-        }
-    }
-
-    /// A row's icon, name and columns, centered on `center_y`, faded when
-    /// the item is `cut`.
-    fn cells(
-        &self,
-        ui: &mut Ui<'_, Action>,
-        layout: &Layout,
-        entry: &Entry,
-        (center_y, cut): (i32, bool),
-        now: SystemTime,
-    ) {
-        let palette = ui.palette;
-        let fade = |color| fade(color, cut);
-        let content_x = layout.content.0 - layout.list.x();
-        if let Some(icon) = &entry.icon {
-            let square = Rect::new_clamped(content_x, center_y - ICON / 2, ICON, ICON);
-            // Faded by half when cut, as a glyph is.
-            ui.app_icon_faded(icon, square, if cut { 0.5 } else { 1.0 });
-        } else {
-            let glyph_color = if entry.is_folder() {
-                palette.accent
-            } else {
-                palette.text_muted
-            };
-            let center = (content_x + ICON / 2, center_y);
-            ui.glyph(entry.kind.glyph(), center, fade(glyph_color));
-        }
-        let renaming = self
-            .rename
-            .as_ref()
-            .is_some_and(|rename| rename.name == entry.name);
-        if !renaming {
-            let room = layout.name_width() - ICON - ICON_GAP - CELL_PADDING;
-            ui.label_centered(
-                &entry.label,
-                (content_x + ICON + ICON_GAP, center_y),
-                BODY,
-                fade(palette.text),
-                room,
-            );
-        }
-        let muted = fade(palette.text_muted);
-        for &(column, x, width) in layout.columns.iter().skip(1) {
-            let x = x - layout.list.x();
-            match column {
-                Column::Modified => {
-                    let text = entry
-                        .modified
-                        .map(|modified| modified_label(modified, now))
-                        .unwrap_or_default();
-                    ui.label_centered(
-                        &text,
-                        (x, center_y),
-                        CAPTION.tabular(),
-                        muted,
-                        width - CELL_PADDING,
-                    );
-                }
-                Column::Type => {
-                    ui.label_centered(
-                        &entry.type_label,
-                        (x, center_y),
-                        CAPTION,
-                        muted,
-                        width - CELL_PADDING,
-                    );
-                }
-                Column::Size => {
-                    let text = entry
-                        .size
-                        .filter(|_| !entry.is_folder())
-                        .map_or_else(|| UNKNOWN_SIZE.to_owned(), size_label);
-                    let style = CAPTION.tabular();
-                    let room = width - CELL_PADDING;
-                    let text_width = ui.text_width(&text, style).min(room);
-                    let right = x + width;
-                    ui.label_centered(&text, (right - text_width, center_y), style, muted, room);
-                }
-                Column::Name => {}
-            }
-        }
+        let disclose = (self.tree_view() && entry.expandable()).then(|| {
+            let open = self.expanded.contains(&entry.name);
+            (open, Action::Disclose(position))
+        });
+        let look = RowLook {
+            position,
+            scroll: self.scroll.offset(),
+            action: Action::Row(position),
+            disclose,
+            selected: selected(Some(position)).then(|| Selected {
+                above: selected(position.checked_sub(1)),
+                below: selected(Some(position + 1)),
+                active: self.focused && self.focus == Focus::List,
+            }),
+            cut: self.clipboard.is_cut(&self.dir.join(&entry.name)),
+            ring: self.keyboard
+                && self.focus == Focus::List
+                && self.cursor.as_ref() == Some(&entry.name),
+            named: self
+                .rename
+                .as_ref()
+                .is_none_or(|rename| rename.name != entry.name),
+        };
+        table.draw_row(ui, entry, &look, now);
     }
 }
 
-/// `color`, at half its alpha for an item that is cut.
-const fn fade(color: ColorU8, cut: bool) -> ColorU8 {
-    if cut {
-        with_alpha(color, color.alpha() / 2)
-    } else {
-        color
-    }
-}
-
-/// An empty list's chip, title and subtitle, centered in a layer of
-/// `size`.
-fn empty_state(
-    ui: &mut Ui<'_, Action>,
-    (width, height): (i32, i32),
-    glyph: Glyph,
-    (title, subtitle): (&str, &str),
-) {
-    let palette = ui.palette;
-    let top = (height - EMPTY_GROUP) / 2 - EMPTY_LIFT;
-    let chip = Rect::new_clamped((width - EMPTY_CHIP) / 2, top, EMPTY_CHIP, EMPTY_CHIP);
-    ui.fill(chip, to_f32(CARD_RADIUS), palette.hover);
-    let center = (chip.x() + EMPTY_CHIP / 2, chip.y() + EMPTY_CHIP / 2);
-    ui.glyph(glyph, center, palette.text_muted);
-    let room = width - 48;
-    for (text, style, color, center_y) in [
-        (title, STRONG, palette.text, chip.bottom() + 12 + 8),
-        (
-            subtitle,
-            CAPTION,
-            palette.text_muted,
-            chip.bottom() + 12 + 16 + 4 + 8,
-        ),
-    ] {
-        let text_width = ui.text_width(text, style).min(room);
-        ui.label_centered(
-            text,
-            ((width - text_width) / 2, center_y),
-            style,
-            color,
-            room,
-        );
-    }
+/// `count`, as pixels are counted, saturating.
+fn to_i32_from(count: usize) -> i32 {
+    i32::try_from(count).unwrap_or(i32::MAX)
 }
 
 /// Draws `menu`, and its `Open with` submenu beside it when that is open;
@@ -3785,7 +4098,7 @@ fn draw_menu(ui: &mut Ui<'_, Action>, menu: &Menu, show_hidden: bool) -> (Rect, 
         .iter()
         .enumerate()
         .map(|(index, line)| match line {
-            Line::Item(item) => MenuEntry::Item(MenuItem {
+            Line::Item(item) | Line::Dimmed(item) => MenuEntry::Item(MenuItem {
                 label: item.label(),
                 shortcut: item.shortcut(),
                 checked: (*item == Item::ToggleHidden).then_some(show_hidden),
@@ -3797,7 +4110,14 @@ fn draw_menu(ui: &mut Ui<'_, Action>, menu: &Menu, show_hidden: bool) -> (Rect, 
             Line::Divider => MenuEntry::Divider,
         })
         .collect();
-    let card = ui.menu(menu.at, &entries, menu.highlight);
+    let dimmed: Vec<usize> = menu
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| matches!(line, Line::Dimmed(_)))
+        .map(|(index, _)| index)
+        .collect();
+    let card = ui.menu_dimmed(menu.at, &entries, menu.highlight, &dimmed);
     let submenu = menu
         .open_with
         .as_ref()

@@ -182,11 +182,12 @@ mod guest {
             #[arg(long, conflicts_with = "dir")]
             trash: bool,
         },
-        /// Views a picture and the others in its folder.
+        /// Views a picture and the others in its folder, or waits for one
+        /// dropped on it.
         Image {
             /// The picture.
             #[arg(allow_hyphen_values = true)]
-            path: PathBuf,
+            path: Option<PathBuf>,
         },
         /// Edits a text file, or a new untitled one.
         Edit {
@@ -261,7 +262,7 @@ mod guest {
             Some(App::Image { path }) => {
                 return app_exit(
                     "Image Viewer",
-                    hotseat_guest::image_app::run(&absolute(path)),
+                    hotseat_guest::image_app::run(path.map(absolute).as_deref()),
                 );
             }
             Some(App::Edit { path }) => {
@@ -514,7 +515,7 @@ mod guest {
             };
             assert!(matches!(
                 parse(&["image", "/home/seat/a.png"]),
-                Ok(Some(App::Image { path })) if path == std::path::Path::new("/home/seat/a.png")
+                Ok(Some(App::Image { path: Some(path) })) if path == std::path::Path::new("/home/seat/a.png")
             ));
             assert!(matches!(
                 parse(&["preview", "-a.txt"]),
@@ -539,7 +540,10 @@ mod guest {
                 Ok(Some(App::Install { path })) if path == std::path::Path::new("-tool.deb")
             ));
             assert!(parse(&["install"]).is_err());
-            assert!(parse(&["image"]).is_err());
+            assert!(matches!(
+                parse(&["image"]),
+                Ok(Some(App::Image { path: None }))
+            ));
             assert!(parse(&["preview"]).is_err());
         }
 

@@ -7,6 +7,7 @@ use hotseat_proto::{ColorScheme, Theme, Viewport};
 use super::*;
 use crate::shell::TextRenderer;
 use crate::ui::icons::AppIcon;
+use crate::ui::tokens::DOUBLE_CLICK_SLOP;
 use crate::wayland::keys::evdev_char;
 
 /// A home of its own for one test, removed when it ends.
@@ -52,9 +53,11 @@ impl Home {
             xwayland_active: false,
             files_dir: self.files(),
             apps_count: 3,
+            browser: "/usr/bin/chromium".to_owned(),
             version: "0.0.0".to_owned(),
         };
-        let mut view = FilesView::new(info, self.0.clone());
+        let mut view =
+            FilesView::new(info, self.0.clone()).with_quick_look(self.0.join(preview_app::SOCKET));
         draw(&mut view);
         view
     }
@@ -521,6 +524,13 @@ fn a_shortcut_shows_as_its_app_and_opens_through_the_desktop() {
     assert_eq!(rename.field.selection(), 0..4);
     key(&mut view, KEY_ESC, 0);
 
+    // Trashed, it is still its app.
+    key(&mut view, KEY_DELETE, 0);
+    click(&mut view, Action::Place(Place::Trash));
+    let calc = view.entry(OsStr::new("calc.desktop")).expect("trashed");
+    assert_eq!(calc.label, "Calculator");
+    assert!(matches!(calc.icon, Some(AppIcon::Other { .. })));
+
     drop(view);
     desktop.join().expect("the desktop ran");
 }
@@ -721,6 +731,7 @@ fn desktop(
         xwayland_active: false,
         files_dir: home.files(),
         apps_count: 3,
+        browser: String::new(),
         version: "0.0.0".to_owned(),
     };
     let (send, asked) = std::sync::mpsc::channel();
@@ -972,7 +983,7 @@ fn the_sidebars_trash_opens_and_empties_from_its_menu() {
     click(&mut view, open);
     assert!(view.in_trash());
 
-    click(&mut view, Action::Place(Place::Files));
+    click(&mut view, Action::Place(Place::Favorite(2)));
     click_row(&mut view, "a.txt", 0);
     key(&mut view, KEY_DELETE, 0);
     right_click(&mut view, trash);
@@ -996,7 +1007,11 @@ fn the_trash_lists_restores_deletes_and_empties() {
     }
     click(&mut view, Action::Place(Place::Trash));
     assert!(view.in_trash());
-    assert_eq!(view.selected_place(), Place::FOLDERS, "the Trash is lit");
+    assert_eq!(
+        view.selected_place(),
+        Some(Place::Trash),
+        "the Trash is lit"
+    );
     assert_eq!(shown(&view), ["Reports", "a.txt", "b.md"]);
     assert_eq!(
         view.crumbs(),
@@ -1171,8 +1186,8 @@ fn rows_dropped_on_downloads_or_the_desktop_make_it_first() {
     let home = Home::new();
     let mut view = home.view(&["a.txt", "b.txt"]);
     assert!(!home.0.join("Downloads").exists() && !home.0.join("Desktop").exists());
-    drag(&mut view, "a.txt", Action::Place(Place::Downloads));
-    drag(&mut view, "b.txt", Action::Place(Place::Desktop));
+    drag(&mut view, "a.txt", Action::Place(Place::Favorite(1)));
+    drag(&mut view, "b.txt", Action::Place(Place::Favorite(0)));
     assert_eq!(view.notice, None);
     assert!(home.0.join("Downloads/a.txt").is_file());
     assert!(home.0.join("Desktop/b.txt").is_file());
@@ -1189,7 +1204,10 @@ fn nothing_drops_into_itself_or_trashes_what_holds_the_trash() {
     let names = |view: &FilesView, names: &[&str]| -> Vec<PathBuf> {
         names.iter().map(|name| view.dir.join(name)).collect()
     };
-    let (files, trash) = (Action::Place(Place::Files), Action::Place(Place::Trash));
+    let (files, trash) = (
+        Action::Place(Place::Favorite(2)),
+        Action::Place(Place::Trash),
+    );
     let link = row(&view, "Link");
     assert_eq!(
         view.drop_target(Some(link), &names(&view, &["Inbox"])),
@@ -1707,6 +1725,7 @@ fn the_lists_menu_makes_a_text_file_to_name_and_opens_a_terminal_where_it_is() {
             Item::CopyPath,
             Item::Rename,
             Item::MoveToTrash,
+            Item::AddToSidebar,
             Item::Properties
         ]
     );
@@ -1878,7 +1897,10 @@ fn files_dragged_over_the_window_ring_where_they_would_drop_and_drop_there() {
     // The window's own files, dragged out and back, go nowhere they are,
     // nor into themselves, but onto the Trash.
     let own = vec![home.files().join("Inbox")];
-    let (trash, files) = (Action::Place(Place::Trash), Action::Place(Place::Files));
+    let (trash, files) = (
+        Action::Place(Place::Trash),
+        Action::Place(Place::Favorite(2)),
+    );
     let inbox = center(&view, row(&view, "Inbox"));
     view.on_drag_motion(inbox.0, inbox.1, &own);
     assert_eq!(view.drop_target(view.hit_at(inbox.0, inbox.1), &own), None);
@@ -1942,7 +1964,7 @@ fn rows_dragged_out_of_the_window_go_on_as_the_compositor_carries_them() {
 fn a_marquee_selects_the_rows_it_crosses_and_ctrl_adds_to_the_selection() {
     let home = Home::new();
     let mut view = home.view(&["a.txt", "b.txt", "c.txt", "d.txt"]);
-    let list = view.layout().list;
+    let list = view.layout().table.list();
     let below = (list.x() + list.width() / 2, list.bottom() - 8);
     assert_eq!(view.hit_at(below.0, below.1), Some(Action::Background));
     let (_, b) = center(&view, row(&view, "b.txt"));
@@ -2010,7 +2032,7 @@ fn a_marquee_selects_the_rows_it_crosses_and_ctrl_adds_to_the_selection() {
 }
 
 #[test]
-fn space_shows_the_one_file_selected_in_quick_look() {
+fn space_shows_the_one_item_selected_in_quick_look() {
     let home = Home::new();
     let (client, asked, _desktop) = desktop(&home, &[]);
     let mut view = home
@@ -2024,9 +2046,15 @@ fn space_shows_the_one_file_selected_in_quick_look() {
             path: home.files().join("notes.txt")
         })
     );
-    // Not a folder, not two files at once, and not while searching.
+    // A folder too, but not two items at once, and not while searching.
     click_row(&mut view, "album", 0);
     key(&mut view, KEY_SPACE, 0);
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::Preview {
+            path: home.files().join("album")
+        })
+    );
     click_row(&mut view, "photo.png", CONTROL);
     click_row(&mut view, "notes.txt", CONTROL);
     key(&mut view, KEY_SPACE, 0);
@@ -2061,5 +2089,444 @@ fn a_linked_folder_refreshes_when_its_target_changes() {
             .iter()
             .any(|entry| entry.name == OsStr::new("added.txt")),
         "linked folder refreshed"
+    );
+}
+
+/// The relative names of the rows shown, folders opened in place
+/// included.
+fn names(view: &FilesView) -> Vec<String> {
+    view.shown
+        .iter()
+        .map(|&index| view.entries[index].name.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The items a menu shows but can't be chosen.
+fn dimmed(view: &FilesView) -> Vec<Item> {
+    view.menu
+        .as_ref()
+        .expect("a menu is open")
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Dimmed(item) => Some(*item),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn folders_open_in_place_under_their_chevron_and_with_the_arrow_keys() {
+    let home = Home::new();
+    let mut view = home.view(&["Reports/q1/a.txt", "Reports/b.txt", "c.txt"]);
+    assert_eq!(names(&view), ["Reports", "c.txt"]);
+    let reports = view.position(OsStr::new("Reports")).expect("shown");
+    click(&mut view, Action::Disclose(reports));
+    assert_eq!(view.dir, home.files(), "it opens in place");
+    assert_eq!(
+        names(&view),
+        ["Reports", "Reports/q1", "Reports/b.txt", "c.txt"]
+    );
+
+    click_row(&mut view, "Reports/q1", 0);
+    key(&mut view, KEY_RIGHT, 0);
+    assert_eq!(
+        names(&view),
+        [
+            "Reports",
+            "Reports/q1",
+            "Reports/q1/a.txt",
+            "Reports/b.txt",
+            "c.txt"
+        ]
+    );
+    click_row(&mut view, "Reports/q1/a.txt", 0);
+    key(&mut view, KEY_LEFT, 0);
+    assert_eq!(selected(&view), ["Reports/q1"], "left goes to its folder");
+    key(&mut view, KEY_LEFT, 0);
+    assert_eq!(
+        names(&view),
+        ["Reports", "Reports/q1", "Reports/b.txt", "c.txt"]
+    );
+
+    // Closing a folder closes those in it, and a selection in it goes to it.
+    key(&mut view, KEY_RIGHT, 0);
+    view.last_press = None;
+    click_row(&mut view, "Reports/q1/a.txt", 0);
+    let reports = view.position(OsStr::new("Reports")).expect("shown");
+    click(&mut view, Action::Disclose(reports));
+    assert_eq!(names(&view), ["Reports", "c.txt"]);
+    assert_eq!(selected(&view), ["Reports"]);
+    key(&mut view, KEY_RIGHT, 0);
+    assert_eq!(
+        names(&view),
+        ["Reports", "Reports/q1", "Reports/b.txt", "c.txt"],
+        "what was open in it stays closed"
+    );
+    // A right click on its chevron is one on its row.
+    view.last_press = None;
+    click_row(&mut view, "c.txt", 0);
+    let reports = view.position(OsStr::new("Reports")).expect("shown");
+    let chevron = center(&view, Action::Disclose(reports));
+    right_click(&mut view, chevron);
+    assert_eq!(selected(&view), ["Reports"]);
+    assert!(menu_items(&view).contains(&Item::Rename));
+    key(&mut view, KEY_ESC, 0);
+
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(view.dir, home.files().join("Reports"), "Enter goes in");
+    assert_eq!(names(&view), ["q1", "b.txt"]);
+}
+
+#[test]
+fn items_in_folders_opened_in_place_rename_move_and_delete_where_they_are() {
+    let home = Home::new();
+    let mut view = home
+        .view(&["Reports/b.txt", "Reports/old.txt", "Inbox/", "c.txt"])
+        .expand(Path::new("Reports"));
+    draw(&mut view);
+    click_row(&mut view, "Reports/b.txt", 0);
+    key(&mut view, KEY_F2, 0);
+    type_text(&mut view, "brief");
+    key(&mut view, KEY_ENTER, 0);
+    assert!(home.files().join("Reports/brief.txt").is_file());
+    assert_eq!(selected(&view), ["Reports/brief.txt"]);
+
+    view.last_press = None;
+    click_row(&mut view, "Reports/old.txt", 0);
+    key(&mut view, KEY_DELETE, 0);
+    assert!(home.trashed().join("old.txt").is_file());
+    assert_eq!(
+        names(&view),
+        ["Inbox", "Reports", "Reports/brief.txt", "c.txt"]
+    );
+
+    let to = row(&view, "Inbox");
+    drag(&mut view, "Reports/brief.txt", to);
+    assert!(home.files().join("Inbox/brief.txt").is_file());
+    assert_eq!(names(&view), ["Inbox", "Reports", "c.txt"]);
+
+    // Changed on disk, it shows where it is.
+    std::fs::write(home.files().join("Reports/new.txt"), "new").expect("writes");
+    view.on_focus(true);
+    assert_eq!(
+        names(&view),
+        ["Inbox", "Reports", "Reports/new.txt", "c.txt"]
+    );
+
+    // Renamed, a folder open in place stays open.
+    click_row(&mut view, "Reports", 0);
+    key(&mut view, KEY_F2, 0);
+    type_text(&mut view, "Old");
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(names(&view), ["Inbox", "Old", "Old/new.txt", "c.txt"]);
+}
+
+#[test]
+fn a_folder_selected_with_what_is_in_it_takes_it_along_once() {
+    let home = Home::new();
+    let mut view = home
+        .view(&["Reports/q1/a.txt", "Reports/b.txt", "Inbox/", "c.txt"])
+        .expand(Path::new("Reports"));
+    draw(&mut view);
+    click_row(&mut view, "Reports", 0);
+    click_row(&mut view, "Reports/q1", CONTROL);
+    click_row(&mut view, "Reports/b.txt", CONTROL);
+    key(&mut view, KEY_C, CONTROL);
+    assert_eq!(
+        view.clipboard,
+        Clipboard::Own {
+            cut: false,
+            paths: vec![home.files().join("Reports")]
+        }
+    );
+
+    // Dropped on a folder's chevron, it goes into that folder.
+    let inbox = view.position(OsStr::new("Inbox")).expect("shown");
+    drag(&mut view, "Reports", Action::Disclose(inbox));
+    assert!(home.files().join("Inbox/Reports/q1/a.txt").is_file());
+    assert!(home.files().join("Inbox/Reports/b.txt").is_file());
+    assert_eq!(view.notice, None, "nothing failed to move");
+
+    let mut view = home.view(&[]).expand(Path::new("Inbox"));
+    draw(&mut view);
+    click_row(&mut view, "Inbox", 0);
+    click_row(&mut view, "Inbox/Reports", CONTROL);
+    key(&mut view, KEY_DELETE, 0);
+    assert!(home.trashed().join("Inbox/Reports/b.txt").is_file());
+    assert_eq!(view.notice, None, "nothing failed to trash");
+    assert_eq!(names(&view), ["c.txt"]);
+}
+
+#[test]
+fn a_linked_folder_never_opens_in_place() {
+    let home = Home::new();
+    let mut view = home.view(&["Real/inner.txt"]);
+    std::os::unix::fs::symlink(home.files().join("Real"), home.files().join("Link"))
+        .expect("links");
+    view.on_focus(true);
+    draw(&mut view);
+    let link = view.position(OsStr::new("Link")).expect("shown");
+    assert!(
+        !view
+            .hits
+            .iter()
+            .any(|(_, hit)| *hit == Action::Disclose(link)),
+        "no chevron"
+    );
+    click_row(&mut view, "Link", 0);
+    key(&mut view, KEY_RIGHT, 0);
+    assert_eq!(names(&view), ["Link", "Real"]);
+}
+
+#[test]
+fn folders_pin_to_the_sidebar_reorder_and_unpin_without_touching_the_folder() {
+    let home = Home::new();
+    let mut view = home.view(&["Projects/", "Music/", "notes.txt"]);
+    let bookmarks = home.0.join(".config/gtk-3.0/bookmarks");
+    assert!(!bookmarks.exists(), "the defaults until changed");
+    assert_eq!(view.favorites.len(), 4);
+
+    let projects = home.files().join("Projects");
+    let at = center(&view, row(&view, "Projects"));
+    right_click(&mut view, at);
+    let line = menu_line(&view, Item::AddToSidebar);
+    click(&mut view, line);
+    assert_eq!(
+        view.favorites.last(),
+        Some(&Favorite::Folder {
+            path: projects.clone(),
+            label: None
+        })
+    );
+    let at = center(&view, row(&view, "Projects"));
+    right_click(&mut view, at);
+    assert!(
+        !menu_items(&view).contains(&Item::AddToSidebar),
+        "pinned once"
+    );
+    key(&mut view, KEY_ESC, 0);
+    let at = center(&view, row(&view, "notes.txt"));
+    right_click(&mut view, at);
+    assert!(
+        !menu_items(&view).contains(&Item::AddToSidebar),
+        "a folder only"
+    );
+    key(&mut view, KEY_ESC, 0);
+
+    // A folder dragged onto the sidebar's gap pins it there.
+    let (x, y) = center(&view, row(&view, "Music"));
+    view.last_press = None;
+    view.on_pointer(PointerEvent::Motion { x, y });
+    view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    view.on_pointer(PointerEvent::Motion { x: x + 40, y });
+    draw(&mut view);
+    let (to_x, to_y) = center(&view, Action::PinGap(0));
+    view.on_pointer(PointerEvent::Motion { x: to_x, y: to_y });
+    draw(&mut view);
+    view.on_pointer(PointerEvent::Release { x: to_x, y: to_y });
+    draw(&mut view);
+    assert!(home.files().join("Music").is_dir(), "pinned, never moved");
+    assert_eq!(
+        view.favorites.first(),
+        Some(&Favorite::Folder {
+            path: home.files().join("Music"),
+            label: None
+        })
+    );
+
+    // A Favorite dragged onto another lands in the gap nearest: over its
+    // upper half, the one above it.
+    let (x, y) = center(&view, Action::Place(Place::Favorite(5)));
+    view.on_pointer(PointerEvent::Motion { x, y });
+    view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    view.on_pointer(PointerEvent::Motion { x, y: y - 12 });
+    draw(&mut view);
+    let (to_x, to_y) = center(&view, Action::Place(Place::Favorite(1)));
+    let to_y = to_y - NAV_ITEM_HEIGHT / 4;
+    view.on_pointer(PointerEvent::Motion { x: to_x, y: to_y });
+    draw(&mut view);
+    view.on_pointer(PointerEvent::Release { x: to_x, y: to_y });
+    draw(&mut view);
+    assert_eq!(
+        view.favorites.get(1),
+        Some(&Favorite::Folder {
+            path: projects.clone(),
+            label: None
+        })
+    );
+    assert!(
+        !view.in_trash() && view.dir == home.files(),
+        "a move opens nothing"
+    );
+
+    // Unpinned, it leaves the sidebar and the folder stays.
+    let at = center(&view, Action::Place(Place::Favorite(1)));
+    right_click(&mut view, at);
+    assert_eq!(
+        menu_items(&view),
+        [Item::OpenFavorite, Item::RemoveFromSidebar]
+    );
+    let line = menu_line(&view, Item::RemoveFromSidebar);
+    click(&mut view, line);
+    assert!(projects.is_dir());
+    assert_eq!(view.favorites.len(), 5);
+
+    // What is saved is what another window opens with.
+    let again = home.view(&[]);
+    assert_eq!(again.favorites, view.favorites);
+    let saved = std::fs::read_to_string(&bookmarks).expect("saved");
+    assert!(saved.starts_with("file://"), "{saved}");
+    assert!(saved.contains("applications:///"), "{saved}");
+}
+
+#[test]
+fn the_sidebar_pins_no_more_than_it_holds_and_saves_only_a_change() {
+    let home = Home::new();
+    let made: Vec<String> = (0..MAX_FAVORITES).map(|n| format!("F{n}/")).collect();
+    let made: Vec<&str> = made.iter().map(String::as_str).collect();
+    let mut view = home.view(&made);
+    let bookmarks = home.0.join(".config/gtk-3.0/bookmarks");
+    let files = view.favorites.iter().position(
+        |favorite| matches!(favorite, Favorite::Folder { path, .. } if *path == home.files()),
+    );
+    let files = files.expect("the files folder is a Favorite");
+    view.pin(&[home.files(), home.files()], files);
+    assert!(
+        !bookmarks.exists(),
+        "pinned in place, nothing changed or saved"
+    );
+
+    let folders: Vec<PathBuf> = (0..MAX_FAVORITES)
+        .map(|n| home.files().join(format!("F{n}")))
+        .collect();
+    let end = view.favorites.len();
+    view.pin(&folders, end);
+    assert_eq!(view.favorites.len(), MAX_FAVORITES);
+    assert!(view.notice.is_some(), "it says the sidebar is full");
+    assert!(bookmarks.exists(), "what was pinned is saved");
+    assert_eq!(home.view(&[]).favorites, view.favorites);
+}
+
+#[test]
+fn the_applications_favorite_lists_the_apps_and_opens_them() {
+    let home = Home::new();
+    let apps = home.0.join("apps");
+    std::fs::create_dir_all(&apps).expect("dir");
+    let entry = |name: &str, extra: &str| {
+        format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nExec={}\n{extra}",
+            name.to_lowercase()
+        )
+    };
+    std::fs::write(apps.join("notes.desktop"), entry("Notes", "")).expect("writes");
+    std::fs::write(
+        apps.join("hidden.desktop"),
+        entry("Hidden", "NoDisplay=true\n"),
+    )
+    .expect("writes");
+    let (client, asked, _desktop) = desktop(&home, &[]);
+    let mut view = home
+        .view(&[])
+        .with_apps_dirs(vec![apps.clone()])
+        .with_client(client);
+    let applications = view
+        .favorites
+        .iter()
+        .position(|favorite| *favorite == Favorite::Applications)
+        .expect("a default");
+    click(&mut view, Action::Place(Place::Favorite(applications)));
+    assert_eq!(view.selected_place(), Some(Place::Favorite(applications)));
+    assert_eq!(shown(&view), ["Chromium", "Notes"], "as the Start menu");
+    for absent in [Action::NewFolder, Action::ToggleHidden] {
+        assert!(!view.hits.iter().any(|(_, hit)| *hit == absent));
+    }
+    key(&mut view, KEY_H, CONTROL);
+    assert!(!view.show_hidden, "apps have no hidden files");
+
+    click_row(&mut view, "notes", 0);
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::Launch {
+            app_id: "notes".to_owned()
+        })
+    );
+    key(&mut view, KEY_SPACE, 0);
+    key(&mut view, KEY_DELETE, 0);
+    key(&mut view, KEY_ENTER, ALT);
+    assert!(asked.try_recv().is_err(), "an app is only opened");
+    assert!(view.properties.is_none(), "an app has no properties");
+    let note = home.0.join("note.txt");
+    std::fs::write(&note, "note").expect("writes");
+    assert!(
+        !view.on_paste_files(false, vec![note]),
+        "nothing pastes here"
+    );
+    let mut files = std::fs::read_dir(home.files()).expect("lists");
+    assert!(files.next().is_none(), "nor where Files was");
+
+    // Installed while shown, it shows once the watch settles.
+    std::fs::write(apps.join("clock.desktop"), entry("Clock", "")).expect("writes");
+    view.on_focus(true);
+    assert_eq!(shown(&view), ["Chromium", "Clock", "Notes"]);
+
+    // Back and Forward return to the apps as to any folder.
+    click(&mut view, Action::Place(Place::Home));
+    assert_eq!(view.dir, home.0);
+    click(&mut view, Action::Back);
+    assert_eq!(
+        shown(&view),
+        ["Chromium", "Clock", "Notes"],
+        "Back returns to the apps"
+    );
+    click(&mut view, Action::Forward);
+    assert!(!view.in_applications() && view.dir == home.0);
+    click(&mut view, Action::Back);
+    click(&mut view, Action::Back);
+    assert!(!view.in_applications() && view.dir == home.files());
+    click(&mut view, Action::Forward);
+    assert!(view.in_applications(), "Forward returns to them too");
+}
+
+#[test]
+fn the_sidebars_empty_trash_is_shown_dimmed_while_nothing_is_in_it() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt"]);
+    let trash = center(&view, Action::Place(Place::Trash));
+    right_click(&mut view, trash);
+    assert_eq!(dimmed(&view), [Item::EmptyTrash]);
+    let menu = view.menu.as_ref().expect("a menu is open");
+    let line = menu
+        .lines
+        .iter()
+        .position(|line| *line == Line::Dimmed(Item::EmptyTrash))
+        .expect("in the menu");
+    assert!(
+        !view.hits.iter().any(|(_, hit)| *hit == Action::Menu(line)),
+        "it can't be clicked"
+    );
+}
+
+#[test]
+fn quick_look_follows_the_selection_while_it_is_open() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "b.txt"]);
+    let look = preview_app::Listener::bind(&home.0.join(preview_app::SOCKET)).expect("binds");
+    click_row(&mut view, "a.txt", 0);
+    assert_eq!(
+        look.drain(),
+        Some((preview_app::Ask::Show, home.files().join("a.txt")))
+    );
+    key(&mut view, KEY_DOWN, 0);
+    assert_eq!(
+        look.drain(),
+        Some((preview_app::Ask::Show, home.files().join("b.txt")))
+    );
+    key(&mut view, KEY_SPACE, 0);
+    assert_eq!(
+        look.drain(),
+        Some((preview_app::Ask::Toggle, home.files().join("b.txt"))),
+        "Space goes to the one open"
     );
 }

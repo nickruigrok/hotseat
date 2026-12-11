@@ -1,7 +1,8 @@
-//! The built-in Image Viewer (`hotseat-guest image <path>`): a picture
+//! The built-in Image Viewer (`hotseat-guest image [path]`): a picture
 //! fitted, zoomed and panned ([`ImageView`]), and the other pictures of
-//! its folder a key or a click away, in the order Files lists them. It
-//! runs as the apps' user, so it can reach only what that user can.
+//! its folder a key or a click away, in the order Files lists them.
+//! Opened on nothing, it waits for a picture dropped on it. It runs as
+//! the apps' user, so it can reach only what that user can.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -11,15 +12,15 @@ use tiny_skia::Pixmap;
 use crate::damage::Rect;
 use crate::files_app::{label, natural};
 use crate::mime::IMAGE_VIEWER;
-use crate::ui::draw::{CAPTION, LabelCache, STRONG};
-use crate::ui::icons::{Direction, Glyph};
+use crate::ui::draw::{CAPTION, LabelCache, STRONG, with_alpha};
+use crate::ui::icons::{AppIcon, Direction, Glyph};
 use crate::ui::image_view::{ImageView, Zoom, is_image};
 use crate::ui::pane;
 use crate::ui::shell_link::{self, AppError, ShellLink};
 use crate::ui::targets::Targets;
 use crate::ui::tokens::{TOOL_BUTTON, TOOLBAR_HEIGHT, TOOLBAR_INSET};
 use crate::ui::widgets::Ui;
-use crate::ui::window::{AppView, PointerEvent, Request};
+use crate::ui::window::{AppView, DropAction, PointerEvent, Request};
 use crate::wayland::keys::{CONTROL, KEY_ESC, KEY_LEFT, KEY_RIGHT, KEY_W};
 
 /// The window's size when it opens.
@@ -30,15 +31,25 @@ const MAX_SCANNED: usize = 4096;
 const MARGIN: i32 = 12;
 /// The gap between the toolbar's controls.
 const GAP: i32 = 4;
+/// The app's icon over the words while nothing is shown.
+const ICON: i32 = 72;
+/// The window's title while nothing is shown.
+const TITLE: &str = "Image Viewer";
 
-/// Opens the picture at `path` in the Image Viewer and runs it until it
-/// is closed.
+/// Opens the picture at `path`, or none, in the Image Viewer and runs it
+/// until it is closed.
 ///
 /// # Errors
 ///
 /// When the desktop or its compositor can't be reached.
-pub fn run(path: &Path) -> Result<(), AppError> {
-    shell_link::run(|link| ImageViewer::new(link, path), WINDOW_SIZE)
+pub fn run(path: Option<&Path>) -> Result<(), AppError> {
+    shell_link::run(
+        |link| match path {
+            Some(path) => ImageViewer::new(link, path),
+            None => ImageViewer::empty(link),
+        },
+        WINDOW_SIZE,
+    )
 }
 
 /// The pictures beside `path` in its folder, `path` among them, as Files
@@ -83,10 +94,14 @@ enum Action {
 #[derive(Debug)]
 pub struct ImageViewer {
     link: ShellLink,
+    /// The pictures of the folder of the one shown; none while nothing is.
     pictures: Vec<PathBuf>,
     index: usize,
     title: String,
-    image: ImageView,
+    /// The picture shown, or why it can't be; none while nothing is open.
+    image: Option<ImageView>,
+    /// Whether files are dragged over the window, to be dropped.
+    drop_over: bool,
     size: (i32, i32),
     modifiers: u32,
     targets: Targets<Action>,
@@ -98,13 +113,21 @@ impl ImageViewer {
     /// folder.
     #[must_use]
     pub fn new(link: ShellLink, path: &Path) -> Self {
-        let (pictures, index) = siblings(path);
+        let mut viewer = Self::empty(link);
+        viewer.open(path);
+        viewer
+    }
+
+    /// The viewer on nothing, waiting for a picture dropped on it.
+    #[must_use]
+    pub fn empty(link: ShellLink) -> Self {
         Self {
             link,
-            title: label(path),
-            image: ImageView::open(path),
-            pictures,
-            index,
+            pictures: Vec::new(),
+            index: 0,
+            title: TITLE.to_owned(),
+            image: None,
+            drop_over: false,
             size: (1, 1),
             modifiers: 0,
             targets: Targets::default(),
@@ -112,16 +135,26 @@ impl ImageViewer {
         }
     }
 
-    /// The picture shown.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.pictures[self.index]
+    /// Shows the picture at `path`, among the pictures of its folder; one
+    /// that can't be shown says why.
+    pub fn open(&mut self, path: &Path) {
+        let (pictures, index) = siblings(path);
+        self.title = label(path);
+        self.image = Some(ImageView::open(path));
+        self.pictures = pictures;
+        self.index = index;
     }
 
-    /// Its view.
+    /// The picture shown, if any.
     #[must_use]
-    pub const fn image(&self) -> &ImageView {
-        &self.image
+    pub fn path(&self) -> Option<&Path> {
+        self.pictures.get(self.index).map(PathBuf::as_path)
+    }
+
+    /// Its view, if a picture is open.
+    #[must_use]
+    pub const fn image(&self) -> Option<&ImageView> {
+        self.image.as_ref()
     }
 
     /// Shows the next picture of the folder, or the one before, round
@@ -136,8 +169,9 @@ impl ImageViewer {
         } else {
             (self.index + count - 1) % count
         };
-        self.image = ImageView::open(&self.pictures[self.index]);
-        self.title = label(&self.pictures[self.index]);
+        let path = &self.pictures[self.index];
+        self.image = Some(ImageView::open(path));
+        self.title = label(path);
         true
     }
 
@@ -149,13 +183,49 @@ impl ImageViewer {
             Action::Next => {
                 self.step(true);
             }
-            Action::ZoomOut => self.image.zoom_out(),
-            Action::ZoomIn => self.image.zoom_in(),
-            Action::ZoomToggle => match self.image.zoom() {
-                Zoom::Fit => self.image.actual_size(),
-                Zoom::Scale(_) => self.image.fit(),
-            },
+            Action::ZoomOut => self.image.iter_mut().for_each(ImageView::zoom_out),
+            Action::ZoomIn => self.image.iter_mut().for_each(ImageView::zoom_in),
+            Action::ZoomToggle => {
+                if let Some(image) = &mut self.image {
+                    match image.zoom() {
+                        Zoom::Fit => image.actual_size(),
+                        Zoom::Scale(_) => image.fit(),
+                    }
+                }
+            }
         }
+    }
+
+    /// What shows while no picture does: the app's icon over what to do,
+    /// or over why the file dropped or opened can't be shown.
+    fn placeholder(ui: &mut Ui<'_, Action>, body: Rect, error: Option<&str>) {
+        let palette = ui.palette;
+        let (heading, hint) = match error {
+            Some(error) => (error, "Drop another image here to view it."),
+            None => ("No image open", "Drop an image here to view it."),
+        };
+        let top = body.y() + (body.height() - ICON - 52) / 2;
+        let icon = Rect::new_clamped(body.x() + (body.width() - ICON) / 2, top, ICON, ICON);
+        ui.app_icon_faded(
+            &AppIcon::ImageViewer,
+            icon,
+            if error.is_some() { 0.6 } else { 1.0 },
+        );
+        let line = |y| Rect::new_clamped(body.x(), y, body.width(), 20);
+        ui.label_in(
+            heading,
+            line(icon.bottom() + 16),
+            STRONG,
+            palette.text,
+            true,
+        );
+        ui.label_in(
+            hint,
+            line(icon.bottom() + 38),
+            CAPTION,
+            palette.text_muted,
+            true,
+        );
     }
 
     /// The toolbar: the folder's arrows and place on the left, the
@@ -194,10 +264,17 @@ impl ImageViewer {
         }
 
         let mut right = width - TOOLBAR_INSET;
-        let zoom = self.image.zoom_label();
+        let zoom = self
+            .image
+            .as_ref()
+            .map(ImageView::zoom_label)
+            .unwrap_or_default();
         let zoom_width = ui.text_width("800%", CAPTION.tabular());
         right -= zoom_width;
-        let shown = self.image.picture().is_some();
+        let shown = self
+            .image
+            .as_ref()
+            .is_some_and(|image| image.picture().is_some());
         if shown {
             let at = right + zoom_width - ui.text_width(&zoom, CAPTION.tabular());
             ui.label_centered(
@@ -213,7 +290,11 @@ impl ImageViewer {
             (Action::ZoomIn, "+"),
             (
                 Action::ZoomToggle,
-                if self.image.zoom() == Zoom::Fit {
+                if self
+                    .image
+                    .as_ref()
+                    .is_none_or(|image| image.zoom() == Zoom::Fit)
+                {
                     "100%"
                 } else {
                     "Fit"
@@ -231,15 +312,27 @@ impl ImageViewer {
             right -= GAP;
         }
 
-        // The name and size, centered, cut to the room between.
+        self.name_and_size(ui, (left, right));
+        ui.divider(0, TOOLBAR_HEIGHT - 1, width);
+    }
+
+    /// The picture's name and size, centered in the toolbar, cut to the
+    /// room between `left` and `right`.
+    fn name_and_size(&self, ui: &mut Ui<'_, Action>, (left, right): (i32, i32)) {
+        let palette = ui.palette;
+        let width = self.size.0;
+        let center_y = TOOLBAR_HEIGHT / 2;
+        let Some(name) = self.path().map(label) else {
+            return;
+        };
         let dimensions = self
             .image
-            .picture()
+            .as_ref()
+            .and_then(ImageView::picture)
             .map(|picture| format!("{} \u{00D7} {}", picture.size().0, picture.size().1));
         let badge = dimensions
             .as_deref()
             .map_or(0, |text| ui.pill_width(text) + 8);
-        let name = label(self.path());
         let room = (right - left - 2 * GAP - badge).max(0);
         let name_width = ui.text_width(&name, STRONG).min(room);
         let start = ((width - name_width - badge) / 2)
@@ -252,11 +345,14 @@ impl ImageViewer {
                 palette.text_muted,
             );
         }
-        ui.divider(0, TOOLBAR_HEIGHT - 1, width);
     }
 }
 
 impl AppView for ImageViewer {
+    /// It only shows what is dropped: a move would have the dragging app
+    /// delete the picture shown.
+    const TAKES_MOVES: bool = false;
+
     fn title(&self) -> &str {
         &self.title
     }
@@ -293,7 +389,19 @@ impl AppView for ImageViewer {
                 self.size.0 - 2 * MARGIN,
                 self.size.1 - TOOLBAR_HEIGHT - 2 * MARGIN,
             );
-            self.image.render(&mut ui, body);
+            match &mut self.image {
+                Some(image) if image.picture().is_some() => image.render(&mut ui, body),
+                Some(image) => {
+                    let error = image.error().map(|error| error.to_string());
+                    Self::placeholder(&mut ui, body, error.as_deref());
+                }
+                None => Self::placeholder(&mut ui, body, None),
+            }
+            if self.drop_over {
+                let accent = ui.palette.accent;
+                ui.fill(body, 12.0, with_alpha(accent, 20));
+                ui.outline(body, 12.0, accent);
+            }
             self.toolbar(&mut ui);
         }
         self.targets.end(hits);
@@ -315,12 +423,18 @@ impl AppView for ImageViewer {
                 held
             }
         };
-        self.image.on_pointer(event) || lit
+        let moved = self
+            .image
+            .as_mut()
+            .is_some_and(|image| image.on_pointer(event));
+        moved || lit
     }
 
     fn on_scroll(&mut self, x: i32, y: i32, delta: (f32, f32), _smooth: bool) -> bool {
+        let zoom = self.modifiers & CONTROL != 0;
         self.image
-            .on_scroll(x, y, delta, self.modifiers & CONTROL != 0)
+            .as_mut()
+            .is_some_and(|image| image.on_scroll(x, y, delta, zoom))
     }
 
     fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
@@ -332,7 +446,12 @@ impl AppView for ImageViewer {
             KEY_ESC => self.requests.push_back(Request::Close),
             KEY_W if ctrl => self.requests.push_back(Request::Close),
             KEY_LEFT | KEY_RIGHT if !ctrl => return self.step(key == KEY_RIGHT),
-            _ => return self.image.key(key, modifiers),
+            _ => {
+                return self
+                    .image
+                    .as_mut()
+                    .is_some_and(|image| image.key(key, modifiers));
+            }
         }
         true
     }
@@ -356,8 +475,36 @@ impl AppView for ImageViewer {
         if self.targets.hovered().is_some() {
             "pointer"
         } else {
-            self.image.cursor().unwrap_or("default")
+            self.image
+                .as_ref()
+                .and_then(ImageView::cursor)
+                .unwrap_or("default")
         }
+    }
+
+    fn on_drag_motion(&mut self, _x: i32, _y: i32, _paths: &[PathBuf]) -> bool {
+        !std::mem::replace(&mut self.drop_over, true)
+    }
+
+    fn on_drag_leave(&mut self) -> bool {
+        std::mem::take(&mut self.drop_over)
+    }
+
+    /// Shows the first picture dropped, or else says why the first file
+    /// can't be shown; taken only when it shows. The drop's light goes as
+    /// the drag ends, taken or not ([`AppView::on_drag_leave`]).
+    fn on_drop(&mut self, _x: i32, _y: i32, paths: Vec<PathBuf>, _action: DropAction) -> bool {
+        let Some(path) = paths
+            .iter()
+            .find(|path| is_image(path))
+            .or_else(|| paths.first())
+        else {
+            return false;
+        };
+        self.open(path);
+        self.image
+            .as_ref()
+            .is_some_and(|image| image.picture().is_some())
     }
 
     fn take_request(&mut self) -> Option<Request> {

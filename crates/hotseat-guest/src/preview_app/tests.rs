@@ -137,3 +137,167 @@ fn space_escape_and_ctrl_w_close_and_a_missing_file_says_so() {
     );
     assert!(missing.error.is_some());
 }
+
+#[test]
+fn a_folder_shows_what_it_holds_and_opens_in_files() {
+    let folder = Folder::new("folder");
+    folder.file("b.txt", b"hello");
+    std::fs::create_dir_all(folder.0.join("Sub")).expect("dir");
+    let look = open(&folder.0);
+    let Body::Folder(shown) = look.body() else {
+        panic!("a folder's look");
+    };
+    assert_eq!(
+        shown.names(),
+        [("Sub", "Folder"), ("b.txt", "TXT document")]
+    );
+    assert_eq!(look.opener(), ("Open in Files", None));
+    assert_eq!(
+        look.open_request(),
+        ShellRequest::Open {
+            path: folder.0.clone(),
+            app_id: None
+        }
+    );
+}
+
+#[test]
+fn the_selection_in_files_changes_it_in_place_and_space_on_it_closes_it() {
+    let folder = Folder::new("follows");
+    let notes = folder.file("notes.txt", b"hello");
+    let photo = folder.file("photo.png", &png());
+    // Short, as a socket's path must be on some systems.
+    let socket = folder.0.join("q.sock");
+    let mut look = open(&notes)
+        .with_home(folder.0.clone())
+        .with_socket(Listener::bind(&socket).expect("binds"));
+    assert!(!look.on_watch(), "nothing asked yet");
+
+    send(&socket, Ask::Show, &photo).expect("sends");
+    assert!(look.on_watch());
+    assert_eq!(look.title(), "photo.png");
+    assert_eq!(look.path(), photo);
+    assert!(matches!(look.body(), Body::Image(_)));
+    assert!(look.take_request().is_none(), "the window stays");
+
+    send(&socket, Ask::Show, &photo).expect("sends");
+    assert!(!look.on_watch(), "the same item stays as it is");
+    send(&socket, Ask::Toggle, &notes).expect("sends");
+    assert!(look.on_watch());
+    assert_eq!(look.title(), "notes.txt");
+    send(&socket, Ask::Toggle, &notes).expect("sends");
+    assert!(!look.on_watch());
+    assert_eq!(look.take_request(), Some(Request::Close));
+    drop(look);
+    assert!(!socket.exists(), "its socket goes with it");
+}
+
+#[test]
+fn what_files_asks_is_shown_only_in_the_home_reached_through_no_link() {
+    let home = Folder::new("home");
+    let notes = home.file("notes.txt", b"hello");
+    let outside = Folder::new("outside");
+    let secret = outside.file("passwd", b"root:x:0:0");
+    std::os::unix::fs::symlink(&outside.0, home.0.join("elsewhere")).expect("links");
+    std::fs::create_dir_all(home.0.join("Sub")).expect("dir");
+    let inside = home.file("Sub/photo.png", &png());
+    let socket = home.0.join("q.sock");
+    let mut look = open(&notes)
+        .with_home(home.0.clone())
+        .with_socket(Listener::bind(&socket).expect("binds"));
+    for refused in [
+        PathBuf::from("/etc/hosts"),
+        secret.clone(),
+        home.0.join("elsewhere/passwd"),
+        home.0.join("Sub/../../outside/passwd"),
+    ] {
+        // Unsendable paths aren't sent at all; the rest are refused.
+        let _ = send(&socket, Ask::Show, &refused);
+        assert!(!look.on_watch(), "{} is refused", refused.display());
+        assert_eq!(look.path(), notes, "it still shows what it showed");
+    }
+    send(&socket, Ask::Show, &inside).expect("sends");
+    assert!(look.on_watch());
+    assert_eq!(look.path(), inside);
+}
+
+#[test]
+fn a_folder_is_listed_at_once_and_its_size_follows_from_its_own_thread() {
+    let folder = Folder::new("sized");
+    folder.file("a.bin", &[0; 1500]);
+    std::fs::create_dir_all(folder.0.join("Sub")).expect("dir");
+    folder.file("Sub/b.bin", &[0; 500]);
+    let mut look = open(&folder.0);
+    let Body::Folder(shown) = look.body() else {
+        panic!("a folder's look");
+    };
+    assert_eq!(shown.names(), [("Sub", "Folder"), ("a.bin", "BIN file")]);
+    // The window wakes for the count through the pipe it watches.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !look.watch_fds().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the count ends");
+        let fds = look.watch_fds();
+        let mut polled: Vec<_> = fds
+            .iter()
+            .map(|fd| rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN))
+            .collect();
+        rustix::event::poll(&mut polled, None).expect("polls");
+        drop(polled);
+        drop(fds);
+        look.on_watch();
+    }
+    let Body::Folder(shown) = look.body() else {
+        panic!("a folder's look");
+    };
+    assert_eq!(
+        shown.summary(),
+        format!(
+            "2 items \u{00B7} {} \u{00B7} Modified just now",
+            crate::files_app::size_label(2000)
+        )
+    );
+}
+
+#[test]
+fn a_folder_sorts_and_opens_its_folders_in_place_under_the_same_header() {
+    let folder = Folder::new("tree");
+    folder.file("a.txt", b"a");
+    folder.file("b.txt", b"b");
+    std::fs::create_dir_all(folder.0.join("Sub")).expect("dir");
+    folder.file("Sub/inner.txt", b"inner");
+    let mut look = open(&folder.0);
+    let (width, height) = WINDOW_SIZE;
+    let mut pixmap = Pixmap::new(width, height).expect("pixmap");
+    let mut labels = LabelCache::new(TextRenderer::bitmap());
+    let mut click = |look: &mut QuickLook, (x, y): (i32, i32)| {
+        look.render(&mut pixmap, &mut labels, width, height);
+        look.on_pointer(PointerEvent::Motion { x, y });
+        look.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+        look.on_pointer(PointerEvent::Release { x, y })
+    };
+    let names = |look: &QuickLook| -> Vec<String> {
+        let Body::Folder(shown) = look.body() else {
+            panic!("a folder's look");
+        };
+        shown
+            .names()
+            .into_iter()
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    };
+    // The header is the one every look has: its close button at the
+    // window's top right.
+    let right = i32::try_from(width).expect("fits");
+    assert!(click(&mut look, (right - 20, HEADER / 2)));
+    assert_eq!(look.take_request(), Some(Request::Close));
+    // Under it, the table: the first row's chevron, under the columns'
+    // header, opens Sub in place.
+    let first_row = HEADER + 32 + 4 + 18;
+    assert!(click(&mut look, (26, first_row)));
+    assert_eq!(names(&look), ["Sub", "inner.txt", "a.txt", "b.txt"]);
+    // The Name column's header sorts the other way, folders still first.
+    assert!(click(&mut look, (40, HEADER + 16)));
+    assert_eq!(names(&look), ["Sub", "inner.txt", "b.txt", "a.txt"]);
+    assert!(look.on_key(KEY_SPACE, true, 0), "Space still closes");
+    assert_eq!(look.take_request(), Some(Request::Close));
+}

@@ -84,34 +84,51 @@ fn arrows_cycle_through_the_folder_and_zoom_keys_reach_the_picture() {
     folder.picture("b.png", (10, 10));
     folder.picture("c.png", (20, 20));
     let mut viewer = viewer(&first);
-    assert_eq!(name(viewer.path()), "a.png");
+    assert_eq!(name(viewer.path().expect("a picture")), "a.png");
     assert!(viewer.on_key(KEY_RIGHT, true, 0));
-    assert_eq!(name(viewer.path()), "b.png");
-    assert_eq!(viewer.image().picture().map(Picture::size), Some((10, 10)));
+    assert_eq!(name(viewer.path().expect("a picture")), "b.png");
+    assert_eq!(
+        viewer.image().expect("open").picture().map(Picture::size),
+        Some((10, 10))
+    );
     assert!(viewer.on_key(KEY_LEFT, true, 0));
     assert!(viewer.on_key(KEY_LEFT, true, 0));
-    assert_eq!(name(viewer.path()), "c.png", "round from the start");
+    assert_eq!(
+        name(viewer.path().expect("a picture")),
+        "c.png",
+        "round from the start"
+    );
     assert!(viewer.on_key(KEY_RIGHT, true, 0));
-    assert_eq!(name(viewer.path()), "a.png", "round from the end");
+    assert_eq!(
+        name(viewer.path().expect("a picture")),
+        "a.png",
+        "round from the end"
+    );
     assert!(
         !viewer.on_key(KEY_RIGHT, false, 0),
         "a key let go does nothing"
     );
 
     render(&mut viewer);
-    assert_eq!(viewer.image().zoom(), Zoom::Fit);
-    assert!(viewer.image().scale() < 1.0, "a large picture fits");
+    assert_eq!(viewer.image().expect("open").zoom(), Zoom::Fit);
+    assert!(
+        viewer.image().expect("open").scale() < 1.0,
+        "a large picture fits"
+    );
     assert!(viewer.on_key(KEY_1, true, 0));
-    assert_eq!(viewer.image().zoom(), Zoom::Scale(1.0));
+    assert_eq!(viewer.image().expect("open").zoom(), Zoom::Scale(1.0));
     assert!(viewer.on_key(KEY_EQUAL, true, 0));
     assert!(viewer.on_key(KEY_0, true, 0));
-    assert_eq!(viewer.image().zoom(), Zoom::Fit);
+    assert_eq!(viewer.image().expect("open").zoom(), Zoom::Fit);
     viewer.on_modifiers(CONTROL);
     assert!(
         viewer.on_scroll(450, 330, (0.0, -48.0), true),
         "Ctrl+scroll zooms"
     );
-    assert!(matches!(viewer.image().zoom(), Zoom::Scale(_)));
+    assert!(matches!(
+        viewer.image().expect("open").zoom(),
+        Zoom::Scale(_)
+    ));
 }
 
 #[test]
@@ -149,9 +166,9 @@ fn the_toolbar_steps_and_zooms_when_its_buttons_are_clicked() {
     });
     assert_eq!(viewer.cursor(), "pointer");
     click(&mut viewer, next);
-    assert_eq!(name(viewer.path()), "b.png");
+    assert_eq!(name(viewer.path().expect("a picture")), "b.png");
     click(&mut viewer, next);
-    assert_eq!(name(viewer.path()), "a.png");
+    assert_eq!(name(viewer.path().expect("a picture")), "a.png");
     // The `100%` button, left of `+`, shows the actual size.
     let toggle = |viewer: &ImageViewer| {
         let y = TOOLBAR_HEIGHT / 2;
@@ -162,8 +179,45 @@ fn the_toolbar_steps_and_zooms_when_its_buttons_are_clicked() {
     };
     let at = toggle(&viewer);
     click(&mut viewer, at);
-    assert_eq!(viewer.image().zoom(), Zoom::Scale(1.0));
+    assert_eq!(viewer.image().expect("open").zoom(), Zoom::Scale(1.0));
     let at = toggle(&viewer);
     click(&mut viewer, at);
-    assert_eq!(viewer.image().zoom(), Zoom::Fit);
+    assert_eq!(viewer.image().expect("open").zoom(), Zoom::Fit);
+}
+
+#[test]
+fn opened_on_nothing_it_waits_for_a_picture_dropped_on_it() {
+    let folder = Folder::new("drops");
+    let mut viewer = ImageViewer::empty(ShellLink::offline(test_info(ColorScheme::Light)));
+    render(&mut viewer);
+    assert_eq!(viewer.title(), "Image Viewer");
+    assert!(viewer.path().is_none() && viewer.image().is_none());
+    assert!(!viewer.step(true), "nothing to step through");
+    assert!(!viewer.on_key(KEY_EQUAL, true, 0), "nothing to zoom");
+
+    assert!(viewer.on_drag_motion(10, 80, &[]), "lit for the drop");
+    assert!(!viewer.on_drag_motion(12, 80, &[]), "lit already");
+    assert!(viewer.on_drag_leave());
+
+    // A file it can't show says why, and isn't taken; the drag ending
+    // after it puts the drop's light out, drawn again.
+    let notes = folder.0.join("notes.txt");
+    std::fs::write(&notes, "text").expect("writes");
+    assert!(viewer.on_drag_motion(10, 80, &[]));
+    assert!(!viewer.on_drop(10, 80, vec![notes.clone()], DropAction::Copy));
+    assert_eq!(
+        viewer.image().and_then(ImageView::error),
+        Some(crate::ui::image_view::ImageError::Unsupported)
+    );
+    assert!(viewer.on_drag_leave(), "the light goes out, drawn again");
+    render(&mut viewer);
+
+    // The first picture among the files dropped shows, with its folder's.
+    let photo = folder.picture("photo.png", (6, 4));
+    folder.picture("second.png", (6, 4));
+    assert!(viewer.on_drop(10, 80, vec![notes, photo.clone()], DropAction::Move));
+    assert_eq!(viewer.path(), Some(photo.as_path()));
+    assert_eq!(viewer.title(), "photo.png");
+    assert!(viewer.step(true));
+    render(&mut viewer);
 }

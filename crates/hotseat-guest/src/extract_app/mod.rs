@@ -388,8 +388,11 @@ impl AppView for Extractor {
         self.worker.is_some() && self.fraction().is_none()
     }
 
-    fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
-        self.worker.as_ref().map(|worker| worker.wake.as_fd())
+    fn watch_fds(&self) -> Vec<BorrowedFd<'_>> {
+        self.worker
+            .iter()
+            .map(|worker| worker.wake.as_fd())
+            .collect()
     }
 
     fn on_watch(&mut self) -> bool {

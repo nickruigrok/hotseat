@@ -97,7 +97,7 @@ fn cancelling_stops_the_thread_and_closes_once_it_has_cleaned_up() {
         drop(writer);
         assert!(!view.on_watch(), "{cancel_by}: closing needs no redraw");
         assert!(requests(&mut view).contains(&Request::Close), "{cancel_by}");
-        assert!(view.watch_fd().is_none());
+        assert!(view.watch_fds().is_empty());
     }
 }
 

@@ -1,6 +1,7 @@
 //! The built-in Activity Monitor (`hotseat-guest monitor`): the
 //! processor, memory and disk at a glance, and the processes in a table
-//! sorted by any column, any of the person's own a click from force-quit.
+//! sorted by any column, any of the person's own a click from quitting,
+//! from the footer's buttons or a row's menu.
 //! It samples the system once a second while its window is open and
 //! sleeps between ([`AppView::deadline`]). It runs as the apps' user, so
 //! it can quit only that user's processes.
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use tiny_skia::{ColorU8, PathBuilder, Pixmap};
 
+use rustix::io::Errno;
+
 use self::system::{ProcSource, Process, Sample, SystemSource, refusal};
 use crate::damage::Rect;
 use crate::files_app::size_label;
@@ -20,10 +23,10 @@ use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache, wit
 use crate::ui::pane;
 use crate::ui::shell_link::{self, AppError, ShellLink};
 use crate::ui::targets::Targets;
-use crate::ui::tokens::CARD_INSET;
-use crate::ui::widgets::Ui;
-use crate::ui::window::{AppView, PointerEvent, Request};
-use crate::wayland::keys::{CONTROL, KEY_DOWN, KEY_ESC, KEY_UP, KEY_W};
+use crate::ui::tokens::{CARD_INSET, TOOL_BUTTON};
+use crate::ui::widgets::{MenuEntry, MenuItem, Ui};
+use crate::ui::window::{AppView, Copied, PointerEvent, Request};
+use crate::wayland::keys::{CONTROL, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_UP, KEY_W};
 
 /// The window's size when it opens.
 pub const WINDOW_SIZE: (u32, u32) = (780, 520);
@@ -40,9 +43,12 @@ const CARD_HEIGHT: i32 = 104;
 /// A table row's height, its header's too.
 const ROW: i32 = 28;
 /// The footer's height.
-const FOOTER: i32 = 40;
-/// The chosen process's button.
-const FORCE_QUIT: &str = "Force quit";
+const FOOTER: i32 = 48;
+/// The footer's buttons, which end the chosen process.
+const QUIT: &str = "Quit";
+const FORCE_QUIT: &str = "Force Quit";
+/// The gap between the footer's buttons.
+const GAP: i32 = 8;
 /// The number columns' widths.
 const PID_WIDTH: i32 = 72;
 const CPU_WIDTH: i32 = 80;
@@ -89,7 +95,55 @@ pub struct Row {
 enum Action {
     Sort(Column),
     Select(u32),
+    Quit,
     ForceQuit,
+    /// Closes the notice of what went wrong.
+    Dismiss,
+    /// A line of a row's menu.
+    Menu(Command),
+}
+
+/// What a row's menu does to its process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Asks it to quit.
+    Quit,
+    /// Ends it at once.
+    ForceQuit,
+    /// Puts its id on the clipboard.
+    CopyPid,
+}
+
+impl Command {
+    /// The menu's lines, a divider (`None`) between ending it and the rest.
+    const LINES: [Option<Self>; 4] = [
+        Some(Self::Quit),
+        Some(Self::ForceQuit),
+        None,
+        Some(Self::CopyPid),
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Quit => "Quit Process",
+            Self::ForceQuit => "Force Quit",
+            Self::CopyPid => "Copy PID",
+        }
+    }
+
+    /// Whether it ends the process, and so is refused where quitting is.
+    const fn ends(self) -> bool {
+        matches!(self, Self::Quit | Self::ForceQuit)
+    }
+}
+
+/// A row's menu, open on process `pid` at `at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Menu {
+    at: (i32, i32),
+    pid: u32,
+    /// The line the arrow keys lit.
+    highlight: Option<usize>,
 }
 
 /// The Activity Monitor's window, reading the system from `S`.
@@ -108,8 +162,9 @@ pub struct ActivityMonitor<S> {
     /// The first row shown, and the scroll's part of a row.
     first: usize,
     scrolled: f32,
-    /// Why the last force-quit failed.
+    /// Why the last quit failed, until dismissed or another row is chosen.
     error: Option<String>,
+    menu: Option<Menu>,
     next: Instant,
     size: (i32, i32),
     targets: Targets<Action>,
@@ -147,6 +202,7 @@ impl<S: SystemSource> ActivityMonitor<S> {
             first: 0,
             scrolled: 0.0,
             error: None,
+            menu: None,
             next: now + TICK,
             size: (1, 1),
             targets: Targets::default(),
@@ -174,14 +230,46 @@ impl<S: SystemSource> ActivityMonitor<S> {
         self.selected
     }
 
-    /// Why the chosen process can't be force-quit, or the last attempt
-    /// failed.
+    /// Why the chosen process can't be quit, or the last attempt failed.
     #[must_use]
     pub fn notice(&self) -> Option<String> {
-        self.error.clone().or_else(|| {
-            let row = self.selected_row()?;
-            refusal(&row.process, self.own).map(str::to_owned)
-        })
+        self.error
+            .clone()
+            .or_else(|| self.refused().map(str::to_owned))
+    }
+
+    /// Why the last attempt to quit a process failed, as its card says.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// The commands of the menu open on a row, each with whether it can
+    /// be chosen; none while no menu is open.
+    #[must_use]
+    pub fn menu_commands(&self) -> Vec<(Command, bool)> {
+        let Some(menu) = self.menu else {
+            return Vec::new();
+        };
+        let refused = self.refused_pid(menu.pid);
+        Command::LINES
+            .into_iter()
+            .flatten()
+            .map(|command| (command, !(command.ends() && refused)))
+            .collect()
+    }
+
+    /// Why the chosen process can't be quit, if it can't.
+    fn refused(&self) -> Option<&'static str> {
+        refusal(&self.selected_row()?.process, self.own)
+    }
+
+    /// Whether process `pid` can't be quit, or isn't listed.
+    fn refused_pid(&self, pid: u32) -> bool {
+        self.rows
+            .iter()
+            .find(|row| row.process.pid == pid)
+            .is_none_or(|row| refusal(&row.process, self.own).is_some())
     }
 
     /// Sorts the table by `column`, or the other way when it already is.
@@ -194,15 +282,39 @@ impl<S: SystemSource> ActivityMonitor<S> {
         self.sort_rows();
     }
 
-    /// Chooses process `pid` in the table.
+    /// Chooses process `pid` in the table; the last failure's notice goes.
     pub fn select(&mut self, pid: u32) {
+        if self.selected != Some(pid) {
+            self.error = None;
+        }
         self.selected = Some(pid);
-        self.error = None;
+    }
+
+    /// Opens a row's menu on process `pid` at `at`, choosing it.
+    pub fn open_menu(&mut self, pid: u32, at: (i32, i32)) {
+        self.select(pid);
+        self.menu = Some(Menu {
+            at,
+            pid,
+            highlight: None,
+        });
+    }
+
+    /// Asks the chosen process to quit, unless it is refused. Returns
+    /// whether it was asked.
+    pub fn quit(&mut self) -> bool {
+        self.end(false)
     }
 
     /// Force-quits the chosen process, unless it is refused. Returns
-    /// whether it was asked to quit.
+    /// whether it was ended.
     pub fn force_quit(&mut self) -> bool {
+        self.end(true)
+    }
+
+    /// Ends the chosen process, by `force` or asking it to; a failure
+    /// shows as a notice saying why.
+    fn end(&mut self, force: bool) -> bool {
         let Some(row) = self.selected_row() else {
             return false;
         };
@@ -214,18 +326,74 @@ impl<S: SystemSource> ActivityMonitor<S> {
         if refusal(&row.process, self.own).is_some() {
             return false;
         }
-        match self.source.kill(pid, self.own.1, started) {
+        let ended = if force {
+            self.source.kill(pid, self.own.1, started)
+        } else {
+            self.source.terminate(pid, self.own.1, started)
+        };
+        match ended {
             Ok(()) => {
                 self.selected = None;
+                self.error = None;
                 let sample = self.source.sample();
                 self.take(sample);
                 true
             }
             Err(error) => {
-                self.error = Some(format!("Couldn't quit {name}: {error}"));
+                self.error = Some(failure(&name, &error));
                 false
             }
         }
+    }
+
+    /// Runs `command` from the menu open on a row, which closes.
+    fn command(&mut self, command: Command) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        if command.ends() && self.refused_pid(menu.pid) {
+            return;
+        }
+        self.select(menu.pid);
+        match command {
+            Command::Quit => {
+                self.quit();
+            }
+            Command::ForceQuit => {
+                self.force_quit();
+            }
+            Command::CopyPid => self
+                .requests
+                .push_back(Request::Copy(Copied::Text(menu.pid.to_string()))),
+        }
+    }
+
+    /// Moves the menu's lit line to the next one that can be chosen, down
+    /// or up.
+    fn step_menu(&mut self, down: bool) {
+        let Some(menu) = self.menu else {
+            return;
+        };
+        let refused = self.refused_pid(menu.pid);
+        let open: Vec<usize> = Command::LINES
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.is_some_and(|command| !(command.ends() && refused)))
+            .map(|(index, _)| index)
+            .collect();
+        let at = menu
+            .highlight
+            .and_then(|lit| open.iter().position(|&index| index == lit));
+        let next = match (at, down) {
+            (None, true) => open.first(),
+            (None, false) => open.last(),
+            (Some(at), true) => open.get((at + 1) % open.len().max(1)),
+            (Some(at), false) => open.get((at + open.len() - 1) % open.len().max(1)),
+        };
+        self.menu = Some(Menu {
+            highlight: next.copied(),
+            ..menu
+        });
     }
 
     fn selected_row(&self) -> Option<&Row> {
@@ -275,6 +443,12 @@ impl<S: SystemSource> ActivityMonitor<S> {
             .is_some_and(|pid| !self.rows.iter().any(|row| row.process.pid == pid))
         {
             self.selected = None;
+        }
+        if self
+            .menu
+            .is_some_and(|menu| !self.rows.iter().any(|row| row.process.pid == menu.pid))
+        {
+            self.menu = None;
         }
         self.last = sample;
         self.sort_rows();
@@ -330,9 +504,14 @@ impl<S: SystemSource> ActivityMonitor<S> {
         match action {
             Action::Sort(column) => self.sort_by(column),
             Action::Select(pid) => self.select(pid),
+            Action::Quit => {
+                self.quit();
+            }
             Action::ForceQuit => {
                 self.force_quit();
             }
+            Action::Dismiss => self.error = None,
+            Action::Menu(command) => self.command(command),
         }
     }
 
@@ -502,7 +681,7 @@ impl<S: SystemSource> ActivityMonitor<S> {
         ui.card(area);
         self.table_header(ui, top);
         ui.divider(area.x(), top + ROW, area.width());
-        let hovered = self.targets.hovered();
+        let hovered = self.targets.hovered().filter(|_| self.menu.is_none());
         let rows = self.rows.iter().skip(self.first).take(self.visible_rows());
         for (index, row) in (1..).zip(rows) {
             let y = top + index * ROW;
@@ -544,13 +723,7 @@ impl<S: SystemSource> ActivityMonitor<S> {
                 center,
                 (numbers, palette.text),
             );
-            let (from, mut to) = self.span(Column::Name);
-            if chosen && refusal(&row.process, self.own).is_none() {
-                let side = ui.button_width(FORCE_QUIT);
-                to -= side + 8;
-                let button = Rect::new_clamped(to, y + 3, side, ROW - 6);
-                ui.button(button, FORCE_QUIT, Action::ForceQuit);
-            }
+            let (from, to) = self.span(Column::Name);
             cell(
                 ui,
                 (from, to),
@@ -570,20 +743,84 @@ impl<S: SystemSource> ActivityMonitor<S> {
         ui.scrollbar(list, scroll, content);
     }
 
-    /// The footer: why the chosen process can't be quit.
+    /// The footer: why the chosen process can't be quit, or what went
+    /// wrong quitting it, beside the buttons that quit it, which are dimmed
+    /// where they can't.
     fn footer(&self, ui: &mut Ui<'_, Action>) {
         let palette = ui.palette;
         let (width, height) = self.size;
-        if let Some(notice) = self.notice() {
-            let at = (PAD + CARD_INSET, height - FOOTER / 2);
-            ui.label_centered(
-                &notice,
-                at,
-                CAPTION,
-                palette.close,
-                width - 2 * (PAD + CARD_INSET),
-            );
+        let top = height - FOOTER + (FOOTER - TOOL_BUTTON) / 2;
+        let mut right = width - PAD;
+        let open = self.selected_row().is_some() && self.refused().is_none();
+        for (text, action) in [(FORCE_QUIT, Action::ForceQuit), (QUIT, Action::Quit)] {
+            let side = ui.button_width(text);
+            right -= side;
+            let button = Rect::new_clamped(right, top, side, TOOL_BUTTON);
+            ui.button_or_disabled(button, text, open.then_some(action));
+            right -= GAP;
         }
+        let left = PAD;
+        let room = right - GAP - left;
+        if let Some(error) = &self.error {
+            let card = Rect::new_clamped(left, top, room, TOOL_BUTTON);
+            ui.notice_card(card, error, Some(Action::Dismiss));
+            return;
+        }
+        // The chosen row already shows which process it is: the footer
+        // only says how to choose one, or why it can't be quit. Flush with
+        // the table's edge, as the buttons are on the right.
+        let message = match self.selected_row() {
+            None => Some("Choose a process to quit it."),
+            Some(_) => self.refused(),
+        };
+        if let Some(message) = message {
+            let at = (left, height - FOOTER / 2);
+            ui.label_centered(message, at, CAPTION, palette.text_muted, room);
+        }
+    }
+
+    /// The menu open on a row, over everything.
+    fn draw_menu(&self, ui: &mut Ui<'_, Action>) {
+        let Some(menu) = self.menu else {
+            return;
+        };
+        let refused = self.refused_pid(menu.pid);
+        let entries: Vec<MenuEntry<'_, Action>> = Command::LINES
+            .iter()
+            .map(|line| match line {
+                Some(command) => MenuEntry::Item(MenuItem {
+                    label: command.label(),
+                    shortcut: None,
+                    checked: None,
+                    danger: *command == Command::ForceQuit,
+                    submenu: false,
+                    action: Action::Menu(*command),
+                }),
+                None => MenuEntry::Divider,
+            })
+            .collect();
+        let dimmed: Vec<usize> = Command::LINES
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| refused && line.is_some_and(Command::ends))
+            .map(|(index, _)| index)
+            .collect();
+        ui.menu_dimmed(menu.at, &entries, menu.highlight, &dimmed);
+    }
+}
+
+/// Why ending process `name` failed, in plain words.
+fn failure(name: &str, error: &std::io::Error) -> String {
+    match Errno::from_io_error(error) {
+        Some(Errno::PERM | Errno::ACCESS) => {
+            format!("You aren't allowed to quit {name}.")
+        }
+        Some(Errno::SRCH) => format!("{name} has already quit."),
+        _ if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!("You aren't allowed to quit {name}.")
+        }
+        _ if error.kind() == std::io::ErrorKind::NotFound => format!("{name} has already quit."),
+        _ => format!("Couldn't quit {name}: {error}."),
     }
 }
 
@@ -625,6 +862,8 @@ impl<S: SystemSource> AppView for ActivityMonitor<S> {
         let palette = self.link.palette();
         let pane = pane::begin(pixmap, &palette, (self.size, labels.scale()), false);
         let mut hits = self.targets.begin();
+        // Under an open menu nothing lights: a press there only closes it.
+        let pointer = self.targets.pointer().filter(|_| self.menu.is_none());
         {
             let mut ui = Ui::new(
                 pixmap,
@@ -632,21 +871,47 @@ impl<S: SystemSource> AppView for ActivityMonitor<S> {
                 palette,
                 (0, 0),
                 pane.sheet,
-                self.targets.pointer(),
+                pointer,
                 &mut hits,
             )
             .with_pressed(self.targets.pressed());
             self.cards(&mut ui);
             self.table(&mut ui);
             self.footer(&mut ui);
+            self.draw_menu(&mut ui);
         }
         self.targets.end(hits);
     }
 
     fn on_pointer(&mut self, event: PointerEvent) -> bool {
         match event {
-            PointerEvent::Motion { x, y } => self.targets.motion(x, y),
+            PointerEvent::Motion { x, y } => {
+                let moved = self.targets.motion(x, y);
+                // An open menu lights the line under the pointer; off its
+                // lines, what is lit stays.
+                let line = match self.targets.at(x, y) {
+                    Some(Action::Menu(command)) => Command::LINES
+                        .iter()
+                        .position(|line| *line == Some(command)),
+                    _ => None,
+                };
+                match (&mut self.menu, line) {
+                    (Some(menu), Some(line)) if menu.highlight != Some(line) => {
+                        menu.highlight = Some(line);
+                        true
+                    }
+                    _ => moved,
+                }
+            }
             PointerEvent::Leave => self.targets.leave(),
+            // A press off an open menu closes it, and does nothing else.
+            PointerEvent::Press { x, y, .. }
+                if self.menu.is_some()
+                    && !matches!(self.targets.at(x, y), Some(Action::Menu(_))) =>
+            {
+                self.menu = None;
+                true
+            }
             PointerEvent::Press { x, y, .. } => {
                 // A row is chosen as the button goes down.
                 match self.targets.press(x, y) {
@@ -656,6 +921,20 @@ impl<S: SystemSource> AppView for ActivityMonitor<S> {
                     }
                     Some(_) => true,
                     None => false,
+                }
+            }
+            PointerEvent::Menu { x, y } => {
+                let row = match self.targets.at(x, y) {
+                    Some(Action::Select(pid)) => Some(pid),
+                    _ => None,
+                };
+                let was = self.menu.take();
+                match row {
+                    Some(pid) => {
+                        self.open_menu(pid, (x, y));
+                        true
+                    }
+                    None => was.is_some(),
                 }
             }
             PointerEvent::Release { x, y } => {
@@ -668,7 +947,6 @@ impl<S: SystemSource> AppView for ActivityMonitor<S> {
                     }
                 }
             }
-            PointerEvent::Menu { .. } => false,
         }
     }
 
@@ -690,6 +968,21 @@ impl<S: SystemSource> AppView for ActivityMonitor<S> {
     fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
         if !pressed {
             return false;
+        }
+        if self.menu.is_some() {
+            match key {
+                KEY_ESC => self.menu = None,
+                KEY_UP | KEY_DOWN => self.step_menu(key == KEY_DOWN),
+                KEY_ENTER | KEY_KPENTER => {
+                    let lit = self.menu.and_then(|menu| menu.highlight);
+                    match lit.and_then(|index| Command::LINES.get(index).copied().flatten()) {
+                        Some(command) => self.command(command),
+                        None => self.menu = None,
+                    }
+                }
+                _ => return false,
+            }
+            return true;
         }
         match key {
             KEY_ESC => self.requests.push_back(Request::Close),
@@ -727,7 +1020,10 @@ impl<S: SystemSource> AppView for ActivityMonitor<S> {
 
     fn cursor(&self) -> &'static str {
         match self.targets.hovered() {
-            Some(Action::Sort(_) | Action::ForceQuit) => "pointer",
+            Some(Action::Menu(_)) => "pointer",
+            // Under an open menu, a press only closes it.
+            _ if self.menu.is_some() => "default",
+            Some(Action::Sort(_) | Action::Quit | Action::ForceQuit | Action::Dismiss) => "pointer",
             _ => "default",
         }
     }

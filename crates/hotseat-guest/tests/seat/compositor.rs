@@ -18,10 +18,12 @@ use hotseat_guest::damage::Rect;
 use hotseat_guest::encoder::EncoderPipeline;
 use hotseat_guest::file_uri;
 use hotseat_guest::files_app::FilesView;
+use hotseat_guest::image_app::ImageViewer;
 use hotseat_guest::settings::SettingsView;
 use hotseat_guest::shell::wm::{ControlPart, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, ToastKind};
 use hotseat_guest::shell::{DesktopDir, WindowManager};
 use hotseat_guest::shell_ipc::ShellInfo;
+use hotseat_guest::ui::shell_link::ShellLink;
 use hotseat_guest::ui::tokens::{CARD_INSET, TITLEBAR_HEIGHT};
 use hotseat_guest::ui::window;
 use hotseat_guest::wayland::{Compositor, CompositorError, Desktop, LaunchRequest};
@@ -1460,6 +1462,7 @@ fn shell_info(files_dir: PathBuf) -> ShellInfo {
         xwayland_active: false,
         files_dir,
         apps_count: 0,
+        browser: String::new(),
         version: "0.0.0".to_owned(),
     }
 }
@@ -1532,6 +1535,7 @@ fn drag_to_built_in(
     ),
     body: &[u8],
     (to_x, to_y): (u16, u16),
+    chosen: wl_data_device_manager::DndAction,
 ) {
     let (x, y) = at(red, 30, 40);
     let button = MouseButton::Left;
@@ -1543,9 +1547,9 @@ fn drag_to_built_in(
     from.app.source_events.clear();
     start_drag(from, data, surface, serial);
     seat.input(InputEvent::PointerMove { x: to_x, y: to_y });
-    let moving = SourceEvent::Action(wl_data_device_manager::DndAction::Move.bits());
+    let chosen = SourceEvent::Action(chosen.bits());
     assert!(waits_for(seat, from, |from| {
-        from.app.source_events.last() == Some(&moving)
+        from.app.source_events.last() == Some(&chosen)
     }));
     seat.input(InputEvent::PointerUp {
         x: to_x,
@@ -1567,7 +1571,15 @@ fn a_built_in_app_that_takes_no_files_lets_every_drop_go_unfinished() {
     // Settings takes the offer, but refuses the drop, of files or not: the
     // dragging app hears it was cancelled, so a move keeps its files.
     for (body, outcome) in [(b"not a file\r\n".as_slice(), (0, 1)), (URIS, (0, 2))] {
-        drag_to_built_in(&seat, &mut from, (&surface, &data, &red), body, to);
+        let drag = (&surface, &data, &red);
+        drag_to_built_in(
+            &seat,
+            &mut from,
+            drag,
+            body,
+            to,
+            wl_data_device_manager::DndAction::Move,
+        );
         assert!(
             waits_for(&seat, &mut from, |from| {
                 (from.app.finished, from.app.cancelled) == outcome
@@ -1596,13 +1608,27 @@ fn files_finishes_only_a_drop_whose_files_it_read_and_took() {
 
     // What names no file is let go unfinished.
     let drag = (&surface, &data, &red);
-    drag_to_built_in(&seat, &mut from, drag, b"not a file\r\n", to);
+    drag_to_built_in(
+        &seat,
+        &mut from,
+        drag,
+        b"not a file\r\n",
+        to,
+        wl_data_device_manager::DndAction::Move,
+    );
     assert!(waits_for(&seat, &mut from, |from| from.app.cancelled == 1));
     assert_eq!(from.app.finished, 0);
 
     // A file Files moved into its folder is finished.
     let list = format!("file://{}\r\n", dragged.display()).into_bytes();
-    drag_to_built_in(&seat, &mut from, drag, &list, to);
+    drag_to_built_in(
+        &seat,
+        &mut from,
+        drag,
+        &list,
+        to,
+        wl_data_device_manager::DndAction::Move,
+    );
     assert!(
         waits_for(&seat, &mut from, |from| from.app.finished == 1),
         "{:?}",
@@ -1613,9 +1639,50 @@ fn files_finishes_only_a_drop_whose_files_it_read_and_took() {
     assert!(!dragged.exists());
 
     // One it can't take, gone before it is dropped, is let go unfinished.
-    drag_to_built_in(&seat, &mut from, drag, &list, to);
+    drag_to_built_in(
+        &seat,
+        &mut from,
+        drag,
+        &list,
+        to,
+        wl_data_device_manager::DndAction::Move,
+    );
     assert!(waits_for(&seat, &mut from, |from| from.app.cancelled == 2));
     assert_eq!(from.app.finished, 1);
+}
+
+#[test]
+fn the_image_viewer_takes_a_picture_dragged_in_only_as_a_copy() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    let photo = home.0.join("photo.png");
+    let picture = tiny_skia::Pixmap::new(4, 4).expect("pixmap");
+    std::fs::write(&photo, picture.encode_png().expect("encodes")).expect("writes");
+    let (viewer, mut from, surface, data, red) =
+        built_in_beside_an_app(&seat, "Image Viewer", || {
+            let info = shell_info(PathBuf::from("/home/seat/Files"));
+            ImageViewer::empty(ShellLink::offline(info))
+        });
+    let to = at(&viewer, 300, 200);
+
+    // Offered a move, it asks for a copy, so the dragging app never takes
+    // the picture away from where it is.
+    let list = format!("file://{}\r\n", photo.display()).into_bytes();
+    let drag = (&surface, &data, &red);
+    drag_to_built_in(
+        &seat,
+        &mut from,
+        drag,
+        &list,
+        to,
+        wl_data_device_manager::DndAction::Copy,
+    );
+    assert!(
+        waits_for(&seat, &mut from, |from| from.app.finished == 1),
+        "{:?}",
+        (from.app.finished, from.app.cancelled)
+    );
+    assert!(photo.is_file());
 }
 
 #[test]
@@ -2501,6 +2568,37 @@ fn open_in_terminal_starts_a_terminal_in_a_real_folder_and_refuses_a_linked_one(
     ] {
         let opened = seat.with(move |compositor| compositor.open_terminal(&refused));
         assert!(opened.is_err());
+    }
+    assert!(seat.launched.try_recv().is_err(), "nothing started");
+}
+
+#[test]
+fn space_shows_a_desktop_folder_in_quick_look_and_nothing_through_a_link() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    let desktop = home.0.join("Desktop");
+    std::fs::create_dir_all(desktop.join("real")).expect("folder");
+    std::os::unix::fs::symlink(desktop.join("real"), desktop.join("alias")).expect("symlink");
+    home.show(&seat);
+    // The Trash, then `alias`, `real` and `notes.md` down the first column.
+    let (x, y) = desktop_icon(2);
+    let button = MouseButton::Left;
+    seat.input(InputEvent::PointerDown { x, y, button });
+    seat.input(InputEvent::PointerUp { x, y, button });
+    tap(&seat, "Space");
+    let started = seat
+        .launched
+        .recv_timeout(Duration::from_secs(1))
+        .expect("started");
+    assert!(
+        started.ends_with(&format!(" preview {}", desktop.join("real").display())),
+        "{started}"
+    );
+    assert_eq!(toast(&seat), None);
+    // Through a link on the way, or out of the home, it never starts.
+    for refused in [desktop.join("alias/inner"), std::env::temp_dir()] {
+        let shown = seat.with(move |compositor| compositor.preview(&refused));
+        assert!(shown.is_err());
     }
     assert!(seat.launched.try_recv().is_err(), "nothing started");
 }
@@ -3571,6 +3669,7 @@ fn a_built_in_app_draws_redraws_on_a_click_and_exits_on_close() {
                 xwayland_active: false,
                 files_dir: PathBuf::from("/home/seat/Files"),
                 apps_count: 0,
+                browser: String::new(),
                 version: "0.0.0".to_owned(),
             };
             let view = SettingsView::new(info, "seat".to_owned());

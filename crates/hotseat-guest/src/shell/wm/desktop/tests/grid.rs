@@ -772,18 +772,21 @@ fn a_marquee_selection_supports_enter_and_f2() {
 }
 
 #[test]
-fn space_shows_the_one_file_selected_in_quick_look() {
+fn space_shows_the_one_file_or_folder_selected_in_quick_look() {
     let mut desk = Desk::new(Theme::default(), items());
     desk.click(desk.icon(3));
     assert_eq!(
         desk.key("Space"),
         Some(ShellAction::Preview(super::path("photo.png")))
     );
-    // Not a folder, a shortcut, two files at once, or while renaming.
-    for icon in [0, 1] {
-        desk.click(desk.icon(icon));
-        assert_eq!(desk.key("Space"), None);
-    }
+    desk.click(desk.icon(0));
+    assert_eq!(
+        desk.key("Space"),
+        Some(ShellAction::Preview(super::path("Projects")))
+    );
+    // Not a shortcut, two files at once, or while renaming.
+    desk.click(desk.icon(1));
+    assert_eq!(desk.key("Space"), None);
     desk.click(desk.icon(2));
     desk.chord(&["ControlLeft"], "KeyA");
     assert_eq!(desk.key("Space"), None);
