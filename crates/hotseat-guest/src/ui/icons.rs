@@ -128,6 +128,12 @@ const PDF_TINT: [ColorU8; 2] = [rgb(0xE1, 0x1D, 0x48), rgb(0xFB, 0x71, 0x85)];
 const TEXT_TINT: [ColorU8; 2] = [rgb(0x25, 0x63, 0xEB), rgb(0x60, 0xA5, 0xFA)];
 const CODE_TINT: [ColorU8; 2] = [rgb(0x7C, 0x3A, 0xED), rgb(0xA7, 0x8B, 0xFA)];
 const ARCHIVE_TINT: [ColorU8; 2] = [rgb(0xD9, 0x77, 0x06), rgb(0xFB, 0xBF, 0x24)];
+/// Package Installer: cobalt-to-indigo tile and subtle tape tint.
+const PACKAGE_TILE: (ColorU8, ColorU8) = (rgb(0x3B, 0x82, 0xF6), rgb(0x1D, 0x4E, 0xD8));
+const PACKAGE_TAPE: ColorU8 = with_alpha(rgb(0x1D, 0x4E, 0xD8), 110);
+/// Archive Extractor: warm amber tile and deep amber zipper channel.
+const ARCHIVE_TILE: (ColorU8, ColorU8) = (rgb(0xFB, 0xBF, 0x24), rgb(0xD9, 0x77, 0x06));
+const ARCHIVE_CHANNEL: ColorU8 = with_alpha(rgb(0x78, 0x35, 0x0F), 55);
 
 /// An app's icon: one of Hotseat's own apps', the app's own image, or
 /// its initial on a tile; or a file's page.
@@ -147,6 +153,10 @@ pub enum AppIcon {
     TextEditor,
     /// A pulse on a dark tile.
     ActivityMonitor,
+    /// An isometric package on a cobalt tile.
+    PackageInstaller,
+    /// A zipper and pull tab on a warm amber tile.
+    ArchiveExtractor,
     /// A bin, with paper heaped under its lifted lid when `full`.
     Trash {
         /// Whether anything is in it.
@@ -200,11 +210,10 @@ impl AppIcon {
             Some(Self::TextEditor)
         } else if is(&[crate::monitor_app::APP_ID]) {
             Some(Self::ActivityMonitor)
-        } else if is(&[
-            crate::mime::PACKAGE_INSTALLER,
-            crate::mime::ARCHIVE_EXTRACTOR,
-        ]) {
-            Some(Self::File(Glyph::Archive))
+        } else if is(&[crate::mime::PACKAGE_INSTALLER]) {
+            Some(Self::PackageInstaller)
+        } else if is(&[crate::mime::ARCHIVE_EXTRACTOR]) {
+            Some(Self::ArchiveExtractor)
         } else {
             None
         }
@@ -331,6 +340,8 @@ impl AppIcon {
             Self::ImageViewer => icon.picture(),
             Self::TextEditor => icon.editor(scheme, (stroke(2.0), stroke(4.5))),
             Self::ActivityMonitor => icon.monitor((stroke(1.0), stroke(2.25))),
+            Self::PackageInstaller => icon.package(stroke(1.6)),
+            Self::ArchiveExtractor => icon.archive(),
             Self::Trash { full } => icon.trash(*full, scheme, stroke(1.75)),
             Self::File(kind) => {
                 icon.page(scheme);
@@ -575,6 +586,50 @@ impl Icon<'_> {
             beat.line_to(x, y);
         }
         self.stroke(beat.finish(), pulse, MONITOR_PULSE);
+    }
+
+    /// Package Installer's isometric parcel box on a cobalt tile.
+    fn package(&mut self, tape: f32) {
+        self.tile(PACKAGE_TILE);
+        self.lit(with_alpha(WHITE, 61));
+        let poly = |pts: &[(f32, f32)]| {
+            let mut pb = PathBuilder::new();
+            pb.move_to(pts[0].0, pts[0].1);
+            for &(x, y) in &pts[1..] {
+                pb.line_to(x, y);
+            }
+            pb.close();
+            pb.finish()
+        };
+        self.fill(
+            poly(&[(20.0, 9.5), (30.5, 14.75), (20.0, 20.0), (9.5, 14.75)]),
+            with_alpha(WHITE, 238),
+        );
+        self.fill(
+            poly(&[(9.5, 14.75), (20.0, 20.0), (20.0, 31.0), (9.5, 25.75)]),
+            with_alpha(WHITE, 196),
+        );
+        self.fill(
+            poly(&[(20.0, 20.0), (30.5, 14.75), (30.5, 25.75), (20.0, 31.0)]),
+            with_alpha(WHITE, 148),
+        );
+        let mut seam = PathBuilder::new();
+        seam.move_to(14.75, 12.1);
+        seam.line_to(25.25, 17.4);
+        self.stroke(seam.finish(), tape, PACKAGE_TAPE);
+    }
+
+    /// Archive Extractor's zipper track and pull tab on a warm amber tile.
+    fn archive(&mut self) {
+        self.tile(ARCHIVE_TILE);
+        self.lit(with_alpha(WHITE, 61));
+        self.fill(round_rect(17.5, 4.0, 5.0, 20.0, 2.5), ARCHIVE_CHANNEL);
+        for (i, y) in [6.5, 10.0, 13.5, 17.0, 20.5].into_iter().enumerate() {
+            let x = if i % 2 == 0 { 16.5 } else { 19.7 };
+            self.fill(round_rect(x, y, 3.8, 2.2, 0.9), with_alpha(WHITE, 238));
+        }
+        self.fill(round_rect(16.0, 23.0, 8.0, 10.5, 3.0), WHITE);
+        self.fill(round_rect(18.2, 27.3, 3.6, 3.8, 1.4), ARCHIVE_TILE.1);
     }
 
     /// A bin, lit from above, under its lid; when `full`, two sheets of
@@ -1475,6 +1530,8 @@ mod tests {
                 AppIcon::ImageViewer,
                 AppIcon::TextEditor,
                 AppIcon::ActivityMonitor,
+                AppIcon::PackageInstaller,
+                AppIcon::ArchiveExtractor,
                 AppIcon::Trash { full: false },
                 AppIcon::Trash { full: true },
                 AppIcon::for_window("", "Notes"),
@@ -1500,6 +1557,8 @@ mod tests {
                 (AppIcon::ImageViewer, (20, 5), (20, 35)),
                 (AppIcon::TextEditor, (20, 5), (20, 35)),
                 (AppIcon::ActivityMonitor, (20, 5), (20, 35)),
+                (AppIcon::PackageInstaller, (8, 8), (8, 32)),
+                (AppIcon::ArchiveExtractor, (8, 8), (8, 32)),
                 (AppIcon::Trash { full: false }, (18, 15), (18, 35)),
                 (AppIcon::Trash { full: true }, (18, 15), (18, 35)),
                 (AppIcon::for_window("", "Notes"), (8, 8), (8, 32)),

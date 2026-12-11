@@ -1799,7 +1799,7 @@ fn draw_window(
     }
 
     let radii = [to_f32(CONTROL_RADIUS); 4];
-    for (button, area) in wm.title_buttons(rect).into_iter().flatten() {
+    for (button, area) in wm.window_title_buttons(window, rect) {
         if !canvas.visible(area) {
             continue;
         }
