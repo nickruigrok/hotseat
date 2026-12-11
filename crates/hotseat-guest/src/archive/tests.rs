@@ -872,7 +872,28 @@ fn progress_is_told_as_the_archive_is_read() {
             .all(|pair| pair[0].read_bytes < pair[1].read_bytes),
         "read on"
     );
+    assert!(
+        told.last().is_some_and(|progress| progress.read_bytes > 0),
+        "advanced past zero"
+    );
     assert!(told.iter().all(|progress| progress.read_bytes <= len));
+
+    // A small archive under the 64 KiB read threshold still tells its size.
+    let small = dir.write("tiny.zst", &zstd_of(b"hello"));
+    let small_len = fs::metadata(&small).expect("stat").len();
+    assert!(small_len < TELL_BYTES);
+    let mut small_told = Vec::new();
+    extract_with_progress(&small, &AtomicBool::new(false), |progress| {
+        small_told.push(progress);
+    })
+    .expect("extracts");
+    assert_eq!(
+        small_told,
+        [Progress {
+            read_bytes: 0,
+            total_bytes: small_len,
+        }]
+    );
 }
 
 #[test]
@@ -899,9 +920,11 @@ fn cancelling_while_reading_leaves_nothing_behind() {
         fs::create_dir(&dir.0).expect("mkdir");
         let archive = dir.write(name, &bytes);
         let cancel = AtomicBool::new(false);
-        // The person cancels once the first progress shows, halfway in.
-        let error = extract_with_progress(&archive, &cancel, |_| {
-            cancel.store(true, Ordering::Relaxed);
+        // The person cancels once reading has started, halfway in.
+        let error = extract_with_progress(&archive, &cancel, |progress| {
+            if progress.read_bytes > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
         })
         .expect_err(name);
 

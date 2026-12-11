@@ -296,6 +296,9 @@ fn extract_within(
     };
     checked(cancel)?;
     let (staging_name, root) = make_staging(&parent)?;
+    // Tell the known archive size upfront so slow, small archives (like a
+    // highly compressed `.zst` or a ZIP of empty files) still show it.
+    meter.announce();
     let mut staging = Staging::new(root, limits, cancel);
     let placed = staging
         .fill(format, &stem, file, &mut meter)
@@ -342,6 +345,14 @@ struct Meter<'a> {
 }
 
 impl<'a> Meter<'a> {
+    /// Tells the initial size before reading begins, when it is known, without
+    /// delaying the first read update.
+    fn announce(&mut self) {
+        if self.progress.total_bytes > 0 {
+            (self.on_progress)(self.progress);
+        }
+    }
+
     /// Counts `read` more bytes, telling once enough more were read, and
     /// enough time passed.
     fn advance(&mut self, read: usize) {
