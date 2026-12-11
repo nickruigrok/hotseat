@@ -134,7 +134,9 @@ impl WindowManager {
     // ---- Layout ------------------------------------------------------------
 
     /// The tray at the bar's end, from its right: `Show desktop`'s strip,
-    /// and the clock when shown, which opens the Control Center.
+    /// and the Control Center button (showing the clock when enabled, or a
+    /// compact sound/controls icon when the clock is hidden so audio and
+    /// quick controls remain reachable).
     fn tray(&self, bar: Rect) -> (Option<Rect>, Rect) {
         let show_desktop = Rect::new_clamped(
             bar.right() - SHOW_DESKTOP_WIDTH,
@@ -143,14 +145,17 @@ impl WindowManager {
             bar.height(),
         );
         let end = show_desktop.x() - SHOW_DESKTOP_GAP;
-        let clock = self.style.clock.then(|| {
-            Rect::new_clamped(
-                end - CLOCK_WIDTH,
-                item_y(bar, BAR.item),
-                CLOCK_WIDTH,
-                BAR.item,
-            )
-        });
+        let width = if self.style.clock {
+            CLOCK_WIDTH
+        } else {
+            BAR.item
+        };
+        let clock = Some(Rect::new_clamped(
+            end - width,
+            item_y(bar, BAR.item),
+            width,
+            BAR.item,
+        ));
         (clock, show_desktop)
     }
 

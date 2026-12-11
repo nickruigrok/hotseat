@@ -2047,10 +2047,24 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
         } else {
             with_alpha(palette.text, 230)
         };
-        if let Some(label) = labels.get(wm.clock(), CAPTION_STRONG.tabular(), color, clock.width())
-        {
-            let x = clock.x() + (clock.width() - label.width()) / 2;
-            canvas.label_centered(label, x, clock.y() + clock.height() / 2);
+        if wm.style().clock {
+            if let Some(label) =
+                labels.get(wm.clock(), CAPTION_STRONG.tabular(), color, clock.width())
+            {
+                let x = clock.x() + (clock.width() - label.width()) / 2;
+                canvas.label_centered(label, x, clock.y() + clock.height() / 2);
+            }
+        } else {
+            icons::glyph(
+                &mut canvas.pixmap,
+                wm.audio_glyph(),
+                (
+                    clock.x() + clock.width() / 2,
+                    clock.y() + clock.height() / 2,
+                ),
+                color,
+                canvas.scale,
+            );
         }
     }
     draw_show_desktop(canvas, wm, layout.show_desktop);

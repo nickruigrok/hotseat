@@ -22,6 +22,8 @@ use crate::ui::widgets::MENU_MARGIN;
 /// included, and the smallest width it shrinks to so more fit.
 const TILE: (i32, i32) = (216, 152);
 const MIN_TILE_WIDTH: i32 = 120;
+/// Smallest tile height that keeps its header, title and close button whole.
+const MIN_TILE_HEIGHT: i32 = 40;
 /// The card's padding and the gap between its thumbnails.
 const PADDING: i32 = 8;
 const GAP: i32 = 8;
@@ -137,22 +139,32 @@ impl WindowManager {
         if windows.is_empty() {
             return None;
         }
+        let bar = layout.bar;
+        let from_above = self.popovers_from_above();
+        let vertical_room = if from_above {
+            self.height - bar.bottom() - 2 * MENU_MARGIN
+        } else {
+            bar.y() - 2 * MENU_MARGIN
+        };
+        let max_height = vertical_room - 2 * PADDING;
+        if max_height < MIN_TILE_HEIGHT {
+            return None;
+        }
         let room = self.width - 2 * MENU_MARGIN - 2 * PADDING;
         let wanted = i32::try_from(windows.len()).unwrap_or(i32::MAX);
         let width = ((room + GAP) / wanted - GAP).clamp(MIN_TILE_WIDTH, TILE.0);
         let count = ((room + GAP) / (width + GAP)).clamp(1, wanted);
-        let height = width * TILE.1 / TILE.0;
+        let height = (width * TILE.1 / TILE.0).min(max_height);
         let card_width = count * (width + GAP) - GAP + 2 * PADDING;
         let card_height = height + 2 * PADDING;
         let center = button.x() + button.width() / 2;
         let x = (center - card_width / 2)
             .min(self.width - MENU_MARGIN - card_width)
             .max(MENU_MARGIN);
-        let bar = layout.bar;
         // The bridge spans from the button's edge to the card's, over the
         // bar's inset and the gap, and across both, so the pointer never
         // leaves them on its way.
-        let (y, bridge_y, bridge_bottom) = if self.popovers_from_above() {
+        let (y, bridge_y, bridge_bottom) = if from_above {
             let y = bar.bottom() + MENU_MARGIN;
             (y, button.bottom(), y)
         } else {

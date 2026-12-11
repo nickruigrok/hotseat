@@ -427,6 +427,17 @@ pub struct Window {
     /// Client-declared minimum and maximum content sizes (`0` = unbounded).
     min_size: (i32, i32),
     max_size: (i32, i32),
+    /// Whether this window has ever committed a client buffer; distinguishes
+    /// freshly created windows from existing X11 windows whose surface was
+    /// temporarily detached.
+    draw_state: DrawState,
+}
+
+/// Whether a window has ever committed a client buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawState {
+    Unseen,
+    Drawn,
 }
 
 /// Where a window is stacked.
@@ -2248,6 +2259,7 @@ impl WindowManager {
             bounds: None,
             min_size: (0, 0),
             max_size: (0, 0),
+            draw_state: DrawState::Unseen,
         };
         self.stack(window);
         self.taskbar_order.push(id);
@@ -2316,7 +2328,7 @@ impl WindowManager {
         if window.placement != Placement::Normal {
             return;
         }
-        let fresh = window.buffer.is_none();
+        let fresh = window.draw_state == DrawState::Unseen;
         let (rect, titlebar, min_width, min_height, max_width, max_height) = (
             window.rect,
             window.titlebar_height(),
@@ -2377,7 +2389,7 @@ impl WindowManager {
         if borderless || window.is_panel() {
             return true;
         }
-        let center = window.buffer.is_none() && (max.0 > 0 || max.1 > 0);
+        let center = window.draw_state == DrawState::Unseen && (max.0 > 0 || max.1 > 0);
         let clamped_normal = window.clamp_normal(window.normal, work, center);
         if window.placement == Placement::Normal {
             let old = window.rect;
@@ -2558,6 +2570,7 @@ impl WindowManager {
             .as_ref()
             .is_none_or(|old| old.width() != buffer.width() || old.height() != buffer.height());
         window.buffer = Some(buffer);
+        window.draw_state = DrawState::Drawn;
         self.damage_client_buffer(id, if resized { &[] } else { damage });
         true
     }
@@ -2648,8 +2661,6 @@ impl WindowManager {
             );
         if relaid {
             self.clear_chrome_interaction();
-        } else if !self.style.clock {
-            self.close_control_center();
         }
         self.relayout();
         self.damage.add_all();
@@ -5483,11 +5494,10 @@ mod tests {
                     bar.height()
                 )
             );
-            assert_eq!(layout.clock.is_some(), clock);
-            if let Some(clock) = layout.clock {
-                assert_eq!(clock.right(), sliver.x() - SHOW_DESKTOP_GAP);
-                assert_eq!((clock.y(), clock.height()), (bar.y() + 7, BAR.item));
-            }
+            let button = layout.clock.expect("control center button");
+            assert_eq!(button.width(), if clock { CLOCK_WIDTH } else { BAR.item });
+            assert_eq!(button.right(), sliver.x() - SHOW_DESKTOP_GAP);
+            assert_eq!((button.y(), button.height()), (bar.y() + 7, BAR.item));
             let tray = layout.clock.map_or(sliver.x(), Rect::x);
             for _ in 0..60 {
                 desk.wm.add_window("Window");
@@ -8846,12 +8856,64 @@ mod tests {
             Some(ControlPart::Appearance)
         );
 
-        // Hiding the clock via live theme update closes the Control Center.
+        // Hiding the clock via live theme update swaps to the compact
+        // Control Center button so audio and quick controls remain reachable.
         desk.wm.set_theme(Theme::Config(Box::new(ThemeConfig {
             clock: Some(false),
             ..ThemeConfig::default()
         })));
-        assert!(desk.wm.control_center().is_none());
+        let tray = desk
+            .wm
+            .taskbar_layout()
+            .expect("taskbar")
+            .clock
+            .expect("control button");
+        assert_eq!(tray.width(), BAR.item);
+        assert!(desk.wm.control_center().is_some());
+    }
+
+    #[test]
+    fn detached_buffer_does_not_recenter_existing_window_on_resize() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("X11 App");
+        let buffer = Pixmap::new(200, 150).expect("buffer");
+        assert!(desk.wm.commit_client_buffer(id, buffer, &[]));
+        // Move window away from center, then simulate Xwayland surface detach.
+        let moved = Rect::new_clamped(40, 40, 400, 300);
+        desk.wm.set_rect(0, moved, Placement::Normal);
+        desk.wm.clear_client_buffer(id);
+        desk.wm.request_client_size(id, 420, 280);
+        let after = desk.wm.window(id).expect("window").rect();
+        assert_eq!((after.x(), after.y()), (40, 40));
+    }
+
+    #[test]
+    fn task_preview_shrinks_to_stay_inside_short_viewports() {
+        let mut desk = Desk::new(Theme::default());
+        desk.wm.resize_viewport(800, 180);
+        let id = desk.wm.add_window("Short");
+        let button = desk
+            .wm
+            .taskbar_layout()
+            .and_then(|layout| layout.task(Task::Windows(id)))
+            .expect("button");
+        let start = Instant::now();
+        desk.wm.tick(start);
+        desk.move_to(button.x() + 2, button.y() + 2);
+        desk.wm.tick(start + Duration::from_secs(1));
+        let preview = desk.wm.task_preview_layout().expect("preview fits");
+        assert!(
+            preview.card.y() >= MENU_MARGIN,
+            "card y: {:?}",
+            preview.card
+        );
+        assert!(
+            preview.card.bottom() <= 180,
+            "card bottom: {:?}",
+            preview.card
+        );
+        let close = TaskPreviewLayout::close(preview.tiles[0].1);
+        assert!(close.y() >= 0 && close.bottom() <= 180, "close: {close:?}");
     }
 
     #[test]
