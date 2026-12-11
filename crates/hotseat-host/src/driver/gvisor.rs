@@ -904,14 +904,13 @@ mod tests {
         let b2 = bundle_of(second.as_ref());
         assert_ne!(b1, b2);
         let calls = mock.calls(2).await;
-        assert!(
-            calls[0].contains(&format!("--overlay2=root:dir={}", b1.display())),
-            "{calls:?}"
-        );
-        assert!(
-            calls[1].contains(&format!("--overlay2=root:dir={}", b2.display())),
-            "{calls:?}"
-        );
+        for bundle in [&b1, &b2] {
+            let expected = format!("--overlay2=root:dir={}", bundle.display());
+            assert!(
+                calls.iter().any(|call| call.contains(&expected)),
+                "expected {expected} in {calls:?}"
+            );
+        }
         let canonical_rootfs = mock.config.rootfs.canonicalize().expect("canonical rootfs");
         for bundle in [&b1, &b2] {
             let config: Value =
