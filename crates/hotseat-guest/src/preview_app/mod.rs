@@ -334,6 +334,13 @@ impl AppView for QuickLook {
         false
     }
 
+    fn on_paste(&mut self, text: &str) -> bool {
+        match &mut self.body {
+            Body::Text(view) => view.on_paste(text),
+            _ => false,
+        }
+    }
+
     fn on_modifiers(&mut self, modifiers: u32) {
         self.modifiers = modifiers;
         if let Body::Text(view) = &mut self.body {

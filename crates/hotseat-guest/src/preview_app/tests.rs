@@ -98,6 +98,10 @@ fn long_text_shows_its_first_part_only_without_editing() {
     assert!(!look.on_key(KEY_A, true, 0), "typing changes nothing");
     assert!(look.on_key(KEY_F, true, CONTROL), "Ctrl+F finds");
     assert!(
+        look.on_paste("aaaa"),
+        "pasting while the find bar is open fills the search query"
+    );
+    assert!(
         look.on_key(KEY_SPACE, true, 0),
         "the find field takes Space"
     );
