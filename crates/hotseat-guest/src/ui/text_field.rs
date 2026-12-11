@@ -8,6 +8,29 @@ use crate::wayland::keys::{
     KEY_RIGHT, SHIFT, evdev_char,
 };
 
+/// The character `key` types with `modifiers` held on the US keyboard
+/// every app is given, its letter's case turned by Caps Lock; none for a
+/// key that types nothing or a chord with Ctrl or Alt.
+pub(crate) fn typed_char(key: u32, modifiers: u32) -> Option<char> {
+    if modifiers & (CONTROL | ALT) != 0 {
+        return None;
+    }
+    let shift = modifiers & SHIFT != 0;
+    let typed = evdev_char(key, shift)?;
+    // Caps Lock turns letters alone, and Shift turns them back.
+    Some(
+        if modifiers & CAPS_LOCK != 0 && typed.is_ascii_alphabetic() {
+            if shift {
+                typed.to_ascii_lowercase()
+            } else {
+                typed.to_ascii_uppercase()
+            }
+        } else {
+            typed
+        },
+    )
+}
+
 /// A line of text with a caret and a selection, in byte offsets on
 /// character boundaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -138,17 +161,9 @@ impl TextField {
             KEY_END => self.move_caret(self.text.len(), shift),
             _ if modifiers & ALT != 0 => return false,
             _ => {
-                let Some(mut typed) = evdev_char(key, shift) else {
+                let Some(typed) = typed_char(key, modifiers) else {
                     return false;
                 };
-                // Caps Lock turns letters alone, and Shift turns them back.
-                if modifiers & CAPS_LOCK != 0 && typed.is_ascii_alphabetic() {
-                    typed = if shift {
-                        typed.to_ascii_lowercase()
-                    } else {
-                        typed.to_ascii_uppercase()
-                    };
-                }
                 let selection = self.selection();
                 if self.text.len() - selection.len() + typed.len_utf8() <= Self::MAX_BYTES {
                     self.text
@@ -201,10 +216,7 @@ impl TextField {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wayland::keys::{KEY_C, KEY_ENTER, KEY_ESC, KEY_TAB, KEY_UP, KEY_X};
-
-    /// The 1 key's evdev code.
-    const KEY_1: u32 = 2;
+    use crate::wayland::keys::{KEY_1, KEY_C, KEY_ENTER, KEY_ESC, KEY_TAB, KEY_UP, KEY_X};
 
     /// Types `text` key by key, as a US keyboard would.
     fn type_text(field: &mut TextField, text: &str) {

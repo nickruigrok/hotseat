@@ -1,4 +1,5 @@
-//! The desktop, Settings and Files drawn in light and dark. With
+//! The desktop, Settings, Files and the built-in viewers, editor and
+//! monitor drawn in light and dark. With
 //! `HOTSEAT_RENDER_PREVIEWS_DIR` set, each is also written there as a PNG
 //! for review; `HOTSEAT_PREVIEW_FONT` names a font file to draw them with
 //! instead of the system's.
@@ -12,8 +13,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hotseat_guest::apps::AppEntry;
 use hotseat_guest::damage::Rect;
+use hotseat_guest::editor_app::{self, TextEditor};
 use hotseat_guest::files_app::{self, FilesView, Properties};
+use hotseat_guest::image_app::{self, ImageViewer};
 use hotseat_guest::mime::MimeApps;
+use hotseat_guest::monitor_app::system::{CpuTimes, Process, Sample, SystemSource, Usage};
+use hotseat_guest::monitor_app::{self, ActivityMonitor};
+use hotseat_guest::preview_app::{self, QuickLook};
 use hotseat_guest::settings::{Section, SettingsView, WINDOW_SIZE};
 use hotseat_guest::shell::desktop::DesktopLayout;
 use hotseat_guest::shell::wm::{ContextMenu, MenuCommand, MenuLine};
@@ -23,9 +29,13 @@ use hotseat_guest::shell::{
 use hotseat_guest::shell_ipc::ShellInfo;
 use hotseat_guest::ui::draw::LabelCache;
 use hotseat_guest::ui::icons::Glyph;
+use hotseat_guest::ui::shell_link::ShellLink;
 use hotseat_guest::ui::window::{AppView, PointerEvent};
 use hotseat_proto::{ColorScheme, InputEvent, MouseButton, SeatMode, Theme, Viewport};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{
+    Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, PixmapPaint, Point,
+    SpreadMode, Transform,
+};
 
 /// The font the previews are drawn with.
 fn text() -> TextRenderer {
@@ -815,6 +825,272 @@ fn screenshot_region(scheme: ColorScheme) -> Pixmap {
     render_all(&wm)
 }
 
+/// What the built-in apps open in their previews: a landscape, a second
+/// picture beside it, and a program. Removed when dropped.
+struct Samples(PathBuf);
+
+/// The program the editor and Quick Look show.
+const PROGRAM: &str = "//! Greets whoever runs it.
+
+use std::env;
+use std::io::{self, Write};
+
+/// The name to greet: the first argument, or the world.
+fn name() -> String {
+    env::args().nth(1).unwrap_or_else(|| \"world\".to_owned())
+}
+
+fn main() -> io::Result<()> {
+    let name = name();
+    writeln!(io::stdout(), \"Hello, {name}!\")
+}
+";
+
+impl Samples {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("hotseat-app-previews-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("samples folder");
+        std::fs::write(dir.join("Lakeside.png"), landscape(1280, 800)).expect("picture");
+        std::fs::write(dir.join("Ridge.png"), landscape(640, 480)).expect("picture");
+        std::fs::write(dir.join("greet.rs"), PROGRAM).expect("program");
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Samples {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A PNG of a sky over hills and a lake, `width` by `height`.
+fn landscape(width: u16, height: u16) -> Vec<u8> {
+    let mut pixmap = Pixmap::new(width.into(), height.into()).expect("pixmap");
+    let (w, h) = (f32::from(width), f32::from(height));
+    let gradient = |stops: Vec<GradientStop>, from: f32, to: f32| Paint {
+        shader: LinearGradient::new(
+            Point::from_xy(0.0, from),
+            Point::from_xy(0.0, to),
+            stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+        .expect("gradient"),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    let stop =
+        |at: f32, (r, g, b): (u8, u8, u8)| GradientStop::new(at, Color::from_rgba8(r, g, b, 255));
+    let sky = gradient(
+        vec![stop(0.0, (56, 104, 196)), stop(1.0, (250, 196, 140))],
+        0.0,
+        h * 0.6,
+    );
+    pixmap.fill_rect(
+        tiny_skia::Rect::from_xywh(0.0, 0.0, w, h).expect("rect"),
+        &sky,
+        Transform::identity(),
+        None,
+    );
+    let mut sun = Paint::default();
+    sun.set_color_rgba8(255, 236, 190, 255);
+    sun.anti_alias = true;
+    if let Some(circle) = PathBuilder::from_circle(w * 0.7, h * 0.36, h * 0.08) {
+        pixmap.fill_path(
+            &circle,
+            &sun,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    for (peaks, (r, g, b), base) in [
+        (
+            &[
+                0.0, 0.42, 0.18, 0.3, 0.38, 0.52, 0.6, 0.34, 0.82, 0.46, 1.0, 0.4,
+            ][..],
+            (70, 92, 120),
+            0.62,
+        ),
+        (
+            &[0.0, 0.5, 0.25, 0.44, 0.55, 0.58, 0.8, 0.5, 1.0, 0.56][..],
+            (44, 70, 74),
+            0.66,
+        ),
+    ] {
+        let mut hills = PathBuilder::new();
+        hills.move_to(0.0, h * base);
+        for pair in peaks.chunks(2) {
+            hills.line_to(w * pair[0], h * pair[1]);
+        }
+        hills.line_to(w, h * base);
+        hills.close();
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(r, g, b, 255);
+        paint.anti_alias = true;
+        if let Some(hills) = hills.finish() {
+            pixmap.fill_path(
+                &hills,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+    let lake = gradient(
+        vec![stop(0.0, (96, 132, 176)), stop(1.0, (30, 52, 84))],
+        h * 0.6,
+        h,
+    );
+    pixmap.fill_rect(
+        tiny_skia::Rect::from_xywh(0.0, h * 0.6, w, h * 0.4).expect("rect"),
+        &lake,
+        Transform::identity(),
+        None,
+    );
+    pixmap.encode_png().expect("png")
+}
+
+/// A built-in app's window `view` drawn at `size`, over the scheme's base
+/// surface.
+fn app_window(scheme: ColorScheme, view: &mut impl AppView, (width, height): (u32, u32)) -> Pixmap {
+    let mut pixmap = Pixmap::new(width, height).expect("pixmap");
+    let mut labels = LabelCache::new(text());
+    view.on_resize(width, height);
+    view.on_focus(true);
+    view.render(&mut pixmap, &mut labels, width, height);
+    alone(scheme, &pixmap)
+}
+
+/// The Image Viewer on the landscape, second of the folder's two.
+fn image_viewer(samples: &Samples, scheme: ColorScheme) -> Pixmap {
+    let link = ShellLink::offline(info(scheme));
+    let mut viewer = ImageViewer::new(link, &samples.path("Lakeside.png"));
+    app_window(scheme, &mut viewer, image_app::WINDOW_SIZE)
+}
+
+/// The Text Editor on the program, changed and unsaved, finding `name`.
+fn text_editor(samples: &Samples, scheme: ColorScheme) -> Pixmap {
+    let mut editor = TextEditor::new(
+        ShellLink::offline(info(scheme)),
+        Some(samples.path("greet.rs")),
+    );
+    editor.on_paste("// Run: cargo run -- Ada\n");
+    editor.on_key(KEY_F, true, CONTROL);
+    editor.on_paste("name");
+    app_window(scheme, &mut editor, editor_app::WINDOW_SIZE)
+}
+
+/// Quick Look on `name`.
+fn quick_look(samples: &Samples, scheme: ColorScheme, name: &str) -> Pixmap {
+    let mut look = QuickLook::new(ShellLink::offline(info(scheme)), samples.path(name));
+    app_window(scheme, &mut look, preview_app::WINDOW_SIZE)
+}
+
+/// A system that works steadily: the processor's busy share follows a
+/// gentle wave, and each process uses its own share.
+struct Steady {
+    samples: u64,
+}
+
+/// The processes, each with the ticks it uses per sample.
+const PROCESSES: [(u32, &str, u32, u64, u64); 9] = [
+    (1, "hotseat-guest", 0, 1, 18_400_000),
+    (212, "Xwayland", 1000, 3, 61_200_000),
+    (380, "chromium", 1000, 22, 412_000_000),
+    (402, "chromium --type=renderer", 1000, 14, 236_000_000),
+    (431, "chromium --type=gpu-process", 1000, 6, 98_500_000),
+    (512, "foot", 1000, 1, 24_100_000),
+    (518, "bash", 1000, 0, 5_200_000),
+    (604, "hotseat-guest files", 1000, 2, 38_700_000),
+    (733, "pipewire", 1000, 1, 12_900_000),
+];
+
+impl SystemSource for Steady {
+    fn sample(&mut self) -> Sample {
+        const WAVE: [u64; 12] = [38, 44, 52, 61, 66, 63, 55, 47, 41, 36, 33, 35];
+        self.samples += 1;
+        let busy: u64 = WAVE
+            .iter()
+            .cycle()
+            .take(usize::try_from(self.samples).expect("fits"))
+            .sum();
+        Sample {
+            cpu: CpuTimes {
+                busy,
+                total: self.samples * 100,
+            },
+            memory: Usage {
+                used: 1_380_000_000,
+                total: 4_100_000_000,
+            },
+            disk: Usage {
+                used: 6_240_000_000,
+                total: 16_800_000_000,
+            },
+            processes: PROCESSES
+                .iter()
+                .map(|&(pid, name, uid, rate, memory)| Process {
+                    pid,
+                    name: name.to_owned(),
+                    uid,
+                    ticks: rate * self.samples,
+                    memory,
+                })
+                .collect(),
+        }
+    }
+
+    fn kill(&mut self, _pid: u32, _uid: u32) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The Activity Monitor after half a minute, the browser chosen.
+fn activity_monitor(scheme: ColorScheme) -> Pixmap {
+    let start = Instant::now();
+    let link = ShellLink::offline(info(scheme));
+    let mut monitor = ActivityMonitor::new(link, Steady { samples: 0 }, (9999, 1000), start);
+    for second in 1..=30 {
+        monitor.on_deadline(start + monitor_app::TICK * second);
+    }
+    monitor.select(380);
+    app_window(scheme, &mut monitor, monitor_app::WINDOW_SIZE)
+}
+
+/// The built-in viewers, editor and monitor in `scheme`, called `name`.
+fn app_previews(scheme: ColorScheme, name: &str) -> [(String, Pixmap); 5] {
+    let samples = Samples::new();
+    [
+        (
+            format!("image-viewer-{name}.png"),
+            image_viewer(&samples, scheme),
+        ),
+        (
+            format!("text-editor-{name}.png"),
+            text_editor(&samples, scheme),
+        ),
+        (
+            format!("quicklook-image-{name}.png"),
+            quick_look(&samples, scheme, "Lakeside.png"),
+        ),
+        (
+            format!("quicklook-text-{name}.png"),
+            quick_look(&samples, scheme, "greet.rs"),
+        ),
+        (
+            format!("activity-monitor-{name}.png"),
+            activity_monitor(scheme),
+        ),
+    ]
+}
+
 #[test]
 fn render_ui_previews() {
     let out = std::env::var_os("HOTSEAT_RENDER_PREVIEWS_DIR").map(PathBuf::from);
@@ -888,6 +1164,7 @@ fn render_ui_previews() {
             format!("screenshot-region-{name}.png"),
             screenshot_region(scheme),
         ));
+        previews.extend(app_previews(scheme, name));
         for (file, pixmap) in previews {
             let first = pixmap.pixels().first().copied();
             assert!(

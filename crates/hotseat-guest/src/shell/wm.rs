@@ -265,6 +265,8 @@ pub enum ShellAction {
     OpenDesktopFolder(PathBuf),
     /// Open this file on the desktop with its default app.
     OpenDesktopFile(PathBuf),
+    /// Show this file on the desktop in Quick Look.
+    Preview(PathBuf),
     /// Open this file on the desktop with the app it names, chosen from
     /// the apps that open it.
     OpenDesktopFileWith {

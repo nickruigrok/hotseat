@@ -37,7 +37,23 @@ hmac = "0.13.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["http1", "tokio"] }
+# Built-in image viewer and Quick Look: pure-Rust decoders only.
+image = { version = "0.25.10", default-features = false, features = [
+  "bmp",
+  "dds",
+  "ff",
+  "gif",
+  "hdr",
+  "ico",
+  "jpeg",
+  "png",
+  "pnm",
+  "qoi",
+  "tga",
+  "webp",
+] }
 image-webp = "0.2.5"
+resvg = { version = "0.51.0", default-features = false }
 libc = "0.2.191"
 libloading = "0.9.1"
 mousiki = "0.2.1"

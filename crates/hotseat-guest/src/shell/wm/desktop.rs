@@ -1447,6 +1447,15 @@ impl WindowManager {
             "Enter" | "NumpadEnter" => self
                 .desktop_selected()
                 .and_then(|index| self.open_desktop_item(index)),
+            // Quick Look shows the one file selected.
+            "Space" => {
+                let [name] = self.desktop_selection()[..] else {
+                    return None;
+                };
+                let item = &self.desktop_items()[self.desktop_index(name)?];
+                let path = self.desktop.dir.as_ref()?.join(&item.name);
+                matches!(item.kind, DesktopKind::File(_)).then_some(ShellAction::Preview(path))
+            }
             "F2" => {
                 if let Some(name) = self.desktop_selected_name().map(str::to_owned) {
                     self.begin_desktop_rename(&name);

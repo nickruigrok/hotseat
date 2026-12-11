@@ -1495,6 +1495,13 @@ impl Session {
                     return ShellResponse::Error(error.to_string());
                 }
             }
+            // Only a file in the apps' home, reached through no link on
+            // the way; Quick Look runs as the apps' user.
+            ShellRequest::Preview { path } => {
+                if let Err(error) = compositor.preview(&path) {
+                    return ShellResponse::Error(error.to_string());
+                }
+            }
             // Only a real folder in the apps' home, reached through no
             // link; the terminal runs as the apps' user.
             ShellRequest::OpenTerminal { path } => {

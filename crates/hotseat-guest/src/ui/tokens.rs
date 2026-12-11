@@ -55,6 +55,11 @@ pub const ROW_HEIGHT: i32 = 48;
 pub const TALL_ROW_HEIGHT: i32 = 56;
 /// Buttons and segmented controls.
 pub const CONTROL_HEIGHT: i32 = 30;
+/// A built-in viewer's toolbar, its square buttons, and their inset from
+/// its ends.
+pub const TOOLBAR_HEIGHT: i32 = 40;
+pub const TOOL_BUTTON: i32 = 28;
+pub const TOOLBAR_INSET: i32 = 8;
 
 /// Where a bar's items line up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

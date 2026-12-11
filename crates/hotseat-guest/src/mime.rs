@@ -126,6 +126,17 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("ico", "image/vnd.microsoft.icon"),
     ("tif", "image/tiff"),
     ("tiff", "image/tiff"),
+    ("heic", "image/heic"),
+    ("tga", "image/x-tga"),
+    ("pnm", "image/x-portable-anymap"),
+    ("pbm", "image/x-portable-bitmap"),
+    ("pgm", "image/x-portable-graymap"),
+    ("ppm", "image/x-portable-pixmap"),
+    ("pam", "image/x-portable-arbitrarymap"),
+    ("qoi", "image/qoi"),
+    ("hdr", "image/vnd.radiance"),
+    ("dds", "image/vnd.ms-dds"),
+    ("ff", "image/x-farbfeld"),
     // Audio.
     ("mp3", "audio/mpeg"),
     ("ogg", "audio/ogg"),
@@ -172,6 +183,11 @@ const TEXTUAL: &[&str] = &[
     "message/rfc822",
 ];
 
+/// The desktop file ids of the built-in Image Viewer and Text Editor,
+/// which their windows take as app ids too.
+pub const IMAGE_VIEWER: &str = "hotseat-image";
+pub const TEXT_EDITOR: &str = "hotseat-editor";
+
 /// The MIME type of the file at `path`, by its extension in the everyday
 /// table, lowercase; the file isn't read.
 #[must_use]
@@ -181,6 +197,22 @@ pub fn mime_type_for(path: &Path) -> Option<String> {
         .iter()
         .find(|(known, _)| *known == extension)
         .map(|&(_, mime)| mime.to_owned())
+}
+
+/// Whether the file at `path` is text by its type: any `text/` type, and
+/// the types outside it that are text ([`TEXTUAL`], `+xml`, `+json`).
+#[must_use]
+pub fn is_text(path: &Path) -> bool {
+    mime_type_for(path).is_some_and(|mime| is_textual(&mime))
+}
+
+/// Whether `mime` is a kind of `text/plain`, as `shared-mime-info`
+/// subclasses it.
+fn is_textual(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || TEXTUAL.contains(&mime)
+        || mime.ends_with("+xml")
+        || mime.ends_with("+json")
 }
 
 /// `path`'s extension, lowercase.
@@ -231,11 +263,7 @@ fn broader(mime: &str) -> Vec<String> {
     {
         types.push(format!("{kind}/*"));
     }
-    let textual = mime.starts_with("text/")
-        || TEXTUAL.contains(&mime)
-        || mime.ends_with("+xml")
-        || mime.ends_with("+json");
-    if textual && mime != TEXT_PLAIN && !types.iter().any(|known| known == TEXT_PLAIN) {
+    if is_textual(mime) && mime != TEXT_PLAIN && !types.iter().any(|known| known == TEXT_PLAIN) {
         types.push(TEXT_PLAIN.to_owned());
     }
     types
@@ -506,7 +534,9 @@ pub fn handlers_for<'a>(
 }
 
 /// The app whose icon the page of the file at `path` shows: its default
-/// app ([`handlers_for`]), unless that is a browser, which opens anything.
+/// app ([`handlers_for`]), unless that is a browser, which opens anything,
+/// or the built-in Image Viewer or Text Editor, which the page's own
+/// glyph already stands for.
 #[must_use]
 pub fn document_app_for<'a>(
     path: &Path,
@@ -516,7 +546,7 @@ pub fn document_app_for<'a>(
     handlers_for(path, apps, mime_apps)
         .first()
         .copied()
-        .filter(|app| !app.is_browser)
+        .filter(|app| !app.is_browser && ![IMAGE_VIEWER, TEXT_EDITOR].contains(&app.id.as_str()))
 }
 
 /// An app that opens a file, as the built-in apps are told of it.
@@ -913,6 +943,83 @@ mod tests {
         let wildcard = MimeApps::parse("[Default Applications]\ntext/*=plain.desktop\n");
         let rust = handlers_for(Path::new("main.rs"), &apps, &wildcard);
         assert_eq!(ids(&rust), ["plain", "anything", "editor", "chromium"]);
+    }
+
+    /// The apps whose desktop entries the image writes itself.
+    #[cfg(unix)]
+    fn image_apps() -> Vec<AppEntry> {
+        const BUILD: &str = include_str!("../../../image/rootfs/build.sh");
+        BUILD
+            .split("cat <<'EOF' >\"$root/usr/local/share/applications/")
+            .skip(1)
+            .filter_map(|chunk| {
+                let (id, rest) = chunk.split_once(".desktop\"\n")?;
+                let text = rest.split("\nEOF\n").next()?;
+                apps::parse_untrusted_entry(id, text, &[], std::ffi::OsStr::new("chromium"), None)
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_images_own_apps_open_pictures_and_text_and_leave_pages_to_the_browser() {
+        let mut apps = image_apps();
+        let viewer = apps
+            .iter()
+            .find(|app| app.id == IMAGE_VIEWER)
+            .expect("the Image Viewer");
+        assert_eq!(
+            viewer.mime_types,
+            crate::ui::image_view::MIME_TYPES,
+            "what it decodes"
+        );
+        assert!(apps.iter().any(|app| app.id == TEXT_EDITOR));
+        assert!(
+            apps.iter()
+                .any(|app| app.id == "hotseat-monitor" && app.name == "Activity Monitor")
+        );
+        // As Debian's browser declares itself.
+        apps.push(AppEntry {
+            is_browser: true,
+            ..app(
+                "chromium",
+                "Chromium",
+                &[
+                    "text/html",
+                    "text/xml",
+                    "application/xml",
+                    "application/pdf",
+                    "image/png",
+                    "image/jpeg",
+                    "image/webp",
+                    "image/gif",
+                ],
+            )
+        });
+        let first = |name: &str| {
+            handlers_for(Path::new(name), &apps, &MimeApps::default())
+                .first()
+                .map(|app| app.id.clone())
+        };
+        for picture in [
+            "a.png", "a.JPG", "a.webp", "a.gif", "a.bmp", "a.ico", "a.tga", "a.ppm", "a.qoi",
+            "a.svg",
+        ] {
+            assert_eq!(first(picture).as_deref(), Some(IMAGE_VIEWER), "{picture}");
+        }
+        for text in [
+            "notes.txt",
+            "main.rs",
+            "README.md",
+            "data.json",
+            "Cargo.toml",
+            "run.sh",
+        ] {
+            assert_eq!(first(text).as_deref(), Some(TEXT_EDITOR), "{text}");
+        }
+        for page in ["index.html", "q4.pdf"] {
+            assert_eq!(first(page).as_deref(), Some("chromium"), "{page}");
+        }
     }
 
     #[test]

@@ -136,6 +136,8 @@ pub enum Request {
     /// Draw the window again, as when a key the view didn't take put its
     /// tooltip away.
     Redraw,
+    /// Close the window, ending the app.
+    Close,
 }
 
 /// A built-in app's contents. Each handler returns whether the window
@@ -178,6 +180,16 @@ pub trait AppView {
     }
     /// The window is now `width` by `height`.
     fn on_resize(&mut self, width: u32, height: u32);
+    /// The keyboard's modifiers changed to `modifiers` (see
+    /// [`AppView::on_key`]), as a scroll with Ctrl held needs to know.
+    fn on_modifiers(&mut self, _modifiers: u32) {}
+    /// The person asked to close the window from its titlebar. Returns
+    /// whether it closes now; a view that first asks, as one with unsaved
+    /// changes does, keeps it open and closes it later with
+    /// [`Request::Close`].
+    fn on_close(&mut self) -> bool {
+        true
+    }
     /// The window gained or lost the keyboard focus.
     fn on_focus(&mut self, _focused: bool) -> bool {
         false
@@ -603,6 +615,7 @@ impl<V: AppView + 'static> State<V> {
                 }
                 Request::Drag(paths) => self.drag_out(qh, paths),
                 Request::Redraw => self.dirty = true,
+                Request::Close => self.closed = true,
             }
         }
     }
@@ -1012,7 +1025,13 @@ impl<V: AppView + 'static> Dispatch<xdg_toplevel::XdgToplevel, ()> for State<V> 
             xdg_toplevel::Event::Configure { width, height, .. } => {
                 state.pending = Some((width, height));
             }
-            xdg_toplevel::Event::Close => state.closed = true,
+            xdg_toplevel::Event::Close => {
+                if state.view.on_close() {
+                    state.closed = true;
+                } else {
+                    state.dirty = true;
+                }
+            }
             _ => {}
         }
     }
@@ -1187,6 +1206,7 @@ impl<V: AppView + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for State<V> {
                 ..
             } => {
                 state.modifiers = mods_depressed | (mods_locked & CAPS_LOCK);
+                state.view.on_modifiers(state.modifiers);
             }
             wl_keyboard::Event::Enter { .. } => state.dirty |= state.view.on_focus(true),
             wl_keyboard::Event::Leave { .. } => state.dirty |= state.view.on_focus(false),

@@ -182,6 +182,26 @@ mod guest {
             #[arg(long, conflicts_with = "dir")]
             trash: bool,
         },
+        /// Views a picture and the others in its folder.
+        Image {
+            /// The picture.
+            #[arg(allow_hyphen_values = true)]
+            path: PathBuf,
+        },
+        /// Edits a text file, or a new untitled one.
+        Edit {
+            /// The file; one not there yet is made when saved.
+            #[arg(allow_hyphen_values = true)]
+            path: Option<PathBuf>,
+        },
+        /// Shows a file at a glance, as `Space` does in Files.
+        Preview {
+            /// The file.
+            #[arg(allow_hyphen_values = true)]
+            path: PathBuf,
+        },
+        /// The processor, memory, disk and processes.
+        Monitor,
         /// Opens a file with its default app, a folder in Files, or an
         /// `http` or `https` address in the Seat's browser: the apps'
         /// `xdg-open`.
@@ -195,6 +215,12 @@ mod guest {
         /// The app container's init (`hotseat_guest::contain`).
         #[command(name = hotseat_guest::contain::APP_HOST, hide = true)]
         Container,
+    }
+
+    /// `path` from the working directory, as an app opened from a
+    /// terminal is given it.
+    fn absolute(path: PathBuf) -> PathBuf {
+        std::path::absolute(&path).unwrap_or(path)
     }
 
     /// How a built-in app's run ends the process.
@@ -218,6 +244,27 @@ mod guest {
             Some(App::Settings) => return app_exit("Settings", hotseat_guest::settings::run()),
             Some(App::Files { dir, trash }) => {
                 return app_exit("Files", hotseat_guest::files_app::run(dir, trash));
+            }
+            Some(App::Image { path }) => {
+                return app_exit(
+                    "Image Viewer",
+                    hotseat_guest::image_app::run(&absolute(path)),
+                );
+            }
+            Some(App::Edit { path }) => {
+                return app_exit(
+                    "Text Editor",
+                    hotseat_guest::editor_app::run(path.map(absolute)),
+                );
+            }
+            Some(App::Preview { path }) => {
+                return app_exit(
+                    "Quick Look",
+                    hotseat_guest::preview_app::run(absolute(path)),
+                );
+            }
+            Some(App::Monitor) => {
+                return app_exit("Activity Monitor", hotseat_guest::monitor_app::run());
             }
             Some(App::Open { target }) => {
                 return app_exit("open", hotseat_guest::open::run(&target));
@@ -430,6 +477,33 @@ mod guest {
             assert!(Args::try_parse_from(["hotseat-guest", "--socket", "/s", "settings"]).is_err());
             let args = Args::try_parse_from(["hotseat-guest", "_app-host"]).expect("parses");
             assert!(matches!(args.app, Some(App::Container)));
+        }
+
+        #[test]
+        fn the_viewers_take_a_file_and_the_editor_maybe_none() {
+            let parse = |args: &[&str]| {
+                Args::try_parse_from(std::iter::once("hotseat-guest").chain(args.iter().copied()))
+                    .map(|args| args.app)
+            };
+            assert!(matches!(
+                parse(&["image", "/home/seat/a.png"]),
+                Ok(Some(App::Image { path })) if path == std::path::Path::new("/home/seat/a.png")
+            ));
+            assert!(matches!(
+                parse(&["preview", "-a.txt"]),
+                Ok(Some(App::Preview { path })) if path == std::path::Path::new("-a.txt")
+            ));
+            assert!(matches!(
+                parse(&["edit"]),
+                Ok(Some(App::Edit { path: None }))
+            ));
+            assert!(matches!(
+                parse(&["edit", "notes.md"]),
+                Ok(Some(App::Edit { path: Some(path) })) if path == std::path::Path::new("notes.md")
+            ));
+            assert!(matches!(parse(&["monitor"]), Ok(Some(App::Monitor))));
+            assert!(parse(&["image"]).is_err());
+            assert!(parse(&["preview"]).is_err());
         }
 
         #[test]

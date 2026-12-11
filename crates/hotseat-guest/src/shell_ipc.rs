@@ -134,6 +134,11 @@ pub enum ShellRequest {
         /// Its address, checked as it is read.
         url: WebUrl,
     },
+    /// Shows a file in Quick Look.
+    Preview {
+        /// Its absolute path, in the apps' home.
+        path: PathBuf,
+    },
     /// Opens a terminal in a folder.
     OpenTerminal {
         /// Its absolute path, in the apps' home.
@@ -727,6 +732,12 @@ mod tests {
             ShellRequest::SetDefaultHandler {
                 path: "/a.pdf".into(),
                 app_id: "viewer".to_owned()
+            }
+        );
+        assert_eq!(
+            open(r#"{"type":"preview","path":"/home/seat/Files/a.png"}"#),
+            ShellRequest::Preview {
+                path: "/home/seat/Files/a.png".into()
             }
         );
         assert_eq!(
