@@ -10,19 +10,18 @@
 pub mod package;
 
 use std::collections::VecDeque;
-use std::f32::consts::TAU;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tiny_skia::Pixmap;
 
 use self::package::{Package, Step};
 use crate::damage::Rect;
 use crate::files_app::{label, size_label};
-use crate::shell::{TextStyle, to_f32, to_i32};
+use crate::shell::{TextStyle, to_f32};
 use crate::ui::draw::{
     BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache, STRONG, with_alpha, wrap_lines,
 };
@@ -31,8 +30,8 @@ use crate::ui::pane;
 use crate::ui::shell_link::{self, AppError, ShellLink};
 use crate::ui::targets::Targets;
 use crate::ui::tokens::{CONTROL_HEIGHT, PAGE_PADDING, PILL_RADIUS};
-use crate::ui::widgets::Ui;
-use crate::ui::window::{AppView, Copied, PointerEvent, Request};
+use crate::ui::widgets::{PROGRESS_HEIGHT, Ui, progress_phase};
+use crate::ui::window::{AppView, Copied, PointerEvent, Request, read_wakes};
 use crate::wayland::keys::{CONTROL, KEY_C, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_W};
 
 /// The window's size when it opens.
@@ -54,9 +53,6 @@ const NOTICE_LINE: i32 = 16;
 const NOTICE_LINES: usize = 3;
 /// The footer's room above and below its buttons, under a hairline.
 const FOOTER_PADDING: i32 = 16;
-/// The indeterminate progress bar's height, pill width share, and sweep cycle.
-const PROGRESS_HEIGHT: i32 = 6;
-const PROGRESS_CYCLE: Duration = Duration::from_millis(1400);
 /// The most lines of the description shown, and their height.
 const DESCRIPTION_LINES: usize = 3;
 const LINE: i32 = 18;
@@ -347,18 +343,10 @@ impl Installer {
         if matches!(self.stage, Stage::Working(_)) {
             let track_y = buttons_y + (CONTROL_HEIGHT - PROGRESS_HEIGHT) / 2;
             let track = Rect::new_clamped(left, track_y, room, PROGRESS_HEIGHT);
-            let radius = to_f32(PROGRESS_HEIGHT) / 2.0;
-            ui.fill(track, radius, with_alpha(palette.text, 28));
-            let pill_w = (room / 3).clamp(32, room);
-            let travel = (room - pill_w).max(0);
-            let phase = self.working_since.map_or(0.28, |since| {
-                let elapsed = since.elapsed().as_secs_f32();
-                let cycle = PROGRESS_CYCLE.as_secs_f32();
-                0.5 - 0.5 * ((elapsed / cycle) * TAU).cos()
-            });
-            let pill_x = left + to_i32((to_f32(travel) * phase).round());
-            let pill = Rect::new_clamped(pill_x, track_y, pill_w, PROGRESS_HEIGHT);
-            ui.fill(pill, radius, palette.accent);
+            let phase = self
+                .working_since
+                .map_or(0.28, |since| progress_phase(since.elapsed()));
+            ui.progress_bar(track, None, phase);
         } else {
             let mut right = width - PAGE_PADDING;
             for (text, action) in self.buttons().into_iter().rev() {
@@ -580,14 +568,7 @@ impl AppView for Installer {
         let Some(worker) = &mut self.worker else {
             return false;
         };
-        let mut wakes = [0; 64];
-        let ended = loop {
-            match worker.wake.read(&mut wakes) {
-                Ok(read) => break read == 0,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break true,
-            }
-        };
+        let ended = read_wakes(&mut worker.wake);
         while let Ok(progress) = worker.progress.try_recv() {
             self.stage = match progress {
                 Progress::Step(step) => Stage::Working(step),

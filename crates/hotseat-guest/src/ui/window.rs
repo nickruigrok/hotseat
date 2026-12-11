@@ -243,7 +243,8 @@ pub trait AppView {
         false
     }
     /// What the view asks of the window, asked for after every key and
-    /// pointer event until there is nothing more.
+    /// pointer event, and every wake by itself, until there is nothing
+    /// more.
     fn take_request(&mut self) -> Option<Request> {
         None
     }
@@ -395,11 +396,26 @@ pub fn run_on<V: AppView + 'static>(
         if state.view.deadline().is_some_and(|due| due <= now) && state.view.on_deadline(now) {
             state.dirty = true;
         }
-        if state.configured && state.dirty {
+        // What the view asks for by itself, as when its worker ended.
+        state.serve(conn, &qh);
+        if !state.closed && state.configured && state.dirty {
             state.draw(&qh)?;
         }
     }
     Ok(())
+}
+
+/// Reads what a worker's wake pipe holds once it is readable, as an
+/// [`AppView::on_watch`] does: returns whether the worker ended, closing it.
+pub fn read_wakes(wake: &mut impl Read) -> bool {
+    let mut wakes = [0; 64];
+    loop {
+        match wake.read(&mut wakes) {
+            Ok(read) => return read == 0,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return true,
+        }
+    }
 }
 
 /// Dispatches what the compositor sent, waiting for it, or for the view's
