@@ -50,6 +50,7 @@ use super::wm::{
     Switcher, TitleButton, Window, WindowId, WindowManager, WindowMotion, pill_label_room,
 };
 use super::{to_f32, to_i32, to_u8};
+use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::ui::draw::{
     self, BADGE, BODY, CAPTION, CAPTION_STRONG, Label, LabelCache, WHITE, mix, pixmap_height,
@@ -62,7 +63,7 @@ use crate::ui::tokens::{
     TITLEBAR_ICON_GAP, WINDOW_RADIUS,
 };
 use crate::ui::wallpaper;
-use crate::ui::widgets::draw_marquee;
+use crate::ui::widgets::{MENU_SHADOW_EXTENT, Ui, draw_marquee};
 
 /// The Start menu's search placeholder and empty states.
 const SEARCH_PLACEHOLDER: &str = "Search apps...";
@@ -1473,6 +1474,85 @@ fn draw_scene(
     }
     desktop::draw_context_menu(canvas, wm, labels);
     draw_drag_ghost(canvas, wm, labels);
+    draw_properties(canvas, wm, labels);
+    draw_toast(canvas, wm, labels);
+    draw_tooltip(canvas, wm, labels);
+}
+
+/// The toast at the foot of the work area, over everything, at the
+/// opacity its fade has reached.
+fn draw_toast(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
+    let Some((text, opacity)) = wm.drawn_toast() else {
+        return;
+    };
+    if !wm.toast_area().is_some_and(|area| canvas.visible(area)) {
+        return;
+    }
+    let area = wm.work_area();
+    if opacity >= 1.0 {
+        return float_ui(canvas, labels, |ui, origin| {
+            ui.toast(text, area.translate(-origin.0, -origin.1));
+        });
+    }
+    if let Some(mut layer) = canvas.layer(canvas.area) {
+        float_ui(&mut layer, labels, |ui, origin| {
+            ui.toast(text, area.translate(-origin.0, -origin.1));
+        });
+        canvas.composite(&layer, opacity, Transform::identity());
+    }
+}
+
+/// A desktop icon's Properties card, centered on the screen over all but
+/// toasts and tooltips.
+fn draw_properties(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
+    let Some((properties, layout)) = wm.desktop_properties() else {
+        return;
+    };
+    if !canvas.visible(layout.card.outset(MENU_SHADOW_EXTENT)) {
+        return;
+    }
+    let rows = properties.rows();
+    float_ui(canvas, labels, |ui, (x, y)| {
+        ui.properties_card(layout.translate(-x, -y), &rows, ());
+    });
+}
+
+/// The tooltip of what the pointer rests on, over everything, kept on the
+/// screen.
+fn draw_tooltip(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
+    let Some((text, anchor)) = wm.tooltip() else {
+        return;
+    };
+    if !wm.tooltip_area().is_some_and(|area| canvas.visible(area)) {
+        return;
+    }
+    let (width, height) = wm.size();
+    let screen = Rect::new_clamped(0, 0, width, height);
+    float_ui(canvas, labels, |ui, (x, y)| {
+        ui.tooltip(text, anchor.translate(-x, -y), screen.translate(-x, -y));
+    });
+}
+
+/// Draws with the built-in apps' widgets on `canvas`, as `draw` does at
+/// the canvas's origin on the screen, which it is given: nothing is hit.
+fn float_ui(
+    canvas: &mut Canvas<'_>,
+    labels: &mut LabelCache,
+    draw: impl FnOnce(&mut Ui<'_, ()>, (i32, i32)),
+) {
+    let (area, palette) = (canvas.area, canvas.palette);
+    let origin = (area.x(), area.y());
+    let mut hits = Vec::new();
+    let mut ui = Ui::new(
+        &mut canvas.pixmap,
+        labels,
+        palette,
+        origin,
+        area,
+        None,
+        &mut hits,
+    );
+    draw(&mut ui, origin);
 }
 
 /// What a drag carries under the pointer, over everything: its icon, and
@@ -1870,6 +1950,17 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
         icons::launcher_glyph(&mut canvas.pixmap, launcher, color, canvas.transform);
     }
 
+    for &(index, icon) in &layout.pinned {
+        if let Some(app) = wm.pinned_app(index)
+            && canvas.visible(icon)
+        {
+            draw_pinned(canvas, wm, app, (index, icon), labels);
+        }
+    }
+    if let Some(mark) = wm.taskbar_pin_mark() {
+        canvas.fill_round(mark, [to_f32(mark.width()) / 2.0; 4], palette.accent);
+    }
+
     let focused = wm.focused();
     for (id, pill) in wm.drawn_pills(&layout) {
         let Some(window) = wm.window(id) else {
@@ -2020,6 +2111,29 @@ fn draw_pill(
         );
         draw::fill_path(&mut canvas.pixmap, &mark, color, canvas.transform);
     }
+}
+
+/// A pinned app with no window open, the `index`th pinned, on the taskbar:
+/// its icon alone, centered on a square the size of a window button's
+/// height, lit when hovered.
+fn draw_pinned(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    app: &AppEntry,
+    (index, square): (usize, Rect),
+    labels: &mut LabelCache,
+) {
+    let palette = canvas.palette;
+    if wm.hover() == Some(Hover::Pinned(index)) {
+        canvas.fill_round(square, [to_f32(BAR.item_radius); 4], palette.hover);
+    }
+    let icon = Rect::new_clamped(
+        square.x() + (square.width() - PILL_ICON) / 2,
+        square.y() + (square.height() - PILL_ICON) / 2,
+        PILL_ICON,
+        PILL_ICON,
+    );
+    canvas.icon(&AppIcon::for_app(app), icon, palette.dark, labels);
 }
 
 /// A popup card of frosted glass: the Start menu and the switcher, over
@@ -2391,7 +2505,7 @@ mod tests {
         let red = ColorU8::from_rgba(220, 20, 20, 255);
         // Larger than the client area: the rest must not spill out.
         wm.commit_client_buffer(id, solid_buffer(2000, 2000, red), &[]);
-        wm.set_clock("09:41");
+        wm.set_clock("09:41", "Friday, 11 December 2026");
         let mut renderer = renderer(&wm);
         let damage = wm.take_damage();
         renderer.render(&wm, &damage);
@@ -2677,8 +2791,8 @@ mod tests {
         assert_matches_full_redraw(&wm, &twice);
     }
 
-    fn app(name: &str, comment: Option<&str>) -> crate::apps::AppEntry {
-        crate::apps::AppEntry {
+    fn app(name: &str, comment: Option<&str>) -> AppEntry {
+        AppEntry {
             id: name.to_lowercase(),
             name: name.to_owned(),
             comment: comment.map(str::to_owned),
@@ -2687,7 +2801,7 @@ mod tests {
             is_browser: false,
             icon: None,
             icon_name: None,
-            ..crate::apps::AppEntry::default()
+            ..AppEntry::default()
         }
     }
 
@@ -2822,7 +2936,7 @@ mod tests {
             wm.set_app_id(id, "chromium");
             let red = ColorU8::from_rgba(220, 20, 20, 255);
             wm.commit_client_buffer(id, solid_buffer(2000, 2000, red), &[]);
-            let chromium = crate::apps::AppEntry {
+            let chromium = AppEntry {
                 icon: Some(Arc::new(solid_buffer(48, 48, blue))),
                 ..app("Chromium", Some("Browse the web"))
             };
@@ -3211,7 +3325,7 @@ mod tests {
     fn the_mode_pill_and_the_clock_stand_apart_in_both_schemes() {
         for scheme in [ColorScheme::Light, ColorScheme::Dark] {
             let mut wm = WindowManager::new(800, 600, Theme::Mode(scheme), SeatMode::Agent);
-            wm.set_clock("09:41");
+            wm.set_clock("09:41", "Friday, 11 December 2026");
             let mut incremental = renderer(&wm);
             let damage = wm.take_damage();
             incremental.render(&wm, &damage);

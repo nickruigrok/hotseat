@@ -102,6 +102,7 @@ fn layout(slots: &[(&str, [u16; 2])]) -> DesktopLayout {
             .iter()
             .map(|&(name, cell)| (name.to_owned(), cell))
             .collect::<BTreeMap<_, _>>(),
+        pinned_apps: Vec::new(),
     }
 }
 

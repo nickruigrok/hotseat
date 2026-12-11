@@ -12,6 +12,7 @@ use super::{
 };
 use crate::apps::AppEntry;
 use crate::damage::Rect;
+use crate::files_app::Properties;
 use crate::mime::MimeApps;
 use crate::shell::desktop::{DesktopItem, DesktopKind};
 use crate::shell::text::TextRenderer;
@@ -19,7 +20,7 @@ use crate::ui::draw::{BODY, CAPTION};
 use crate::ui::icons::{AppIcon, Glyph};
 use crate::ui::motion::FAST;
 use crate::ui::open_with::OpenWith;
-use crate::ui::widgets::{MENU_MARGIN, MENU_PADDING, MENU_WIDTH, MenuEntry};
+use crate::ui::widgets::{MENU_MARGIN, MENU_PADDING, MENU_WIDTH, MenuEntry, TOOLTIP_DWELL};
 
 const DIR: &str = "/home/seat/Desktop";
 
@@ -477,11 +478,13 @@ fn the_desktops_context_menu_makes_folders_opens_files_and_refreshes() {
         desk.lines(),
         [
             MenuLine::Item(MenuCommand::NewFolder),
+            MenuLine::Item(MenuCommand::NewTextFile),
             MenuLine::Divider,
             MenuLine::Item(MenuCommand::SortBy),
             MenuLine::Item(MenuCommand::CleanUp),
             MenuLine::Divider,
             MenuLine::Item(MenuCommand::OpenInFiles),
+            MenuLine::Item(MenuCommand::OpenInTerminal),
             MenuLine::Item(MenuCommand::Refresh),
             MenuLine::Divider,
             MenuLine::Item(MenuCommand::Appearance),
@@ -501,8 +504,18 @@ fn the_desktops_context_menu_makes_folders_opens_files_and_refreshes() {
     assert!(desk.wm.context_menu().is_none());
     desk.right_click(EMPTY);
     assert_eq!(
+        desk.pick(MenuCommand::NewTextFile),
+        Some(ShellAction::DesktopNewTextFile)
+    );
+    desk.right_click(EMPTY);
+    assert_eq!(
         desk.pick(MenuCommand::OpenInFiles),
         Some(ShellAction::OpenDesktopFolder(PathBuf::from(DIR)))
+    );
+    desk.right_click(EMPTY);
+    assert_eq!(
+        desk.pick(MenuCommand::OpenInTerminal),
+        Some(ShellAction::OpenTerminal(PathBuf::from(DIR)))
     );
     desk.right_click(EMPTY);
     assert_eq!(
@@ -528,6 +541,7 @@ fn the_desktops_context_menu_makes_folders_opens_files_and_refreshes() {
     desk.right_click(EMPTY);
     desk.key("ArrowDown");
     desk.key("ArrowDown");
+    desk.key("ArrowDown");
     assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::SortBy)));
     desk.key("ArrowDown");
     desk.key("ArrowDown");
@@ -548,13 +562,23 @@ fn an_icons_context_menu_opens_renames_and_deletes_it() {
         [
             MenuLine::Item(MenuCommand::Open),
             MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Cut),
+            MenuLine::Item(MenuCommand::Copy),
+            MenuLine::Divider,
             MenuLine::Item(MenuCommand::Rename),
             MenuLine::Item(MenuCommand::MoveToTrash),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Properties),
         ]
     );
     assert_eq!(
         desk.pick(MenuCommand::Open),
         Some(ShellAction::OpenDesktopFile(path("photo.png")))
+    );
+    desk.right_click(desk.icon(3));
+    assert_eq!(
+        desk.pick(MenuCommand::Properties),
+        Some(ShellAction::DesktopProperties("photo.png".to_owned()))
     );
     desk.right_click(desk.icon(3));
     assert_eq!(
@@ -573,12 +597,53 @@ fn an_icons_context_menu_opens_renames_and_deletes_it() {
         [
             MenuLine::Item(MenuCommand::Open),
             MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Cut),
+            MenuLine::Item(MenuCommand::Copy),
+            MenuLine::Divider,
             MenuLine::Item(MenuCommand::MoveToTrash),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Properties),
         ]
     );
     assert_eq!(
         desk.pick(MenuCommand::Open),
         Some(ShellAction::LaunchApp(app("editor", "Text Editor")))
+    );
+
+    // A folder opens in a terminal too.
+    desk.right_click(desk.icon(0));
+    assert_eq!(
+        desk.lines(),
+        [
+            MenuLine::Item(MenuCommand::Open),
+            MenuLine::Item(MenuCommand::OpenInTerminal),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Cut),
+            MenuLine::Item(MenuCommand::Copy),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Rename),
+            MenuLine::Item(MenuCommand::MoveToTrash),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Properties),
+        ]
+    );
+    assert_eq!(
+        desk.pick(MenuCommand::OpenInTerminal),
+        Some(ShellAction::OpenTerminal(path("Projects")))
+    );
+
+    // A link to a folder doesn't: a terminal never opens through one.
+    let linked = DesktopItem {
+        link: true,
+        ..item("Linked", DesktopKind::Folder)
+    };
+    desk.wm.set_desktop(PathBuf::from(DIR), vec![linked]);
+    desk.right_click(desk.icon(0));
+    assert!(desk.lines().contains(&MenuLine::Item(MenuCommand::Open)));
+    assert!(
+        !desk
+            .lines()
+            .contains(&MenuLine::Item(MenuCommand::OpenInTerminal))
     );
 }
 
@@ -692,8 +757,13 @@ fn a_files_apps_open_it_from_a_submenu_and_its_page_shows_its_default_app() {
             MenuLine::Item(MenuCommand::Open),
             MenuLine::Item(MenuCommand::OpenWith),
             MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Cut),
+            MenuLine::Item(MenuCommand::Copy),
+            MenuLine::Divider,
             MenuLine::Item(MenuCommand::Rename),
             MenuLine::Item(MenuCommand::MoveToTrash),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Properties),
         ]
     );
     assert!(!desk.open_with().is_open(), "shut until pointed at");
@@ -862,7 +932,7 @@ fn the_keys_open_and_walk_the_open_with_submenu() {
     desk.key("ArrowUp");
     desk.key("ArrowLeft");
     desk.key("ArrowDown");
-    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::Rename)));
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::Cut)));
     desk.key("Escape");
     assert_eq!(desk.wm.context_menu(), None);
 }
@@ -1262,6 +1332,112 @@ fn desktop_focus_tracks_window_lifecycle_and_damages_selected_tile() {
     );
 }
 
+/// What the Properties card shows of `notes.md`.
+fn notes_properties() -> Properties {
+    Properties {
+        name: "notes.md".to_owned(),
+        kind: "MD document".to_owned(),
+        location: DIR.to_owned(),
+        size: "5 bytes".to_owned(),
+        modified: "12 Mar 2026, 07:20".to_owned(),
+        permissions: "rw-r--r--".to_owned(),
+    }
+}
+
+#[test]
+fn alt_enter_asks_for_the_selected_icons_properties_but_not_the_trashs() {
+    let mut desk = Desk::new(Theme::default(), trash_items(true));
+    desk.click(desk.icon(1));
+    assert_eq!(
+        desk.chord(&["AltLeft"], "Enter"),
+        Some(ShellAction::DesktopProperties("notes.md".to_owned()))
+    );
+    desk.click(desk.icon(0));
+    assert_eq!(desk.chord(&["AltLeft"], "Enter"), None);
+    desk.click(EMPTY);
+    assert_eq!(desk.chord(&["AltLeft"], "Enter"), None, "nothing selected");
+}
+
+#[test]
+fn the_properties_card_sits_mid_screen_and_takes_every_key_and_press_until_dismissed() {
+    let mut desk = Desk::new(Theme::default(), trash_items(false));
+    let show = |desk: &mut Desk| {
+        desk.wm.show_desktop_properties(notes_properties());
+        desk.wm.desktop_properties().map(|(_, layout)| layout)
+    };
+    let layout = show(&mut desk).expect("shown");
+    let (width, height) = desk.wm.size();
+    let card = layout.card;
+    assert_eq!(
+        (card.x() + card.width() / 2, card.y() + card.height() / 2),
+        (width / 2, height / 2),
+        "centered on the screen"
+    );
+    assert!(card.contains(layout.close.x(), layout.close.y()));
+    assert!(
+        desk.wm
+            .take_damage()
+            .iter()
+            .any(|rect| rect.intersect(card) == Some(card)),
+        "drawn"
+    );
+    let shown = |desk: &Desk| {
+        desk.wm
+            .desktop_properties()
+            .map(|(properties, _)| properties.clone())
+    };
+    assert_eq!(shown(&desk), Some(notes_properties()));
+
+    // Other keys and presses on the card reach nothing beneath.
+    assert_eq!(desk.key("Delete"), None);
+    assert_eq!(desk.click((card.x() + 20, card.y() + 20)), None);
+    assert_eq!(shown(&desk), Some(notes_properties()));
+    // Escape, Enter, Close and a press off it each dismiss it, the last
+    // selecting nothing beneath.
+    desk.key("Escape");
+    assert_eq!(shown(&desk), None);
+    show(&mut desk);
+    desk.key("Enter");
+    assert_eq!(shown(&desk), None);
+    show(&mut desk);
+    desk.click((layout.close.x() + 5, layout.close.y() + 5));
+    assert_eq!(shown(&desk), None);
+    show(&mut desk);
+    assert_eq!(desk.click(desk.icon(1)), None);
+    assert_eq!(shown(&desk), None);
+    assert_eq!(desk.selected(), None);
+    // Taken over, it closes.
+    show(&mut desk);
+    desk.wm.reset_input();
+    assert_eq!(shown(&desk), None);
+}
+
+#[test]
+fn nothing_beneath_the_properties_card_lights_up_or_shows_a_tooltip() {
+    let mut desk = Desk::new(Theme::default(), trash_items(false));
+    let clock = desk
+        .wm
+        .taskbar_layout()
+        .and_then(|layout| layout.clock)
+        .expect("a clock");
+    let (x, y) = (
+        u16::try_from(clock.x() + 4).expect("x"),
+        u16::try_from(clock.y() + 4).expect("y"),
+    );
+    desk.input(&InputEvent::PointerMove { x, y });
+    assert!(desk.wm.hover().is_some(), "lit before the card shows");
+    desk.wm.show_desktop_properties(notes_properties());
+    assert_eq!(desk.wm.hover(), None, "put out by the card");
+    desk.input(&InputEvent::PointerMove { x: x + 1, y });
+    assert_eq!(desk.wm.hover(), None);
+    assert_eq!(desk.wm.cursor(), "default");
+    desk.wm.tick(desk.now + TOOLTIP_DWELL);
+    assert_eq!(desk.wm.tooltip(), None, "no tooltip over the card");
+    desk.key("Escape");
+    desk.input(&InputEvent::PointerMove { x, y });
+    assert!(desk.wm.hover().is_some(), "lit again once it goes");
+}
+
 /// The Trash, `full` or not, first, then a file.
 fn trash_items(full: bool) -> Vec<DesktopItem> {
     vec![
@@ -1288,6 +1464,12 @@ fn the_trash_sits_top_left_opens_in_files_and_keeps_its_name() {
     assert_eq!(desk.key("Enter"), Some(ShellAction::OpenTrash));
     assert_eq!(desk.key("F2"), None);
     assert!(desk.wm.desktop_rename().is_none(), "it keeps its name");
+    let (x, y) = desk.icon(0);
+    assert_eq!(
+        desk.wm.desktop_drop_target(x, y),
+        Some(DesktopDrop::Trash),
+        "files dropped on it go to the Trash"
+    );
     assert_eq!(desk.key("Delete"), None);
     assert_eq!(desk.chord(&["ShiftLeft"], "Delete"), None);
     assert!(desk.wm.context_menu().is_none(), "and is never deleted");
@@ -1347,7 +1529,7 @@ fn heading_diagonally_for_the_submenu_keeps_it_open_across_other_items() {
     let mut desk = handler_desk();
     desk.right_click(desk.icon(2));
     let trigger = desk.row(MenuCommand::OpenWith);
-    let rename = desk.row(MenuCommand::Rename);
+    let cut = desk.row(MenuCommand::Cut);
     let right = desk.wm.context_menu().expect("a menu").rect.right();
     let mut now = desk.now;
     glide(
@@ -1359,21 +1541,21 @@ fn heading_diagonally_for_the_submenu_keeps_it_open_across_other_items() {
     glide(
         &mut desk,
         &mut now,
-        (right - 12, rename.y() + rename.height() / 2),
+        (right - 12, cut.y() + cut.height() / 2),
     );
     assert!(
         desk.open_with().is_open(),
-        "on its way, Rename doesn't shut it"
+        "on its way, Cut doesn't shut it"
     );
     assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::OpenWith)));
     now += Duration::from_millis(400);
     glide(
         &mut desk,
         &mut now,
-        (right - 13, rename.y() + rename.height() / 2),
+        (right - 13, cut.y() + cut.height() / 2),
     );
     assert!(!desk.open_with().is_open());
-    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::Rename)));
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::Cut)));
 }
 
 /// A context menu fades in rising into place, and fades out where it was
@@ -1401,4 +1583,63 @@ fn a_context_menu_fades_in_and_out() {
     assert!(fading > 0.0 && fading < 1.0, "{fading}");
     assert!(!desk.wm.tick(later + FAST));
     assert!(desk.wm.drawn_context_menu().is_none());
+}
+
+#[test]
+fn icons_cut_or_copied_fade_while_cut_and_paste_shows_while_the_clipboard_holds_files() {
+    let mut desk = Desk::new(Theme::default(), items());
+    let paste = MenuLine::Item(MenuCommand::Paste);
+    desk.right_click(EMPTY);
+    assert!(!desk.lines().contains(&paste), "nothing to paste");
+    desk.key("Escape");
+
+    desk.click(desk.icon(2));
+    let notes = vec!["notes.md".to_owned()];
+    assert_eq!(
+        desk.chord(&["ControlLeft"], "KeyX"),
+        Some(ShellAction::DesktopCopy {
+            names: notes.clone(),
+            cut: true
+        })
+    );
+    assert_eq!(
+        desk.chord(&["ControlLeft"], "KeyC"),
+        Some(ShellAction::DesktopCopy {
+            names: notes.clone(),
+            cut: false
+        })
+    );
+    desk.right_click(desk.icon(2));
+    assert_eq!(
+        desk.pick(MenuCommand::Cut),
+        Some(ShellAction::DesktopCopy {
+            names: notes,
+            cut: true
+        })
+    );
+
+    // The compositor says what the clipboard holds: a cut from here fades.
+    desk.wm.take_damage();
+    desk.wm
+        .set_clipboard_files(&[path("notes.md"), PathBuf::from("/elsewhere/a")], true);
+    assert!(desk.wm.desktop_cut(2));
+    assert!(!desk.wm.desktop_cut(3));
+    assert!(!desk.wm.take_damage().is_empty(), "the faded icon draws");
+    desk.right_click(EMPTY);
+    assert!(desk.lines().contains(&paste));
+    assert_eq!(
+        desk.pick(MenuCommand::Paste),
+        Some(ShellAction::DesktopPaste)
+    );
+    assert_eq!(
+        desk.chord(&["ControlLeft"], "KeyV"),
+        Some(ShellAction::DesktopPaste)
+    );
+
+    // Copied, nothing fades; emptied, Paste goes.
+    desk.wm.set_clipboard_files(&[path("notes.md")], false);
+    assert!(!desk.wm.desktop_cut(2));
+    desk.wm.set_clipboard_files(&[], false);
+    desk.right_click(EMPTY);
+    assert!(!desk.lines().contains(&paste));
 }

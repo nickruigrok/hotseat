@@ -128,6 +128,14 @@ in_root useradd --uid "$SEAT_UID" --user-group --create-home \
   --home-dir /home/seat --shell /usr/sbin/nologin seat
 
 install -m 0755 "$guest" "$root/sbin/hotseat-guest"
+# Apps open files and web pages through the desktop: a file with its default
+# app, an http or https address in the Seat's browser.
+install -d -m 0755 "$root/usr/local/bin"
+cat <<'EOF' >"$root/usr/local/bin/xdg-open"
+#!/bin/sh
+exec /sbin/hotseat-guest open "$@"
+EOF
+chmod 0755 "$root/usr/local/bin/xdg-open"
 
 # `seat` may run anything as root with sudo, keeping the Seat's egress proxy:
 # hotseat-guest's app container bounds what that root can reach, and keeps

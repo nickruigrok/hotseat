@@ -14,6 +14,12 @@
 //!   Seat's browser when nothing else opens it), or, with `"appId":…`,
 //!   with that one of the apps that open it, and answers the
 //!   [`ShellInfo`].
+//! - `{"type":"open_url","url":…}` opens the `http` or `https` address
+//!   `url` in the Seat's browser, with its flags, and answers the
+//!   [`ShellInfo`].
+//! - `{"type":"open_terminal","path":…}` opens a terminal in the folder at
+//!   the absolute `path`, a real folder in the apps' home, and answers the
+//!   [`ShellInfo`].
 //! - `{"type":"handlers","path":…}` answers the apps that open the file
 //!   at the absolute `path`, its default first ([`FileHandler`]).
 //! - `{"type":"set_default_handler","path":…,"appId":…}` makes that one
@@ -22,9 +28,10 @@
 //!   answers the [`ShellInfo`].
 //!
 //! It changes only how the desktop looks, hands the person a file, opens
-//! one and remembers which app opens which: never egress, who drives,
-//! other files or secrets. The socket is the apps' user's alone, and a
-//! connection that sits idle is closed; [`ShellClient`] connects again.
+//! one, a web page or a terminal, and remembers which app opens which:
+//! never egress, who drives, other files or secrets. The socket is the
+//! apps' user's alone, and a connection that sits idle is closed;
+//! [`ShellClient`] connects again.
 //!
 //! # Precedence
 //!
@@ -58,6 +65,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::init::SeatUser;
 pub use crate::mime::FileHandler;
+use crate::open::WebUrl;
 
 /// The socket's name in the runtime directory.
 pub const SOCKET_NAME: &str = "hotseat-shell.sock";
@@ -111,7 +119,8 @@ pub enum ShellRequest {
         /// Its path in the files directory.
         path: String,
     },
-    /// Opens a file with its default app, or the one `app_id` names.
+    /// Opens a file with its default app, or the one `app_id` names; a
+    /// folder, with none named, opens in Files.
     Open {
         /// Its absolute path.
         path: PathBuf,
@@ -119,6 +128,16 @@ pub enum ShellRequest {
         /// that open it; its default app when there is none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_id: Option<String>,
+    },
+    /// Opens a web page in the Seat's browser.
+    OpenUrl {
+        /// Its address, checked as it is read.
+        url: WebUrl,
+    },
+    /// Opens a terminal in a folder.
+    OpenTerminal {
+        /// Its absolute path, in the apps' home.
+        path: PathBuf,
     },
     /// The apps that open a file, its default first.
     Handlers {
@@ -710,6 +729,28 @@ mod tests {
                 app_id: "viewer".to_owned()
             }
         );
+        assert_eq!(
+            open(r#"{"type":"open_terminal","path":"/home/seat/Files"}"#),
+            ShellRequest::OpenTerminal {
+                path: "/home/seat/Files".into()
+            }
+        );
+        let page = ShellRequest::OpenUrl {
+            url: WebUrl::try_from("https://example.com/a".to_owned()).expect("valid"),
+        };
+        let json = serde_json::json!({ "type": "open_url", "url": "https://example.com/a" });
+        assert_eq!(serde_json::to_value(&page).expect("json"), json);
+        assert_eq!(open(&json.to_string()), page);
+        for refused in [
+            r#"{"type":"open_url","url":"file:///etc/passwd"}"#,
+            r#"{"type":"open_url","url":"javascript:alert(1)"}"#,
+            r#"{"type":"open_url","url":"https://"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ShellRequest>(refused).is_err(),
+                "{refused}"
+            );
+        }
         let default_open = ShellRequest::Open {
             path: "/a.pdf".into(),
             app_id: None,

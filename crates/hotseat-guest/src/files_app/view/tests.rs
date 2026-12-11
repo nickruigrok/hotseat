@@ -132,6 +132,63 @@ fn type_text(view: &mut FilesView, text: &str) {
     }
 }
 
+/// The clipboard the views of one test share, as their windows share the
+/// compositor's: what one copies, every one pastes.
+#[derive(Default)]
+struct Board(Option<Copied>);
+
+impl Board {
+    /// Does what `view` asks of its window, and draws it again: the files
+    /// it drags out of the window.
+    fn serve(&mut self, view: &mut FilesView) -> Vec<Vec<PathBuf>> {
+        let mut drags = Vec::new();
+        while let Some(request) = view.take_request() {
+            match request {
+                Request::Copy(copied) => {
+                    let files = matches!(copied, Copied::Files { .. });
+                    self.0 = Some(copied);
+                    view.on_clipboard(files, true);
+                }
+                Request::Paste => self.paste(view),
+                Request::ClearClipboard => {
+                    self.0 = None;
+                    view.on_clipboard(false, false);
+                }
+                Request::Drag(paths) => drags.push(paths),
+                Request::Redraw => {}
+            }
+        }
+        draw(view);
+        drags
+    }
+
+    /// Pastes into `view` what the board holds.
+    fn paste(&self, view: &mut FilesView) {
+        match self.0.clone() {
+            Some(Copied::Files { cut, paths }) => view.on_paste_files(cut, paths),
+            Some(Copied::Text(text)) => view.on_paste(&text),
+            None => false,
+        };
+    }
+
+    /// Tells `view`, which didn't copy it, what the board holds.
+    fn show(&self, view: &mut FilesView) {
+        view.on_clipboard(matches!(self.0, Some(Copied::Files { .. })), false);
+        draw(view);
+    }
+
+    /// Presses `key` in `view` as its window does: Ctrl+V the view leaves
+    /// pastes.
+    fn key(&mut self, view: &mut FilesView, key: u32, modifiers: u32) {
+        let took = view.on_key(key, true, modifiers);
+        view.on_key(key, false, modifiers);
+        if !took && key == KEY_V && modifiers & CONTROL != 0 {
+            self.paste(view);
+        }
+        self.serve(view);
+    }
+}
+
 /// The row of `name`, as a click target.
 fn row(view: &FilesView, name: &str) -> Action {
     Action::Row(view.position(OsStr::new(name)).expect("shown"))
@@ -268,29 +325,31 @@ fn new_folders_and_renames_change_the_disk_but_never_overwrite() {
 #[test]
 fn copies_never_overwrite_moves_move_and_folders_never_paste_into_themselves() {
     let home = Home::new();
+    let mut board = Board::default();
     let mut view = home.view(&["a.txt", "dest/"]);
     click_row(&mut view, "a.txt", 0);
-    key(&mut view, KEY_C, CONTROL);
-    key(&mut view, KEY_V, CONTROL);
+    board.key(&mut view, KEY_C, CONTROL);
+    board.key(&mut view, KEY_V, CONTROL);
     assert!(home.files().join("a 2.txt").is_file());
     assert_eq!(selected(&view), ["a 2.txt"], "the copy is selected");
-    key(&mut view, KEY_C, CONTROL | SHIFT);
-    let copied = view.take_clipboard().expect("paths copied");
-    assert_eq!(copied, home.files().join("a 2.txt").to_string_lossy());
+    board.key(&mut view, KEY_C, CONTROL | SHIFT);
+    let path = home.files().join("a 2.txt").to_string_lossy().into_owned();
+    assert_eq!(board.0, Some(Copied::Text(path)), "the path, as text");
 
     click_row(&mut view, "a.txt", 0);
-    key(&mut view, KEY_X, CONTROL);
+    board.key(&mut view, KEY_X, CONTROL);
     click_row(&mut view, "dest", 0);
     key(&mut view, KEY_ENTER, 0);
-    key(&mut view, KEY_V, CONTROL);
+    board.key(&mut view, KEY_V, CONTROL);
     assert!(home.files().join("dest/a.txt").is_file());
     assert!(!home.files().join("a.txt").exists());
-    assert!(view.clipboard.is_none(), "a cut pastes once");
+    assert_eq!(board.0, None, "a cut pastes once");
+    assert_eq!(view.clipboard, Clipboard::NoFiles);
 
     key(&mut view, KEY_BACKSPACE, 0);
-    key(&mut view, KEY_C, CONTROL);
+    board.key(&mut view, KEY_C, CONTROL);
     key(&mut view, KEY_ENTER, 0);
-    key(&mut view, KEY_V, CONTROL);
+    board.key(&mut view, KEY_V, CONTROL);
     assert_eq!(
         view.notice.as_deref(),
         Some("Can't put a folder into itself.")
@@ -301,9 +360,10 @@ fn copies_never_overwrite_moves_move_and_folders_never_paste_into_themselves() {
 #[test]
 fn text_pastes_into_the_search_and_a_rename_and_files_paste_into_the_list() {
     let home = Home::new();
+    let mut board = Board::default();
     let mut view = home.view(&["alpha.txt", "beta.md"]);
     click_row(&mut view, "alpha.txt", 0);
-    key(&mut view, KEY_C, CONTROL);
+    board.key(&mut view, KEY_C, CONTROL);
 
     // In the search, Ctrl+V is left to the window, which pastes its text.
     key(&mut view, KEY_F, CONTROL);
@@ -323,9 +383,72 @@ fn text_pastes_into_the_search_and_a_rename_and_files_paste_into_the_list() {
     assert!(!home.files().join("alpha 2.txt").exists(), "no file pasted");
 
     // In the list, Ctrl+V pastes the files copied, and text goes nowhere.
-    key(&mut view, KEY_V, CONTROL);
+    board.key(&mut view, KEY_V, CONTROL);
     assert!(home.files().join("alpha 2.txt").is_file());
     assert!(!view.on_paste("text"));
+
+    // Files pasted in a field paste as their paths.
+    key(&mut view, KEY_F, CONTROL);
+    board.key(&mut view, KEY_V, CONTROL);
+    assert_eq!(
+        view.search.text(),
+        home.files().join("alpha.txt").to_string_lossy()
+    );
+}
+
+#[test]
+fn files_cut_in_one_window_paste_in_another_and_fade_until_the_clipboard_moves_on() {
+    let home = Home::new();
+    let mut board = Board::default();
+    let mut from = home.view(&["a.txt", "b.txt", "Inbox/"]);
+    let mut to = home.view(&[]);
+    to.go(home.files().join("Inbox"), History::Push);
+    draw(&mut to);
+    let faded = |view: &FilesView, name: &str| view.clipboard.is_cut(&view.dir.join(name));
+
+    let background = center(&to, Action::Background);
+    right_click(&mut to, background);
+    assert!(!menu_items(&to).contains(&Item::Paste), "nothing to paste");
+    key(&mut to, KEY_ESC, 0);
+
+    click_row(&mut from, "a.txt", 0);
+    click_row(&mut from, "b.txt", CONTROL);
+    board.key(&mut from, KEY_X, CONTROL);
+    assert!(faded(&from, "a.txt") && faded(&from, "b.txt"));
+    let cut = vec![home.files().join("a.txt"), home.files().join("b.txt")];
+    assert_eq!(
+        board.0,
+        Some(Copied::Files {
+            cut: true,
+            paths: cut
+        })
+    );
+
+    board.show(&mut to);
+    right_click(&mut to, background);
+    assert!(menu_items(&to).contains(&Item::Paste));
+    let paste = menu_line(&to, Item::Paste);
+    click(&mut to, paste);
+    board.serve(&mut to);
+    assert!(home.files().join("Inbox/a.txt").is_file());
+    assert!(home.files().join("Inbox/b.txt").is_file());
+    assert!(!home.files().join("a.txt").exists());
+    assert_eq!(board.0, None, "a cut paste empties the clipboard");
+
+    // The window that cut hears its cut is gone: nothing fades.
+    board.show(&mut from);
+    assert_eq!(from.clipboard, Clipboard::NoFiles);
+
+    // A copy pastes as often as asked.
+    click_row(&mut to, "a.txt", 0);
+    board.key(&mut to, KEY_C, CONTROL);
+    assert!(!faded(&to, "a.txt"), "a copy never fades");
+    board.show(&mut from);
+    board.key(&mut from, KEY_V, CONTROL);
+    board.key(&mut from, KEY_V, CONTROL);
+    assert!(home.files().join("a.txt").is_file());
+    assert!(home.files().join("a 2.txt").is_file());
+    assert!(home.files().join("Inbox/a.txt").is_file());
 }
 
 #[test]
@@ -1025,33 +1148,35 @@ fn nothing_drops_into_itself_or_trashes_what_holds_the_trash() {
     std::os::unix::fs::symlink(home.files().join("Inbox/deep"), home.files().join("Link"))
         .expect("symlink");
     view.refresh();
-    let names = |names: &[&str]| -> Vec<OsString> { names.iter().map(OsString::from).collect() };
+    let names = |view: &FilesView, names: &[&str]| -> Vec<PathBuf> {
+        names.iter().map(|name| view.dir.join(name)).collect()
+    };
     let (files, trash) = (Action::Place(Place::Files), Action::Place(Place::Trash));
     let link = row(&view, "Link");
     assert_eq!(
-        view.drop_target(Some(link), &names(&["Inbox"])),
+        view.drop_target(Some(link), &names(&view, &["Inbox"])),
         None,
         "into itself, linked"
     );
     assert_eq!(
-        view.drop_target(Some(files), &names(&["Inbox"])),
+        view.drop_target(Some(files), &names(&view, &["Inbox"])),
         None,
         "already there"
     );
 
     click(&mut view, Action::Place(Place::Home));
     assert_eq!(
-        view.drop_target(Some(files), &names(&["Files"])),
+        view.drop_target(Some(files), &names(&view, &["Files"])),
         None,
         "onto itself"
     );
     assert_eq!(
-        view.drop_target(Some(trash), &names(&[".local"])),
+        view.drop_target(Some(trash), &names(&view, &[".local"])),
         None,
         "holds the Trash"
     );
     assert_eq!(
-        view.drop_target(Some(trash), &names(&["Files"])),
+        view.drop_target(Some(trash), &names(&view, &["Files"])),
         Some(Target::Trash)
     );
 
@@ -1059,7 +1184,7 @@ fn nothing_drops_into_itself_or_trashes_what_holds_the_trash() {
     click_row(&mut view, "Inbox", 0);
     key(&mut view, KEY_ENTER, 0);
     assert_eq!(
-        view.drop_target(Some(Action::Crumb(1)), &names(&["deep"])),
+        view.drop_target(Some(Action::Crumb(1)), &names(&view, &["deep"])),
         Some(Target::Folder(home.files())),
         "out to a folder holding it"
     );
@@ -1337,4 +1462,507 @@ fn the_cursor_shows_a_drag_and_where_it_would_drop() {
     assert_eq!(view.cursor(), "no-drop", "a file takes nothing");
     view.on_pointer(PointerEvent::Release { x, y });
     assert_eq!(view.cursor(), "default");
+}
+
+/// The window as drawn now, at 1x.
+fn pixels(view: &mut FilesView) -> Vec<u8> {
+    let (width, height) = super::super::WINDOW_SIZE;
+    let mut pixmap = Pixmap::new(width, height).expect("pixmap");
+    let mut labels = LabelCache::new(TextRenderer::bitmap());
+    view.render(&mut pixmap, &mut labels, width, height);
+    pixmap.take()
+}
+
+#[test]
+fn a_toolbar_button_shows_its_tooltip_once_the_pointer_rests_on_it() {
+    let home = Home::new();
+    let mut view = home.view(&["notes.txt"]);
+    assert_eq!(view.deadline(), None, "idle: nothing waits");
+
+    let (x, y) = center(&view, Action::NewFolder);
+    view.on_pointer(PointerEvent::Motion { x, y });
+    let due = view.deadline().expect("it waits");
+    let before = pixels(&mut view);
+    let early = due
+        .checked_sub(Duration::from_millis(1))
+        .expect("a moment before");
+    assert!(!view.on_deadline(early));
+    assert_eq!(view.tooltip.shown(), None, "not before the dwell");
+    assert!(view.on_deadline(due), "drawn again");
+    assert_eq!(view.tooltip.shown(), Some(Action::NewFolder));
+    assert_eq!(view.tooltip_text(Action::NewFolder), Some("New folder"));
+    assert_eq!(view.deadline(), None);
+    assert_ne!(pixels(&mut view), before, "the tooltip shows");
+
+    // A press puts it away, and resting on still doesn't bring it back.
+    view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    assert_eq!(view.tooltip.shown(), None);
+    view.on_pointer(PointerEvent::Release { x, y });
+    view.on_pointer(PointerEvent::Motion { x: x + 1, y });
+    assert_eq!(view.deadline(), None);
+
+    // Waiting on another button, a key ends the wait, and moving off does.
+    let (x, y) = center(&view, Action::ToggleHidden);
+    view.on_pointer(PointerEvent::Motion { x, y });
+    assert!(view.deadline().is_some());
+    view.on_key(KEY_DOWN, true, 0);
+    assert_eq!(view.deadline(), None);
+    view.on_pointer(PointerEvent::Motion {
+        x: x - 200,
+        y: y + 200,
+    });
+    view.on_pointer(PointerEvent::Motion { x, y });
+    assert_eq!(
+        view.tooltip_text(Action::ToggleHidden),
+        Some("Show hidden files")
+    );
+    assert!(view.deadline().is_some());
+    view.on_pointer(PointerEvent::Leave);
+    assert_eq!(view.deadline(), None);
+
+    // A key the view leaves to its window, such as Ctrl+V in the search
+    // field, still does after putting a tooltip away, which is drawn away.
+    click(&mut view, Action::SearchField);
+    let (x, y) = center(&view, Action::NewFolder);
+    view.on_pointer(PointerEvent::Motion { x, y });
+    let due = view.deadline().expect("it waits");
+    view.on_deadline(due);
+    assert_eq!(view.tooltip.shown(), Some(Action::NewFolder));
+    assert!(!view.on_key(KEY_V, true, CONTROL), "left to the window");
+    assert_eq!(view.tooltip.shown(), None);
+    assert_eq!(view.take_request(), Some(Request::Redraw));
+}
+
+/// The path field's text, while it is open.
+fn path_field(view: &FilesView) -> Option<&str> {
+    view.path.as_ref().map(TextField::text)
+}
+
+/// Types `text` into the path field Ctrl+L opens, and presses Enter.
+fn go_to(view: &mut FilesView, text: &str) {
+    key(view, KEY_L, CONTROL);
+    type_text(view, text);
+    key(view, KEY_ENTER, 0);
+}
+
+#[test]
+fn ctrl_l_or_a_click_after_the_breadcrumbs_types_where_to_go() {
+    let home = Home::new();
+    let mut view = home.view(&["Reports/2026/", "notes.txt"]);
+    key(&mut view, KEY_L, CONTROL);
+    let field = view.path.as_ref().expect("the path field");
+    assert_eq!(field.text(), home.files().to_string_lossy());
+    assert_eq!(field.selection(), 0..field.text().len(), "all selected");
+    // Typed over it, `~` is the home, and Enter goes there.
+    type_text(&mut view, "~/Files/Reports");
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(view.dir, home.files().join("Reports"));
+    assert_eq!(path_field(&view), None, "the breadcrumbs again");
+
+    // What isn't a folder says so, and the field stays to fix it.
+    go_to(&mut view, "~/Nowhere");
+    assert_eq!(
+        view.notice.as_deref(),
+        Some("\"~/Nowhere\" isn't a folder.")
+    );
+    assert_eq!(path_field(&view), Some("~/Nowhere"));
+    key(&mut view, KEY_ESC, 0);
+    assert_eq!(path_field(&view), None, "Escape gives it up");
+    assert_eq!(view.dir, home.files().join("Reports"));
+    go_to(&mut view, "../notes.txt");
+    assert_eq!(
+        view.notice.as_deref(),
+        Some("\"../notes.txt\" isn't a folder.")
+    );
+    key(&mut view, KEY_ESC, 0);
+    // Nor does Files go out of the home.
+    go_to(&mut view, "/");
+    assert_eq!(
+        view.notice.as_deref(),
+        Some("\"/\" is outside the home folder.")
+    );
+    key(&mut view, KEY_ESC, 0);
+    go_to(&mut view, "~/../..");
+    assert_eq!(path_field(&view), Some("~/../.."));
+    key(&mut view, KEY_ESC, 0);
+    // A relative path goes from the folder shown.
+    go_to(&mut view, "./2026");
+    assert_eq!(view.dir, home.files().join("Reports/2026"));
+    assert_eq!(view.notice, None);
+    go_to(&mut view, "~");
+    assert_eq!(view.dir, home.0);
+    // The folder shown only closes the field, adding no step back.
+    let back = view.back.len();
+    go_to(&mut view, "~");
+    assert_eq!(path_field(&view), None);
+    assert_eq!(
+        (view.dir.as_path(), view.back.len()),
+        (home.0.as_path(), back)
+    );
+
+    // The room after the breadcrumbs opens it too; a click elsewhere
+    // gives it up.
+    click(&mut view, Action::PathBar);
+    assert_eq!(path_field(&view), Some(home.0.to_string_lossy().as_ref()));
+    click(&mut view, Action::Background);
+    assert_eq!(path_field(&view), None);
+    assert_eq!(view.dir, home.0);
+}
+
+#[test]
+fn the_lists_menu_makes_a_text_file_to_name_and_opens_a_terminal_where_it_is() {
+    let home = Home::new();
+    let (client, asked, desktop) = desktop(&home, &[]);
+    let mut view = home.view(&["Reports/"]).with_client(client);
+    let background = center(&view, Action::Background);
+    right_click(&mut view, background);
+    assert_eq!(
+        menu_items(&view),
+        [
+            Item::NewFolder,
+            Item::NewTextFile,
+            Item::OpenInTerminal,
+            Item::ToggleHidden,
+            Item::Refresh
+        ]
+    );
+    // A new text file's name is edited at once, "Untitled" selected.
+    let line = menu_line(&view, Item::NewTextFile);
+    click(&mut view, line);
+    assert!(home.files().join("Untitled.txt").is_file());
+    let rename = view.rename.as_ref().expect("renaming");
+    assert_eq!(
+        (rename.field.text(), rename.field.selection()),
+        ("Untitled.txt", 0..8)
+    );
+    key(&mut view, KEY_ESC, 0);
+    right_click(&mut view, background);
+    let line = menu_line(&view, Item::NewTextFile);
+    click(&mut view, line);
+    type_text(&mut view, "todo");
+    key(&mut view, KEY_ENTER, 0);
+    assert!(home.files().join("todo.txt").is_file());
+    assert!(home.files().join("Untitled.txt").is_file());
+    assert!(!home.files().join("Untitled 2.txt").exists());
+
+    // The list's terminal opens in the folder shown, a folder's in it.
+    right_click(&mut view, background);
+    let line = menu_line(&view, Item::OpenInTerminal);
+    click(&mut view, line);
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::OpenTerminal { path: home.files() })
+    );
+    let at = center(&view, row(&view, "Reports"));
+    right_click(&mut view, at);
+    assert_eq!(
+        menu_items(&view),
+        [
+            Item::Open,
+            Item::OpenInTerminal,
+            Item::Cut,
+            Item::Copy,
+            Item::CopyPath,
+            Item::Rename,
+            Item::MoveToTrash,
+            Item::Properties
+        ]
+    );
+    let line = menu_line(&view, Item::OpenInTerminal);
+    click(&mut view, line);
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::OpenTerminal {
+            path: home.files().join("Reports")
+        })
+    );
+    // A file's menu has none.
+    let at = center(&view, row(&view, "todo.txt"));
+    right_click(&mut view, at);
+    assert!(!menu_items(&view).contains(&Item::OpenInTerminal));
+    key(&mut view, KEY_ESC, 0);
+
+    // Nor has a link to a folder, or a folder reached through one: a
+    // terminal never opens through a link.
+    std::os::unix::fs::symlink(home.files().join("Reports"), home.files().join("Linked"))
+        .expect("symlink");
+    view.refresh();
+    let at = center(&view, row(&view, "Linked"));
+    right_click(&mut view, at);
+    assert!(menu_items(&view).contains(&Item::Open));
+    assert!(!menu_items(&view).contains(&Item::OpenInTerminal));
+    key(&mut view, KEY_ESC, 0);
+    go_to(&mut view, "Linked");
+    assert_eq!(view.dir, home.files().join("Linked"));
+    let background = center(&view, Action::Background);
+    right_click(&mut view, background);
+    assert!(menu_items(&view).contains(&Item::NewFolder));
+    assert!(!menu_items(&view).contains(&Item::OpenInTerminal));
+    key(&mut view, KEY_ESC, 0);
+
+    drop(view);
+    desktop.join().expect("the desktop ran");
+}
+
+#[test]
+fn properties_show_a_file_and_a_folder_until_escape_enter_close_or_a_click_off_them() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new();
+    let mut view = home.view(&["Reports/a.txt", "Reports/b.txt", "notes.txt"]);
+    let notes = home.files().join("notes.txt");
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    click_row(&mut view, "notes.txt", 0);
+    key(&mut view, KEY_ENTER, ALT);
+    let properties = view.properties.clone().expect("shown");
+    let bytes = std::fs::metadata(&notes).expect("there").len();
+    assert_eq!(
+        (properties.name.as_str(), properties.kind.as_str()),
+        ("notes.txt", "TXT document")
+    );
+    assert_eq!(properties.location, home.files().to_string_lossy());
+    assert_eq!(properties.size, size_label(bytes));
+    assert_eq!(properties.permissions, "rwxr-xr-x");
+    // It takes the keys: nothing beneath moves.
+    key(&mut view, KEY_UP, 0);
+    assert_eq!(selected(&view), ["notes.txt"]);
+    key(&mut view, KEY_ESC, 0);
+    assert_eq!(view.properties, None);
+
+    // A folder's says how many items it holds.
+    let at = center(&view, row(&view, "Reports"));
+    right_click(&mut view, at);
+    let line = menu_line(&view, Item::Properties);
+    click(&mut view, line);
+    let properties = view.properties.clone().expect("shown");
+    assert_eq!(
+        (properties.kind.as_str(), properties.size.as_str()),
+        ("Folder", "2 items")
+    );
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(view.properties, None, "Enter dismisses it, opening nothing");
+    assert_eq!(view.dir, home.files());
+
+    // Its Close button and a press off it dismiss it; one on it doesn't.
+    key(&mut view, KEY_ENTER, ALT);
+    click(&mut view, Action::CloseProperties);
+    assert_eq!(view.properties, None);
+    key(&mut view, KEY_ENTER, ALT);
+    let card = view.properties_layout().expect("shown").card;
+    let on_card = (card.x() + 12, card.y() + 12);
+    view.on_pointer(PointerEvent::Press {
+        x: on_card.0,
+        y: on_card.1,
+        modifiers: 0,
+    });
+    assert!(view.properties.is_some());
+    view.on_pointer(PointerEvent::Press {
+        x: 4,
+        y: 4,
+        modifiers: 0,
+    });
+    assert_eq!(view.properties, None);
+    assert_eq!(selected(&view), ["Reports"], "the press did nothing else");
+
+    // A folder that can't be listed still shows, its size unknown.
+    let locked = home.files().join("Locked");
+    std::fs::create_dir(&locked).expect("folder");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).expect("chmod");
+    view.refresh();
+    click_row(&mut view, "Locked", 0);
+    key(&mut view, KEY_ENTER, ALT);
+    let properties = view.properties.clone();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let properties = properties.expect("shown");
+    // Root lists any folder: only another user finds it locked.
+    let size = if rustix::process::geteuid().is_root() {
+        "0 items"
+    } else {
+        "\u{2014}"
+    };
+    assert_eq!(
+        (properties.kind.as_str(), properties.size.as_str()),
+        ("Folder", size)
+    );
+    key(&mut view, KEY_ESC, 0);
+
+    // In a folder reached through a link, an item's are read too.
+    std::os::unix::fs::symlink(home.files().join("Reports"), home.files().join("Linked"))
+        .expect("symlink");
+    go_to(&mut view, "Linked");
+    click_row(&mut view, "a.txt", 0);
+    key(&mut view, KEY_ENTER, ALT);
+    let properties = view.properties.clone().expect("shown");
+    assert_eq!(
+        (properties.name.as_str(), properties.kind.as_str()),
+        ("a.txt", "TXT document")
+    );
+    assert_eq!(
+        properties.location,
+        home.files().join("Linked").to_string_lossy()
+    );
+}
+
+#[test]
+fn files_dragged_over_the_window_ring_where_they_would_drop_and_drop_there() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join(".local/share")).expect("share");
+    let mut view = home.view(&["Inbox/", "notes.txt"]);
+    let inbox = center(&view, row(&view, "Inbox"));
+    let notes = center(&view, row(&view, "notes.txt"));
+    let dropped = home.0.join("upload.png");
+    std::fs::write(&dropped, "png").expect("file");
+
+    // Another app's files are known only once dropped: no pill, and any
+    // folder takes them.
+    assert!(view.on_drag_motion(inbox.0, inbox.1, &[]));
+    draw(&mut view);
+    let over = view.dragged().expect("a drag over the window");
+    assert_eq!(over.0, inbox);
+    assert_eq!(
+        view.drop_target(view.hit_at(inbox.0, inbox.1), over.1),
+        Some(Target::Folder(home.files().join("Inbox")))
+    );
+    assert!(!view.on_drag_motion(inbox.0, inbox.1, &[]), "nowhere new");
+    assert!(view.on_drag_leave());
+    assert!(view.dragged().is_none());
+
+    // Dropped on a file's row, they land in the folder shown.
+    assert!(view.on_drop(notes.0, notes.1, vec![dropped.clone()]));
+    assert!(home.files().join("upload.png").is_file());
+    assert!(!dropped.exists());
+    assert!(view.dragged().is_none());
+
+    // The window's own files, dragged out and back, go nowhere they are,
+    // nor into themselves, but onto the Trash.
+    let own = vec![home.files().join("Inbox")];
+    let (trash, files) = (Action::Place(Place::Trash), Action::Place(Place::Files));
+    let inbox = center(&view, row(&view, "Inbox"));
+    view.on_drag_motion(inbox.0, inbox.1, &own);
+    assert_eq!(view.drop_target(view.hit_at(inbox.0, inbox.1), &own), None);
+    let at = center(&view, files);
+    assert_eq!(view.drop_target(view.hit_at(at.0, at.1), &own), None);
+    let at = center(&view, trash);
+    view.on_drag_motion(at.0, at.1, &own);
+    assert!(view.on_drop(at.0, at.1, own));
+    assert!(home.trashed().join("Inbox").is_dir());
+}
+
+#[test]
+fn files_too_many_to_take_say_so() {
+    let home = Home::new();
+    let mut view = home.view(&["notes.txt"]);
+    assert!(view.on_too_many_files());
+    assert_eq!(
+        view.notice.as_deref(),
+        Some("Couldn't take these files: too many items.")
+    );
+}
+
+#[test]
+fn rows_dragged_out_of_the_window_go_on_as_the_compositor_carries_them() {
+    let home = Home::new();
+    let mut board = Board::default();
+    let mut view = home.view(&["a.txt", "b.txt"]);
+    click_row(&mut view, "a.txt", 0);
+    click_row(&mut view, "b.txt", SHIFT);
+    let over = row(&view, "b.txt");
+    let to = start_drag(&mut view, "a.txt", over);
+    assert!(
+        board.serve(&mut view).is_empty(),
+        "inside, it stays the view's"
+    );
+    assert_eq!(
+        view.dragged().map(|(_, paths)| paths.len()),
+        Some(2),
+        "a pill says 2 items"
+    );
+
+    let (width, _) = view.size;
+    view.on_pointer(PointerEvent::Motion {
+        x: width + 30,
+        y: to.1,
+    });
+    let paths = vec![home.files().join("a.txt"), home.files().join("b.txt")];
+    assert_eq!(board.serve(&mut view), [paths]);
+    assert!(view.drag.is_none(), "the window's own drag is over");
+    view.on_pointer(PointerEvent::Release {
+        x: width + 30,
+        y: to.1,
+    });
+    assert!(
+        home.files().join("a.txt").is_file(),
+        "the view moved nothing"
+    );
+}
+
+#[test]
+fn a_marquee_selects_the_rows_it_crosses_and_ctrl_adds_to_the_selection() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+    let list = view.layout().list;
+    let below = (list.x() + list.width() / 2, list.bottom() - 8);
+    assert_eq!(view.hit_at(below.0, below.1), Some(Action::Background));
+    let (_, b) = center(&view, row(&view, "b.txt"));
+    let (_, d) = center(&view, row(&view, "d.txt"));
+
+    click_row(&mut view, "a.txt", 0);
+    view.on_pointer(PointerEvent::Motion {
+        x: below.0,
+        y: below.1,
+    });
+    view.on_pointer(PointerEvent::Press {
+        x: below.0,
+        y: below.1,
+        modifiers: 0,
+    });
+    assert!(
+        view.selected.is_empty(),
+        "a press around the rows starts afresh"
+    );
+    assert!(view.on_pointer(PointerEvent::Motion { x: below.0, y: b }));
+    draw(&mut view);
+    assert_eq!(selected(&view), ["b.txt", "c.txt", "d.txt"]);
+    assert!(view.on_pointer(PointerEvent::Motion { x: below.0, y: d }));
+    assert_eq!(selected(&view), ["d.txt"], "it follows the pointer back");
+    view.on_pointer(PointerEvent::Motion { x: below.0, y: b });
+    assert_eq!(view.anchor.as_deref(), Some(OsStr::new("d.txt")));
+    assert_eq!(view.cursor.as_deref(), Some(OsStr::new("b.txt")));
+    assert!(view.on_pointer(PointerEvent::Release { x: below.0, y: b }));
+    assert!(view.marquee.is_none());
+    view.on_pointer(PointerEvent::Motion {
+        x: below.0,
+        y: below.1,
+    });
+    assert_eq!(
+        selected(&view),
+        ["b.txt", "c.txt", "d.txt"],
+        "release keeps it"
+    );
+
+    // With Ctrl, it adds to what is selected.
+    click_row(&mut view, "a.txt", 0);
+    view.on_pointer(PointerEvent::Press {
+        x: below.0,
+        y: below.1,
+        modifiers: CONTROL,
+    });
+    view.on_pointer(PointerEvent::Motion { x: below.0, y: d });
+    view.on_pointer(PointerEvent::Release { x: below.0, y: d });
+    assert_eq!(selected(&view), ["a.txt", "d.txt"]);
+
+    // F2 renames the one row it selected.
+    view.on_pointer(PointerEvent::Press {
+        x: below.0,
+        y: below.1,
+        modifiers: 0,
+    });
+    view.on_pointer(PointerEvent::Motion { x: below.0, y: d });
+    view.on_pointer(PointerEvent::Release { x: below.0, y: d });
+    assert_eq!(selected(&view), ["d.txt"]);
+    key(&mut view, KEY_F2, 0);
+    assert_eq!(
+        view.rename.as_ref().map(|rename| rename.name.clone()),
+        Some(OsString::from("d.txt"))
+    );
 }

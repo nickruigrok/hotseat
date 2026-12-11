@@ -19,6 +19,7 @@
 //! - [`files`]: files the host puts on the Seat and gets from it.
 //! - [`file_uri`]: `file:` URIs and the `text/uri-list`s that carry them.
 //! - [`shell_ipc`]: the desktop's local socket for the built-in apps.
+//! - [`open`]: `hotseat-guest open`, the apps' `xdg-open`.
 //! - [`settings`]: the built-in Settings app.
 //! - [`files_app`]: the built-in Files app.
 //! - [`trash`]: the apps' user's Trash, kept as the Trash specification
@@ -57,6 +58,8 @@ pub mod init;
 pub mod mime;
 #[cfg(target_os = "linux")]
 mod netdev;
+#[cfg(unix)]
+pub mod open;
 #[cfg(unix)]
 pub mod profile;
 #[cfg(unix)]

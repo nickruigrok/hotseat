@@ -5,9 +5,11 @@
 //!
 //! It owns layout and interaction only. It records exactly which screen
 //! rectangles changed; [`super::ShellRenderer`] redraws just those. The
-//! desktop's icons and context menus are in [`desktop`].
+//! desktop's icons and the shell's context menus are in [`desktop`]; the
+//! taskbar's pinned apps, its menus and `Show desktop` in [`taskbar`].
 
 mod desktop;
+mod taskbar;
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -30,10 +32,13 @@ use super::{to_f32, to_i32};
 use crate::apps::{self, AppEntry};
 use crate::damage::{DamageTracker, Rect};
 use crate::ui::icons::AppIcon;
-use crate::ui::motion::{FAST, NORMAL, RectTween, Tween};
+use crate::ui::motion::{FAST, NORMAL, RectTween, Tween, ease_out_cubic};
 use crate::ui::tokens::{
     BarAlign, BarSpec, DOUBLE_CLICK, DOUBLE_CLICK_SLOP, TITLEBAR_BUTTON, TITLEBAR_BUTTON_INSET,
     TITLEBAR_HEIGHT, TITLEBAR_ICON_GAP, TITLEBAR_ICON_INSET,
+};
+use crate::ui::widgets::{
+    Dwell, FLOAT_SHADOW_EXTENT, TOAST_MAX_WIDTH, TOOLTIP_MAX_WIDTH, toast_rect, tooltip_rect,
 };
 
 /// The taskbar's shape.
@@ -165,6 +170,8 @@ const CLOSE_SCALE: f32 = 0.96;
 /// A window button's mark: the active window's, a resting open one's.
 const ACTIVE_MARK: f32 = 16.0;
 const RESTING_MARK: f32 = 5.0;
+/// How long a toast shows, its fade in and out ([`FAST`] each) included.
+const TOAST_LIFE: Duration = Duration::from_millis(2500);
 
 /// A window's stable id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -209,6 +216,9 @@ pub enum Hover {
     Button(WindowId, TitleButton),
     /// A taskbar window pill.
     Pill(WindowId),
+    /// A pinned app's icon on the taskbar, by its place among the pinned
+    /// apps.
+    Pinned(usize),
     /// The taskbar launcher.
     Launcher,
     /// The taskbar's mode pill.
@@ -265,6 +275,12 @@ pub enum ShellAction {
     },
     /// Make a new folder on the desktop.
     DesktopNewFolder,
+    /// Make a new empty text file on the desktop.
+    DesktopNewTextFile,
+    /// Open a terminal in this folder, the desktop's or one on it.
+    OpenTerminal(PathBuf),
+    /// Show the Properties card of this desktop icon's file.
+    DesktopProperties(String),
     /// Rename this desktop icon's file.
     DesktopRename {
         /// Its file name.
@@ -284,6 +300,15 @@ pub enum ShellAction {
         /// The folder's file name.
         folder: String,
     },
+    /// Put these desktop icons' files on the clipboard: `cut`, to move
+    /// where they are pasted, or copied.
+    DesktopCopy {
+        /// Their file names.
+        names: Vec<String>,
+        cut: bool,
+    },
+    /// Paste the clipboard's files onto the desktop.
+    DesktopPaste,
     /// Drop these desktop icons' files on what is at `x`, `y` on screen,
     /// as a drag from Files drops them.
     DesktopDropOnWindow {
@@ -303,6 +328,8 @@ pub enum ShellAction {
     AddToDesktop { app: AppEntry, at: Option<Cell> },
     /// Open Settings, where the desktop's look is chosen.
     OpenSettings,
+    /// Move the taskbar to this edge, as choosing it in Settings does.
+    SetTaskbarPosition(TaskbarPosition),
     /// Put this text on the clipboard.
     CopyText(String),
     /// Paste the clipboard's text into the desktop name being edited.
@@ -460,8 +487,11 @@ pub struct TaskbarLayout {
     pub bar: Rect,
     /// The launcher button, at the left.
     pub launcher: Rect,
-    /// One button per window after it, in the taskbar's order: the order
-    /// windows opened, as dragging buttons rearranged it.
+    /// The icons of the pinned apps with no window open after it, in the
+    /// pinned order, each by its place among the pinned apps.
+    pub pinned: Vec<(usize, Rect)>,
+    /// One button per window after them, in the taskbar's order: the
+    /// order windows opened, as dragging buttons rearranged it.
     pub pills: Vec<(WindowId, Rect)>,
     /// The mode pill, when shown: the mode's dot and name.
     pub mode: Option<Rect>,
@@ -713,8 +743,11 @@ enum Hit {
     ContextMenu,
     Menu,
     Overlay(WindowId),
+    /// The open switcher's card, and the window of its tile there.
+    Switcher(Option<WindowId>),
     Launcher,
     Pill(WindowId),
+    Pinned(usize),
     Mode,
     Clock,
     Taskbar,
@@ -861,6 +894,47 @@ struct PillGlide {
     duration: Duration,
 }
 
+/// A short note at the foot of the screen, such as what failed: it fades in,
+/// shows and fades out by itself, over [`TOAST_LIFE`] from `shown_at`.
+#[derive(Debug, Clone)]
+struct Toast {
+    text: String,
+    shown_at: Instant,
+}
+
+impl Toast {
+    /// How far into its life it is at `now`.
+    fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.shown_at)
+    }
+
+    /// How shown it is at `now`, from 0 to 1: eased in over [`FAST`], then
+    /// shown, then eased out over [`FAST`] to end at [`TOAST_LIFE`].
+    fn opacity(&self, now: Instant) -> f32 {
+        let fade = FAST.as_secs_f32();
+        let into = self.age(now).as_secs_f32() / fade;
+        let left = TOAST_LIFE.saturating_sub(self.age(now)).as_secs_f32() / fade;
+        ease_out_cubic(into).min(1.0 - ease_out_cubic(1.0 - left))
+    }
+
+    /// Whether it fades in or out at `now`.
+    fn is_fading(&self, now: Instant) -> bool {
+        let age = self.age(now);
+        age < FAST || (TOAST_LIFE.saturating_sub(FAST)..TOAST_LIFE).contains(&age)
+    }
+
+    /// When it next changes with no frame drawing it: when it starts to
+    /// fade out, then when it is gone.
+    fn deadline(&self, now: Instant) -> Instant {
+        let fade_out = self.shown_at + TOAST_LIFE.saturating_sub(FAST);
+        if now < fade_out {
+            fade_out
+        } else {
+            self.shown_at + TOAST_LIFE
+        }
+    }
+}
+
 /// The desktop's windows, taskbar and interaction state.
 #[derive(Debug)]
 pub struct WindowManager {
@@ -912,6 +986,15 @@ pub struct WindowManager {
     forwarded_keys: Vec<(String, WindowId)>,
     last_click: Option<(Instant, (i32, i32), WindowId)>,
     clock: String,
+    /// The full date, the clock's tooltip.
+    date: String,
+    /// The tooltip of what the pointer rests on, by what it hovers.
+    tooltip: Dwell<Hover>,
+    /// Where the tooltip was last drawn and what it said, so it is redrawn
+    /// when either changes or it goes away.
+    drawn_tooltip: Option<(Rect, String)>,
+    /// The toast showing, if any: a new one takes its place.
+    toast: Option<Toast>,
     /// What the Start menu offers.
     apps: Vec<AppEntry>,
     /// What the Start menu searches, one per app.
@@ -934,6 +1017,15 @@ pub struct WindowManager {
     animating: bool,
     /// The icons under the windows, and their menus.
     desktop: desktop::Desktop,
+    /// The apps pinned to the taskbar, by their desktop file ids, in its
+    /// order, and whether they changed since they were last saved.
+    pinned_apps: Vec<String>,
+    pins_changed: bool,
+    /// Where a Start menu app carried over the taskbar would be pinned:
+    /// its place among the pinned apps, and the mark showing it.
+    pin_drop: Option<(usize, Rect)>,
+    /// The windows `Show desktop` minimized, to show again.
+    shown_desktop: Option<taskbar::ShownDesktop>,
 }
 
 impl WindowManager {
@@ -973,6 +1065,10 @@ impl WindowManager {
             forwarded_keys: Vec::new(),
             last_click: None,
             clock: String::new(),
+            date: String::new(),
+            tooltip: Dwell::default(),
+            drawn_tooltip: None,
+            toast: None,
             apps: Vec::new(),
             app_keys: Vec::new(),
             launcher_menu: None,
@@ -984,6 +1080,10 @@ impl WindowManager {
             mark_windows: (None, None),
             animating: false,
             desktop: desktop::Desktop::default(),
+            pinned_apps: Vec::new(),
+            pins_changed: false,
+            pin_drop: None,
+            shown_desktop: None,
         }
     }
 
@@ -1237,6 +1337,57 @@ impl WindowManager {
         &self.clock
     }
 
+    /// The tooltip showing: what it says, and the rect of what it
+    /// describes, which it is placed by.
+    #[must_use]
+    pub fn tooltip(&self) -> Option<(&str, Rect)> {
+        let hover = self.tooltip.shown()?;
+        Some((self.tooltip_text(hover)?, self.hover_rect(hover)?))
+    }
+
+    /// Where the tooltip showing may draw, however long its text, its
+    /// shadow included.
+    #[must_use]
+    pub fn tooltip_area(&self) -> Option<Rect> {
+        let (_, anchor) = self.tooltip()?;
+        let screen = Rect::new_clamped(0, 0, self.width, self.height);
+        Some(tooltip_rect(anchor, TOOLTIP_MAX_WIDTH, screen).outset(FLOAT_SHADOW_EXTENT))
+    }
+
+    /// What the toast showing says, from when it is shown until it is
+    /// gone, faded in or not.
+    #[must_use]
+    pub fn toast(&self) -> Option<&str> {
+        self.toast.as_ref().map(|toast| toast.text.as_str())
+    }
+
+    /// The toast to draw, and how shown it is, from 0 to 1, as it fades in
+    /// and out.
+    #[must_use]
+    pub fn drawn_toast(&self) -> Option<(&str, f32)> {
+        let toast = self.toast.as_ref()?;
+        let opacity = toast.opacity(self.now);
+        (opacity > 0.0).then_some((toast.text.as_str(), opacity))
+    }
+
+    /// Where the toast showing may draw, however long its text, its shadow
+    /// included: at the foot of the work area, so above a taskbar along
+    /// the screen's foot.
+    #[must_use]
+    pub fn toast_area(&self) -> Option<Rect> {
+        self.toast.as_ref()?;
+        Some(toast_rect(TOAST_MAX_WIDTH, self.work_area()).outset(FLOAT_SHADOW_EXTENT))
+    }
+
+    /// When something changes by itself with no frame drawing it: a
+    /// tooltip due to show, or a toast due to fade out or go. `None` while
+    /// nothing waits, so an idle desktop sleeps.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        let toast = self.toast.as_ref().map(|toast| toast.deadline(self.now));
+        self.tooltip.deadline().into_iter().chain(toast).min()
+    }
+
     /// The apps the Start menu offers.
     #[must_use]
     pub fn apps(&self) -> &[AppEntry] {
@@ -1276,8 +1427,12 @@ impl WindowManager {
 
     /// Whether an animation is running, so frames should keep coming.
     #[must_use]
-    pub const fn has_active_animations(&self) -> bool {
+    pub fn has_active_animations(&self) -> bool {
         self.animating
+            || self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.is_fading(self.now))
     }
 
     /// Moves animations on to `now`, before a frame is drawn: those that
@@ -1344,20 +1499,9 @@ impl WindowManager {
             self.damage.add(area);
         }
         let desktop = self.tick_desktop(now, before);
-        let shown = if self.snap_preview.is_some() {
-            1.0
-        } else {
-            0.0
-        };
-        self.snap_shown.retarget(shown, now, FAST);
-        if (self.snap_shown.is_active(now) || self.snap_shown.is_active(before))
-            && let Some(drawn) = self.snap_drawn
-        {
-            self.damage.add(drawn);
-        }
-        if self.snap_preview.is_none() && !self.snap_shown.is_active(now) {
-            self.snap_drawn = None;
-        }
+        self.tooltip.wake(now);
+        let toast = self.tick_toast(now, before);
+        self.tick_snap_preview(now, before);
         let shown = if self.switcher.is_some() { 1.0 } else { 0.0 };
         self.switcher_shown.retarget(shown, now, FAST);
         if self.switcher_shown.is_active(now) || self.switcher_shown.is_active(before) {
@@ -1385,7 +1529,8 @@ impl WindowManager {
             self.closing_menu = None;
         }
         self.animating = active;
-        active
+        // The toast redraws only itself as it fades.
+        active || toast
     }
 
     /// Ends every animation where it is heading, as a screenshot shows the
@@ -1412,28 +1557,83 @@ impl WindowManager {
             self.closing_switcher = None;
         }
         self.finish_desktop_animations();
+        if let Some(toast) = &mut self.toast {
+            let age = toast.age(self.now);
+            if age >= TOAST_LIFE.saturating_sub(FAST) {
+                self.toast = None;
+            } else if age < FAST {
+                toast.shown_at = self.now.checked_sub(FAST).unwrap_or(toast.shown_at);
+            }
+        }
         self.damage.add_all();
     }
 
-    /// A window's icon: that of the Start menu app its app id names,
-    /// ignoring case, or of the browser when it names the browser's
-    /// program, or else one from its app id and title.
+    /// Moves the snap preview's fade on to `now` from the tick `before`,
+    /// redrawing it while it runs and on the frame it ends, and lets go of
+    /// the preview once it faded out.
+    fn tick_snap_preview(&mut self, now: Instant, before: Instant) {
+        let shown = if self.snap_preview.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        self.snap_shown.retarget(shown, now, FAST);
+        if (self.snap_shown.is_active(now) || self.snap_shown.is_active(before))
+            && let Some(drawn) = self.snap_drawn
+        {
+            self.damage.add(drawn);
+        }
+        if self.snap_preview.is_none() && !self.snap_shown.is_active(now) {
+            self.snap_drawn = None;
+        }
+    }
+
+    /// Moves the toast on to `now` from the tick `before`: redrawn while it
+    /// fades and on the frame a fade ends, and let go once its life is
+    /// over. Returns whether it fades.
+    fn tick_toast(&mut self, now: Instant, before: Instant) -> bool {
+        let Some(toast) = &self.toast else {
+            return false;
+        };
+        let over = toast.age(now) >= TOAST_LIFE;
+        let fading = !over && toast.is_fading(now);
+        if (fading || over || toast.is_fading(before))
+            && let Some(area) = self.toast_area()
+        {
+            self.damage.add(area);
+        }
+        if over {
+            self.toast = None;
+        }
+        fading
+    }
+
+    /// A window's icon: that of its Start menu app, or else one from its
+    /// app id and title.
     #[must_use]
     pub fn window_icon(&self, window: &Window) -> AppIcon {
+        self.window_app(window).map_or_else(
+            || AppIcon::for_window(&window.app_id, &window.title),
+            AppIcon::for_app,
+        )
+    }
+
+    /// A window's Start menu app: the one its app id names, ignoring case,
+    /// or the browser when it names the browser's program.
+    fn window_app(&self, window: &Window) -> Option<&AppEntry> {
         let id = window.app_id.as_str();
+        if id.is_empty() {
+            return None;
+        }
         let program = std::ffi::OsString::from(id.to_ascii_lowercase());
-        let named = || self.apps.iter().find(|app| app.id.eq_ignore_ascii_case(id));
-        let browser = || {
-            self.apps
-                .iter()
-                .find(|app| app.is_browser && apps::is_browser(&program, &app.program))
-        };
-        let app = if id.is_empty() {
-            None
-        } else {
-            named().or_else(browser)
-        };
-        app.map_or_else(|| AppIcon::for_window(id, &window.title), AppIcon::for_app)
+        self.apps
+            .iter()
+            .find(|app| app.id.eq_ignore_ascii_case(id))
+            .or_else(|| {
+                self.apps
+                    .iter()
+                    .find(|app| app.is_browser && apps::is_browser(&program, &app.program))
+            })
     }
 
     /// The apps matching the Start menu's search, in the menu's order:
@@ -1589,9 +1789,11 @@ impl WindowManager {
         (mode, clock)
     }
 
-    /// The launcher, and the room after it for window buttons, from its
-    /// left edge to its right, before the tray.
-    fn launcher_and_room(&self, bar: Rect) -> (Rect, i32, i32) {
+    /// The launcher, the icons of the pinned apps with no window open
+    /// after it, and the room after them for window buttons, from its left
+    /// edge to its right, before the tray. The window buttons keep room for
+    /// them all as compact squares: as many icons show as fit in the rest.
+    fn launcher_and_room(&self, bar: Rect) -> (Rect, Vec<(usize, Rect)>, i32, i32) {
         let y = item_y(bar, BAR.item);
         let start = match BAR.align {
             BarAlign::Start => bar.x() + BAR.edge,
@@ -1599,7 +1801,18 @@ impl WindowManager {
         let launcher = Rect::new_clamped(start, y, BAR.item, BAR.item);
         let (mode, clock) = self.tray(bar);
         let right = mode.or(clock).map_or(bar.right(), Rect::x) - BAR.edge;
-        (launcher, launcher.right() + BAR.edge, right)
+        let buttons = (BAR.item + BAR.gap)
+            .saturating_mul(i32::try_from(self.windows.len()).unwrap_or(i32::MAX));
+        let mut left = launcher.right() + BAR.edge;
+        let mut pinned = Vec::new();
+        for index in self.pinned_shown() {
+            if left.saturating_add(BAR.item).saturating_add(buttons) > right {
+                break;
+            }
+            pinned.push((index, Rect::new_clamped(left, y, BAR.item, BAR.item)));
+            left += BAR.item + BAR.gap;
+        }
+        (launcher, pinned, left, right)
     }
 
     /// Where the taskbar's buttons are going: 0 labeled, when every window
@@ -1608,7 +1821,7 @@ impl WindowManager {
         let Some(bar) = self.taskbar_bar() else {
             return 0.0;
         };
-        let (_, left, right) = self.launcher_and_room(bar);
+        let (_, _, left, right) = self.launcher_and_room(bar);
         let gaps = BAR
             .gap
             .saturating_mul(i32::try_from(self.windows.len()).unwrap_or(i32::MAX));
@@ -1630,14 +1843,16 @@ impl WindowManager {
     }
 
     /// The taskbar's parts, or `None` when it is hidden: the launcher at
-    /// the left, then one button per window, and the tray at the right. Every button shows its whole title while they all fit, else
+    /// the left, then the pinned apps with no window open as compact
+    /// squares, then one button per window, and the tray at the right.
+    /// Every window button shows its whole title while they all fit, else
     /// they are all compact squares; as many squares as fit are shown.
     /// Hit testing and drawing both use it.
     #[must_use]
     pub fn taskbar_layout(&self) -> Option<TaskbarLayout> {
         let bar = self.taskbar_bar()?;
         let (mode, clock) = self.tray(bar);
-        let (launcher, left, right) = self.launcher_and_room(bar);
+        let (launcher, pinned, left, right) = self.launcher_and_room(bar);
         let compact = self.taskbar_compact();
         let mut x = left;
         let mut pills = Vec::new();
@@ -1656,6 +1871,7 @@ impl WindowManager {
         Some(TaskbarLayout {
             bar,
             launcher,
+            pinned,
             pills,
             mode,
             clock,
@@ -1828,9 +2044,11 @@ impl WindowManager {
         id
     }
 
-    /// Opens a window, cascaded from the last, focused and on top.
+    /// Opens a window, cascaded from the last, focused and on top: the
+    /// windows `Show desktop` minimized stay so.
     pub fn add_window(&mut self, title: impl Into<String>) -> WindowId {
         self.leave_desktop();
+        self.shown_desktop = None;
         let id = self.next_id();
         let work = self.work_area();
         let slot = i32::try_from(self.windows.len()).unwrap_or(0) % CASCADE_SLOTS;
@@ -1987,8 +2205,10 @@ impl WindowManager {
         true
     }
 
-    /// Sets a window's app id, which picks its icon.
+    /// Sets a window's app id, which picks its icon and the pinned app
+    /// its button stands for.
     pub fn set_app_id(&mut self, id: WindowId, app_id: &str) {
+        let pinned = self.pinned_shown();
         let Some(window) = self.windows.iter_mut().find(|window| window.id == id) else {
             return;
         };
@@ -2010,6 +2230,9 @@ impl WindowManager {
         }
         if self.switcher.is_some() {
             self.damage_switcher();
+        }
+        if self.pinned_shown() != pinned {
+            self.taskbar_moved();
         }
     }
 
@@ -2279,6 +2502,7 @@ impl WindowManager {
     /// Sets what the Start menu offers, in its order: the apps but those
     /// whose entries say `NoDisplay`, which still open files.
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
+        let pinned = self.pinned_shown();
         self.damage_menu_card();
         let shown: Vec<AppEntry> = apps.iter().filter(|app| !app.no_display).cloned().collect();
         self.app_keys = shown.iter().map(AppKey::new).collect();
@@ -2290,6 +2514,9 @@ impl WindowManager {
         self.keep_selection_listed();
         self.damage_menu_card();
         self.set_file_handlers(apps);
+        if self.pinned_shown() != pinned {
+            self.taskbar_moved();
+        }
     }
 
     /// Forgets held buttons, keys, drags, the switcher and the Start menu,
@@ -2308,13 +2535,24 @@ impl WindowManager {
         self.scrolled = (0, 0);
         self.set_snap_preview(None);
         self.clear_hover();
+        self.tooltip.cancel();
         self.modifiers = Modifiers::default();
         self.forwarded_keys.clear();
         self.last_click = None;
     }
 
-    /// Updates the taskbar clock, such as `14:05`.
-    pub fn set_clock(&mut self, text: impl Into<String>) {
+    /// Lets go of the pointer an app holds, as its drag takes it: the
+    /// release that ends the drag goes to the drag, never to the shell.
+    pub fn release_client_pointer(&mut self) {
+        if matches!(self.drag, Some(Drag::Client { .. })) {
+            self.drag = None;
+        }
+    }
+
+    /// Updates the taskbar clock, such as `14:05`, and the full date its
+    /// tooltip shows, such as `Friday, 11 December 2026`.
+    pub fn set_clock(&mut self, text: impl Into<String>, date: impl Into<String>) {
+        self.date = label(date);
         let text = label(text);
         if self.clock != text {
             self.clock = text;
@@ -2349,6 +2587,7 @@ impl WindowManager {
         self.snap_drawn = None;
         self.snap_shown = Tween::settled(0.0);
         self.hover = None;
+        self.tooltip.cancel();
         self.cursor = DEFAULT_CURSOR;
         if !matches!(self.drag, Some(Drag::Client { .. })) {
             self.end_desktop_drag();
@@ -2358,6 +2597,7 @@ impl WindowManager {
 
     /// Returns what changed since the last call: empty when idle.
     pub fn take_damage(&mut self) -> Vec<Rect> {
+        self.sync_tooltip();
         let cards: Vec<Rect> = self
             .drawn_launcher_menu()
             .map(|(_, layout)| layout.card)
@@ -2388,8 +2628,29 @@ impl WindowManager {
 
     // ---- Input -----------------------------------------------------------
 
-    /// Handles one viewer or agent input event at `now`.
+    /// Handles one viewer or agent input event at `now`. A press or a key
+    /// puts the tooltip away; anything else lets the pointer rest on what
+    /// it is over now, whose tooltip shows after a while.
     pub fn handle_input(&mut self, event: &InputEvent, now: Instant) -> Option<ShellAction> {
+        let action = self.dispatch_input(event, now);
+        match event {
+            InputEvent::PointerDown { .. }
+            | InputEvent::KeyDown { .. }
+            | InputEvent::KeyUp { .. } => {
+                self.tooltip.cancel();
+            }
+            InputEvent::PointerMove { .. }
+            | InputEvent::PointerUp { .. }
+            | InputEvent::Wheel { .. } => {
+                let target = self.tooltip_target();
+                self.tooltip.hover(target, now);
+            }
+        }
+        action
+    }
+
+    /// Hands `event` to what handles its kind.
+    fn dispatch_input(&mut self, event: &InputEvent, now: Instant) -> Option<ShellAction> {
         match event {
             InputEvent::PointerMove { x, y } => {
                 self.pointer_move(i32::from(*x), i32::from(*y), now)
@@ -2398,7 +2659,7 @@ impl WindowManager {
                 self.pointer_down(i32::from(*x), i32::from(*y), *button, now)
             }
             InputEvent::PointerUp { x, y, button } => {
-                self.pointer_up(i32::from(*x), i32::from(*y), *button)
+                self.pointer_up(i32::from(*x), i32::from(*y), *button, now)
             }
             InputEvent::Wheel {
                 x,
@@ -2407,7 +2668,7 @@ impl WindowManager {
                 dy,
                 continuous,
             } => self.wheel(i32::from(*x), i32::from(*y), (*dx, *dy), *continuous),
-            InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym),
+            InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym, now),
             InputEvent::KeyUp { code, .. } => self.key_up(code),
         }
     }
@@ -2453,6 +2714,10 @@ impl WindowManager {
             None => {
                 let hit = self.hit_test(x, y);
                 self.update_hover(hit);
+                // Nothing beneath the Properties card follows the pointer.
+                if self.desktop_properties().is_some() {
+                    return None;
+                }
                 if hit != Hit::ContextMenu {
                     self.hover_menu_row(x, y);
                 }
@@ -2485,7 +2750,11 @@ impl WindowManager {
             None => {}
         }
         let hit = self.hit_test(x, y);
-        if let ControlFlow::Break(action) = self.press_desktop_popups(hit, (x, y), button) {
+        if let Hit::Switcher(tile) = hit {
+            self.press_switcher(tile, button);
+            return None;
+        }
+        if let ControlFlow::Break(action) = self.press_desktop_popups(hit, (x, y), button, now) {
             return action;
         }
         if self.launcher_menu.is_some() {
@@ -2513,6 +2782,10 @@ impl WindowManager {
         if let Hit::Desktop | Hit::DesktopIcon(_) = hit {
             return self.press_desktop(hit, (x, y), button, now);
         }
+        if button == MouseButton::Right {
+            self.open_taskbar_menu(hit, x);
+            return None;
+        }
         if button != MouseButton::Left {
             return None;
         }
@@ -2521,6 +2794,7 @@ impl WindowManager {
                 self.toggle_launcher_menu();
                 None
             }
+            Hit::Pinned(index) => self.pinned_app(index).cloned().map(ShellAction::LaunchApp),
             Hit::Pill(id) => {
                 let (_, pill) = self.pill_slot(id)?;
                 self.drag = Some(Drag::Pill {
@@ -2535,6 +2809,7 @@ impl WindowManager {
             }
             Hit::ContextMenu
             | Hit::Menu
+            | Hit::Switcher(_)
             | Hit::Mode
             | Hit::Clock
             | Hit::Taskbar
@@ -2558,30 +2833,53 @@ impl WindowManager {
                 None
             }
             Hit::Window(id, Part::Titlebar) => {
-                let double = self.last_click.take().is_some_and(|(at, (cx, cy), last)| {
-                    last == id
-                        && now.saturating_duration_since(at) <= DOUBLE_CLICK
-                        && (cx - x).abs() <= DOUBLE_CLICK_SLOP
-                        && (cy - y).abs() <= DOUBLE_CLICK_SLOP
-                });
-                if double {
-                    self.toggle_maximize(id);
-                } else {
-                    self.last_click = Some((now, (x, y), id));
-                    let rect = self.window(id)?.rect;
-                    self.drag = Some(Drag::Move {
-                        id,
-                        grab: (x - rect.x(), y - rect.y()),
-                        start: (x, y),
-                        moved: false,
-                    });
-                }
+                self.press_titlebar(id, (x, y), now);
                 None
             }
         }
     }
 
-    fn pointer_up(&mut self, x: i32, y: i32, button: MouseButton) -> Option<ShellAction> {
+    /// A press on window `id`'s titlebar at `x`, `y` at `now`: the second
+    /// of a double click maximizes or restores it; else a move starts.
+    fn press_titlebar(&mut self, id: WindowId, (x, y): (i32, i32), now: Instant) {
+        let double = self.last_click.take().is_some_and(|(at, (cx, cy), last)| {
+            last == id
+                && now.saturating_duration_since(at) <= DOUBLE_CLICK
+                && (cx - x).abs() <= DOUBLE_CLICK_SLOP
+                && (cy - y).abs() <= DOUBLE_CLICK_SLOP
+        });
+        if double {
+            self.toggle_maximize(id);
+        } else if let Some(rect) = self.window(id).map(|window| window.rect) {
+            self.last_click = Some((now, (x, y), id));
+            self.drag = Some(Drag::Move {
+                id,
+                grab: (x - rect.x(), y - rect.y()),
+                start: (x, y),
+                moved: false,
+            });
+        }
+    }
+
+    /// A press with `button` on the open switcher's card: the primary one
+    /// on a `tile` shows its window at once, restored if minimized, and
+    /// closes the switcher; anywhere else on it, nothing happens.
+    fn press_switcher(&mut self, tile: Option<WindowId>, button: MouseButton) {
+        if button == MouseButton::Left
+            && let Some(id) = tile
+        {
+            self.dismiss_switcher();
+            self.raise(id);
+        }
+    }
+
+    fn pointer_up(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        now: Instant,
+    ) -> Option<ShellAction> {
         self.pointer = (x, y);
         if let Some(Drag::Client { id, buttons }) = self.drag {
             let bit = button_bit(button);
@@ -2607,7 +2905,7 @@ impl WindowManager {
         if let Some(Drag::LauncherApp { .. } | Drag::Marquee { .. } | Drag::DesktopItems { .. }) =
             self.drag
         {
-            let action = self.drop_desktop(x, y);
+            let action = self.drop_desktop(x, y, now);
             let hit = self.hit_test(x, y);
             self.update_hover(hit);
             return action;
@@ -2763,7 +3061,7 @@ impl WindowManager {
         })
     }
 
-    fn key_down(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
+    fn key_down(&mut self, code: &str, keysym: u32, now: Instant) -> Option<ShellAction> {
         self.modifiers.update(code, true);
         // Escape drops what a drag on the desktop carries, where it was;
         // it reaches no window while one is under way.
@@ -2780,10 +3078,13 @@ impl WindowManager {
             self.update_hover(hit);
             return None;
         }
-        // An open context menu takes every key, then the open Start menu;
-        // none reaches a window.
+        // The Properties card takes every key, then an open context menu,
+        // then the open Start menu; none reaches a window.
+        if self.desktop_properties().is_some() {
+            return self.desktop_properties_key(code);
+        }
         if self.context_menu().is_some() {
-            return self.context_menu_key(code);
+            return self.context_menu_key(code, now);
         }
         if self.launcher_menu.is_some() {
             return self.menu_key(code, keysym);
@@ -2801,12 +3102,20 @@ impl WindowManager {
                 self.dismiss_switcher();
                 None
             }
+            "ArrowLeft" | "ArrowRight" if self.switcher.is_some() => {
+                self.step_switcher(code == "ArrowLeft");
+                None
+            }
             _ if self.switcher.is_some() => None,
             "F4" if self.modifiers.alt.held() => focused.map(ShellAction::Close),
             "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" if self.modifiers.logo.held() => {
                 if let Some(id) = focused {
                     self.logo_arrow(id, code);
                 }
+                None
+            }
+            "KeyD" if self.modifiers.logo.held() => {
+                self.toggle_show_desktop();
                 None
             }
             _ if focused.is_none() && self.desktop_active() => self.desktop_key(code, keysym),
@@ -2849,6 +3158,13 @@ impl WindowManager {
     // ---- Behaviors ---------------------------------------------------------
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
+        if self.switcher.is_some()
+            && let Some((card, tiles)) = self.switcher_layout()
+            && card.contains(x, y)
+        {
+            let tile = tiles.into_iter().find(|(_, tile)| tile.contains(x, y));
+            return Hit::Switcher(tile.map(|(id, _)| id));
+        }
         if self.context_menu().is_some_and(|menu| menu.contains(x, y)) {
             return Hit::ContextMenu;
         }
@@ -2877,6 +3193,9 @@ impl WindowManager {
             }
             if layout.clock.is_some_and(|clock| clock.contains(x, y)) {
                 return Hit::Clock;
+            }
+            if let Some(&(index, _)) = layout.pinned.iter().find(|(_, icon)| icon.contains(x, y)) {
+                return Hit::Pinned(index);
             }
             return layout
                 .pills
@@ -2919,17 +3238,26 @@ impl WindowManager {
         Some(button.map_or(Part::Titlebar, |(button, _)| Part::Button(button)))
     }
 
+    /// Lights what the pointer is over, `hit`, and sets the cursor for it;
+    /// nothing beneath the Properties card, which is modal.
     fn update_hover(&mut self, hit: Hit) {
+        let modal = self.desktop_properties().is_some();
         let hover = match hit {
+            _ if modal => None,
             Hit::Launcher => Some(Hover::Launcher),
             Hit::Pill(id) => Some(Hover::Pill(id)),
+            Hit::Pinned(index) => Some(Hover::Pinned(index)),
             Hit::Mode => Some(Hover::Mode),
             Hit::Clock => Some(Hover::Clock),
             Hit::Window(id, Part::Button(button)) => Some(Hover::Button(id, button)),
             Hit::DesktopIcon(index) => Some(Hover::DesktopIcon(index)),
             _ => None,
         };
-        self.cursor = self.cursor_over(hit);
+        self.cursor = if modal {
+            DEFAULT_CURSOR
+        } else {
+            self.cursor_over(hit)
+        };
         if hover != self.hover {
             for old_or_new in [self.hover, hover].into_iter().flatten() {
                 if let Some(rect) = self.hover_rect(old_or_new) {
@@ -2951,7 +3279,11 @@ impl WindowManager {
         };
         match hit {
             Hit::Window(_, Part::Resize(edges)) => edges.cursor(),
-            Hit::Launcher | Hit::Pill(_) | Hit::Window(_, Part::Button(_)) => POINTER_CURSOR,
+            Hit::Launcher
+            | Hit::Pill(_)
+            | Hit::Pinned(_)
+            | Hit::Switcher(Some(_))
+            | Hit::Window(_, Part::Button(_)) => POINTER_CURSOR,
             Hit::Menu if in_layout(|layout, x, y| layout.search.contains(x, y)) => TEXT_CURSOR,
             Hit::Menu if in_layout(|layout, x, y| layout.item_at(x, y).is_some()) => POINTER_CURSOR,
             Hit::ContextMenu if self.context_menu_item_at(x, y) => POINTER_CURSOR,
@@ -2976,6 +3308,12 @@ impl WindowManager {
                 .pills
                 .into_iter()
                 .find(|&(pill, _)| pill == id)
+                .map(|(_, rect)| rect),
+            Hover::Pinned(index) => self
+                .taskbar_layout()?
+                .pinned
+                .into_iter()
+                .find(|&(pinned, _)| pinned == index)
                 .map(|(_, rect)| rect),
             Hover::Button(id, button) => self.button_rect(id, button),
             Hover::DesktopIcon(index) => self.desktop_tile(index),
@@ -3554,6 +3892,67 @@ impl WindowManager {
         }
     }
 
+    /// Shows `text` in a toast at the foot of the screen from `now`, in
+    /// place of any toast showing: it fades in, shows for a moment and
+    /// fades out by itself.
+    pub fn show_toast(&mut self, text: impl Into<String>, now: Instant) {
+        self.toast = Some(Toast {
+            text: label(text),
+            shown_at: now,
+        });
+        if let Some(area) = self.toast_area() {
+            self.damage.add(area);
+        }
+    }
+
+    /// What the tooltip of `hover` says, for what has one: a taskbar
+    /// button's whole title, a pinned app's name, who drives the Seat, the
+    /// full date.
+    fn tooltip_text(&self, hover: Hover) -> Option<&str> {
+        let text = match hover {
+            Hover::Pill(id) => self.window(id)?.title(),
+            Hover::Pinned(index) => &self.pinned_app(index)?.name,
+            Hover::Mode => mode_tooltip(self.mode),
+            Hover::Clock => &self.date,
+            Hover::Button(..) | Hover::Launcher | Hover::DesktopIcon(_) => return None,
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// What the pointer rests on that has a tooltip, unless it drags or
+    /// the Properties card shows.
+    fn tooltip_target(&self) -> Option<Hover> {
+        self.hover.filter(|&hover| {
+            self.drag.is_none()
+                && self.desktop_properties().is_none()
+                && self.tooltip_text(hover).is_some()
+        })
+    }
+
+    /// Puts the tooltip away once what it is for is no longer under the
+    /// pointer, such as a window that closed, and redraws where it shows
+    /// whenever it shows, moves, says something else or goes away.
+    fn sync_tooltip(&mut self) {
+        if self.tooltip.target().is_some() && self.tooltip.target() != self.tooltip_target() {
+            self.tooltip.hover(None, self.now);
+        }
+        let shown = self
+            .tooltip_area()
+            .zip(self.tooltip().map(|(text, _)| text));
+        let drawn = self
+            .drawn_tooltip
+            .as_ref()
+            .map(|(area, text)| (*area, text.as_str()));
+        if shown == drawn {
+            return;
+        }
+        let shown = shown.map(|(area, text)| (area, text.to_owned()));
+        for (area, _) in self.drawn_tooltip.iter().chain(&shown) {
+            self.damage.add(*area);
+        }
+        self.drawn_tooltip = shown;
+    }
+
     /// Clears the hover highlight and the cursor.
     fn clear_hover(&mut self) {
         if let Some(rect) = self.hover.and_then(|hover| self.hover_rect(hover)) {
@@ -3695,11 +4094,13 @@ impl WindowManager {
         self.damage_focus_and_taskbar();
     }
 
-    /// Restores, focuses and raises a window.
+    /// Restores, focuses and raises a window: the windows `Show desktop`
+    /// minimized stay so.
     fn raise(&mut self, id: WindowId) {
         let Some(index) = self.index(id) else {
             return;
         };
+        self.shown_desktop = None;
         let was_focused = self.focused();
         self.leave_desktop();
         if was_focused == Some(id) && index + 1 == self.windows.len() {
@@ -3727,18 +4128,11 @@ impl WindowManager {
         selected
     }
 
+    /// `Alt+Tab`, or `Alt+Shift+Tab` back: opens the switcher on the
+    /// window used before the focused one, or moves its highlight on.
     fn cycle_switcher(&mut self) {
         let backwards = self.modifiers.shift.held();
-        let step = |selected: usize, count: usize| {
-            if backwards {
-                (selected + count - 1) % count
-            } else {
-                (selected + 1) % count
-            }
-        };
-        if let Some(switcher) = &mut self.switcher {
-            switcher.selected = step(switcher.selected, switcher.order.len().max(1));
-        } else {
+        if self.switcher.is_none() {
             let order: Vec<WindowId> = self.windows.iter().rev().map(|window| window.id).collect();
             if order.is_empty() {
                 return;
@@ -3747,9 +4141,23 @@ impl WindowManager {
             // window; one still fading out gives way.
             self.damage_switcher();
             self.closing_switcher = None;
-            let selected = step(0, order.len());
-            self.switcher = Some(Switcher { order, selected });
+            self.switcher = Some(Switcher { order, selected: 0 });
         }
+        self.step_switcher(backwards);
+    }
+
+    /// Moves the open switcher's highlight a tile on, or `back`, round
+    /// from the last to the first, redrawing only the switcher.
+    fn step_switcher(&mut self, back: bool) {
+        let Some(switcher) = &mut self.switcher else {
+            return;
+        };
+        let count = switcher.order.len().max(1);
+        switcher.selected = if back {
+            (switcher.selected + count - 1) % count
+        } else {
+            (switcher.selected + 1) % count
+        };
         self.damage_switcher();
     }
 
@@ -3890,6 +4298,15 @@ fn between(value: i32, low: i32, high: i32) -> i32 {
     value.min(high).max(low)
 }
 
+/// What the mode pill's tooltip says of `mode`.
+const fn mode_tooltip(mode: SeatMode) -> &'static str {
+    match mode {
+        SeatMode::Agent => "Agent: the agent drives this Seat",
+        SeatMode::Human => "Human: a person drives this Seat",
+        SeatMode::Observe => "Observe: nobody drives this Seat",
+    }
+}
+
 /// A title or clock text, cut to what a label shows: apps set titles, and
 /// a longer one only costs memory and time.
 fn label(text: impl Into<String>) -> String {
@@ -3957,7 +4374,11 @@ fn resize_edges(rect: Rect, x: i32, y: i32) -> Option<ResizeEdges> {
 mod tests {
     use hotseat_proto::{ColorScheme, ThemeConfig, ThemePalette};
 
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::shell::desktop::{DesktopLayout, MAX_PINNED_APPS};
+    use crate::ui::widgets::{MenuEntry, TOOLTIP_DWELL};
 
     const WIDTH: u16 = 1280;
     const HEIGHT: u16 = 800;
@@ -5658,7 +6079,7 @@ mod tests {
         let client = desk.wm.client_rect(desk.wm.window(id).expect("window"));
         desk.move_to(client.x() + 40, client.y() + 40);
         desk.wm.set_mode(SeatMode::Agent);
-        desk.wm.set_clock("");
+        desk.wm.set_clock("", "");
         assert_eq!(desk.wm.take_damage(), []);
 
         let buffer = Pixmap::new(
@@ -5689,7 +6110,7 @@ mod tests {
         assert_eq!(desk.wm.window(id).expect("window").title().len(), 256);
         desk.wm.set_title(id, "\u{e9}".repeat(10_000));
         assert_eq!(desk.wm.window(id).expect("window").title().len(), 256);
-        desk.wm.set_clock("9".repeat(10_000));
+        desk.wm.set_clock("9".repeat(10_000), "9".repeat(10_000));
         assert_eq!(desk.wm.clock().len(), 256);
     }
 
@@ -6305,5 +6726,842 @@ mod tests {
             desk.wm.take_damage().contains(&bar),
             "the whole taskbar is redrawn so no ghost pill stays behind"
         );
+    }
+
+    /// The middle of `rect`.
+    fn middle(rect: Rect) -> (i32, i32) {
+        (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2)
+    }
+
+    /// Settles every animation of `desk` and what it redraws, so only what
+    /// follows counts.
+    fn settle(desk: &mut Desk) {
+        for _ in 0..2 {
+            desk.now += Duration::from_secs(1);
+            desk.wm.tick(desk.now);
+        }
+        desk.wm.take_damage();
+    }
+
+    /// Whether `damage` redraws all of `area`.
+    fn redraws(damage: &[Rect], area: Rect) -> bool {
+        damage.iter().any(|rect| rect.intersect(area) == Some(area))
+    }
+
+    #[test]
+    fn a_taskbar_tooltip_shows_once_the_pointer_rests_and_goes_when_it_leaves() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk
+            .wm
+            .add_window("Quarterly report draft, final version (2)");
+        settle(&mut desk);
+        let pill = desk.pills()[0].1;
+        assert_eq!(desk.wm.deadline(), None, "idle: nothing waits");
+
+        let (x, y) = middle(pill);
+        desk.move_to(x, y);
+        let due = desk.now + TOOLTIP_DWELL;
+        assert_eq!(desk.wm.deadline(), Some(due));
+        desk.move_to(x + 2, y);
+        assert_eq!(desk.wm.deadline(), Some(due), "moving on it keeps the wait");
+        desk.wm.take_damage();
+        let early = due
+            .checked_sub(Duration::from_millis(1))
+            .expect("a moment before");
+        desk.wm.tick(early);
+        assert_eq!(desk.wm.tooltip(), None, "not before the dwell");
+        assert_eq!(desk.wm.take_damage(), []);
+
+        desk.wm.tick(due);
+        let title = desk.wm.window(id).expect("window").title();
+        assert_eq!(desk.wm.tooltip(), Some((title, pill)), "the whole title");
+        let area = desk.wm.tooltip_area().expect("shown");
+        assert!(area.bottom() <= pill.y(), "over the taskbar at the foot");
+        assert_eq!(desk.wm.take_damage(), [area]);
+        assert_eq!(desk.wm.deadline(), None);
+
+        desk.move_to(x, y - 200);
+        assert_eq!(desk.wm.tooltip(), None);
+        assert_eq!(desk.wm.deadline(), None, "moved off: it waits no more");
+        assert!(redraws(&desk.wm.take_damage(), area));
+    }
+
+    #[test]
+    fn a_press_a_key_or_a_closed_window_puts_the_tooltip_away() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("One");
+        desk.wm.set_clock("09:41", "Friday, 11 December 2026");
+        settle(&mut desk);
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let (mode, clock) = (layout.mode.expect("mode"), layout.clock.expect("clock"));
+
+        // Shown, then a press puts it away, and pressing again or resting
+        // on still doesn't bring it back.
+        let (x, y) = middle(mode);
+        desk.move_to(x, y);
+        desk.wm.tick(desk.now + TOOLTIP_DWELL);
+        assert_eq!(
+            desk.wm.tooltip(),
+            Some(("Agent: the agent drives this Seat", mode))
+        );
+        desk.down(x, y);
+        desk.up(x, y);
+        assert_eq!(desk.wm.tooltip(), None);
+        assert_eq!(desk.wm.deadline(), None);
+        desk.move_to(x + 1, y);
+        assert_eq!(
+            desk.wm.deadline(),
+            None,
+            "until it moves onto something anew"
+        );
+
+        // Waiting, a key ends the wait.
+        let (x, y) = middle(clock);
+        desk.move_to(x, y);
+        assert!(desk.wm.deadline().is_some());
+        desk.key("ShiftLeft", true);
+        assert_eq!(desk.wm.deadline(), None);
+        desk.wm.tick(desk.now + TOOLTIP_DWELL);
+        assert_eq!(desk.wm.tooltip(), None);
+
+        // The clock's tooltip is the date; its window closing takes a
+        // pill's tooltip with it.
+        desk.move_to(x, y - 200);
+        desk.move_to(x, y);
+        desk.wm.tick(desk.now + TOOLTIP_DWELL);
+        assert_eq!(desk.wm.tooltip(), Some(("Friday, 11 December 2026", clock)));
+        let pill = desk.pills()[0].1;
+        let (x, y) = middle(pill);
+        desk.move_to(x, y);
+        desk.wm.tick(desk.now + TOOLTIP_DWELL);
+        let area = desk.wm.tooltip_area().expect("shown");
+        desk.wm.take_damage();
+        desk.wm.remove_window(id);
+        assert_eq!(desk.wm.tooltip(), None);
+        assert!(redraws(&desk.wm.take_damage(), area));
+        assert_eq!(desk.wm.deadline(), None);
+    }
+
+    #[test]
+    fn a_toast_fades_in_shows_fades_out_and_leaves_nothing_waiting() {
+        let mut desk = Desk::new(Theme::default());
+        settle(&mut desk);
+        let start = desk.now;
+        desk.wm
+            .show_toast("Couldn't rename \u{201c}notes.md\u{201d}", start);
+        let area = desk.wm.toast_area().expect("a toast");
+        assert!(
+            area.bottom() <= desk.wm.work_area().bottom(),
+            "above the taskbar"
+        );
+        assert_eq!(desk.wm.take_damage(), [area]);
+        assert_eq!(
+            desk.wm.deadline(),
+            Some(start + TOAST_LIFE.saturating_sub(FAST))
+        );
+        let opacity = |desk: &Desk| desk.wm.drawn_toast().map_or(0.0, |(_, opacity)| opacity);
+
+        assert!(desk.wm.tick(start + FAST / 2), "fading in");
+        assert!(opacity(&desk) > 0.0 && opacity(&desk) < 1.0);
+        assert_eq!(desk.wm.take_damage(), [area]);
+        assert!(!desk.wm.tick(start + FAST), "shown");
+        assert!((opacity(&desk) - 1.0).abs() < f32::EPSILON);
+        assert_eq!(desk.wm.take_damage(), [area], "the fade's last frame");
+        assert!(!desk.wm.tick(start + Duration::from_secs(1)));
+        assert_eq!(
+            desk.wm.take_damage(),
+            [],
+            "shown, it waits for its deadline"
+        );
+        assert_eq!(
+            desk.wm.drawn_toast(),
+            Some(("Couldn't rename \u{201c}notes.md\u{201d}", 1.0))
+        );
+
+        assert!(
+            desk.wm.tick(start + TOAST_LIFE.saturating_sub(FAST / 2)),
+            "fading out"
+        );
+        assert!(opacity(&desk) > 0.0 && opacity(&desk) < 1.0);
+        assert!(!desk.wm.tick(start + TOAST_LIFE));
+        assert_eq!(desk.wm.toast(), None, "gone");
+        assert_eq!(desk.wm.take_damage(), [area]);
+        assert_eq!(desk.wm.deadline(), None);
+        assert!(!desk.wm.tick(start + TOAST_LIFE + Duration::from_secs(1)));
+        assert_eq!(desk.wm.take_damage(), [], "idle");
+    }
+
+    #[test]
+    fn a_new_toast_takes_the_place_of_the_one_showing() {
+        let mut desk = Desk::new(Theme::default());
+        let start = desk.now;
+        desk.wm.show_toast("One", start);
+        desk.wm.tick(start + Duration::from_secs(2));
+        let later = start + Duration::from_secs(2);
+        desk.wm.show_toast("Two", later);
+        assert_eq!(desk.wm.toast(), Some("Two"));
+        assert_eq!(
+            desk.wm.deadline(),
+            Some(later + TOAST_LIFE.saturating_sub(FAST))
+        );
+        desk.wm.tick(start + TOAST_LIFE);
+        assert_eq!(
+            desk.wm.drawn_toast(),
+            Some(("Two", 1.0)),
+            "its own life, from when it showed"
+        );
+    }
+
+    /// Lets everything `desk` set off run out, then checks it sits idle:
+    /// nothing to redraw and nothing to wait for.
+    fn assert_idle(desk: &mut Desk) {
+        for _ in 0..3 {
+            desk.now += Duration::from_secs(2);
+            desk.wm.tick(desk.now);
+        }
+        desk.wm.take_damage();
+        desk.now += Duration::from_secs(2);
+        assert!(!desk.wm.tick(desk.now), "nothing moves");
+        assert_eq!(desk.wm.take_damage(), [], "nothing to redraw");
+        assert_eq!(desk.wm.deadline(), None, "nothing to wait for");
+    }
+
+    /// A desk with the apps of [`desk_with_apps`] and an empty desktop,
+    /// settled.
+    fn desk_with_desktop() -> Desk {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.wm
+            .set_desktop(PathBuf::from("/home/seat/Desktop"), Vec::new());
+        settle(&mut desk);
+        desk
+    }
+
+    /// The layout of the desktop with the apps `pinned` and no icons.
+    fn pinned_layout(pinned: &[&str]) -> DesktopLayout {
+        DesktopLayout {
+            slots: BTreeMap::new(),
+            pinned_apps: pinned.iter().map(|&id| id.to_owned()).collect(),
+        }
+    }
+
+    impl Desk {
+        /// The pinned apps' icons on the taskbar, by their apps' names.
+        fn pinned(&self) -> Vec<(String, Rect)> {
+            self.wm
+                .taskbar_layout()
+                .expect("taskbar")
+                .pinned
+                .into_iter()
+                .map(|(index, icon)| {
+                    let app = self.wm.pinned_app(index).expect("an app");
+                    (app.name.clone(), icon)
+                })
+                .collect()
+        }
+
+        /// Just the names of [`Desk::pinned`].
+        fn pinned_names(&self) -> Vec<String> {
+            self.pinned().into_iter().map(|(name, _)| name).collect()
+        }
+
+        /// A spot on the taskbar between `x` and the bar's middle.
+        fn on_bar(&self, x: i32) -> (i32, i32) {
+            let bar = self.wm.taskbar_layout().expect("taskbar").bar;
+            (x, bar.y() + bar.height() / 2)
+        }
+
+        /// Opens the Start menu and carries its `index`th app over the
+        /// desktop to `to`, still held.
+        fn carry_app(&mut self, index: usize, to: (i32, i32)) {
+            self.open_menu();
+            let (x, y) = self.item(index);
+            self.down(x, y);
+            self.move_to(x + 40, y - 120);
+            self.move_to(to.0, to.1);
+        }
+
+        /// A press and release of the secondary button at `at`.
+        fn right_click(&mut self, (x, y): (i32, i32)) -> Option<ShellAction> {
+            let pressed = self.press(x, y, MouseButton::Right);
+            self.release(x, y, MouseButton::Right).or(pressed)
+        }
+
+        /// The open context menu's lines.
+        fn menu_lines(&self) -> Vec<MenuLine> {
+            self.wm
+                .context_menu()
+                .map(|menu| menu.lines.clone())
+                .unwrap_or_default()
+        }
+
+        /// Picks the open context menu's item `command` with the pointer.
+        fn pick(&mut self, command: MenuCommand) -> Option<ShellAction> {
+            let menu = self.wm.context_menu().expect("a menu");
+            let index = menu
+                .lines
+                .iter()
+                .position(|line| *line == MenuLine::Item(command))
+                .expect("listed");
+            let (x, y) = middle(menu.item(index).expect("a row"));
+            let action = self.down(x, y);
+            self.up(x, y);
+            action
+        }
+
+        /// `code` pressed while the logo key is held.
+        fn logo(&mut self, code: &str) -> Option<ShellAction> {
+            self.key("MetaLeft", true);
+            let action = self.tap(code);
+            self.key("MetaLeft", false);
+            action
+        }
+    }
+
+    #[test]
+    fn a_start_menu_app_dropped_on_the_taskbar_is_pinned_where_its_mark_shows() {
+        let mut desk = desk_with_desktop();
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let empty = desk.on_bar(layout.bar.x() + 600);
+        desk.carry_app(1, empty);
+        let mark = desk.wm.taskbar_pin_mark().expect("marked");
+        assert!(
+            mark.x() > layout.launcher.right() && mark.right() < layout.launcher.right() + BAR.edge,
+            "between the launcher and where the icons start: {mark:?}"
+        );
+        assert!(layout.bar.contains(mark.x(), mark.y()) && mark.bottom() <= layout.bar.bottom());
+        assert_eq!(desk.wm.cursor(), "copy");
+        assert!(redraws(&desk.wm.take_damage(), mark));
+        assert_eq!(desk.up(empty.0, empty.1), None, "the taskbar keeps it");
+        assert_eq!(desk.wm.pinned_apps(), ["calc"]);
+        assert_eq!(desk.wm.toast(), Some("Pinned Calculator"));
+        assert_eq!(desk.wm.taskbar_pin_mark(), None);
+        assert!(redraws(&desk.wm.take_damage(), mark), "the mark goes");
+        let pinned = desk.pinned();
+        let icon = pinned[0].1;
+        assert_eq!(pinned, [("Calculator".to_owned(), icon)]);
+        assert_eq!(
+            (icon.x(), icon.width(), icon.height()),
+            (layout.launcher.right() + BAR.edge, BAR.item, BAR.item),
+            "a square right after the launcher"
+        );
+        let saved = desk.wm.take_desktop_layout().expect("to save");
+        assert_eq!(saved.pinned_apps, ["calc"], "kept for the next boot");
+        assert_eq!(desk.wm.take_desktop_layout(), None, "saved once");
+
+        // Before the icon's middle it goes before it, past it after it;
+        // the mark moves from gap to gap.
+        desk.carry_app(2, (icon.x() + 4, icon.y() + 4));
+        let before = desk.wm.taskbar_pin_mark().expect("marked");
+        assert_eq!(before, mark);
+        desk.wm.take_damage();
+        desk.move_to(icon.right() - 4, icon.y() + 4);
+        let after = desk.wm.taskbar_pin_mark().expect("marked");
+        assert!(after.x() > icon.right() && after.right() <= icon.right() + BAR.gap);
+        let damage = desk.wm.take_damage();
+        assert!(redraws(&damage, before) && redraws(&damage, after));
+        desk.move_to(icon.x() + 4, icon.y() + 4);
+        desk.up(icon.x() + 4, icon.y() + 4);
+        assert_eq!(desk.wm.pinned_apps(), ["editor", "calc"]);
+        desk.carry_app(3, empty);
+        desk.up(empty.0, empty.1);
+        assert_eq!(desk.wm.pinned_apps(), ["editor", "calc", "files"]);
+        assert_eq!(desk.pinned_names(), ["Text Editor", "Calculator", "Files"]);
+
+        // A pinned app dropped again moves; dropped on the launcher or
+        // the desktop, it is not pinned.
+        let first = desk.pinned()[0].1;
+        desk.carry_app(3, (first.x() + 4, first.y() + 4));
+        desk.up(first.x() + 4, first.y() + 4);
+        assert_eq!(desk.wm.pinned_apps(), ["files", "editor", "calc"]);
+        let (x, y) = desk.launcher();
+        desk.carry_app(0, (x, y));
+        assert_eq!(desk.wm.taskbar_pin_mark(), None);
+        assert_eq!(desk.up(x, y), None);
+        desk.carry_app(0, (600, 300));
+        assert_eq!(desk.wm.taskbar_pin_mark(), None);
+        assert!(matches!(
+            desk.up(600, 300),
+            Some(ShellAction::AddToDesktop { .. })
+        ));
+        assert_eq!(desk.wm.pinned_apps(), ["files", "editor", "calc"]);
+        assert_idle(&mut desk);
+    }
+
+    #[test]
+    fn no_more_apps_than_fit_are_pinned() {
+        let mut desk = desk_with_desktop();
+        let full: Vec<String> = (0..MAX_PINNED_APPS).map(|n| format!("app{n}")).collect();
+        let ids: Vec<&str> = full.iter().map(String::as_str).collect();
+        desk.wm.set_desktop_layout(pinned_layout(&ids));
+        let empty = desk.on_bar(600);
+        desk.carry_app(1, empty);
+        assert_eq!(desk.wm.taskbar_pin_mark(), None, "no room is marked");
+        assert_eq!(desk.wm.cursor(), "no-drop");
+        assert_eq!(desk.up(empty.0, empty.1), None);
+        assert_eq!(desk.wm.pinned_apps(), full);
+        assert_eq!(desk.wm.toast(), None);
+    }
+
+    #[test]
+    fn a_pinned_app_dropped_on_its_own_place_changes_nothing_and_moved_is_kept_unsaid() {
+        let mut desk = desk_with_desktop();
+        desk.wm
+            .set_desktop_layout(pinned_layout(&["calc", "editor"]));
+        settle(&mut desk);
+        let calc = desk.pinned()[0].1;
+        desk.carry_app(1, (calc.x() + 4, calc.y() + 4));
+        desk.up(calc.x() + 4, calc.y() + 4);
+        assert_eq!(desk.wm.pinned_apps(), ["calc", "editor"]);
+        assert_eq!(desk.wm.toast(), None, "pinned already");
+        assert_eq!(desk.wm.take_desktop_layout(), None, "nothing to keep");
+
+        let editor = desk.pinned()[1].1;
+        desk.carry_app(1, (editor.right() - 4, editor.y() + 4));
+        desk.up(editor.right() - 4, editor.y() + 4);
+        assert_eq!(desk.wm.pinned_apps(), ["editor", "calc"]);
+        assert_eq!(desk.wm.toast(), None, "moved, not pinned");
+        let saved = desk.wm.take_desktop_layout().expect("to save");
+        assert_eq!(saved.pinned_apps, ["editor", "calc"]);
+    }
+
+    #[test]
+    fn a_start_menu_app_is_pinned_where_it_is_released_not_where_it_last_moved() {
+        let mut desk = desk_with_desktop();
+        desk.wm.set_desktop_layout(pinned_layout(&["editor"]));
+        settle(&mut desk);
+        let editor = desk.pinned()[0].1;
+        let empty = desk.on_bar(600);
+        desk.carry_app(1, empty);
+        assert!(
+            desk.wm.taskbar_pin_mark().is_some(),
+            "marked after the icon"
+        );
+        desk.up(editor.x() + 4, editor.y() + 4);
+        assert_eq!(desk.wm.pinned_apps(), ["calc", "editor"], "before it");
+        assert_eq!(desk.wm.toast(), Some("Pinned Calculator"));
+    }
+
+    #[test]
+    fn window_buttons_keep_their_room_however_many_apps_are_pinned() {
+        let mut desk = Desk::new(Theme::default());
+        let ids: Vec<String> = (0..MAX_PINNED_APPS).map(|n| format!("app{n}")).collect();
+        desk.wm
+            .set_apps(ids.iter().map(|id| entry(id, id, None, false)).collect());
+        let pinned: Vec<&str> = ids.iter().map(String::as_str).collect();
+        desk.wm.set_desktop_layout(pinned_layout(&pinned));
+        desk.wm.resize_viewport(800, 600);
+        let windows: Vec<WindowId> = (0..3)
+            .map(|n| desk.wm.add_window(format!("Window {n}")))
+            .collect();
+        settle(&mut desk);
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let buttons: Vec<WindowId> = layout.pills.iter().map(|&(id, _)| id).collect();
+        assert_eq!(buttons, windows, "every window has its button");
+        let shown = layout.pinned.len();
+        assert!(
+            shown > 0 && shown < MAX_PINNED_APPS,
+            "as many icons as fit in the rest: {shown}"
+        );
+        let last = layout.pinned[shown - 1].1;
+        assert!(last.right() < layout.pills[0].1.x(), "before the windows");
+    }
+
+    #[test]
+    fn a_pinned_app_shows_until_its_window_opens_and_again_once_it_closes() {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.wm
+            .set_desktop_layout(pinned_layout(&["editor", "gone", "calc"]));
+        settle(&mut desk);
+        assert_eq!(desk.pinned_names(), ["Text Editor", "Calculator"]);
+        let id = desk.wm.add_window("notes.txt");
+        assert_eq!(
+            desk.pinned_names(),
+            ["Text Editor", "Calculator"],
+            "until its app is known"
+        );
+        desk.wm.take_damage();
+        desk.wm.set_app_id(id, "editor");
+        assert_eq!(
+            desk.pinned_names(),
+            ["Calculator"],
+            "its window's button stands for it"
+        );
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        assert!(
+            layout.pinned[0].1.right() < layout.pills[0].1.x(),
+            "before the windows"
+        );
+        assert!(redraws(&desk.wm.take_damage(), layout.bar));
+        desk.wm.remove_window(id);
+        assert_eq!(desk.pinned_names(), ["Text Editor", "Calculator"]);
+        assert_eq!(
+            desk.wm.pinned_apps(),
+            ["editor", "gone", "calc"],
+            "an app not installed stays pinned"
+        );
+
+        // Resting on one names it; a click starts it.
+        settle(&mut desk);
+        let icon = desk.pinned()[1].1;
+        let (x, y) = middle(icon);
+        desk.move_to(x, y);
+        assert_eq!(desk.wm.hover(), Some(Hover::Pinned(2)));
+        desk.wm.tick(desk.now + TOOLTIP_DWELL);
+        assert_eq!(desk.wm.tooltip(), Some(("Calculator", icon)));
+        assert!(launched("Calculator")(&desk.down(x, y)));
+        desk.up(x, y);
+        assert_idle(&mut desk);
+    }
+
+    #[test]
+    fn a_pinned_apps_menu_opens_or_unpins_it() {
+        let mut desk = desk_with_apps(Theme::default());
+        desk.wm.set_desktop_layout(pinned_layout(&["calc"]));
+        settle(&mut desk);
+        let icon = middle(desk.pinned()[0].1);
+        desk.right_click(icon);
+        assert_eq!(
+            desk.menu_lines(),
+            [
+                MenuLine::Item(MenuCommand::OpenApp),
+                MenuLine::Item(MenuCommand::UnpinFromTaskbar)
+            ]
+        );
+        assert_eq!(MenuCommand::OpenApp.label(), "Open");
+        assert!(launched("Calculator")(&desk.pick(MenuCommand::OpenApp)));
+        assert_eq!(desk.wm.context_menu(), None);
+        desk.right_click(icon);
+        assert_eq!(desk.pick(MenuCommand::UnpinFromTaskbar), None);
+        assert_eq!(desk.wm.pinned_apps(), Vec::<String>::new());
+        assert_eq!(desk.pinned(), []);
+        assert!(desk.wm.take_desktop_layout().is_some(), "kept unpinned");
+        assert_idle(&mut desk);
+    }
+
+    #[test]
+    fn an_app_pinned_from_its_window_after_an_idle_pause_says_so_for_the_toasts_whole_life() {
+        let mut desk = desk_with_apps(Theme::default());
+        let id = desk.wm.add_window("notes.txt");
+        desk.wm.set_app_id(id, "editor");
+        settle(&mut desk);
+        let pill = middle(desk.pills()[0].1);
+        // Idle: nothing moves, so nothing ticks the shell for a while.
+        desk.now += Duration::from_secs(5);
+
+        desk.right_click(pill);
+        desk.pick(MenuCommand::PinToTaskbar);
+        let pinned = desk.now;
+        for at in [pinned, pinned + TOAST_LIFE.saturating_sub(FAST)] {
+            desk.wm.tick(at);
+            assert_eq!(desk.wm.toast(), Some("Pinned Text Editor"));
+        }
+        desk.wm.tick(pinned + TOAST_LIFE);
+        assert_eq!(desk.wm.toast(), None);
+    }
+
+    #[test]
+    fn a_window_buttons_menu_minimizes_maximizes_pins_and_closes_it() {
+        let mut desk = desk_with_apps(Theme::default());
+        let id = desk.wm.add_window("notes.txt");
+        desk.wm.set_app_id(id, "editor");
+        settle(&mut desk);
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let pill = middle(desk.pills()[0].1);
+        let window = |desk: &Desk| {
+            let window = desk.wm.window(id).expect("open");
+            (window.is_minimized(), window.placement())
+        };
+        let lines = |first: [MenuCommand; 3]| {
+            let mut lines: Vec<MenuLine> = first.into_iter().map(MenuLine::Item).collect();
+            lines.extend([MenuLine::Divider, MenuLine::Item(MenuCommand::Close)]);
+            lines
+        };
+
+        desk.right_click(pill);
+        assert_eq!(
+            desk.menu_lines(),
+            lines([
+                MenuCommand::Minimize,
+                MenuCommand::Maximize,
+                MenuCommand::PinToTaskbar
+            ])
+        );
+        let card = desk.wm.context_menu().expect("open").rect;
+        assert!(
+            card.bottom() < layout.bar.y(),
+            "over the taskbar at the foot"
+        );
+        assert_eq!(desk.pick(MenuCommand::Minimize), None);
+        assert_eq!(window(&desk), (true, Placement::Normal));
+        desk.right_click(pill);
+        assert_eq!(desk.menu_lines()[0], MenuLine::Item(MenuCommand::Restore));
+        desk.pick(MenuCommand::Restore);
+        assert_eq!(window(&desk), (false, Placement::Normal));
+        assert_eq!(desk.wm.focused(), Some(id));
+        desk.right_click(pill);
+        desk.pick(MenuCommand::Maximize);
+        assert_eq!(window(&desk), (false, Placement::Maximized));
+        desk.right_click(pill);
+        assert_eq!(
+            desk.menu_lines()[1],
+            MenuLine::Item(MenuCommand::Unmaximize)
+        );
+        desk.pick(MenuCommand::Unmaximize);
+        assert_eq!(window(&desk), (false, Placement::Normal));
+
+        desk.right_click(pill);
+        desk.pick(MenuCommand::PinToTaskbar);
+        assert_eq!(desk.wm.pinned_apps(), ["editor"]);
+        assert_eq!(desk.wm.toast(), Some("Pinned Text Editor"));
+        assert_eq!(desk.pinned(), [], "its window's button stands for it");
+        desk.right_click(pill);
+        assert_eq!(
+            desk.menu_lines(),
+            lines([
+                MenuCommand::Minimize,
+                MenuCommand::Maximize,
+                MenuCommand::UnpinFromTaskbar
+            ])
+        );
+        desk.pick(MenuCommand::UnpinFromTaskbar);
+        assert_eq!(desk.wm.pinned_apps(), Vec::<String>::new());
+
+        desk.right_click(pill);
+        assert_eq!(desk.pick(MenuCommand::Close), Some(ShellAction::Close(id)));
+
+        // A window of no Start menu app has nothing to pin.
+        desk.wm.add_window("Mystery");
+        let pill = middle(desk.pills()[1].1);
+        desk.right_click(pill);
+        assert_eq!(
+            desk.menu_lines(),
+            [
+                MenuLine::Item(MenuCommand::Minimize),
+                MenuLine::Item(MenuCommand::Maximize),
+                MenuLine::Divider,
+                MenuLine::Item(MenuCommand::Close)
+            ]
+        );
+        desk.tap("Escape");
+        assert_eq!(desk.wm.context_menu(), None);
+        assert_idle(&mut desk);
+    }
+
+    #[test]
+    fn the_taskbars_menu_moves_it_shows_the_desktop_and_opens_settings() {
+        let mut desk = desk_with_apps(Theme::default());
+        let window = desk.wm.add_window("One");
+        settle(&mut desk);
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let empty = desk.on_bar(layout.bar.x() + 700);
+        desk.right_click(empty);
+        assert_eq!(
+            desk.menu_lines(),
+            [
+                MenuLine::Item(MenuCommand::TaskbarPosition),
+                MenuLine::Item(MenuCommand::ShowDesktop),
+                MenuLine::Divider,
+                MenuLine::Item(MenuCommand::Settings)
+            ]
+        );
+        let shortcut = desk
+            .wm
+            .context_menu()
+            .expect("open")
+            .entries()
+            .into_iter()
+            .find_map(|entry| match entry {
+                MenuEntry::Item(item) if item.label == "Show desktop" => item.shortcut,
+                _ => None,
+            });
+        assert_eq!(shortcut, Some("Logo+D"));
+        let card = desk.wm.context_menu().expect("open").rect;
+        assert!(
+            card.bottom() < layout.bar.y(),
+            "over the taskbar at the foot"
+        );
+
+        // The keyboard opens `Taskbar position`, the edge it is along
+        // checked, and picks the top.
+        let checks = |desk: &Desk| -> Vec<(String, Option<bool>)> {
+            let submenu = desk.wm.context_menu().and_then(|menu| menu.submenu.clone());
+            submenu
+                .expect("a submenu")
+                .entries(|index| index)
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    MenuEntry::Item(item) => Some((item.label.to_owned(), item.checked)),
+                    _ => None,
+                })
+                .collect()
+        };
+        desk.tap("ArrowDown");
+        desk.tap("ArrowRight");
+        assert_eq!(
+            checks(&desk),
+            [
+                ("Bottom".to_owned(), Some(true)),
+                ("Top".to_owned(), Some(false))
+            ]
+        );
+        desk.tap("ArrowDown");
+        assert_eq!(
+            desk.tap("Enter"),
+            Some(ShellAction::SetTaskbarPosition(TaskbarPosition::Top))
+        );
+        assert_eq!(desk.wm.context_menu(), None);
+
+        // Moved there as Settings moves it, its menu opens under it.
+        desk.wm.set_theme(Theme::Config(Box::new(ThemeConfig {
+            taskbar: Some(TaskbarPosition::Top),
+            ..ThemeConfig::default()
+        })));
+        settle(&mut desk);
+        let layout = desk.wm.taskbar_layout().expect("taskbar");
+        let empty = desk.on_bar(layout.bar.x() + 700);
+        desk.right_click(empty);
+        let card = desk.wm.context_menu().expect("open").rect;
+        assert!(
+            card.y() > layout.bar.bottom(),
+            "under the taskbar at the top"
+        );
+        desk.tap("ArrowDown");
+        desk.tap("ArrowRight");
+        assert_eq!(
+            checks(&desk),
+            [
+                ("Bottom".to_owned(), Some(false)),
+                ("Top".to_owned(), Some(true))
+            ]
+        );
+        desk.tap("Escape");
+        assert_eq!(desk.wm.context_menu(), None);
+
+        // `Show desktop` minimizes the window, and again shows it.
+        desk.right_click(empty);
+        assert_eq!(desk.pick(MenuCommand::ShowDesktop), None);
+        assert!(desk.wm.window(window).expect("open").is_minimized());
+        desk.right_click(empty);
+        desk.pick(MenuCommand::ShowDesktop);
+        assert_eq!(desk.wm.focused(), Some(window));
+
+        // `Settings` opens Settings; a press elsewhere closes the menu.
+        desk.right_click(empty);
+        assert_eq!(
+            desk.pick(MenuCommand::Settings),
+            Some(ShellAction::OpenSettings)
+        );
+        desk.right_click(empty);
+        desk.click(640, 500);
+        assert_eq!(desk.wm.context_menu(), None);
+        assert_idle(&mut desk);
+    }
+
+    #[test]
+    fn logo_d_minimizes_every_window_then_shows_just_those_again() {
+        let mut desk = Desk::new(Theme::default());
+        let first = desk.wm.add_window("A");
+        let second = desk.wm.add_window("B");
+        let third = desk.wm.add_window("C");
+        desk.wm.minimize_window(first);
+        desk.wm.focus_window(second);
+        settle(&mut desk);
+        let shown =
+            |desk: &Desk| -> Vec<WindowId> { desk.wm.visible_windows().map(Window::id).collect() };
+        assert_eq!(shown(&desk), [third, second]);
+
+        assert_eq!(desk.logo("KeyD"), None);
+        assert_eq!(shown(&desk), []);
+        assert_eq!(desk.wm.focused(), None);
+        desk.logo("KeyD");
+        assert_eq!(
+            shown(&desk),
+            [third, second],
+            "as they were, the one minimized before left so"
+        );
+        assert_eq!(desk.wm.focused(), Some(second));
+
+        // A window opening, or one restored, forgets what was minimized.
+        desk.logo("KeyD");
+        let fourth = desk.wm.add_window("D");
+        desk.logo("KeyD");
+        desk.logo("KeyD");
+        assert_eq!(shown(&desk), [fourth]);
+        desk.logo("KeyD");
+        let pill = desk
+            .pills()
+            .into_iter()
+            .find(|&(id, _)| id == third)
+            .expect("a button")
+            .1;
+        let (x, y) = middle(pill);
+        desk.click(x, y);
+        assert_eq!(shown(&desk), [third]);
+        desk.logo("KeyD");
+        desk.wm.remove_window(third);
+        desk.logo("KeyD");
+        assert_eq!(shown(&desk), [], "a window closed meanwhile isn't back");
+        assert_idle(&mut desk);
+    }
+
+    #[test]
+    fn the_switchers_arrows_move_its_highlight_and_a_click_on_a_tile_shows_its_window() {
+        let mut desk = Desk::new(Theme::default());
+        let first = desk.wm.add_window("A");
+        let second = desk.wm.add_window("B");
+        let third = desk.wm.add_window("C");
+        desk.wm.minimize_window(first);
+        settle(&mut desk);
+        let selected = |desk: &Desk| {
+            let switcher = desk.wm.switcher().expect("open");
+            switcher.order[switcher.selected]
+        };
+
+        desk.key("AltLeft", true);
+        desk.key("Tab", true);
+        desk.key("Tab", false);
+        assert_eq!(
+            desk.wm.switcher().expect("open").order,
+            [third, second, first]
+        );
+        assert_eq!(selected(&desk), second);
+        settle(&mut desk);
+        let (card, tiles) = desk.wm.switcher_layout().expect("open");
+        desk.tap("ArrowRight");
+        assert_eq!(selected(&desk), first);
+        let damage = desk.wm.take_damage();
+        assert!(!damage.is_empty() && all_within(&damage, card.outset(SHADOW_EXTENT)));
+        desk.tap("ArrowRight");
+        assert_eq!(selected(&desk), third, "round from the last to the first");
+        desk.tap("ArrowLeft");
+        assert_eq!(selected(&desk), first, "and back");
+
+        // A click on first tile shows its window, restored, and closes it;
+        // letting go of Alt then changes nothing.
+        let (_, tile) = *tiles.iter().find(|&&(id, _)| id == second).expect("a tile");
+        let (x, y) = middle(tile);
+        assert_eq!(desk.click(x, y), None);
+        assert_eq!(desk.wm.switcher(), None);
+        assert_eq!(desk.wm.focused(), Some(second));
+        desk.key("AltLeft", false);
+        assert_eq!(desk.wm.focused(), Some(second));
+        let (_, tile) = *tiles.iter().find(|&&(id, _)| id == first).expect("a tile");
+        desk.key("AltLeft", true);
+        desk.tap("Tab");
+        desk.click(middle(tile).0, middle(tile).1);
+        assert_eq!(desk.wm.focused(), Some(first));
+        assert!(
+            !desk.wm.window(first).expect("open").is_minimized(),
+            "restored"
+        );
+
+        // Letting go of Alt still picks the highlighted one.
+        desk.key("AltLeft", false);
+        desk.key("AltLeft", true);
+        desk.tap("Tab");
+        desk.tap("ArrowRight");
+        desk.key("AltLeft", false);
+        assert_eq!(desk.wm.focused(), Some(third));
+        assert_idle(&mut desk);
     }
 }

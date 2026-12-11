@@ -2,8 +2,9 @@
 //! the work area's top-left corner, each in the cell it was put in or the
 //! first free one, down then across; selected, marked with a marquee,
 //! dragged, opened, renamed in place and deleted with the pointer and the
-//! keyboard; and the context menus of the desktop, its icons and the Start
-//! menu's apps. Where the icons sit and how they are dragged is in
+//! keyboard; and the shell's context menus: the desktop's, its icons', the
+//! Start menu's apps' and the taskbar's, whose lines and commands are in
+//! [`super::taskbar`]. Where the icons sit and how they are dragged is in
 //! [`grid`].
 
 mod grid;
@@ -13,14 +14,15 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use hotseat_proto::MouseButton;
+use hotseat_proto::{MouseButton, TaskbarPosition};
 
 pub use self::grid::{Cell, DragGhost, DropMark, GHOST_EXTENT, SortKey};
 use super::{
-    DOUBLE_CLICK, Drag, Hit, Hover, SHADOW_EXTENT, ShellAction, WindowManager, typed_char,
+    DOUBLE_CLICK, Drag, Hit, Hover, SHADOW_EXTENT, ShellAction, WindowId, WindowManager, typed_char,
 };
 use crate::apps::AppEntry;
 use crate::damage::Rect;
+use crate::files_app::Properties;
 use crate::mime::{self, FileHandler, MimeApps};
 use crate::shell::desktop::{DesktopItem, DesktopKind};
 use crate::shell::text::{TextRenderer, TextStyle};
@@ -31,9 +33,9 @@ use crate::ui::open_with::{self, Choice, OpenWith, SubmenuAim};
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_INSET, MENU_RISE};
 use crate::ui::widgets::{
-    MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind, caret_at,
-    menu_card_rect, menu_heights, menu_row_rect, menu_row_rect_scrolled, menu_step, menu_width_by,
-    submenu_card_rect,
+    MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind,
+    PropertiesLayout, caret_at, menu_card_rect, menu_heights, menu_row_rect,
+    menu_row_rect_scrolled, menu_step, menu_width_by, properties_layout, submenu_card_rect,
 };
 use crate::wayland::keys::{
     CONTROL, KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, SHIFT,
@@ -92,8 +94,15 @@ pub(super) struct Desktop {
     anchor: Option<String>,
     /// Where a drag over the desktop would drop now.
     drop: Option<DropMark>,
+    /// Whether the clipboard holds files, which `Paste` puts here.
+    clipboard_files: bool,
+    /// The icons cut to the clipboard, by file name: they draw faded until
+    /// pasted, or the clipboard holds something else.
+    cut: HashSet<String>,
     rename: Option<Rename>,
     menu: Option<ContextMenu>,
+    /// The Properties card showing, over everything until dismissed.
+    properties: Option<Properties>,
     /// The menu just closed, kept only while it fades out, and how shown
     /// the menu is, from 0 to 1.
     closing_menu: Option<ContextMenu>,
@@ -132,8 +141,11 @@ impl Default for Desktop {
             selected: HashSet::new(),
             anchor: None,
             drop: None,
+            clipboard_files: false,
+            cut: HashSet::new(),
             rename: None,
             menu: None,
+            properties: None,
             closing_menu: None,
             menu_shown: Tween::settled(0.0),
             aim: SubmenuAim::default(),
@@ -171,6 +183,12 @@ struct Rename {
 pub enum MenuCommand {
     /// Makes a folder on the desktop.
     NewFolder,
+    /// Makes an empty text file on the desktop.
+    NewTextFile,
+    /// Opens a terminal in the desktop's folder or the folder icon.
+    OpenInTerminal,
+    /// Shows the icon's Properties card.
+    Properties,
     /// Shows the orders the icons sort in, in a submenu.
     SortBy,
     /// Packs the icons into the first cells, in their order on the grid.
@@ -189,6 +207,12 @@ pub enum MenuCommand {
     Rename,
     /// Moves what the icon is to the Trash.
     MoveToTrash,
+    /// Puts the icons on the clipboard, to move where pasted.
+    Cut,
+    /// Puts the icons on the clipboard, to copy where pasted.
+    Copy,
+    /// Puts the clipboard's files on the desktop.
+    Paste,
     /// Puts a shortcut to a Start menu app on the desktop.
     AddToDesktop,
     /// Deletes what the icon is for good, once asked.
@@ -199,6 +223,28 @@ pub enum MenuCommand {
     ConfirmEmptyTrash,
     /// Keeps it.
     Cancel,
+    /// Minimizes the window to the taskbar.
+    Minimize,
+    /// Shows the minimized window again.
+    Restore,
+    /// Fills the work area with the window.
+    Maximize,
+    /// Floats the maximized window again.
+    Unmaximize,
+    /// Pins the window's app to the taskbar.
+    PinToTaskbar,
+    /// Unpins the window's or pinned app from the taskbar.
+    UnpinFromTaskbar,
+    /// Asks the window's app to close.
+    Close,
+    /// Starts the pinned app.
+    OpenApp,
+    /// Shows the edges the taskbar goes along, in a submenu.
+    TaskbarPosition,
+    /// Minimizes every window, or shows them again.
+    ShowDesktop,
+    /// Opens Settings.
+    Settings,
 }
 
 impl MenuCommand {
@@ -207,19 +253,35 @@ impl MenuCommand {
     pub const fn label(self) -> &'static str {
         match self {
             Self::NewFolder => "New folder",
+            Self::NewTextFile => "New text file",
+            Self::OpenInTerminal => "Open in Terminal",
+            Self::Properties => "Properties",
             Self::SortBy => "Sort by",
             Self::CleanUp => "Clean up",
             Self::OpenInFiles => "Open in Files",
             Self::Refresh => "Refresh",
             Self::Appearance => "Appearance…",
-            Self::Open => "Open",
+            Self::Open | Self::OpenApp => "Open",
             Self::OpenWith => open_with::OPEN_WITH,
             Self::Rename => "Rename",
             Self::MoveToTrash => "Move to Trash",
+            Self::Cut => "Cut",
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
             Self::ConfirmDelete => "Delete",
             Self::EmptyTrash | Self::ConfirmEmptyTrash => "Empty Trash",
             Self::AddToDesktop => "Add to Desktop",
             Self::Cancel => "Cancel",
+            Self::Minimize => "Minimize",
+            Self::Restore => "Restore",
+            Self::Maximize => "Maximize",
+            Self::Unmaximize => "Unmaximize",
+            Self::PinToTaskbar => "Pin to taskbar",
+            Self::UnpinFromTaskbar => "Unpin from taskbar",
+            Self::Close => "Close",
+            Self::TaskbarPosition => "Taskbar position",
+            Self::ShowDesktop => "Show desktop",
+            Self::Settings => "Settings",
         }
     }
 
@@ -232,14 +294,31 @@ impl MenuCommand {
             Self::Open | Self::ConfirmDelete | Self::ConfirmEmptyTrash => Some("Enter"),
             Self::Rename => Some("F2"),
             Self::MoveToTrash => Some("Del"),
+            Self::Cut => Some("Ctrl+X"),
+            Self::Copy => Some("Ctrl+C"),
+            Self::Paste => Some("Ctrl+V"),
             Self::Cancel => Some("Esc"),
-            Self::SortBy
+            Self::ShowDesktop => Some("Logo+D"),
+            Self::Properties => Some("Alt+Enter"),
+            Self::NewTextFile
+            | Self::OpenInTerminal
+            | Self::SortBy
             | Self::CleanUp
             | Self::OpenInFiles
             | Self::Appearance
             | Self::OpenWith
             | Self::AddToDesktop
-            | Self::EmptyTrash => None,
+            | Self::EmptyTrash
+            | Self::Minimize
+            | Self::Restore
+            | Self::Maximize
+            | Self::Unmaximize
+            | Self::PinToTaskbar
+            | Self::UnpinFromTaskbar
+            | Self::Close
+            | Self::OpenApp
+            | Self::TaskbarPosition
+            | Self::Settings => None,
         }
     }
 
@@ -255,7 +334,7 @@ impl MenuCommand {
     /// Whether it opens a submenu rather than doing something.
     #[must_use]
     pub const fn opens_submenu(self) -> bool {
-        matches!(self, Self::OpenWith | Self::SortBy)
+        matches!(self, Self::OpenWith | Self::SortBy | Self::TaskbarPosition)
     }
 }
 
@@ -341,46 +420,69 @@ impl MenuText {
     }
 }
 
-/// What a context menu was opened on.
+/// What a context menu was opened on: the desktop, one of its icons, a
+/// Start menu app, a window's taskbar button, a pinned app by its id, or
+/// the taskbar.
 #[derive(Debug, Clone, PartialEq)]
-enum MenuTarget {
+pub(super) enum MenuTarget {
     Desktop,
     Item(String),
     App(AppEntry),
+    Window(WindowId),
+    Pinned(String),
+    Taskbar,
 }
 
-/// The desktop's `Sort by` submenu: the orders the icons sort in.
+/// The edges the taskbar's `Taskbar position` offers, in its order.
+const TASKBAR_POSITIONS: [TaskbarPosition; 2] = [TaskbarPosition::Bottom, TaskbarPosition::Top];
+
+/// A submenu of a few fixed choices, the desktop's `Sort by` or the
+/// taskbar's `Taskbar position`: whether it is shown, and its lit line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SortBy {
+pub struct Choices {
     open: bool,
     hovered: Option<usize>,
 }
 
-impl SortBy {
-    fn entries<A>(action: impl Fn(usize) -> A) -> Vec<MenuEntry<'static, A>> {
-        SortKey::ALL
-            .iter()
-            .enumerate()
-            .map(|(index, key)| {
-                MenuEntry::Item(MenuItem {
-                    label: key.label(),
-                    shortcut: None,
-                    checked: None,
-                    danger: false,
-                    submenu: false,
-                    action: action(index),
-                })
+/// Fixed choices' items, as the menu widget draws them: each `labels`'
+/// item checked as `checked` says of its index, its action `action` of it.
+fn choice_entries<A>(
+    labels: impl Iterator<Item = &'static str>,
+    checked: impl Fn(usize) -> Option<bool>,
+    action: impl Fn(usize) -> A,
+) -> Vec<MenuEntry<'static, A>> {
+    labels
+        .enumerate()
+        .map(|(index, label)| {
+            MenuEntry::Item(MenuItem {
+                label,
+                shortcut: None,
+                checked: checked(index),
+                danger: false,
+                submenu: false,
+                action: action(index),
             })
-            .collect()
+        })
+        .collect()
+}
+
+/// What the taskbar's `Taskbar position` calls `position`.
+const fn position_label(position: TaskbarPosition) -> &'static str {
+    match position {
+        TaskbarPosition::Bottom => "Bottom",
+        TaskbarPosition::Top => "Top",
+        TaskbarPosition::Hidden => "Hidden",
     }
 }
 
-/// The submenu beside a context menu: a file's `Open with`, or the
-/// desktop's `Sort by`, shut until its item is pointed at or chosen.
+/// The submenu beside a context menu: a file's `Open with`, the desktop's
+/// `Sort by`, or the taskbar's `Taskbar position` with the edge it is
+/// along checked, shut until its item is pointed at or chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Submenu {
     OpenWith(OpenWith),
-    SortBy(SortBy),
+    SortBy(Choices),
+    TaskbarPosition(Choices, TaskbarPosition),
 }
 
 impl Submenu {
@@ -389,7 +491,7 @@ impl Submenu {
     pub const fn is_open(&self) -> bool {
         match self {
             Self::OpenWith(open_with) => open_with.is_open(),
-            Self::SortBy(sort) => sort.open,
+            Self::SortBy(choices) | Self::TaskbarPosition(choices, _) => choices.open,
         }
     }
 
@@ -398,7 +500,9 @@ impl Submenu {
     pub const fn is_focused(&self) -> bool {
         match self {
             Self::OpenWith(open_with) => open_with.is_focused(),
-            Self::SortBy(sort) => sort.open && sort.hovered.is_some(),
+            Self::SortBy(choices) | Self::TaskbarPosition(choices, _) => {
+                choices.open && choices.hovered.is_some()
+            }
         }
     }
 
@@ -407,7 +511,7 @@ impl Submenu {
     pub const fn hovered(&self) -> Option<usize> {
         match self {
             Self::OpenWith(open_with) => open_with.hovered(),
-            Self::SortBy(sort) => sort.hovered,
+            Self::SortBy(choices) | Self::TaskbarPosition(choices, _) => choices.hovered,
         }
     }
 
@@ -416,7 +520,7 @@ impl Submenu {
     pub const fn scroll_offset(&self) -> i32 {
         match self {
             Self::OpenWith(open_with) => open_with.scroll_offset(),
-            Self::SortBy(_) => 0,
+            Self::SortBy(_) | Self::TaskbarPosition(..) => 0,
         }
     }
 
@@ -424,7 +528,23 @@ impl Submenu {
     pub fn entries<A>(&self, action: impl Fn(usize) -> A) -> Vec<MenuEntry<'_, A>> {
         match self {
             Self::OpenWith(open_with) => open_with.entries(action),
-            Self::SortBy(_) => SortBy::entries(action),
+            Self::SortBy(_) => {
+                choice_entries(SortKey::ALL.iter().map(|key| key.label()), |_| None, action)
+            }
+            Self::TaskbarPosition(_, current) => choice_entries(
+                TASKBAR_POSITIONS.into_iter().map(position_label),
+                |index| Some(TASKBAR_POSITIONS.get(index) == Some(current)),
+                action,
+            ),
+        }
+    }
+
+    /// How many fixed choices it offers; none for `Open with`.
+    const fn choices(&self) -> usize {
+        match self {
+            Self::OpenWith(_) => 0,
+            Self::SortBy(_) => SortKey::ALL.len(),
+            Self::TaskbarPosition(..) => TASKBAR_POSITIONS.len(),
         }
     }
 
@@ -438,9 +558,9 @@ impl Submenu {
     fn open(&mut self, keyboard: bool) {
         match self {
             Self::OpenWith(open_with) => open_with.open(keyboard),
-            Self::SortBy(sort) => {
-                sort.open = true;
-                sort.hovered = keyboard.then_some(0);
+            Self::SortBy(choices) | Self::TaskbarPosition(choices, _) => {
+                choices.open = true;
+                choices.hovered = keyboard.then_some(0);
             }
         }
     }
@@ -448,19 +568,22 @@ impl Submenu {
     fn close(&mut self) {
         match self {
             Self::OpenWith(open_with) => open_with.close(),
-            Self::SortBy(sort) => *sort = SortBy::default(),
+            Self::SortBy(choices) | Self::TaskbarPosition(choices, _) => {
+                *choices = Choices::default();
+            }
         }
     }
 
     /// Lights line `index` when it is an item.
     fn hover(&mut self, index: usize) {
+        let count = self.choices();
         match self {
             Self::OpenWith(open_with) => {
                 open_with.hover(index);
             }
-            Self::SortBy(sort) => {
-                if index < SortKey::ALL.len() {
-                    sort.hovered = Some(index);
+            Self::SortBy(choices) | Self::TaskbarPosition(choices, _) => {
+                if index < count {
+                    choices.hovered = Some(index);
                 }
             }
         }
@@ -468,11 +591,11 @@ impl Submenu {
 
     /// Lights the item after or before the lit one.
     fn step(&mut self, down: bool) {
+        let items: Vec<usize> = (0..self.choices()).collect();
         match self {
             Self::OpenWith(open_with) => open_with.step(down),
-            Self::SortBy(sort) => {
-                let items: Vec<usize> = (0..SortKey::ALL.len()).collect();
-                sort.hovered = menu_step(&items, sort.hovered, down);
+            Self::SortBy(choices) | Self::TaskbarPosition(choices, _) => {
+                choices.hovered = menu_step(&items, choices.hovered, down);
             }
         }
     }
@@ -645,6 +768,8 @@ pub enum DesktopDrop {
     Desktop,
     /// Into the desktop's folder by this name.
     Folder(String),
+    /// Into the Trash, on its icon.
+    Trash,
 }
 
 impl WindowManager {
@@ -854,7 +979,8 @@ impl WindowManager {
     }
 
     /// Where files dropped at `x`, `y` go: onto the desktop, or into the
-    /// folder whose icon is there; `None` when something else is there.
+    /// folder or the Trash whose icon is there; `None` when something else
+    /// is there.
     #[must_use]
     pub fn desktop_drop_target(&self, x: i32, y: i32) -> Option<DesktopDrop> {
         if !self.desktop_active() {
@@ -866,12 +992,40 @@ impl WindowManager {
                 let item = self.desktop.items.get(index)?;
                 Some(if item.is_folder() {
                     DesktopDrop::Folder(item.name.clone())
+                } else if item.is_trash() {
+                    DesktopDrop::Trash
                 } else {
                     DesktopDrop::Desktop
                 })
             }
             _ => None,
         }
+    }
+
+    /// Tells the desktop what files the clipboard holds now, and whether
+    /// they were cut: `Paste` shows while it holds any, and those cut from
+    /// the desktop's folder draw faded.
+    pub fn set_clipboard_files(&mut self, paths: &[PathBuf], cut: bool) {
+        self.desktop.clipboard_files = !paths.is_empty();
+        let dir = self.desktop.dir.as_deref();
+        let names: HashSet<String> = paths
+            .iter()
+            .filter(|_| cut)
+            .filter(|path| dir.is_some() && path.parent() == dir)
+            .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+            .collect();
+        if names != self.desktop.cut {
+            self.desktop.cut = names;
+            self.damage_desktop();
+        }
+    }
+
+    /// Whether the `index`th icon is cut to the clipboard: it draws faded.
+    #[must_use]
+    pub fn desktop_cut(&self, index: usize) -> bool {
+        self.desktop_items()
+            .get(index)
+            .is_some_and(|item| self.desktop.cut.contains(&item.name))
     }
 
     /// Selects only the icon called `name`, as after it was made or
@@ -1095,6 +1249,10 @@ impl WindowManager {
                     ]
                 };
                 let mut open = item_line(MenuCommand::Open);
+                // A terminal opens in a real folder, never through a link.
+                if item.is_folder() && !item.link {
+                    open.push(MenuLine::Item(MenuCommand::OpenInTerminal));
+                }
                 let mut open_with = None;
                 if matches!(item.kind, DesktopKind::File(_))
                     && let Some(dir) = &self.desktop.dir
@@ -1108,28 +1266,39 @@ impl WindowManager {
                     open.push(MenuLine::Item(MenuCommand::OpenWith));
                 }
                 let submenu = open_with.map(Submenu::OpenWith);
-                (vec![open, change], MenuTarget::Item(item.name), submenu)
+                let edit = vec![
+                    MenuLine::Item(MenuCommand::Cut),
+                    MenuLine::Item(MenuCommand::Copy),
+                ];
+                let groups = vec![open, edit, change, item_line(MenuCommand::Properties)];
+                (groups, MenuTarget::Item(item.name), submenu)
             }
             None => (
                 vec![
-                    item_line(MenuCommand::NewFolder),
+                    [MenuCommand::NewFolder, MenuCommand::NewTextFile]
+                        .into_iter()
+                        .chain(self.desktop.clipboard_files.then_some(MenuCommand::Paste))
+                        .map(MenuLine::Item)
+                        .collect(),
                     vec![
                         MenuLine::Item(MenuCommand::SortBy),
                         MenuLine::Item(MenuCommand::CleanUp),
                     ],
                     vec![
                         MenuLine::Item(MenuCommand::OpenInFiles),
+                        MenuLine::Item(MenuCommand::OpenInTerminal),
                         MenuLine::Item(MenuCommand::Refresh),
                     ],
                     item_line(MenuCommand::Appearance),
                 ],
                 MenuTarget::Desktop,
-                Some(Submenu::SortBy(SortBy::default())),
+                Some(Submenu::SortBy(Choices::default())),
             ),
         }
     }
 
-    /// A press while a name is edited or a context menu is open: in the
+    /// A press while the Properties card shows, as it says, or while a name
+    /// is edited or a context menu is open: in the
     /// box the name is edited in it places the caret, and the menu takes
     /// it; anywhere else it commits the name and closes the menu, and goes
     /// on to do what it does.
@@ -1138,7 +1307,17 @@ impl WindowManager {
         hit: Hit,
         (x, y): (i32, i32),
         button: MouseButton,
+        now: Instant,
     ) -> ControlFlow<Option<ShellAction>> {
+        // The Properties card is modal: a press on its Close button or off
+        // it closes it, and nothing beneath takes the press.
+        if let Some((_, layout)) = self.desktop_properties() {
+            let close = button == MouseButton::Left && layout.close.contains(x, y);
+            if close || !layout.card.contains(x, y) {
+                self.close_desktop_properties();
+            }
+            return ControlFlow::Break(None);
+        }
         if self.desktop.rename.is_some() {
             if let Some((_, field, _)) = self.desktop_rename()
                 && field.contains(x, y)
@@ -1153,7 +1332,7 @@ impl WindowManager {
         }
         if self.desktop.menu.is_some() {
             if hit == Hit::ContextMenu {
-                return ControlFlow::Break(self.press_context_menu(x, y, button));
+                return ControlFlow::Break(self.press_context_menu((x, y), button, now));
             }
             self.close_context_menu();
         }
@@ -1219,7 +1398,8 @@ impl WindowManager {
     }
 
     /// A key while the desktop has the keyboard: the arrows move the
-    /// selection through the grid, `Enter` opens it, `F2` renames it,
+    /// selection through the grid, `Enter` opens it, `Alt+Enter` shows its
+    /// Properties card, `F2` renames it,
     /// `Ctrl+A` selects every icon, `Delete` moves the selection to the
     /// Trash, `Shift+Delete` asks to delete it for good and `Escape` clears
     /// it; `Ctrl+Shift+N` makes a folder and `F5` or `Ctrl+R` lists the
@@ -1231,11 +1411,25 @@ impl WindowManager {
         }
         let modifiers = self.modifiers;
         let (ctrl, shift) = (modifiers.ctrl.held(), modifiers.shift.held());
+        let plain_alt = modifiers.alt.held() && !modifiers.logo.held() && !ctrl && !shift;
+        if plain_alt && matches!(code, "Enter" | "NumpadEnter") {
+            let index = self.desktop_selected()?;
+            let item = &self.desktop_items()[index];
+            return (!matches!(item.kind, DesktopKind::Trash { .. }))
+                .then(|| ShellAction::DesktopProperties(item.name.clone()));
+        }
         if modifiers.alt.held() || modifiers.logo.held() {
             return None;
         }
         match code {
             "KeyN" if ctrl && shift => return Some(ShellAction::DesktopNewFolder),
+            "KeyC" | "KeyX" if ctrl && !shift => {
+                let name = self.desktop_selection().first()?.to_string();
+                let names = self.desktop_targets(&name);
+                let cut = code == "KeyX";
+                return (!names.is_empty()).then_some(ShellAction::DesktopCopy { names, cut });
+            }
+            "KeyV" if ctrl && !shift => return Some(ShellAction::DesktopPaste),
             "KeyR" if ctrl && !shift => return Some(ShellAction::DesktopRefresh),
             "KeyA" if ctrl && !shift => {
                 self.select_all_desktop();
@@ -1457,6 +1651,49 @@ impl WindowManager {
         }
     }
 
+    // ---- Properties ----------------------------------------------------------
+
+    /// Shows `properties`, an icon's, in the Properties card centered on
+    /// the screen, over everything until `Escape`, `Enter`, its Close
+    /// button or a press off it dismisses it.
+    pub fn show_desktop_properties(&mut self, properties: Properties) {
+        self.close_desktop_properties();
+        self.close_context_menu();
+        self.clear_hover();
+        self.desktop.properties = Some(properties);
+        self.damage_desktop_properties();
+    }
+
+    /// The Properties card showing, and where its parts are.
+    #[must_use]
+    pub fn desktop_properties(&self) -> Option<(&Properties, PropertiesLayout)> {
+        let properties = self.desktop.properties.as_ref()?;
+        let (width, height) = self.size();
+        let screen = Rect::new_clamped(0, 0, width, height);
+        let layout = properties_layout(screen, properties.rows().len());
+        Some((properties, layout))
+    }
+
+    /// A key while the Properties card shows: `Escape` and `Enter` dismiss
+    /// it, and no other reaches anything beneath.
+    pub(super) fn desktop_properties_key(&mut self, code: &str) -> Option<ShellAction> {
+        if matches!(code, "Escape" | "Enter" | "NumpadEnter") {
+            self.close_desktop_properties();
+        }
+        None
+    }
+
+    fn close_desktop_properties(&mut self) {
+        self.damage_desktop_properties();
+        self.desktop.properties = None;
+    }
+
+    fn damage_desktop_properties(&mut self) {
+        if let Some((_, layout)) = self.desktop_properties() {
+            self.damage.add(layout.card.outset(MENU_SHADOW_EXTENT));
+        }
+    }
+
     // ---- Context menus -----------------------------------------------------
 
     /// Opens a context menu of `groups` of lines at `at`, a divider
@@ -1464,7 +1701,7 @@ impl WindowManager {
     /// and flipped to end at `at` when it would cross the work area's
     /// edge, with its item's `submenu` when it has one; its first item lit
     /// when `highlight_first`.
-    fn open_context_menu(
+    pub(super) fn open_context_menu(
         &mut self,
         at: (i32, i32),
         groups: Vec<Vec<MenuLine>>,
@@ -1644,9 +1881,9 @@ impl WindowManager {
     /// open their submenus, whose items do what they say too.
     pub(super) fn press_context_menu(
         &mut self,
-        x: i32,
-        y: i32,
+        (x, y): (i32, i32),
         button: MouseButton,
+        now: Instant,
     ) -> Option<ShellAction> {
         // A press ends any aim at a submenu, as in Files.
         self.desktop.aim.reset();
@@ -1659,12 +1896,12 @@ impl WindowManager {
             return self.choose_submenu(index);
         }
         let index = menu.item_at(x, y)?;
-        self.run_menu_item(index, false)
+        self.run_menu_item(index, false, now)
     }
 
-    /// Runs the menu's `index`th line, opening its submenu with its first
-    /// item lit when from the `keyboard`.
-    fn run_menu_item(&mut self, index: usize, keyboard: bool) -> Option<ShellAction> {
+    /// Runs the menu's `index`th line, picked at `now`, opening its
+    /// submenu with its first item lit when from the `keyboard`.
+    fn run_menu_item(&mut self, index: usize, keyboard: bool, now: Instant) -> Option<ShellAction> {
         let menu = self.desktop.menu.clone()?;
         let Some(&MenuLine::Item(command)) = menu.lines.get(index) else {
             return None;
@@ -1675,9 +1912,22 @@ impl WindowManager {
             return None;
         }
         self.close_context_menu();
+        if let MenuTarget::Window(_) | MenuTarget::Pinned(_) | MenuTarget::Taskbar = menu.target {
+            return self.run_taskbar_command(command, menu.target, now);
+        }
         let item = |name: &str| self.desktop_index(name);
         match (command, menu.target) {
             (MenuCommand::NewFolder, _) => Some(ShellAction::DesktopNewFolder),
+            (MenuCommand::NewTextFile, _) => Some(ShellAction::DesktopNewTextFile),
+            (MenuCommand::OpenInTerminal, MenuTarget::Desktop) => {
+                Some(ShellAction::OpenTerminal(self.desktop.dir.clone()?))
+            }
+            (MenuCommand::OpenInTerminal, MenuTarget::Item(name)) => Some(
+                ShellAction::OpenTerminal(self.desktop.dir.as_ref()?.join(name)),
+            ),
+            (MenuCommand::Properties, MenuTarget::Item(name)) => {
+                Some(ShellAction::DesktopProperties(name))
+            }
             (MenuCommand::CleanUp, _) => {
                 self.clean_up_desktop();
                 None
@@ -1698,6 +1948,12 @@ impl WindowManager {
                 let names = self.desktop_targets(&name);
                 (!names.is_empty()).then_some(ShellAction::DesktopTrash(names))
             }
+            (MenuCommand::Cut | MenuCommand::Copy, MenuTarget::Item(name)) => {
+                let names = self.desktop_targets(&name);
+                let cut = command == MenuCommand::Cut;
+                (!names.is_empty()).then_some(ShellAction::DesktopCopy { names, cut })
+            }
+            (MenuCommand::Paste, _) => Some(ShellAction::DesktopPaste),
             (MenuCommand::ConfirmDelete, MenuTarget::Item(name)) => {
                 let names = self.desktop_targets(&name);
                 (!names.is_empty()).then_some(ShellAction::DesktopDelete(names))
@@ -1729,19 +1985,28 @@ impl WindowManager {
     }
 
     /// Chooses the submenu's `index`th line, and the menu closes: the
-    /// icons sort in its order; or the file opens with its app, or the app
-    /// becomes the default for files of its type, where `Change default…`
-    /// turns the submenu into that pick.
+    /// icons sort in its order, or the taskbar moves to its edge; or the
+    /// file opens with its app, or the app becomes the default for files
+    /// of its type, where `Change default…` turns the submenu into that
+    /// pick.
     fn choose_submenu(&mut self, index: usize) -> Option<ShellAction> {
-        if let Some(Submenu::SortBy(_)) = self.desktop.menu.as_ref()?.submenu {
-            let key = *SortKey::ALL.get(index)?;
-            self.take_context_menu();
-            self.sort_desktop(key);
-            return None;
+        match self.desktop.menu.as_ref()?.submenu {
+            Some(Submenu::SortBy(_)) => {
+                let key = *SortKey::ALL.get(index)?;
+                self.take_context_menu();
+                self.sort_desktop(key);
+                return None;
+            }
+            Some(Submenu::TaskbarPosition(..)) => {
+                let position = *TASKBAR_POSITIONS.get(index)?;
+                self.take_context_menu();
+                return Some(ShellAction::SetTaskbarPosition(position));
+            }
+            Some(Submenu::OpenWith(_)) | None => {}
         }
         let choice = self.update_submenu(|submenu| match submenu {
             Submenu::OpenWith(open_with) => open_with.choose(index),
-            Submenu::SortBy(_) => None,
+            Submenu::SortBy(_) | Submenu::TaskbarPosition(..) => None,
         })??;
         let menu = self.take_context_menu()?;
         let MenuTarget::Item(name) = menu.target else {
@@ -1871,7 +2136,7 @@ impl WindowManager {
     /// items, past its captions and dividers, `Enter` picks one and
     /// `Escape` closes it. On an item with a submenu, the right arrow or
     /// `Enter` opens it, where the keys go until the left arrow shuts it.
-    pub(super) fn context_menu_key(&mut self, code: &str) -> Option<ShellAction> {
+    pub(super) fn context_menu_key(&mut self, code: &str, now: Instant) -> Option<ShellAction> {
         self.desktop.menu.as_ref()?;
         self.desktop.aim.reset();
         let menu = self.desktop.menu.as_ref()?;
@@ -1910,7 +2175,7 @@ impl WindowManager {
             "ArrowRight" if on_submenu => {
                 self.update_submenu(|submenu| submenu.open(true));
             }
-            _ if enter => return self.run_menu_item(hovered?, true),
+            _ if enter => return self.run_menu_item(hovered?, true, now),
             _ => {}
         }
         None
@@ -1918,6 +2183,7 @@ impl WindowManager {
 
     /// Forgets the desktop's gestures when someone else takes over.
     pub(super) fn reset_desktop_input(&mut self) {
+        self.close_desktop_properties();
         self.close_context_menu();
         self.cancel_rename();
         self.desktop.last_click = None;

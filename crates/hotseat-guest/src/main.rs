@@ -166,8 +166,9 @@ mod guest {
         cdp_port: u16,
     }
 
-    /// The built-in apps, each run as the apps' user on the desktop, and
-    /// the app container's init, which the guest starts itself.
+    /// The built-in apps, each run as the apps' user on the desktop, the
+    /// apps' `xdg-open`, and the app container's init, which the guest
+    /// starts itself.
     #[derive(Debug, Subcommand)]
     enum App {
         /// Appearance, desktop and system settings.
@@ -180,6 +181,16 @@ mod guest {
             /// Open at the Trash.
             #[arg(long, conflicts_with = "dir")]
             trash: bool,
+        },
+        /// Opens a file with its default app, a folder in Files, or an
+        /// `http` or `https` address in the Seat's browser: the apps'
+        /// `xdg-open`.
+        Open {
+            /// The path, relative to the working directory, its local
+            /// `file:` URI, or the address; a name starting with `-` is a
+            /// file's too.
+            #[arg(allow_hyphen_values = true)]
+            target: OsString,
         },
         /// The app container's init (`hotseat_guest::contain`).
         #[command(name = hotseat_guest::contain::APP_HOST, hide = true)]
@@ -207,6 +218,9 @@ mod guest {
             Some(App::Settings) => return app_exit("Settings", hotseat_guest::settings::run()),
             Some(App::Files { dir, trash }) => {
                 return app_exit("Files", hotseat_guest::files_app::run(dir, trash));
+            }
+            Some(App::Open { target }) => {
+                return app_exit("open", hotseat_guest::open::run(&target));
             }
             Some(App::Container) => return app_host(),
             None => {}
@@ -416,6 +430,17 @@ mod guest {
             assert!(Args::try_parse_from(["hotseat-guest", "--socket", "/s", "settings"]).is_err());
             let args = Args::try_parse_from(["hotseat-guest", "_app-host"]).expect("parses");
             assert!(matches!(args.app, Some(App::Container)));
+        }
+
+        #[test]
+        fn open_takes_a_file_named_like_a_flag() {
+            for target in ["-notes.txt", "notes.txt", "https://example.com"] {
+                let args = Args::try_parse_from(["hotseat-guest", "open", target]).expect("parses");
+                let Some(App::Open { target: parsed }) = args.app else {
+                    panic!("open {target}");
+                };
+                assert_eq!(parsed, target);
+            }
         }
 
         #[test]

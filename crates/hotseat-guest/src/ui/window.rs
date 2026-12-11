@@ -1,22 +1,22 @@
 //! A Wayland window for the built-in apps: one decorated toplevel that an
 //! [`AppView`] draws with `tiny-skia`, double-buffered in shared memory,
-//! which can put text on the clipboard, paste text from it, and take files
-//! dropped on it.
+//! which can put text and files on the clipboard and paste them from it,
+//! take files dropped on it, and drag files out of it.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use hotseat_proto::{MAX_DROP_PATHS, MAX_FILE_PATH_LEN};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use thiserror::Error;
 use tiny_skia::Pixmap;
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{BindError, GlobalError, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::{
@@ -24,8 +24,8 @@ use wayland_client::protocol::{
     wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{
-    ConnectError, Connection, Dispatch, DispatchError, Proxy, QueueHandle, WEnum, delegate_noop,
-    event_created_child,
+    ConnectError, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
+    delegate_noop, event_created_child,
 };
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
@@ -36,7 +36,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use super::draw::LabelCache;
-use crate::file_uri;
+use crate::file_uri::{self, COPIED_FILES, MAX_LIST_BYTES, URI_LIST};
 use crate::shell::TextRenderer;
 use crate::wayland::cursor_shape::shape_value;
 use crate::wayland::keys::{CAPS_LOCK, CONTROL, KEY_V};
@@ -57,16 +57,6 @@ const WHEEL_NOTCH: f32 = 48.0;
 const TEXT_MIMES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 /// The types text is pasted from, the best first.
 const PASTE_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
-/// The type of a list of dropped files.
-const URI_LIST: &str = "text/uri-list";
-/// The longest list of dropped files read: as many as a drop carries, each
-/// of the longest path, every byte percent-encoded. A longer one is refused
-/// whole, never cut short.
-const MAX_DROP_BYTES: usize = 1024 * 1024;
-// Linux's longest path is `MAX_FILE_PATH_LEN` bytes, the whole of it.
-const _: () = assert!(
-    MAX_DROP_BYTES >= MAX_DROP_PATHS * ("file://".len() + 3 * MAX_FILE_PATH_LEN + "\r\n".len())
-);
 /// The most pasted text read; more is refused whole.
 const MAX_PASTE_BYTES: usize = 64 * 1024;
 /// How long another app has to hand over a paste or a drop, so one that
@@ -87,6 +77,54 @@ pub enum PointerEvent {
     Menu { x: i32, y: i32 },
     /// It left the window.
     Leave,
+}
+
+/// What a view puts on the clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Copied {
+    /// Text.
+    Text(String),
+    /// Files: `cut`, to be moved where they are pasted, or copied.
+    Files { cut: bool, paths: Vec<PathBuf> },
+}
+
+impl Copied {
+    /// The types it is offered as.
+    const fn mimes(&self) -> &'static [&'static str] {
+        match self {
+            Self::Text(_) => &TEXT_MIMES,
+            Self::Files { .. } => &[COPIED_FILES, URI_LIST],
+        }
+    }
+
+    /// What it is as `mime`, one of its types.
+    fn bytes(&self, mime: &str) -> Vec<u8> {
+        match self {
+            Self::Text(text) => text.as_bytes().to_vec(),
+            Self::Files { cut, paths } if mime == COPIED_FILES => {
+                file_uri::copied_files(*cut, paths)
+            }
+            Self::Files { paths, .. } => file_uri::uri_list(paths),
+        }
+    }
+}
+
+/// What a view asks of its window, after an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Put this on the clipboard.
+    Copy(Copied),
+    /// Paste the clipboard: its files through [`AppView::on_paste_files`],
+    /// or else its text through [`AppView::on_paste`].
+    Paste,
+    /// Empty the clipboard, as files cut and pasted leave it.
+    ClearClipboard,
+    /// Drag these files on, out of the window: the desktop or the app
+    /// under the pointer takes them where it lets go.
+    Drag(Vec<PathBuf>),
+    /// Draw the window again, as when a key the view didn't take put its
+    /// tooltip away.
+    Redraw,
 }
 
 /// A built-in app's contents. Each handler returns whether the window
@@ -112,11 +150,19 @@ pub trait AppView {
     /// A key, by its Linux input code, went down or up with `modifiers`
     /// held (`wl_keyboard`'s depressed modifier mask, and Caps Lock while
     /// it is locked). Returns whether the view took it; Ctrl+V left over
-    /// pastes the clipboard's text through [`AppView::on_paste`].
+    /// pastes the clipboard, as [`Request::Paste`] does.
     fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool;
-    /// Text pasted with Ctrl+V. Returns whether the window must be drawn
-    /// again.
+    /// Text pasted. Returns whether the window must be drawn again.
     fn on_paste(&mut self, _text: &str) -> bool {
+        false
+    }
+    /// Files pasted: `cut`, to be moved, or copied.
+    fn on_paste_files(&mut self, _cut: bool, _paths: Vec<PathBuf>) -> bool {
+        false
+    }
+    /// The clipboard changed: whether it holds files now, and whether it
+    /// still holds what this window put there.
+    fn on_clipboard(&mut self, _files: bool, _own: bool) -> bool {
         false
     }
     /// The window is now `width` by `height`.
@@ -144,13 +190,41 @@ pub trait AppView {
     /// Ends every animation where it is heading, as a still picture of
     /// the window shows it: settled.
     fn finish_animations(&mut self) {}
-    /// Text to put on the clipboard, asked for after every key and pointer
-    /// event.
-    fn take_clipboard(&mut self) -> Option<String> {
+    /// When the view next changes by itself, with no event, such as a
+    /// tooltip due to show: the window wakes then for
+    /// [`AppView::on_deadline`]. With none, it sleeps until an event.
+    fn deadline(&self) -> Option<Instant> {
         None
+    }
+    /// [`AppView::deadline`] came, at `now`. Returns whether the window
+    /// must be drawn again.
+    fn on_deadline(&mut self, _now: Instant) -> bool {
+        false
+    }
+    /// What the view asks of the window, asked for after every key and
+    /// pointer event until there is nothing more.
+    fn take_request(&mut self) -> Option<Request> {
+        None
+    }
+    /// Files dragged over the window moved to `x`, `y`: `paths` when they
+    /// are the window's own, dragged out of it and back, else none, as
+    /// another app's files are known only once dropped.
+    fn on_drag_motion(&mut self, _x: i32, _y: i32, _paths: &[PathBuf]) -> bool {
+        false
+    }
+    /// Files dragged over the window left it, or a drag out of it ended,
+    /// dropped or not.
+    fn on_drag_leave(&mut self) -> bool {
+        false
     }
     /// Files were dropped at `x`, `y`.
     fn on_drop(&mut self, _x: i32, _y: i32, _paths: Vec<PathBuf>) -> bool {
+        false
+    }
+    /// Files pasted or dropped were refused whole: too many to take
+    /// ([`file_uri::too_long`]). Returns whether the window must be drawn
+    /// again.
+    fn on_too_many_files(&mut self) -> bool {
         false
     }
 }
@@ -257,20 +331,70 @@ pub fn run_on<V: AppView + 'static>(
         cursor_shape,
         modifiers: 0,
         serial: 0,
+        press_serial: 0,
         data,
         selection: None,
         copied: None,
+        dragging: None,
         drag: None,
         frame: None,
         bytes: Vec::new(),
     };
     state.view.on_resize(size.0, size.1);
     while !state.closed {
-        queue.blocking_dispatch(&mut state)?;
+        match state.view.deadline() {
+            Some(deadline) => dispatch_until(&mut queue, &mut state, deadline)?,
+            None => {
+                queue.blocking_dispatch(&mut state)?;
+            }
+        }
+        let now = Instant::now();
+        if state.view.deadline().is_some_and(|due| due <= now) && state.view.on_deadline(now) {
+            state.dirty = true;
+        }
         if state.configured && state.dirty {
             state.draw(&qh)?;
         }
     }
+    Ok(())
+}
+
+/// Dispatches what the compositor sent, waiting for it no later than
+/// `deadline`, as [`EventQueue::blocking_dispatch`] waits for ever.
+fn dispatch_until<V: AppView + 'static>(
+    queue: &mut EventQueue<State<V>>,
+    state: &mut State<V>,
+    deadline: Instant,
+) -> Result<(), WindowError> {
+    if queue.dispatch_pending(state)? > 0 {
+        return Ok(());
+    }
+    queue.flush().map_err(DispatchError::from)?;
+    if let Some(guard) = queue.prepare_read() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let timeout = Timespec {
+            tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(left.subsec_nanos()),
+        };
+        let readable = {
+            let fd = guard.connection_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(ready) => ready > 0,
+                Err(rustix::io::Errno::INTR) => false,
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
+        };
+        // Unread, the guard lets go of the read when dropped.
+        if readable {
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(DispatchError::from(error).into()),
+            }
+        }
+    }
+    queue.dispatch_pending(state)?;
     Ok(())
 }
 
@@ -333,17 +457,22 @@ struct State<V> {
     modifiers: u32,
     /// The last input event's serial, which a copy must name.
     serial: u32,
+    /// The last press of the left button's serial, which a drag out of the
+    /// window must name.
+    press_serial: u32,
     /// The clipboard and drops, when the compositor offers them.
     data: Option<(
         wl_data_device_manager::WlDataDeviceManager,
         wl_data_device::WlDataDevice,
     )>,
-    /// What another app put on the clipboard last.
+    /// What the clipboard holds, as the compositor offers it.
     selection: Option<wl_data_offer::WlDataOffer>,
     /// What this window put on the clipboard last, while it is still
-    /// there: pasted as it is, since reading it through the compositor
-    /// would wait on this very window.
-    copied: Option<(wl_data_source::WlDataSource, Arc<str>)>,
+    /// there: pasted as it is, since the compositor may not have read it
+    /// yet.
+    copied: Option<(wl_data_source::WlDataSource, Arc<Copied>)>,
+    /// The files this window drags out of it, while the drag lasts.
+    dragging: Option<(wl_data_source::WlDataSource, Arc<Copied>)>,
     /// A drag of files over the window, and where it is.
     drag: Option<(wl_data_offer::WlDataOffer, i32, i32)>,
     /// The frame the view draws into, kept between frames.
@@ -437,57 +566,159 @@ impl<V: AppView + 'static> State<V> {
         device.set_shape(serial, shape);
     }
 
-    /// Puts what the view copied, if anything, on the clipboard.
-    fn copy(&mut self, qh: &QueueHandle<Self>) {
-        let (Some(text), Some((manager, device))) = (self.view.take_clipboard(), &self.data) else {
-            return;
-        };
-        let text = Arc::<str>::from(text);
-        let source = manager.create_data_source(qh, Arc::clone(&text));
-        for mime in TEXT_MIMES {
-            source.offer(mime.to_owned());
-        }
-        device.set_selection(Some(&source), self.serial);
-        self.copied = Some((source, text));
-    }
-
-    /// The clipboard's text, if it holds any this window can read in time.
-    fn clipboard_text(&self, conn: &Connection) -> Option<String> {
-        if let Some((_, text)) = &self.copied {
-            return Some(text.to_string());
-        }
-        let offer = self.selection.as_ref()?;
-        let mime = {
-            let offered = offer.data::<Mutex<Vec<String>>>()?;
-            let offered = offered.lock().unwrap_or_else(PoisonError::into_inner);
-            PASTE_MIMES
-                .into_iter()
-                .find(|mime| offered.iter().any(|offered| offered == mime))?
-        };
-        match receive(offer, mime, conn, MAX_PASTE_BYTES) {
-            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-            Err(error) => {
-                tracing::debug!(%error, "a paste couldn't be read");
-                None
+    /// Does what the view asks, until it asks nothing more.
+    fn serve(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+        while let Some(request) = self.view.take_request() {
+            match request {
+                Request::Copy(copied) => self.copy(qh, copied),
+                Request::Paste => self.paste(conn),
+                Request::ClearClipboard => {
+                    if let Some((_, device)) = &self.data {
+                        device.set_selection(None, self.serial);
+                    }
+                    self.copied = None;
+                }
+                Request::Drag(paths) => self.drag_out(qh, paths),
+                Request::Redraw => self.dirty = true,
             }
         }
     }
 
-    /// The drag over the window dropped: reads its files and hands them to
-    /// the view.
+    /// Puts `copied` on the clipboard.
+    fn copy(&mut self, qh: &QueueHandle<Self>, copied: Copied) {
+        let Some((manager, device)) = &self.data else {
+            return;
+        };
+        let copied = Arc::new(copied);
+        let source = manager.create_data_source(qh, Arc::clone(&copied));
+        for mime in copied.mimes() {
+            source.offer((*mime).to_owned());
+        }
+        device.set_selection(Some(&source), self.serial);
+        self.copied = Some((source, copied));
+    }
+
+    /// Drags `paths` out of the window, from the left button's press: the
+    /// compositor carries them on to where the pointer lets go.
+    fn drag_out(&mut self, qh: &QueueHandle<Self>, paths: Vec<PathBuf>) {
+        let Some((manager, device)) = &self.data else {
+            return;
+        };
+        let dragged = Arc::new(Copied::Files { cut: true, paths });
+        let source = manager.create_data_source(qh, Arc::clone(&dragged));
+        source.offer(URI_LIST.to_owned());
+        source.set_actions(DndAction::Move | DndAction::Copy);
+        device.start_drag(Some(&source), &self.surface, None, self.press_serial);
+        if let Some((old, _)) = self.dragging.replace((source, dragged)) {
+            old.destroy();
+        }
+    }
+
+    /// Pastes the clipboard into the view: its files, cut or copied, or
+    /// else its text, if it holds any this window can read in time.
+    fn paste(&mut self, conn: &Connection) {
+        if let Some((_, copied)) = &self.copied {
+            self.dirty |= match &**copied {
+                Copied::Text(text) => self.view.on_paste(text),
+                Copied::Files { cut, paths } => self.view.on_paste_files(*cut, paths.clone()),
+            };
+            return;
+        }
+        let Some(offer) = self.selection.as_ref() else {
+            return;
+        };
+        let offered = offered(offer);
+        let read = |mime: &str, limit: usize| {
+            receive(offer, mime, conn, limit)
+                .inspect_err(|error| tracing::debug!(%error, "a paste couldn't be read"))
+        };
+        let lists = [COPIED_FILES, URI_LIST];
+        if let Some(mime) = lists
+            .into_iter()
+            .find(|list| offered.iter().any(|mime| mime == list))
+        {
+            let list = read(mime, MAX_LIST_BYTES);
+            if too_long(&list) {
+                self.dirty |= self.view.on_too_many_files();
+                return;
+            }
+            let files = list.ok().and_then(|list| {
+                if mime == COPIED_FILES {
+                    file_uri::read_copied_files(&list)
+                } else {
+                    Some((false, file_uri::paths(&list))).filter(|(_, paths)| !paths.is_empty())
+                }
+            });
+            if let Some((cut, paths)) = files {
+                self.dirty |= self.view.on_paste_files(cut, paths);
+            }
+        } else if let Some(mime) = PASTE_MIMES
+            .into_iter()
+            .find(|mime| offered.iter().any(|offered| offered == mime))
+            && let Ok(bytes) = read(mime, MAX_PASTE_BYTES)
+        {
+            self.dirty |= self.view.on_paste(&String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    /// Tells the view what the clipboard holds now.
+    fn clipboard_changed(&mut self) {
+        let own = self.copied.as_ref().map(|(_, copied)| &**copied);
+        let files = match own {
+            Some(copied) => matches!(copied, Copied::Files { .. }),
+            None => self.selection.as_ref().is_some_and(|offer| {
+                offered(offer)
+                    .iter()
+                    .any(|mime| mime == COPIED_FILES || mime == URI_LIST)
+            }),
+        };
+        self.dirty |= self.view.on_clipboard(files, own.is_some());
+    }
+
+    /// The drag over the window dropped: reads its files, or takes the
+    /// window's own, and hands them to the view. Only a drop whose files
+    /// were all read is finished; any other is let go unfinished, so the
+    /// dragging app hears it was cancelled and a move keeps its files.
     fn drop_files(&mut self, conn: &Connection) {
         let Some((offer, x, y)) = self.drag.take() else {
             return;
         };
-        let list = receive(&offer, URI_LIST, conn, MAX_DROP_BYTES).unwrap_or_else(|error| {
-            tracing::debug!(%error, "a drop couldn't be read");
-            Vec::new()
-        });
-        offer.finish();
+        // Its own files are never read through the compositor: that
+        // would wait on this very window.
+        let mut too_many = false;
+        let paths = if let Some(Copied::Files { paths, .. }) =
+            self.dragging.as_ref().map(|(_, dragged)| &**dragged)
+        {
+            paths.clone()
+        } else {
+            let list = receive(&offer, URI_LIST, conn, MAX_LIST_BYTES);
+            too_many = too_long(&list);
+            let list = list.unwrap_or_else(|error| {
+                tracing::debug!(%error, "a drop couldn't be read");
+                Vec::new()
+            });
+            file_uri::paths(&list)
+        };
+        let dropped = !too_many && !paths.is_empty();
+        if dropped {
+            offer.finish();
+        }
         offer.destroy();
-        let paths = file_uri::paths(&list);
-        if !paths.is_empty() {
-            self.dirty |= self.view.on_drop(x, y, paths);
+        self.dirty |= if dropped {
+            self.view.on_drop(x, y, paths)
+        } else {
+            self.view.on_drag_leave()
+        };
+        if too_many {
+            self.dirty |= self.view.on_too_many_files();
+        }
+    }
+
+    /// The files of the window's own drag, if one runs.
+    fn dragged(&self) -> &[PathBuf] {
+        match self.dragging.as_ref().map(|(_, dragged)| &**dragged) {
+            Some(Copied::Files { paths, .. }) => paths,
+            _ => &[],
         }
     }
 
@@ -625,6 +856,23 @@ fn read_within(
         }
         bytes.extend_from_slice(&chunk[..read]);
     }
+}
+
+/// Whether a list of files, as `read`, was refused as too long to take:
+/// past [`MAX_LIST_BYTES`] as it was read, or [`file_uri::too_long`].
+fn too_long(read: &io::Result<Vec<u8>>) -> bool {
+    match read {
+        Ok(list) => file_uri::too_long(list),
+        Err(error) => error.kind() == io::ErrorKind::FileTooLarge,
+    }
+}
+
+/// The types `offer` is offered as.
+fn offered(offer: &wl_data_offer::WlDataOffer) -> Vec<String> {
+    offer
+        .data::<Mutex<Vec<String>>>()
+        .map(|mimes| mimes.lock().unwrap_or_else(PoisonError::into_inner).clone())
+        .unwrap_or_default()
 }
 
 /// A configured side, or the current one when the compositor leaves it
@@ -780,7 +1028,7 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
         _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         (): &(),
-        _: &Connection,
+        conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         let (x, y) = state.pointer.at;
@@ -816,6 +1064,9 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
                 let pressed = button_state == WEnum::Value(wl_pointer::ButtonState::Pressed);
                 if pressed {
                     state.serial = serial;
+                }
+                if pressed && button == BUTTON_LEFT {
+                    state.press_serial = serial;
                 }
                 let event = match (button, pressed) {
                     (BUTTON_LEFT, true) => Some(PointerEvent::Press {
@@ -858,7 +1109,7 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
         };
         state.dirty |= redraw;
         state.update_cursor();
-        state.copy(qh);
+        state.serve(conn, qh);
     }
 }
 
@@ -892,13 +1143,10 @@ impl<V: AppView + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for State<V> {
                 let took = state.view.on_key(key, pressed, state.modifiers);
                 let paste = pressed && key == KEY_V && state.modifiers & CONTROL != 0;
                 state.dirty |= took;
-                if paste
-                    && !took
-                    && let Some(text) = state.clipboard_text(conn)
-                {
-                    state.dirty |= state.view.on_paste(&text);
+                if paste && !took {
+                    state.paste(conn);
                 }
-                state.copy(qh);
+                state.serve(conn, qh);
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -931,14 +1179,7 @@ impl<V: AppView + 'static> Dispatch<wl_data_device::WlDataDevice, ()> for State<
                 id: Some(offer),
                 ..
             } => {
-                let files = offer.data::<Mutex<Vec<String>>>().is_some_and(|mimes| {
-                    mimes
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .iter()
-                        .any(|mime| mime == URI_LIST)
-                });
-                if !files {
+                if !offered(&offer).iter().any(|mime| mime == URI_LIST) {
                     offer.accept(serial, None);
                     offer.destroy();
                     return;
@@ -949,15 +1190,21 @@ impl<V: AppView + 'static> Dispatch<wl_data_device::WlDataDevice, ()> for State<
                 if let Some((old, _, _)) = state.drag.replace((offer, x, y)) {
                     old.destroy();
                 }
+                let paths = state.dragged().to_vec();
+                state.dirty |= state.view.on_drag_motion(x, y, &paths);
             }
             wl_data_device::Event::Motion { x, y, .. } => {
+                let (x, y) = at(x, y);
                 if let Some(drag) = &mut state.drag {
-                    (drag.1, drag.2) = at(x, y);
+                    (drag.1, drag.2) = (x, y);
+                    let paths = state.dragged().to_vec();
+                    state.dirty |= state.view.on_drag_motion(x, y, &paths);
                 }
             }
             wl_data_device::Event::Leave => {
                 if let Some((offer, _, _)) = state.drag.take() {
                     offer.destroy();
+                    state.dirty |= state.view.on_drag_leave();
                 }
             }
             wl_data_device::Event::Drop => state.drop_files(conn),
@@ -965,6 +1212,7 @@ impl<V: AppView + 'static> Dispatch<wl_data_device::WlDataDevice, ()> for State<
                 if let Some(old) = std::mem::replace(&mut state.selection, id) {
                     old.destroy();
                 }
+                state.clipboard_changed();
             }
             _ => {}
         }
@@ -993,40 +1241,39 @@ impl<V: AppView + 'static> Dispatch<wl_data_offer::WlDataOffer, Mutex<Vec<String
     }
 }
 
-impl<V: AppView + 'static> Dispatch<wl_data_source::WlDataSource, Arc<str>> for State<V> {
+impl<V: AppView + 'static> Dispatch<wl_data_source::WlDataSource, Arc<Copied>> for State<V> {
     fn event(
         state: &mut Self,
         source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
-        text: &Arc<str>,
+        copied: &Arc<Copied>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let ours = |held: &Option<(wl_data_source::WlDataSource, Arc<Copied>)>| {
+            held.as_ref().is_some_and(|(held, _)| held == source)
+        };
         match event {
-            wl_data_source::Event::Send { fd, .. } => {
-                if let Err(error) = write_text(fd, text) {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                if let Err(error) = File::from(fd).write_all(&copied.bytes(&mime_type)) {
                     tracing::debug!(%error, "a copy couldn't be handed over");
                 }
             }
-            wl_data_source::Event::Cancelled => {
-                // Another copy took the clipboard.
-                if state
-                    .copied
-                    .as_ref()
-                    .is_some_and(|(copied, _)| copied == source)
-                {
+            // Another copy took the clipboard, or the drag ended.
+            wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
+                if ours(&state.copied) {
                     state.copied = None;
+                    state.clipboard_changed();
+                }
+                if ours(&state.dragging) {
+                    state.dragging = None;
+                    state.dirty |= state.view.on_drag_leave();
                 }
                 source.destroy();
             }
             _ => {}
         }
     }
-}
-
-/// Writes a copy's `text` to the compositor's `fd`, then closes it.
-fn write_text(fd: OwnedFd, text: &str) -> io::Result<()> {
-    File::from(fd).write_all(text.as_bytes())
 }
 
 delegate_noop!(@<V: AppView + 'static> State<V>: ignore wl_compositor::WlCompositor);

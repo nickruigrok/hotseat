@@ -40,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{Receiver, TryRecvError};
 use hotseat_proto::{
     ActionData, CursorImage, GuestMessage, InputEvent, MouseButton, SeatEvent, SeatMode,
-    StreamFrame, Theme, Viewport, WindowInfo,
+    StreamFrame, Theme, ThemeConfig, Viewport, WindowInfo,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use thiserror::Error;
@@ -62,7 +62,7 @@ use wayland_server::protocol::wl_pointer::{self, WlPointer};
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Client, Display, DisplayHandle, ListeningSocket, Resource};
 
-use self::data::{Clip, ClipKind, DropOffer};
+use self::data::{AppDrag, Clip, ClipKind, DesktopFiles, DropOffer};
 use self::mapping::Mapping;
 #[cfg(test)]
 pub(crate) use self::x11::MAX_X11_WINDOWS;
@@ -72,10 +72,12 @@ use crate::apps::{AppEntry, AppSources, SourcesStamp};
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
 use crate::file_uri;
+use crate::files::FilesRoot;
+use crate::files_app::{Properties, civil_from_days};
 use crate::mime;
-use crate::shell::desktop::Stamp;
+use crate::shell::desktop::{Pasted, Stamp};
 use crate::shell::theme::ShellStyle;
-use crate::shell::wm::DesktopDrop;
+use crate::shell::wm::{Cell, DesktopDrop};
 use crate::shell::{DesktopDir, DesktopItem, ShellAction, ShellRenderer, WindowId, WindowManager};
 use crate::ui::draw;
 use crate::xwayland::{Server, XWayland};
@@ -89,6 +91,10 @@ const DESKTOP_POLL: Duration = Duration::from_secs(1);
 /// apps installed or removed, as in the app container: a few `stat`
 /// calls, and a fresh read only when one changed.
 const APPS_POLL: Duration = Duration::from_secs(2);
+/// The terminal `Open in Terminal` starts, and the shell it runs: the
+/// apps' user's login shell is `nologin`.
+const TERMINAL: &str = "foot";
+const TERMINAL_SHELL: &str = "/bin/bash";
 /// A wheel notch's `wl_pointer.axis` distance, as libinput reports it.
 const NOTCH_PIXELS: f64 = 15.0;
 /// How deep popups and subsurfaces may nest before the rest are ignored.
@@ -233,6 +239,87 @@ fn app_request(app: &AppEntry) -> LaunchRequest<'_> {
 /// Starts an app: `Launch` actions' browser, or the Start menu's choice.
 pub type Launcher = Box<dyn FnMut(LaunchRequest<'_>) -> io::Result<()>>;
 
+/// Takes a paste or drop onto the desktop to run off the compositor's
+/// thread, or hands it back when too many already wait.
+pub type DesktopJobs = Box<dyn FnMut(DesktopJob) -> Option<DesktopJob>>;
+
+/// A paste or a drop onto the desktop, which copies or moves files: run
+/// off the compositor's thread ([`DesktopJob::run`]), so a large or slow
+/// one never stalls the desktop, then shown
+/// ([`Compositor::finish_desktop_job`]).
+#[derive(Debug)]
+pub struct DesktopJob {
+    desktop: DesktopDir,
+    work: DesktopWork,
+}
+
+/// What a [`DesktopJob`] does.
+#[derive(Debug)]
+enum DesktopWork {
+    /// Copies the host's drop, `paths` in `files`, onto the desktop or
+    /// into its folder `folder`.
+    Receive {
+        files: FilesRoot,
+        paths: Vec<String>,
+        folder: Option<String>,
+    },
+    /// Pastes the clipboard's files, moved when `cut`, else copied.
+    Paste { cut: bool, paths: Vec<PathBuf> },
+    /// Moves or copies the files an app dragged onto the desktop.
+    Drop(DesktopFiles),
+}
+
+/// What a [`DesktopJob`] did, for the compositor to show.
+#[derive(Debug)]
+pub struct DesktopDone(Done);
+
+/// What each kind of [`DesktopWork`] did.
+#[derive(Debug)]
+enum Done {
+    /// How many of the host's files were copied, or why not all.
+    Received(io::Result<usize>),
+    /// The clipboard's files pasted, `cut` or copied.
+    Pasted {
+        cut: bool,
+        paths: Vec<PathBuf>,
+        pasted: Pasted,
+    },
+    /// The files an app dropped.
+    Dropped { files: DesktopFiles, pasted: Pasted },
+}
+
+impl DesktopJob {
+    /// Copies or moves the files, as long as that takes.
+    #[must_use]
+    pub fn run(self) -> DesktopDone {
+        let Self { desktop, work } = self;
+        DesktopDone(match work {
+            DesktopWork::Receive {
+                files,
+                paths,
+                folder,
+            } => Done::Received(desktop.receive_dropped_files(&files, &paths, folder.as_deref())),
+            DesktopWork::Paste { cut, paths } => {
+                let pasted = desktop.paste(&paths, cut, None);
+                Done::Pasted { cut, paths, pasted }
+            }
+            DesktopWork::Drop(files) => {
+                let pasted = match &files.target {
+                    DesktopDrop::Trash => Pasted {
+                        made: Vec::new(),
+                        failed: desktop.trash_paths(&files.paths),
+                    },
+                    DesktopDrop::Folder(name) => {
+                        desktop.paste(&files.paths, files.moved, Some(name))
+                    }
+                    DesktopDrop::Desktop => desktop.paste(&files.paths, files.moved, None),
+                };
+                Done::Dropped { files, pasted }
+            }
+        })
+    }
+}
+
 /// The Seat's compositor, desktop shell and renderer.
 pub struct Compositor {
     display: Display<State>,
@@ -267,6 +354,16 @@ pub struct Compositor {
     app_sources: Option<AppSources>,
     apps_stamp: Option<SourcesStamp>,
     apps_due: Instant,
+    /// What a person chose of the desktop's look on the desktop itself,
+    /// such as the taskbar's edge, for the session to keep as it keeps
+    /// what they choose in Settings.
+    theme_choice: Option<Theme>,
+    /// What runs pastes and drops onto the desktop off the compositor's
+    /// thread; without, they run in place.
+    desktop_jobs: Option<DesktopJobs>,
+    /// The cut being pasted on the desktop, until it is: pasting it again
+    /// meanwhile would find its files gone.
+    pasting_cut: Option<Vec<PathBuf>>,
 }
 
 impl fmt::Debug for Compositor {
@@ -329,15 +426,19 @@ impl Compositor {
             app_sources: None,
             apps_stamp: None,
             apps_due: Instant::now(),
+            theme_choice: None,
+            desktop_jobs: None,
+            pasting_cut: None,
         };
         compositor.tick_clock();
         Ok(compositor)
     }
 
-    /// Shows the time on the taskbar clock, and when it next turns.
+    /// Shows the time on the taskbar clock and the date in its tooltip,
+    /// and when it next turns.
     fn tick_clock(&mut self) {
-        let (text, next) = wall_clock(SystemTime::now());
-        self.state.wm.set_clock(text);
+        let (text, date, next) = wall_clock(SystemTime::now());
+        self.state.wm.set_clock(text, date);
         self.clock_due = Instant::now() + next;
     }
 
@@ -389,22 +490,29 @@ impl Compositor {
 
     /// Opens the file at `path` with the app `app_id` names among those
     /// that open it ([`Compositor::file_handlers`]), or else with its
-    /// default app. The browser opens it at its `file:` URI with the
-    /// Seat's flags, as it does when no other app can.
+    /// default app; with none named, a folder opens in Files. The browser
+    /// opens a file at its `file:` URI with the Seat's flags, as it does
+    /// when no other app can.
     ///
     /// # Errors
     ///
     /// When `app_id` names no app that opens the file or one whose command
     /// can't take it, or when the app can't be started.
     pub fn open_file(&mut self, path: &Path, app_id: Option<&str>) -> io::Result<()> {
-        // A shortcut starts its app, as on the desktop.
-        if app_id.is_none()
-            && let Some(app) = self
+        if app_id.is_none() {
+            // A folder, itself and not a link to one, opens in Files as on
+            // the desktop.
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+                return self.open_files(&["--dir".into(), path.into()]);
+            }
+            // A shortcut starts its app, as on the desktop.
+            if let Some(app) = self
                 .desktop
                 .as_ref()
                 .and_then(|desktop| desktop.shortcut_at(path))
-        {
-            return (self.launcher)(app_request(&app));
+            {
+                return (self.launcher)(app_request(&app));
+            }
         }
         let command = {
             let handlers = self.state.wm.file_handlers(path);
@@ -441,6 +549,31 @@ impl Compositor {
             Some((program, args)) => (self.launcher)(LaunchRequest::Program { program, args }),
             None => (self.launcher)(LaunchRequest::Browser(Some(&file_uri::encode(path)))),
         }
+    }
+
+    /// Opens a terminal in the folder at `path`, the apps' home or a real
+    /// folder in it reached through no link ([`DesktopDir::home_folder`]):
+    /// [`TERMINAL`] running [`TERMINAL_SHELL`], handed the path as an
+    /// argument of its own, never through a shell.
+    ///
+    /// # Errors
+    ///
+    /// When the path isn't such a folder, or the terminal can't be
+    /// started.
+    pub fn open_terminal(&mut self, path: &Path) -> io::Result<()> {
+        let desktop = self.desktop.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "the home folder isn't known yet")
+        })?;
+        desktop.home_folder(path)?;
+        let args = [
+            OsString::from("--working-directory"),
+            path.into(),
+            TERMINAL_SHELL.into(),
+        ];
+        (self.launcher)(LaunchRequest::Program {
+            program: OsStr::new(TERMINAL),
+            args: &args,
+        })
     }
 
     /// Makes the app `app_id` names, one of those that open the file at
@@ -543,57 +676,184 @@ impl Compositor {
         }
     }
 
-    /// Makes a change to the desktop's folder, logging why it failed,
-    /// then shows the folder as it is now.
+    /// Shows `text` in a toast at the foot of the screen, in place of any
+    /// toast showing: it fades out by itself.
+    pub fn show_toast(&mut self, text: impl Into<String>) {
+        self.state.wm.show_toast(text, Instant::now());
+    }
+
+    /// The toast showing, if any: what the person last did that failed,
+    /// or that finished with nothing else to show for it.
+    #[must_use]
+    pub fn toast(&self) -> Option<&str> {
+        self.state.wm.toast()
+    }
+
+    /// The Properties card showing of a desktop icon, if any.
+    #[must_use]
+    pub fn desktop_properties(&self) -> Option<&Properties> {
+        self.state
+            .wm
+            .desktop_properties()
+            .map(|(properties, _)| properties)
+    }
+
+    /// What a person last chose of the desktop's look on the desktop
+    /// itself, such as the taskbar's edge from its menu, once: only what
+    /// they chose, as Settings sends it, for the session to add to their
+    /// choices, show and save.
+    pub fn take_theme_choice(&mut self) -> Option<Theme> {
+        self.theme_choice.take()
+    }
+
+    /// Logs why what the person asked for failed, and tells them `text`
+    /// in a toast.
+    fn report_failure(&mut self, error: &io::Error, text: String) {
+        tracing::warn!(%error, "{text}");
+        self.show_toast(text);
+    }
+
+    /// Makes a change to the desktop's folder, then shows the folder as it
+    /// is now. When it fails, `failed` says so in a toast.
     fn change_desktop<T>(
         &mut self,
+        failed: String,
         change: impl FnOnce(&DesktopDir) -> io::Result<T>,
     ) -> Option<T> {
-        let changed = change(self.desktop.as_ref()?)
-            .inspect_err(|error| tracing::warn!(%error, "couldn't change the desktop"))
-            .ok();
+        let changed = match change(self.desktop.as_ref()?) {
+            Ok(changed) => Some(changed),
+            Err(error) => {
+                self.report_failure(&error, failed);
+                None
+            }
+        };
         self.refresh_desktop();
         changed
     }
 
+    /// Hands pastes and drops onto the desktop to `jobs`, which runs each
+    /// off the compositor's thread and hands back what it did
+    /// ([`Compositor::finish_desktop_job`]).
+    pub fn set_desktop_jobs(&mut self, jobs: DesktopJobs) {
+        self.desktop_jobs = Some(jobs);
+    }
+
+    /// Runs `work` on the desktop's folder: handed off when something
+    /// takes it, else in place. Hands `work` back when it isn't run: with
+    /// no desktop, or when too many wait, which a toast says.
+    fn run_desktop_job(&mut self, work: DesktopWork) -> Option<DesktopWork> {
+        let Some(desktop) = self.desktop.clone() else {
+            return Some(work);
+        };
+        let job = DesktopJob { desktop, work };
+        let Some(jobs) = &mut self.desktop_jobs else {
+            let done = job.run();
+            self.finish_desktop_job(done);
+            return None;
+        };
+        let refused = jobs(job)?;
+        tracing::warn!("too many pastes and drops wait; one was refused");
+        self.show_toast("Desktop is still busy with other files".to_owned());
+        Some(refused.work)
+    }
+
+    /// Shows what a paste or drop did: its icons where they were let go,
+    /// and a toast saying what couldn't be put there. A cut pasted whole
+    /// empties the clipboard, so it pastes once, unless something else was
+    /// copied meanwhile. The app that dragged files here hears only now
+    /// whether any landed.
+    pub fn finish_desktop_job(&mut self, done: DesktopDone) {
+        self.refresh_desktop();
+        match done.0 {
+            Done::Received(Ok(_)) => {}
+            Done::Received(Err(error)) => {
+                let text = "Couldn't copy the dropped files to Desktop".to_owned();
+                self.report_failure(&error, text);
+            }
+            Done::Pasted { cut, paths, pasted } => {
+                if cut && self.pasting_cut.as_ref() == Some(&paths) {
+                    self.pasting_cut = None;
+                }
+                if cut
+                    && pasted.failed.is_empty()
+                    && self.state.clipboard.as_ref().and_then(Clip::paths) == Some((true, paths))
+                {
+                    self.state.clear_clipboard();
+                }
+                self.report_failures(&pasted.failed, |items| format!("Couldn't paste {items}"));
+            }
+            Done::Dropped { files, pasted } => {
+                // Each path either failed or landed: on the desktop, in its
+                // folder or in the Trash.
+                files.answer(pasted.failed.len() < files.paths.len());
+                if files.target == DesktopDrop::Desktop && !pasted.made.is_empty() {
+                    self.state.wm.place_dropped_items(&pasted.made, files.at);
+                }
+                let verb = if files.moved { "move" } else { "copy" };
+                self.report_failures(&pasted.failed, |items| match files.target {
+                    DesktopDrop::Trash => format!("Couldn't move {items} to the Trash"),
+                    DesktopDrop::Folder(_) | DesktopDrop::Desktop => {
+                        format!("Couldn't {verb} {items}")
+                    }
+                });
+            }
+        }
+    }
+
+    /// The name of the app `app_id` names, or the id itself.
+    fn app_name(&self, app_id: &str) -> String {
+        self.state
+            .wm
+            .apps()
+            .iter()
+            .find(|app| app.id == app_id)
+            .map_or_else(|| app_id.to_owned(), |app| app.name.clone())
+    }
+
     /// Does what the desktop asked: opens one of its icons or changes its
-    /// folder.
+    /// folder. What fails says so in a toast.
     fn desktop_action(&mut self, action: ShellAction) {
         match action {
-            ShellAction::OpenDesktopFolder(path) => {
-                if let Some(desktop) = &self.desktop
-                    && path == desktop.path()
-                    && let Err(error) = desktop.ensure_dir()
-                {
-                    tracing::warn!(%error, "couldn't create the Desktop folder");
+            ShellAction::OpenDesktopFolder(path) => self.open_desktop_folder(path),
+            ShellAction::OpenTrash => {
+                if let Err(error) = self.open_files(&["--trash".into()]) {
+                    self.report_failure(&error, "Couldn't open the Trash".to_owned());
                 }
-                self.open_files(&["--dir".into(), path.into()]);
             }
-            ShellAction::OpenTrash => self.open_files(&["--trash".into()]),
             ShellAction::OpenDesktopFile(path) => {
                 if let Err(error) = self.open_file(&path, None) {
-                    tracing::warn!(%error, "couldn't open a desktop file");
+                    self.report_failure(&error, format!("Couldn't open {}", quoted_file(&path)));
                 }
             }
             ShellAction::OpenDesktopFileWith { path, app_id } => {
                 if let Err(error) = self.open_file(&path, Some(&app_id)) {
-                    tracing::warn!(%error, app = app_id, "couldn't open a desktop file");
+                    let app = self.app_name(&app_id);
+                    let text = format!("Couldn't open {} with {app}", quoted_file(&path));
+                    self.report_failure(&error, text);
                 }
             }
             ShellAction::SetDesktopFileDefault { path, app_id } => {
                 if let Err(error) = self.set_default_handler(&path, &app_id) {
-                    tracing::warn!(%error, app = app_id, "couldn't change a file's default app");
+                    let app = self.app_name(&app_id);
+                    let text =
+                        format!("Couldn't make {app} the default for {}", quoted_file(&path));
+                    self.report_failure(&error, text);
                 }
             }
             ShellAction::DesktopNewFolder => {
-                if let Some(name) = self.change_desktop(DesktopDir::create_folder) {
-                    self.state.wm.begin_desktop_rename(&name);
-                }
+                self.create_on_desktop("Couldn't make a new folder", DesktopDir::create_folder);
             }
+            ShellAction::DesktopNewTextFile => {
+                let failed = "Couldn't make a new text file";
+                self.create_on_desktop(failed, DesktopDir::create_text_file);
+            }
+            ShellAction::OpenTerminal(path) => self.open_terminal_from_desktop(&path),
+            ShellAction::DesktopProperties(name) => self.show_desktop_properties(&name),
             ShellAction::DesktopRename { from, to } => {
                 let keep_selected = self.state.wm.desktop_selected_name() == Some(from.as_str());
+                let failed = format!("Couldn't rename {}", quoted(&from));
                 if self
-                    .change_desktop(|desktop| desktop.rename(&from, &to))
+                    .change_desktop(failed, |desktop| desktop.rename(&from, &to))
                     .is_some()
                 {
                     self.state.wm.rename_desktop_slot(&from, &to);
@@ -603,14 +863,16 @@ impl Compositor {
                 }
             }
             ShellAction::DesktopDelete(names) => {
-                self.change_desktop(|desktop| each(&names, |name| desktop.delete(name)));
+                let failed = format!("Couldn't delete {}", items(&names));
+                self.change_desktop(failed, |desktop| each(&names, |name| desktop.delete(name)));
             }
             ShellAction::DesktopTrash(names) => {
-                self.change_desktop(|desktop| each(&names, |name| desktop.trash(name)));
+                let failed = format!("Couldn't move {} to the Trash", items(&names));
+                self.change_desktop(failed, |desktop| each(&names, |name| desktop.trash(name)));
             }
-            ShellAction::DesktopMoveInto { names, folder } => {
-                self.change_desktop(|desktop| desktop.move_into_folder(&names, &folder));
-            }
+            ShellAction::DesktopMoveInto { names, folder } => self.move_into_folder(names, &folder),
+            ShellAction::DesktopCopy { names, cut } => self.copy_from_desktop(&names, cut),
+            ShellAction::DesktopPaste => self.paste_on_desktop(),
             ShellAction::DesktopDropOnWindow { x, y, names } => {
                 if let Some(desktop) = &self.desktop {
                     let paths = names.iter().map(|name| desktop.path().join(name));
@@ -618,8 +880,12 @@ impl Compositor {
                     self.state.drop_uris(x, y, Arc::from(list));
                 }
             }
-            ShellAction::OpenSettings => self.open_guest_app("settings", &[]),
-            ShellAction::CopyText(text) => self.state.copy_text(&text),
+            ShellAction::OpenSettings => {
+                if let Err(error) = self.open_guest_app("settings", &[]) {
+                    self.report_failure(&error, "Couldn't open Settings".to_owned());
+                }
+            }
+            ShellAction::CopyText(text) => self.state.copy(Clip::text(text.as_bytes())),
             ShellAction::PasteIntoRename => {
                 if let Some(text) = self.clipboard() {
                     let line = text.lines().next().unwrap_or_default();
@@ -627,18 +893,20 @@ impl Compositor {
                 }
             }
             ShellAction::EmptyTrash => {
-                self.change_desktop(DesktopDir::empty_trash);
+                let failed = "Couldn't empty the Trash".to_owned();
+                self.change_desktop(failed, DesktopDir::empty_trash);
             }
             ShellAction::DesktopRefresh => {
                 // Apps just installed or edited show too.
                 self.reload_apps();
                 self.refresh_desktop();
             }
-            ShellAction::AddToDesktop { app, at } => {
-                let name = self.change_desktop(|desktop| desktop.add_app_shortcut(&app));
-                if let (Some(name), Some(cell)) = (name, at) {
-                    self.state.wm.place_desktop_item(&name, cell);
-                }
+            ShellAction::AddToDesktop { app, at } => self.add_to_desktop(&app, at),
+            ShellAction::SetTaskbarPosition(position) => {
+                self.theme_choice = Some(Theme::Config(Box::new(ThemeConfig {
+                    taskbar: Some(position),
+                    ..ThemeConfig::default()
+                })));
             }
             ShellAction::Pointer { .. }
             | ShellAction::Key { .. }
@@ -647,15 +915,135 @@ impl Compositor {
         }
     }
 
+    /// Makes something new on the desktop with `create`, which names it,
+    /// and edits its name in place; when that fails, `failed` says so in a
+    /// toast.
+    fn create_on_desktop(&mut self, failed: &str, create: fn(&DesktopDir) -> io::Result<String>) {
+        if let Some(name) = self.change_desktop(failed.to_owned(), create) {
+            self.state.wm.begin_desktop_rename(&name);
+        }
+    }
+
+    /// Opens a terminal in `path`, the desktop's folder or one on it, or
+    /// says in a toast that it couldn't.
+    fn open_terminal_from_desktop(&mut self, path: &Path) {
+        if let Err(error) = self.open_terminal(path) {
+            let text = format!("Couldn't open a terminal in {}", quoted_file(path));
+            self.report_failure(&error, text);
+        }
+    }
+
+    /// Shows the Properties card of the desktop's icon `name`, or says in
+    /// a toast that it couldn't be read.
+    fn show_desktop_properties(&mut self, name: &str) {
+        let Some(desktop) = &self.desktop else {
+            return;
+        };
+        match desktop.properties(name) {
+            Ok(properties) => self.state.wm.show_desktop_properties(properties),
+            Err(error) => {
+                let text = format!("Couldn't read the properties of {}", quoted(name));
+                self.report_failure(&error, text);
+            }
+        }
+    }
+
+    /// Opens `path`, the desktop's folder or one on it, in Files; the
+    /// desktop's own is made first if it isn't there yet.
+    fn open_desktop_folder(&mut self, path: PathBuf) {
+        if let Some(desktop) = &self.desktop
+            && path == desktop.path()
+            && let Err(error) = desktop.ensure_dir()
+        {
+            tracing::warn!(%error, "couldn't create the Desktop folder");
+        }
+        let failed = format!("Couldn't open {}", quoted_file(&path));
+        if let Err(error) = self.open_files(&["--dir".into(), path.into()]) {
+            self.report_failure(&error, failed);
+        }
+    }
+
+    /// Moves the desktop's icons `names` into its folder `folder`; a toast
+    /// says so when not all of them could move.
+    fn move_into_folder(&mut self, names: Vec<String>, folder: &str) {
+        // Each icon that couldn't move is logged as it is tried.
+        let names: Vec<String> = names.into_iter().filter(|name| name != folder).collect();
+        let failed = format!("Couldn't move {} into {}", items(&names), quoted(folder));
+        let moved = self.change_desktop(failed.clone(), |desktop| {
+            desktop.move_into_folder(&names, folder)
+        });
+        if moved.is_some_and(|moved| moved < names.len()) {
+            self.show_toast(failed);
+        }
+    }
+
+    /// Puts the clipboard's files on the desktop, copied or, when cut,
+    /// moved ([`Compositor::finish_desktop_job`] shows them); a cut already
+    /// being pasted is pasted once.
+    fn paste_on_desktop(&mut self) {
+        let Some((cut, paths)) = self.state.clipboard.as_ref().and_then(Clip::paths) else {
+            return;
+        };
+        if cut {
+            if self.pasting_cut.as_ref() == Some(&paths) {
+                return;
+            }
+            self.pasting_cut = Some(paths.clone());
+        }
+        if self
+            .run_desktop_job(DesktopWork::Paste { cut, paths })
+            .is_some()
+        {
+            self.pasting_cut = None;
+        }
+    }
+
+    /// Puts the desktop's icons `names` on the clipboard, `cut` to be
+    /// moved where they are pasted, or copied.
+    fn copy_from_desktop(&mut self, names: &[String], cut: bool) {
+        if let Some(desktop) = &self.desktop {
+            let paths = names.iter().map(|name| desktop.path().join(name));
+            self.state.copy(Clip::files(cut, paths));
+        }
+    }
+
+    /// Says in a toast what `failed`, in the words `text` makes of the
+    /// files' names, logging why.
+    fn report_failures(
+        &mut self,
+        failed: &[(String, io::Error)],
+        text: impl FnOnce(String) -> String,
+    ) {
+        let Some((_, error)) = failed.first() else {
+            return;
+        };
+        let names: Vec<String> = failed.iter().map(|(name, _)| name.clone()).collect();
+        self.report_failure(error, text(items(&names)));
+    }
+
+    /// Puts a shortcut to `app` on the desktop, in the first free cell from
+    /// `at` or the first free cell, and says so in a toast.
+    fn add_to_desktop(&mut self, app: &AppEntry, at: Option<Cell>) {
+        let failed = format!("Couldn't add {} to Desktop", app.name);
+        let Some(name) = self.change_desktop(failed, |desktop| desktop.add_app_shortcut(app))
+        else {
+            return;
+        };
+        if let Some(cell) = at {
+            self.state.wm.place_desktop_item(&name, cell);
+        }
+        self.show_toast(format!("Added {} to Desktop", app.name));
+    }
+
     /// Opens Files with `args`.
-    fn open_files(&mut self, args: &[OsString]) {
-        self.open_guest_app("files", args);
+    fn open_files(&mut self, args: &[OsString]) -> io::Result<()> {
+        self.open_guest_app("files", args)
     }
 
     /// Opens the built-in app `name` with `args`: the guest is Files and
     /// Settings too, run as the apps' user.
-    fn open_guest_app(&mut self, name: &str, args: &[OsString]) {
-        let started = std::env::current_exe().and_then(|program| {
+    fn open_guest_app(&mut self, name: &str, args: &[OsString]) -> io::Result<()> {
+        std::env::current_exe().and_then(|program| {
             let args: Vec<OsString> = std::iter::once(name.into())
                 .chain(args.iter().cloned())
                 .collect();
@@ -663,27 +1051,43 @@ impl Compositor {
                 program: program.as_os_str(),
                 args: &args,
             })
-        });
-        if let Err(error) = started {
-            tracing::warn!(%error, app = name, "couldn't open a built-in app");
-        }
+        })
     }
 
-    /// The desktop folder and optional target subfolder under screen point
-    /// `x`, `y` when a file drop should land on the desktop; `None` when a
-    /// window, taskbar, or popup is there instead.
-    #[must_use]
-    pub fn desktop_drop(&self, x: u16, y: u16) -> Option<(DesktopDir, Option<String>)> {
-        let desktop = self.desktop.as_ref()?;
-        let target = self
+    /// Copies the host's drop at screen point `x`, `y`, `paths` in
+    /// `files`, onto the desktop or into its folder there
+    /// ([`Compositor::finish_desktop_job`] shows them). Whether the desktop
+    /// took them: not when a window, the taskbar or a popup is there.
+    pub fn drop_host_files(
+        &mut self,
+        x: u16,
+        y: u16,
+        files: &FilesRoot,
+        paths: Vec<String>,
+    ) -> bool {
+        if self.desktop.is_none() {
+            return false;
+        }
+        let Some(target) = self
             .state
             .wm
-            .desktop_drop_target(i32::from(x), i32::from(y))?;
+            .desktop_drop_target(i32::from(x), i32::from(y))
+        else {
+            return false;
+        };
         let folder = match target {
-            DesktopDrop::Desktop => None,
+            // A file from the host was never here to throw away: it lands
+            // beside the Trash.
+            DesktopDrop::Desktop | DesktopDrop::Trash => None,
             DesktopDrop::Folder(name) => Some(name),
         };
-        Some((desktop.clone(), folder))
+        // Refused, the toast has said so.
+        self.run_desktop_job(DesktopWork::Receive {
+            files: files.clone(),
+            paths,
+            folder,
+        });
+        true
     }
 
     /// Serves X11 apps on `xwayland`'s display: Xwayland starts when the
@@ -766,9 +1170,11 @@ impl Compositor {
             .into_iter()
             .chain(self.state.clipboard_deadline())
             .chain(self.state.drop_deadline())
+            .chain(self.state.drag_deadline())
             .chain(self.x11_server.as_ref().and_then(Server::deadline))
             .chain(self.desktop.as_ref().map(|_| self.desktop_due))
             .chain(self.app_sources.as_ref().map(|_| self.apps_due))
+            .chain(self.state.wm.deadline())
             .chain([self.clock_due])
             .min()
             .map(|at| at.saturating_duration_since(now));
@@ -802,6 +1208,9 @@ impl Compositor {
             for write in &self.state.clipboard_writes {
                 fds.push(PollFd::new(&write.file, PollFlags::OUT));
             }
+            if let Some(stream) = self.state.drag_stream() {
+                fds.push(PollFd::new(stream, PollFlags::IN));
+            }
             let timespec = timeout.map(|timeout| Timespec {
                 tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
                 tv_nsec: i64::from(timeout.subsec_nanos()),
@@ -830,6 +1239,11 @@ impl Compositor {
             self.state.pump_clipboard();
         }
         self.state.pump_drop(Instant::now());
+        if let Some(files) = self.state.pump_drag(Instant::now())
+            && let Some(DesktopWork::Drop(files)) = self.run_desktop_job(DesktopWork::Drop(files))
+        {
+            files.answer(false);
+        }
         self.settle();
         Ok(extra_ready)
     }
@@ -901,7 +1315,7 @@ impl Compositor {
         }
         for app in std::mem::take(&mut self.state.launches) {
             if let Err(error) = (self.launcher)(app_request(&app)) {
-                tracing::warn!(%error, app = app.id, "couldn't start an app from the Start menu");
+                self.report_failure(&error, format!("Couldn't start {}", app.name));
             }
         }
         if Instant::now() >= self.clock_due {
@@ -964,14 +1378,16 @@ impl Compositor {
     }
 
     /// When the next frame is due, if anything waits for one: an
-    /// animation running waits for every frame, and an idle desktop for
+    /// animation running waits for every frame, the shell's deadline
+    /// passing (a tooltip or a toast) for one, and an idle desktop for
     /// none.
     fn frame_deadline(&self, now: Instant) -> Option<Instant> {
         let waiting = !self.damage.is_empty()
             || !self.state.frame_callbacks.is_empty()
             || self.state.wm_has_damage
             || self.state.wm.has_active_animations()
-            || self.renderer.has_active_animations();
+            || self.renderer.has_active_animations()
+            || self.state.wm.deadline().is_some_and(|due| due <= now);
         waiting.then(|| self.last_frame.map_or(now, |last| last + FRAME_INTERVAL))
     }
 
@@ -1090,8 +1506,6 @@ impl Compositor {
 
     /// Delivers pointer or keyboard input to the shell and the apps.
     pub fn input(&mut self, event: &InputEvent) {
-        // The shell records what the input changed as its own damage.
-        let action = self.state.wm.handle_input(event, Instant::now());
         if let InputEvent::PointerMove { x, y }
         | InputEvent::PointerDown { x, y, .. }
         | InputEvent::PointerUp { x, y, .. }
@@ -1099,6 +1513,13 @@ impl Compositor {
         {
             self.state.pointer.position = (i32::from(*x), i32::from(*y));
         }
+        // An app's drag holds the pointer and Escape until it is let go,
+        // ahead of the shell, which so never sees half of a gesture.
+        if self.state.drag_input(event) {
+            return;
+        }
+        // The shell records what the input changed as its own damage.
+        let action = self.state.wm.handle_input(event, Instant::now());
         match action {
             Some(ShellAction::Pointer { window, x, y }) => {
                 self.state.pointer_to_window(window, x, y, event);
@@ -1369,11 +1790,7 @@ impl Compositor {
 
     /// Replaces the clipboard's text and offers it to the focused app.
     pub fn set_clipboard(&mut self, text: &[u8]) {
-        let clip = Clip {
-            kind: ClipKind::Text,
-            data: Arc::from(text),
-        };
-        self.state.set_clipboard(clip, false);
+        self.state.set_clipboard(Clip::text(text), false);
     }
 
     /// Replaces the clipboard with `data` as `mime` names it (any
@@ -1540,6 +1957,9 @@ struct PointerState {
     /// Where the pointer is pressed: it stays there until released.
     grab: Option<WlSurface>,
     buttons: Vec<u32>,
+    /// The serial of the primary button's press there, while it is held:
+    /// what an app's drag must name.
+    press_serial: Option<u32>,
     enter_serial: u32,
     /// The cursor the focused app set.
     cursor: Option<AppCursor>,
@@ -1559,7 +1979,8 @@ struct KeyboardState {
 #[derive(Debug)]
 struct ClipboardRead {
     stream: UnixStream,
-    kind: ClipKind,
+    /// The type it is read as.
+    mime: &'static str,
     data: Vec<u8>,
 }
 
@@ -1596,6 +2017,8 @@ pub(crate) struct State {
     selection: Option<WlDataSource>,
     /// The viewer's drop on its way into an app.
     drop: Option<DropOffer>,
+    /// An app's drag, from its press until it lands.
+    app_drag: Option<AppDrag>,
     clipboard_reads: Vec<ClipboardRead>,
     clipboard_writes: Vec<ClipboardWrite>,
     /// Serials of recent key, button and keyboard focus events, with the
@@ -1642,6 +2065,7 @@ impl State {
             clipboard: None,
             selection: None,
             drop: None,
+            app_drag: None,
             clipboard_reads: Vec::new(),
             clipboard_writes: Vec::new(),
             input_serials: VecDeque::new(),
@@ -1721,7 +2145,30 @@ impl State {
     fn take_pointer_grab(&mut self) {
         self.pointer.grab = None;
         self.pointer.buttons.clear();
+        self.pointer.press_serial = None;
         self.pointer_leave();
+    }
+
+    /// Whether `client` may drag from `origin` in answer to the input
+    /// event with `serial`: only while the primary button pressed in that
+    /// window is held, naming that very press, and while no other drag
+    /// runs. So an app can't start a drag the person never made.
+    fn may_start_drag(&self, client: &Client, origin: &WlSurface, serial: u32) -> bool {
+        let window = self.window_of(&origin.id());
+        self.app_drag.is_none()
+            && window.is_some()
+            && origin.client().is_some_and(|owner| owner == *client)
+            && self.pointer.press_serial == Some(serial)
+            && self
+                .pointer
+                .buttons
+                .contains(&evdev_button(MouseButton::Left))
+            && self
+                .pointer
+                .grab
+                .as_ref()
+                .is_some_and(|grab| self.window_of(&grab.id()) == window)
+            && self.is_input_serial(client, serial)
     }
 
     /// Milliseconds since the compositor started, as input events carry.
@@ -2059,6 +2506,7 @@ impl State {
         if grab_belongs {
             self.pointer.grab = None;
             self.pointer.buttons.clear();
+            self.pointer.press_serial = None;
         }
         let focus_belongs = self
             .pointer
@@ -2067,6 +2515,12 @@ impl State {
             .is_some_and(|surface| self.window_of(&surface.id()) == Some(window));
         if focus_belongs {
             self.pointer_leave();
+        }
+        let drag_over = self
+            .held_drag_over()
+            .is_some_and(|surface| self.window_of(&surface.id()) == Some(window));
+        if drag_over {
+            self.drag_leave();
         }
         self.windows.remove(&window);
         if self.wm.remove_window(window) || self.wm.remove_overlay(window) {
@@ -2084,6 +2538,7 @@ impl State {
         {
             self.pointer.grab = None;
             self.pointer.buttons.clear();
+            self.pointer.press_serial = None;
         }
         if self
             .pointer
@@ -2092,6 +2547,12 @@ impl State {
             .is_some_and(|focus| focus.id() == *surface_id)
         {
             self.pointer_leave();
+        }
+        if self
+            .held_drag_over()
+            .is_some_and(|surface| surface.id() == *surface_id)
+        {
+            self.drag_leave();
         }
     }
 
@@ -2154,11 +2615,17 @@ impl State {
                     self.pointer.grab = Some(surface.clone());
                 } else {
                     self.pointer.buttons.retain(|held| *held != code);
+                    if code == evdev_button(MouseButton::Left) {
+                        self.pointer.press_serial = None;
+                    }
                     if self.pointer.buttons.is_empty() {
                         self.pointer.grab = None;
                     }
                 }
                 let serial = self.input_serial(&surface);
+                if pressed && code == evdev_button(MouseButton::Left) {
+                    self.pointer.press_serial = Some(serial);
+                }
                 let state = if pressed {
                     wl_pointer::ButtonState::Pressed
                 } else {
@@ -2344,8 +2811,12 @@ impl State {
         self.offer_selection();
     }
 
-    /// Releases held keys and buttons in the apps that got their presses.
+    /// Releases held keys and buttons in the apps that got their presses,
+    /// and cancels an app's drag held, so no press is left for an app to
+    /// start one from.
     fn release_input(&mut self) {
+        self.cancel_held_drag();
+        self.pointer.press_serial = None;
         let time = self.time();
         if let Some(surface) = self.keyboard.focus.clone().filter(Resource::is_alive) {
             let keyboards = self.client_keyboards(&surface);
@@ -2448,8 +2919,28 @@ impl State {
     }
 }
 
-/// The taskbar clock's text for `now`, `HH:MM` in UTC, the Seat's time
-/// zone, and how long until it turns.
+/// `name` in curly quotes, as a toast names a file.
+fn quoted(name: &str) -> String {
+    format!("\u{201c}{name}\u{201d}")
+}
+
+/// The file `path` names, in curly quotes.
+fn quoted_file(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
+    quoted(&name)
+}
+
+/// The desktop's icons `names`, as a toast names them: the one in curly
+/// quotes, or how many.
+fn items(names: &[String]) -> String {
+    match names {
+        [name] => quoted(name),
+        _ => format!("{} items", names.len()),
+    }
+}
+
 /// Does `change` to each of `names`, every one tried: the first error, if
 /// any.
 fn each(names: &[String], mut change: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
@@ -2459,7 +2950,10 @@ fn each(names: &[String], mut change: impl FnMut(&str) -> io::Result<()>) -> io:
         .fold(Ok(()), Result::and)
 }
 
-fn wall_clock(now: SystemTime) -> (String, Duration) {
+/// The taskbar clock at `now` in UTC: its hours and minutes, such as
+/// `14:05`, the full date its tooltip shows, such as `Friday, 11 December
+/// 2026`, and how long until the next minute.
+fn wall_clock(now: SystemTime) -> (String, String, Duration) {
     const MINUTE: u64 = 60;
     const DAY: u64 = 24 * 60 * MINUTE;
     let since = now
@@ -2470,7 +2964,50 @@ fn wall_clock(now: SystemTime) -> (String, Duration) {
     let into_minute = Duration::new(seconds % MINUTE, since.subsec_nanos());
     (
         text,
+        civil_date(since.as_secs() / DAY),
         Duration::from_secs(MINUTE).saturating_sub(into_minute),
+    )
+}
+
+/// The date `days` after 1 January 1970, such as `Friday, 11 December
+/// 2026`, by the proleptic Gregorian calendar.
+fn civil_date(days: u64) -> String {
+    const WEEKDAYS: [&str; 7] = [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let days = i64::try_from(days).unwrap_or(i64::MAX);
+    let (year, month, day) = civil_from_days(days);
+    let name = |names: &[&'static str], index: i64| {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| names.get(index))
+            .copied()
+            .unwrap_or_default()
+    };
+    format!(
+        "{}, {day} {} {year}",
+        name(&WEEKDAYS, days % 7),
+        name(&MONTHS, month - 1)
     )
 }
 
@@ -2562,21 +3099,38 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_shows_utc_hours_and_minutes_until_the_next_minute() {
+    fn the_clock_shows_utc_hours_and_minutes_until_the_next_minute_and_the_date() {
         let at = |seconds: u64, nanos: u32| SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos);
         let afternoon = 20_000 * 86_400 + 14 * 3600 + 5 * 60;
+        let date = "Friday, 4 October 2024".to_owned();
         assert_eq!(
             wall_clock(at(afternoon + 30, 250_000_000)),
-            ("14:05".to_owned(), Duration::from_millis(29_750))
+            (
+                "14:05".to_owned(),
+                date.clone(),
+                Duration::from_millis(29_750)
+            )
         );
         assert_eq!(
             wall_clock(at(afternoon, 0)),
-            ("14:05".to_owned(), Duration::from_secs(60))
+            ("14:05".to_owned(), date.clone(), Duration::from_secs(60))
         );
         assert_eq!(
             wall_clock(at(afternoon + 9 * 3600 + 54 * 60 + 59, 0)),
-            ("23:59".to_owned(), Duration::from_secs(1))
+            ("23:59".to_owned(), date, Duration::from_secs(1))
         );
-        assert_eq!(wall_clock(at(0, 0)).0, "00:00");
+        assert_eq!(
+            wall_clock(at(0, 0)),
+            (
+                "00:00".to_owned(),
+                "Thursday, 1 January 1970".to_owned(),
+                Duration::from_secs(60)
+            )
+        );
+        // Leap days, and a century year that has none.
+        assert_eq!(civil_date(11_016), "Tuesday, 29 February 2000");
+        assert_eq!(civil_date(789), "Tuesday, 29 February 1972");
+        assert_eq!(civil_date(47_541), "Monday, 1 March 2100");
+        assert_eq!(civil_date(20_798), "Friday, 11 December 2026");
     }
 }
