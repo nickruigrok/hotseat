@@ -4,9 +4,12 @@
 //! Trash and deleted. It runs as the apps' user, so it can reach only what
 //! that user can.
 
+mod bookmarks;
+pub(crate) mod table;
 mod view;
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -14,11 +17,14 @@ use std::iter::Peekable;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::str::Chars;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
 
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, renameat_with, statat};
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, openat, renameat_with, statat,
+};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use thiserror::Error;
@@ -26,10 +32,13 @@ use thiserror::Error;
 pub use view::FilesView;
 
 use crate::calendar::civil_from_days;
+use crate::damage::Rect;
 use crate::files::open_dir;
 use crate::shell_ipc::{self, ShellClient, ShellRequest};
 use crate::trash;
+use crate::ui::draw::with_alpha;
 use crate::ui::icons::{AppIcon, Glyph};
+use crate::ui::widgets::Ui;
 use crate::ui::window::{self, WindowError};
 use crate::{apps, mime};
 
@@ -41,7 +50,12 @@ pub(crate) const MAX_NAME_ATTEMPTS: u32 = 1000;
 pub(crate) const UNTITLED: &str = "Untitled.txt";
 /// The most items counted in a folder for its properties: a huge folder
 /// says it holds more rather than stall whoever asked.
-const MAX_COUNTED: usize = 10_000;
+pub(crate) const MAX_COUNTED: usize = 10_000;
+/// The deepest a folder opens in place in the list, below the folder
+/// shown: deep enough for any real tree, and bounded however it nests.
+const MAX_DEPTH: usize = 16;
+/// Any of the execute bits: a file someone may run.
+const EXECUTABLE: u32 = 0o111;
 /// What a size no one knows shows as: a folder's in the list, or one that
 /// can't be listed.
 const UNKNOWN_SIZE: &str = "\u{2014}";
@@ -94,7 +108,8 @@ pub fn run(dir: Option<PathBuf>, trash: bool) -> Result<(), FilesError> {
     } else if let Some(dir) = dir {
         view = view.at(dir);
     }
-    let view = view.with_client(client);
+    let socket = Path::new(&runtime_dir).join(crate::preview_app::SOCKET);
+    let view = view.with_client(client).with_quick_look(socket);
     window::run(view, WINDOW_SIZE)?;
     Ok(())
 }
@@ -109,6 +124,11 @@ pub(crate) enum Kind {
     Text,
     Code,
     Archive,
+    /// A Debian package, which the Package Installer installs.
+    Package,
+    /// A program: an executable file that is an ELF binary or a script
+    /// ([`is_program`]), known by what it holds rather than its name.
+    Program,
     File,
 }
 
@@ -125,6 +145,8 @@ impl Kind {
             Self::Image
         } else if extension == "pdf" {
             Self::Pdf
+        } else if extension == "deb" {
+            Self::Package
         } else if is(TEXTS) {
             Self::Text
         } else if is(CODE) {
@@ -136,7 +158,8 @@ impl Kind {
         }
     }
 
-    /// The glyph it is drawn with.
+    /// The glyph it is drawn with where it has no icon of its own
+    /// ([`Kind::app_icon`]).
     pub(crate) const fn glyph(self) -> Glyph {
         match self {
             Self::Folder => Glyph::Folder,
@@ -144,17 +167,32 @@ impl Kind {
             Self::Pdf => Glyph::Pdf,
             Self::Text => Glyph::Text,
             Self::Code => Glyph::Code,
-            Self::Archive => Glyph::Archive,
-            Self::File => Glyph::File,
+            Self::Archive | Self::Package => Glyph::Archive,
+            Self::Program | Self::File => Glyph::File,
+        }
+    }
+
+    /// The icon of the app that handles it, drawn in place of its glyph:
+    /// a package's installer, an archive's extractor, a program's
+    /// terminal.
+    pub(crate) const fn app_icon(self) -> Option<AppIcon> {
+        match self {
+            Self::Package => Some(AppIcon::PackageInstaller),
+            Self::Archive => Some(AppIcon::ArchiveExtractor),
+            Self::Program => Some(AppIcon::Terminal),
+            _ => None,
         }
     }
 }
 
 /// What an item of `kind` called `name` is, as the Type column says:
-/// "Folder", "File", "PNG image", "PDF document" and the like.
-fn type_label(kind: Kind, name: &OsStr) -> String {
+/// "Folder", "File", "PNG image", "PDF document", "TAR.XZ archive" and
+/// the like.
+pub(crate) fn type_label(kind: Kind, name: &OsStr) -> String {
     match (kind, extension(name)) {
         (Kind::Folder, _) => "Folder".to_owned(),
+        (Kind::Program, _) => "Program".to_owned(),
+        (Kind::Package, _) => "Debian package".to_owned(),
         (_, None) => "File".to_owned(),
         (kind, Some(extension)) => {
             let noun = match kind {
@@ -163,8 +201,66 @@ fn type_label(kind: Kind, name: &OsStr) -> String {
                 Kind::Archive => "archive",
                 _ => "file",
             };
-            format!("{} {noun}", extension.to_uppercase())
+            let tarred = kind == Kind::Archive
+                && Path::new(name)
+                    .file_stem()
+                    .and_then(|stem| Path::new(stem).extension())
+                    .is_some_and(|inner| inner.eq_ignore_ascii_case("tar"));
+            let tar = if tarred { "TAR." } else { "" };
+            format!("{tar}{} {noun}", extension.to_uppercase())
         }
+    }
+}
+
+/// Whether the file `name` in `dir`, executable by someone, is a
+/// program: an ELF binary or a script by its first bytes, read without
+/// following a link, taking a terminal or waiting on a FIFO.
+pub(crate) fn is_program(dir: impl AsFd, name: impl rustix::path::Arg) -> bool {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let Ok(file) = openat(dir, name, flags | OFlags::CLOEXEC, Mode::empty()) else {
+        return false;
+    };
+    let mut magic = [0; 4];
+    let read = rustix::io::read(&file, &mut magic).unwrap_or(0);
+    let magic = magic.get(..read).unwrap_or_default();
+    magic.starts_with(b"\x7fELF") || magic.starts_with(b"#!")
+}
+
+/// Draws an item's icon as Files lists it, filling `square`: `own`, an
+/// app's or a shortcut's, else the icon of the app that handles its
+/// `kind` ([`Kind::app_icon`]), else its kind's glyph, a folder's in the
+/// accent; a `link` wears a small arrow at its corner. Faded by half when
+/// `faded`, as a cut item is. Quick Look lists a folder's items so too.
+pub(crate) fn draw_icon<A: Copy + PartialEq>(
+    ui: &mut Ui<'_, A>,
+    square: Rect,
+    (own, kind, link): (Option<&AppIcon>, Kind, bool),
+    faded: bool,
+) {
+    let opacity = if faded { 0.5 } else { 1.0 };
+    let handler = kind.app_icon();
+    if let Some(icon) = own.or(handler.as_ref()) {
+        ui.app_icon_faded(icon, square, opacity);
+    } else {
+        let palette = ui.palette;
+        let color = if kind == Kind::Folder {
+            palette.accent
+        } else {
+            palette.text_muted
+        };
+        let color = if faded {
+            with_alpha(color, color.alpha() / 2)
+        } else {
+            color
+        };
+        let center = (
+            square.x() + square.width() / 2,
+            square.y() + square.height() / 2,
+        );
+        ui.glyph(kind.glyph(), center, color);
+    }
+    if link {
+        ui.link_badge(square, faded);
     }
 }
 
@@ -177,14 +273,16 @@ fn extension(name: &OsStr) -> Option<String> {
 
 /// A listed item.
 #[derive(Debug, Clone, PartialEq)]
-struct Entry {
-    name: OsString,
+pub(crate) struct Entry {
+    /// Its path from the folder shown: its name, or, in a folder opened in
+    /// place, its folders' names before it.
+    pub(crate) name: OsString,
     /// The name as shown: lossy where it isn't UTF-8, or the app's name
     /// for a shortcut.
-    label: String,
+    pub(crate) label: String,
     kind: Kind,
     /// "Folder", "File", "PNG image", "Application" and the like.
-    type_label: String,
+    pub(crate) type_label: String,
     /// A shortcut's app's icon, drawn in place of its kind's glyph.
     icon: Option<AppIcon>,
     /// A file's size; none for a folder or a broken link.
@@ -192,6 +290,10 @@ struct Entry {
     modified: Option<SystemTime>,
     /// Whether it is itself a regular file, not a link to one.
     regular: bool,
+    /// Whether it is a link, shown as what it points at.
+    link: bool,
+    /// How many folders opened in place it is in.
+    pub(crate) depth: usize,
 }
 
 impl Entry {
@@ -213,46 +315,170 @@ impl Entry {
             size: metadata.filter(|_| !folder).map(Metadata::len),
             modified: metadata.and_then(|metadata| metadata.modified().ok()),
             regular,
+            link: false,
+            depth: 0,
         }
+    }
+
+    /// An installed app, as the Applications view lists it by its id.
+    fn app(app: &apps::AppEntry) -> Self {
+        Self {
+            name: app.id.clone().into(),
+            label: app.name.clone(),
+            kind: Kind::File,
+            type_label: "Application".to_owned(),
+            icon: Some(AppIcon::for_app(app)),
+            size: None,
+            modified: None,
+            regular: false,
+            link: false,
+            depth: 0,
+        }
+    }
+
+    /// It as the shortcut it is at `name` in `dir`, if it is one the user
+    /// owns: its app's name and icon, the icon found in `icon_dirs`, read
+    /// as the desktop reads it ([`apps::read_shortcut`]).
+    fn with_shortcut_in(mut self, dir: impl AsFd, name: &Path, icon_dirs: &[PathBuf]) -> Self {
+        let owner = Some(geteuid().as_raw());
+        if self.regular
+            && let (Some(app), _) = apps::read_shortcut(dir, name, icon_dirs, OsStr::new(""), owner)
+        {
+            self.icon = Some(AppIcon::for_app(&app));
+            self.label = app.name;
+            "Application".clone_into(&mut self.type_label);
+        }
+        self
+    }
+
+    /// It as the shortcut it is at `path`, if it is one the user owns.
+    fn with_shortcut(self, path: &Path, icon_dirs: &[PathBuf]) -> Self {
+        self.with_shortcut_in(CWD, path, icon_dirs)
     }
 
     const fn is_folder(&self) -> bool {
         matches!(self.kind, Kind::Folder)
     }
 
-    fn hidden(&self) -> bool {
-        self.name.as_bytes().starts_with(b".")
+    /// Whether it opens in place: a folder, itself and not a link to one,
+    /// so no tree opened in place ever loops, no deeper than
+    /// [`MAX_DEPTH`].
+    pub(crate) const fn expandable(&self) -> bool {
+        self.is_folder() && !self.link && self.depth < MAX_DEPTH
+    }
+
+    /// Whether it, or a folder it is in, is hidden.
+    pub(crate) fn hidden(&self) -> bool {
+        Path::new(&self.name)
+            .components()
+            .any(|part| part.as_os_str().as_bytes().starts_with(b"."))
+    }
+
+    /// The path of the folder opened in place it is in, from the folder
+    /// shown: empty at the top.
+    pub(crate) fn parent(&self) -> &Path {
+        Path::new(&self.name).parent().unwrap_or(Path::new(""))
+    }
+}
+
+/// When what `stat` describes last changed, clamped cleanly on extreme timestamps.
+pub(crate) fn stat_mtime(stat: &Stat) -> SystemTime {
+    let seconds = stat.st_mtime;
+    match u64::try_from(seconds) {
+        Ok(after) => UNIX_EPOCH
+            .checked_add(Duration::from_secs(after))
+            .unwrap_or(UNIX_EPOCH),
+        Err(_) => UNIX_EPOCH
+            .checked_sub(Duration::from_secs(seconds.unsigned_abs()))
+            .unwrap_or(UNIX_EPOCH),
     }
 }
 
 /// The items in `dir`, unsorted. A link is shown as what it points at,
-/// and a shortcut the user owns as its app, its icon found in `icon_dirs`,
-/// read as the desktop reads it ([`apps::read_shortcut`]).
+/// and a shortcut the user owns as its app, its icon found in `icon_dirs`.
 fn list(dir: &Path, icon_dirs: &[PathBuf]) -> io::Result<Vec<Entry>> {
-    let owner = Some(geteuid().as_raw());
+    let fd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    list_fd(&fd, icon_dirs)
+}
+
+/// The items in the open directory `dir`, unsorted, reading every entry
+/// directly relative to `dir` so a swapped path can never redirect it.
+pub(crate) fn list_fd(dir: impl AsFd, icon_dirs: &[PathBuf]) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
-    for item in fs::read_dir(dir)? {
+    for item in Dir::read_from(&dir)? {
         let Ok(item) = item else {
             continue;
         };
-        let path = item.path();
-        let mut entry = entry_at(item.file_name(), &path);
-        if entry.regular
-            && let (Some(app), _) =
-                apps::read_shortcut(CWD, &path, icon_dirs, OsStr::new(""), owner)
-        {
-            entry.icon = Some(AppIcon::for_app(&app));
-            entry.label = app.name;
-            "Application".clone_into(&mut entry.type_label);
+        let name_c = item.file_name();
+        let bytes = name_c.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
         }
+        let name = OsString::from_vec(bytes.to_vec());
+        let entry = entry_in_dir(&dir, name).with_shortcut_in(
+            &dir,
+            Path::new(OsStr::from_bytes(bytes)),
+            icon_dirs,
+        );
         entries.push(entry);
     }
     Ok(entries)
 }
 
+/// The item called `name` in open directory `dir`; a link is shown as what
+/// it points at, while `regular` and `link` reflect the entry itself.
+fn entry_in_dir(dir: impl AsFd, name: OsString) -> Entry {
+    let own = statat(&dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).ok();
+    let link = own.is_some_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Symlink);
+    let target = if link {
+        statat(&dir, name.as_os_str(), AtFlags::empty()).ok()
+    } else {
+        own
+    };
+    let regular =
+        own.is_some_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile);
+    let folder =
+        target.is_some_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory);
+    let kind = if folder {
+        Kind::Folder
+    } else {
+        Kind::of(&name)
+    };
+    let size = target
+        .filter(|_| !folder)
+        .and_then(|stat| u64::try_from(stat.st_size).ok());
+    let modified = target.map(|stat| stat_mtime(&stat));
+    let mut entry = Entry {
+        label: name.to_string_lossy().into_owned(),
+        type_label: type_label(kind, &name),
+        name,
+        kind,
+        icon: None,
+        size,
+        modified,
+        regular,
+        link,
+        depth: 0,
+    };
+    let executable = target.is_some_and(|stat| {
+        Mode::from_raw_mode(stat.st_mode).intersects(Mode::XUSR | Mode::XGRP | Mode::XOTH)
+    });
+    if regular && executable && is_program(&dir, entry.name.as_os_str()) {
+        entry.kind = Kind::Program;
+        entry.type_label = type_label(Kind::Program, &entry.name);
+    }
+    entry
+}
+
 /// What is in the Trash of `home`, unsorted: each item by its name there,
-/// shown as what it was called.
-fn list_trash(home: &Path) -> io::Result<Vec<Entry>> {
+/// shown as what it was called, a shortcut as its app as [`list`] shows
+/// it.
+fn list_trash(home: &Path, icon_dirs: &[PathBuf]) -> io::Result<Vec<Entry>> {
     let files = trash::files_dir(home);
     Ok(trash::list_trash(home)?
         .into_iter()
@@ -261,9 +487,10 @@ fn list_trash(home: &Path) -> io::Result<Vec<Entry>> {
                 .original
                 .file_name()
                 .map_or_else(|| item.name.clone(), OsStr::to_owned);
+            let path = files.join(&item.name);
             Entry {
                 name: item.name.clone(),
-                ..entry_at(shown, &files.join(&item.name))
+                ..entry_at(shown, &path).with_shortcut(&path, icon_dirs)
             }
         })
         .collect())
@@ -277,8 +504,19 @@ fn entry_at(name: OsString, path: &Path) -> Entry {
     } else {
         own.clone()
     };
-    let regular = own.is_some_and(|own| own.is_file());
-    Entry::new(name, regular, metadata.as_ref())
+    let regular = own.as_ref().is_some_and(Metadata::is_file);
+    let mut entry = Entry {
+        link: own.is_some_and(|own| own.is_symlink()),
+        ..Entry::new(name, regular, metadata.as_ref())
+    };
+    let executable = metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.permissions().mode() & EXECUTABLE != 0);
+    if regular && executable && is_program(CWD, path) {
+        entry.kind = Kind::Program;
+        entry.type_label = type_label(Kind::Program, &entry.name);
+    }
+    entry
 }
 
 /// What the Properties card shows of an item, on the desktop and in
@@ -381,7 +619,7 @@ fn permissions(mode: Mode) -> String {
 
 /// A column the list sorts by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Column {
+pub(crate) enum Column {
     Name,
     Modified,
     Type,
@@ -422,6 +660,40 @@ fn sort(entries: &mut [Entry], column: Column, descending: bool) {
             .then_with(|| natural(&a.label, &b.label))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+/// `entries`, each folder opened in place followed by what it holds, each
+/// level sorted as [`sort`] sorts; what is in a folder not among them is
+/// left out.
+pub(crate) fn arrange(entries: Vec<Entry>, column: Column, descending: bool) -> Vec<Entry> {
+    let mut levels: HashMap<PathBuf, Vec<Entry>> = HashMap::new();
+    let count = entries.len();
+    for entry in entries {
+        levels
+            .entry(entry.parent().to_path_buf())
+            .or_default()
+            .push(entry);
+    }
+    for level in levels.values_mut() {
+        sort(level, column, descending);
+    }
+    let mut arranged = Vec::with_capacity(count);
+    place(&mut levels, Path::new(""), &mut arranged);
+    arranged
+}
+
+/// Puts the level of `parent` from `levels` in `arranged`, each folder's
+/// own after it. Each level is taken once, so it ends however names nest,
+/// and it goes as deep as the names do: [`MAX_DEPTH`] at most in Files.
+fn place(levels: &mut HashMap<PathBuf, Vec<Entry>>, parent: &Path, arranged: &mut Vec<Entry>) {
+    let Some(level) = levels.remove(parent) else {
+        return;
+    };
+    for entry in level {
+        let name = PathBuf::from(&entry.name);
+        arranged.push(entry);
+        place(levels, &name, arranged);
+    }
 }
 
 /// Names in the order people expect: ignoring case, with runs of digits
@@ -486,7 +758,7 @@ pub(crate) fn size_label(bytes: u64) -> String {
 
 /// When a file changed, from `now`: "Just now", "5 min ago", "3 hr ago",
 /// "2 days ago", then its date in UTC, as the Seat has no time zone.
-fn modified_label(modified: SystemTime, now: SystemTime) -> String {
+pub(crate) fn modified_label(modified: SystemTime, now: SystemTime) -> String {
     const MINUTE: u64 = 60;
     const HOUR: u64 = 60 * MINUTE;
     const DAY: u64 = 24 * HOUR;
@@ -807,7 +1079,10 @@ mod tests {
         assert_eq!(entry("Q4.pdf").type_label, "PDF document");
         assert_eq!(entry("notes.md").type_label, "MD document");
         assert_eq!(entry("deploy.rs").type_label, "RS file");
-        assert_eq!(entry("backup.tar.gz").type_label, "GZ archive");
+        assert_eq!(entry("backup.tar.gz").type_label, "TAR.GZ archive");
+        assert_eq!(entry("logs.gz").type_label, "GZ archive");
+        assert_eq!(entry("tool_1.0_arm64.deb").kind, Kind::Package);
+        assert_eq!(entry("tool_1.0_arm64.deb").type_label, "Debian package");
         assert_eq!(entry("Makefile").type_label, "File");
         assert_eq!(entry(".profile").type_label, "File");
         assert!(entry(".profile").hidden());
@@ -841,6 +1116,47 @@ mod tests {
                 "older.txt",
                 "a_broken",
                 "b_broken"
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_opened_in_place_hold_their_own_sorted_under_them() {
+        let item = |name: &str, folder: bool| Entry {
+            kind: if folder { Kind::Folder } else { Kind::File },
+            label: Path::new(name)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            depth: Path::new(name).components().count() - 1,
+            ..Entry::new(name.into(), !folder, None)
+        };
+        let entries = vec![
+            item("b.txt", false),
+            item("Docs/z.md", false),
+            item("Docs", true),
+            item("a.txt", false),
+            item("Docs/Old/x.md", false),
+            item("Docs/Old", true),
+            item("Docs/a.md", false),
+            item("Gone/orphan.md", false),
+            item("Art", true),
+        ];
+        let names: Vec<String> = arrange(entries, Column::Name, false)
+            .iter()
+            .map(|entry| entry.name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Art",
+                "Docs",
+                "Docs/Old",
+                "Docs/Old/x.md",
+                "Docs/a.md",
+                "Docs/z.md",
+                "a.txt",
+                "b.txt"
             ]
         );
     }

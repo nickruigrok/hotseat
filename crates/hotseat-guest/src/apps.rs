@@ -36,7 +36,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RawMode, Stat, fstat, openat, statat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, RawMode, Stat, fstat, openat, readlinkat, statat,
+};
+use rustix::io::Errno;
 use tiny_skia::Pixmap;
 
 use crate::init::{DATA_DIR, DATA_LAYERS};
@@ -82,6 +85,15 @@ const ICON_SIZES: &[&str] = &["128x128", "256x256", "64x64", "48x48", "32x32"];
 /// What every PNG file starts with, and its first chunk's type.
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const PNG_HEADER: &[u8] = b"IHDR";
+/// The most elements an SVG icon may draw, its groups among them: an
+/// app's icon is a few dozen shapes, and a bigger drawing is no icon.
+const MAX_SVG_NODES: usize = 4096;
+/// Where Flatpak exports its apps for the person and for everyone, and
+/// where Snap exports its apps, as their own profile scripts add them to
+/// `XDG_DATA_DIRS`.
+const FLATPAK_USER: &str = ".local/share/flatpak/exports/share";
+const FLATPAK_SYSTEM: &str = "/var/lib/flatpak/exports/share";
+const SNAP_DESKTOP: &str = "/var/lib/snapd/desktop";
 
 /// One app the Start menu offers, or that opens files.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -190,10 +202,25 @@ pub(crate) fn system_config_dirs() -> Vec<PathBuf> {
 
 /// Where desktop entries are, most important first: the user's own, then
 /// the system's, as the XDG Base Directory specification orders them,
-/// with what the app container installed ahead of the image's.
+/// with what the app container installed ahead of the image's, and
+/// Flatpak's and Snap's exports where they are.
 #[must_use]
 pub fn default_dirs(home: &Path) -> Vec<PathBuf> {
-    applications_dirs(home, system_data_dirs())
+    applications_dirs(home, data_dirs(home))
+}
+
+/// The system's data directories ([`system_data_dirs`]) with Flatpak's
+/// and Snap's exports that are there, in the order their own profile
+/// scripts put them in `XDG_DATA_DIRS`: the person's and everyone's
+/// Flatpak apps first, Snap's last.
+fn data_dirs(home: &Path) -> Vec<PathBuf> {
+    let there = |dir: PathBuf| dir.is_dir().then_some(dir);
+    [home.join(FLATPAK_USER), PathBuf::from(FLATPAK_SYSTEM)]
+        .into_iter()
+        .filter_map(there)
+        .chain(system_data_dirs())
+        .chain(there(PathBuf::from(SNAP_DESKTOP)))
+        .collect()
 }
 
 /// The applications directories of `home` and of the system's `shares`.
@@ -203,12 +230,13 @@ fn applications_dirs(home: &Path, shares: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Where apps' PNG icons are, most important first: the `hicolor` theme's
-/// app icons by size, then `pixmaps`, in the user's own data directory,
-/// then the system's.
+/// Where apps' icons are, most important first: the `hicolor` theme's
+/// app icons by size, its scalable ones, then `pixmaps`, in the user's own
+/// data directory, then the system's and Flatpak's and Snap's
+/// ([`default_dirs`]).
 #[must_use]
 pub fn default_icon_dirs(home: &Path) -> Vec<PathBuf> {
-    icon_dirs(home, system_data_dirs())
+    icon_dirs(home, data_dirs(home))
 }
 
 /// The icon directories of `home` and of the system's `shares`.
@@ -218,6 +246,7 @@ fn icon_dirs(home: &Path, shares: Vec<PathBuf>) -> Vec<PathBuf> {
         for size in ICON_SIZES {
             dirs.push(share.join("icons/hicolor").join(size).join("apps"));
         }
+        dirs.push(share.join("icons/hicolor/scalable/apps"));
         // `/usr/local/share/pixmaps` is no standard place.
         if !share.ends_with("local/share") {
             dirs.push(share.join("pixmaps"));
@@ -377,6 +406,98 @@ impl Trust {
     pub(crate) fn read_text(&self, path: &Path, max: u64) -> Option<String> {
         String::from_utf8(self.read(path, max)?).ok()
     }
+
+    /// Reads `start` (a path inside `boundary`) while resolving relative or
+    /// in-boundary symbolic links up to 8 hops, refusing any hop that leaves
+    /// `boundary` (used for user Flatpak exported `.desktop` symlinks).
+    fn read_bounded(&self, boundary: &Path, start: &Path, max: u64) -> Option<Vec<u8>> {
+        const MAX_LINK_HOPS: usize = 8;
+        let boundary_fd = self.open_dir(boundary)?;
+        let mut rel = start.strip_prefix(boundary).ok()?.to_path_buf();
+        let mut hops = 0;
+        'walk: loop {
+            let parts: Vec<&OsStr> = rel
+                .components()
+                .map(|part| match part {
+                    Component::Normal(name) => Some(name),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if parts.is_empty() {
+                return None;
+            }
+            let mut at: Option<OwnedFd> = None;
+            for (index, name) in parts.iter().enumerate() {
+                let dir = at.as_ref().unwrap_or(&boundary_fd);
+                if !self.may(dir, OTHER_SEARCH) {
+                    return None;
+                }
+                let last = index + 1 == parts.len();
+                let flags = if last {
+                    FILE_FLAGS | OFlags::NOFOLLOW
+                } else {
+                    DIR_FLAGS
+                };
+                match openat(dir, *name, flags, Mode::empty()) {
+                    Ok(fd) if last => {
+                        if !self.may(&fd, OTHER_READ) {
+                            return None;
+                        }
+                        return read_limited(File::from(fd), max);
+                    }
+                    Ok(fd) => at = Some(fd),
+                    Err(Errno::LOOP | Errno::NOTDIR) => {
+                        if hops >= MAX_LINK_HOPS {
+                            return None;
+                        }
+                        hops += 1;
+                        let target = readlinkat(dir, *name, Vec::new()).ok()?;
+                        let target = PathBuf::from(OsString::from(target.to_str().ok()?));
+                        let mut stack: Vec<OsString> = if target.is_absolute() {
+                            Vec::new()
+                        } else {
+                            parts[..index]
+                                .iter()
+                                .map(|part| (*part).to_owned())
+                                .collect()
+                        };
+                        let resolved_target = if target.is_absolute() {
+                            target.strip_prefix(boundary).ok()?
+                        } else {
+                            target.as_path()
+                        };
+                        for component in resolved_target.components() {
+                            match component {
+                                Component::CurDir => {}
+                                Component::ParentDir => {
+                                    stack.pop()?;
+                                }
+                                Component::Normal(seg) => stack.push(seg.to_owned()),
+                                Component::RootDir | Component::Prefix(_) => return None,
+                            }
+                        }
+                        for rest in &parts[index + 1..] {
+                            stack.push((*rest).to_owned());
+                        }
+                        rel = stack.into_iter().collect();
+                        continue 'walk;
+                    }
+                    Err(_) => return None,
+                }
+            }
+            return None;
+        }
+    }
+}
+
+/// If `dir` is a Flatpak exported applications directory
+/// (`.../flatpak/exports/share/applications`), returns its `.../flatpak` root
+/// so exported symlinks can be resolved strictly within that Flatpak tree.
+fn flatpak_boundary(dir: &Path) -> Option<&Path> {
+    if !dir.ends_with(Path::new("flatpak/exports/share/applications")) {
+        return None;
+    }
+    dir.parent()?.parent()?.parent()
 }
 
 /// Where the apps and the files they open are read from: desktop entries,
@@ -413,9 +534,27 @@ impl AppSources {
     pub fn load(&self) -> (Vec<AppEntry>, MimeApps) {
         let trust = self.trust();
         (
-            discover_apps(&self.dirs, &self.icon_dirs, &self.browser, &trust),
+            self.apps(),
             MimeApps::load(&self.mimeapps, &trust).with_mime_types(&self.mime_types, &trust),
         )
+    }
+
+    /// The apps ([`discover_apps`]), with their icons: those the Start
+    /// menu shows and those that only open files, marked.
+    #[must_use]
+    pub fn apps(&self) -> Vec<AppEntry> {
+        discover_apps(&self.dirs, &self.icon_dirs, &self.browser, &self.trust())
+    }
+
+    /// The app the Start menu shows whose desktop file id is `id`, as it
+    /// would start it: read again, without its icon, so an app installed
+    /// or removed since is known as it is now. One whose entry says
+    /// `NoDisplay` is none.
+    #[must_use]
+    pub fn find(&self, id: &str) -> Option<AppEntry> {
+        discover_apps(&self.dirs, &[], &self.browser, &self.trust())
+            .into_iter()
+            .find(|app| app.id == id && !app.no_display)
     }
 
     /// The places to watch for the apps or what opens which file to
@@ -516,8 +655,16 @@ pub fn discover_apps(
             continue;
         };
         let trusted = trust.trusts(dir);
+        let flatpak = (!trusted).then(|| flatpak_boundary(dir)).flatten();
         let mut found = Vec::new();
-        collect_entries(&dir_fd, Path::new(""), trusted, 0, &mut scanned, &mut found);
+        collect_entries(
+            &dir_fd,
+            Path::new(""),
+            trusted || flatpak.is_some(),
+            0,
+            &mut scanned,
+            &mut found,
+        );
         found.sort();
         for (id, path) in found {
             if apps.len() == MAX_APPS {
@@ -529,7 +676,14 @@ pub fn discover_apps(
                 continue;
             }
             let Some(text) = path
-                .and_then(|path| trust.read_at(&dir_fd, &path, trusted, MAX_ENTRY_LEN))
+                .and_then(|path| {
+                    trust
+                        .read_at(&dir_fd, &path, trusted, MAX_ENTRY_LEN)
+                        .or_else(|| {
+                            let boundary = flatpak?;
+                            trust.read_bounded(boundary, &dir.join(&path), MAX_ENTRY_LEN)
+                        })
+                })
                 .and_then(|bytes| String::from_utf8(bytes).ok())
             else {
                 continue;
@@ -654,9 +808,9 @@ pub(crate) fn read_limited(file: File, max: u64) -> Option<Vec<u8>> {
 }
 
 /// The icon an entry's `Icon` value names: an icon's name, with or without
-/// `.png`, looked up in `icon_dirs`, or, for a `trusted` entry, an absolute
-/// path to a PNG file; each read as `trust` says. A name with a `/` in it
-/// is no name.
+/// `.png` or `.svg`, looked up in `icon_dirs`, a PNG anywhere before an
+/// SVG, or, for a `trusted` entry, an absolute path to a PNG or SVG file;
+/// each read as `trust` says. A name with a `/` in it is no name.
 fn find_icon(
     icon: &str,
     icon_dirs: &[PathBuf],
@@ -668,26 +822,78 @@ fn find_icon(
         let plain = path
             .components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-        return (trusted && plain && path.extension() == Some(OsStr::new("png")))
-            .then(|| load_icon(path, trust))
+        let svg = path.extension() == Some(OsStr::new("svg"));
+        let known = svg || path.extension() == Some(OsStr::new("png"));
+        return (trusted && plain && known)
+            .then(|| load_icon(path, svg, trust))
             .flatten();
     }
-    let name = icon.strip_suffix(".png").unwrap_or(icon);
+    let name = [".png", ".svg"]
+        .iter()
+        .find_map(|extension| icon.strip_suffix(extension))
+        .unwrap_or(icon);
     if name.is_empty() || name.starts_with('.') || name.contains('/') {
         return None;
     }
-    let file = format!("{name}.png");
-    icon_dirs
-        .iter()
-        .find_map(|dir| load_icon(&dir.join(&file), trust))
+    [false, true].into_iter().find_map(|svg| {
+        let file = format!("{name}.{}", if svg { "svg" } else { "png" });
+        icon_dirs
+            .iter()
+            .find_map(|dir| load_icon(&dir.join(&file), svg, trust))
+    })
 }
 
-/// The PNG icon at `path`, made small: a small regular file whose header
-/// names an image at most [`MAX_ICON_SIDE`] on a side, decoded. The
+/// The PNG or, when `svg`, SVG icon at `path`, made small: a small regular
+/// file, a PNG whose header names an image at most [`MAX_ICON_SIDE`] on a
+/// side or an SVG of at most [`MAX_SVG_NODES`] elements, decoded. The
 /// image's icon themes link icons to where their packages keep them, so a
 /// link is followed there, and nowhere `trust` doesn't trust.
-fn load_icon(path: &Path, trust: &Trust) -> Option<Arc<Pixmap>> {
-    decode_icon(&trust.read(path, MAX_ICON_BYTES)?)
+fn load_icon(path: &Path, svg: bool, trust: &Trust) -> Option<Arc<Pixmap>> {
+    let bytes = trust.read(path, MAX_ICON_BYTES)?;
+    if svg {
+        decode_svg_icon(&bytes)
+    } else {
+        decode_icon(&bytes)
+    }
+}
+
+/// Draws a small SVG icon at [`crate::ui::icons::STORED_ICON`] on its
+/// longer side, centered on a square: nothing it names is read from the
+/// disk ([`crate::ui::image_view::parse_svg`]).
+fn decode_svg_icon(bytes: &[u8]) -> Option<Arc<Pixmap>> {
+    let tree = crate::ui::image_view::parse_svg(bytes).ok()?;
+    if svg_nodes(tree.root(), 0) > MAX_SVG_NODES {
+        return None;
+    }
+    let side = crate::ui::icons::STORED_ICON;
+    let drawing = tree.size();
+    let full = crate::shell::to_f32(side);
+    let scale = full / drawing.width().max(drawing.height());
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let side = u32::try_from(side).ok()?;
+    let mut pixmap = Pixmap::new(side, side)?;
+    let offset = |length: f32| (full - length * scale) / 2.0;
+    let transform = tiny_skia::Transform::from_scale(scale, scale)
+        .post_translate(offset(drawing.width()), offset(drawing.height()));
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Some(Arc::new(pixmap))
+}
+
+/// How many elements `group` holds at every depth, counted from `seen`
+/// and no further than just past [`MAX_SVG_NODES`].
+fn svg_nodes(group: &resvg::usvg::Group, mut seen: usize) -> usize {
+    for node in group.children() {
+        seen += 1;
+        if let resvg::usvg::Node::Group(inner) = node {
+            seen = svg_nodes(inner, seen);
+        }
+        if seen > MAX_SVG_NODES {
+            break;
+        }
+    }
+    seen
 }
 
 /// Decodes a small PNG icon and shrinks it to [`crate::ui::icons::STORED_ICON`].
@@ -1493,6 +1699,71 @@ mod tests {
     }
 
     #[test]
+    fn the_persons_flatpaks_are_read_once_flatpak_installs_there() {
+        let home = Dir::new("flatpak-home");
+        let exports = home.0.join(FLATPAK_USER);
+        let applications = exports.join("applications");
+        assert!(!default_dirs(&home.0).contains(&applications));
+        fs::create_dir_all(&applications).expect("mkdir");
+        assert_eq!(
+            default_dirs(&home.0).get(1),
+            Some(&applications),
+            "right after the person's own entries"
+        );
+        let icons = exports.join("icons/hicolor/scalable/apps");
+        assert!(default_icon_dirs(&home.0).contains(&icons));
+    }
+
+    #[test]
+    fn an_svg_icon_stands_in_for_a_missing_png_and_a_heavy_one_is_refused() {
+        let dir = Dir::new("svg-icons");
+        let (sized, scalable) = (
+            dir.0.join("hicolor/48x48/apps"),
+            dir.0.join("hicolor/scalable/apps"),
+        );
+        for icons in [&sized, &scalable] {
+            fs::create_dir_all(icons).expect("mkdir");
+        }
+        let svg = |inner: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12">{inner}</svg>"#
+            )
+        };
+        let rect = r#"<rect width="24" height="12" fill="red"/>"#;
+        fs::write(scalable.join("drawn.svg"), svg(rect)).expect("writes");
+        // A PNG in any directory comes before an SVG.
+        fs::write(scalable.join("both.svg"), svg(rect)).expect("writes");
+        fs::write(sized.join("both.png"), png(48, 48)).expect("writes");
+        let many = rect.repeat(MAX_SVG_NODES + 1);
+        fs::write(scalable.join("heavy.svg"), svg(&many)).expect("writes");
+        let nested = |depth: usize| {
+            svg(&format!(
+                "{}{rect}{}",
+                "<g>".repeat(depth),
+                "</g>".repeat(depth)
+            ))
+        };
+        fs::write(scalable.join("nested.svg"), nested(120)).expect("writes");
+        fs::write(scalable.join("deep.svg"), nested(MAX_SVG_NODES)).expect("writes");
+
+        let icon_dirs = [sized, scalable];
+        let found = |name: &str| {
+            find_icon(name, &icon_dirs, true, &Trust::default())
+                .map(|icon| (icon.width(), icon.height()))
+        };
+        let stored = u32::try_from(crate::ui::icons::STORED_ICON).expect("fits");
+        let square = Some((stored, stored));
+        assert_eq!(found("drawn"), square, "centered on a square");
+        assert_eq!(found("drawn.svg"), square);
+        assert_eq!(found("both"), Some((48, 48)));
+        assert_eq!(found("heavy"), None);
+        // Drawn deep in groups, it fits a test thread's stack; deeper, it
+        // is refused before it could overflow it.
+        assert_eq!(found("nested"), square);
+        assert_eq!(found("deep"), None);
+    }
+
+    #[test]
     fn icon_names_never_leave_the_icon_directories() {
         let dir = Dir::new("icon-escape");
         let icons = dir.0.join("icons");
@@ -1827,12 +2098,21 @@ mod tests {
                 PathBuf::from("/usr/share/applications"),
             ]
         );
-        // Without a data disk there are no layers to read.
+        // Without a data disk there are no layers to read, though the host
+        // running the test may have Flatpak or Snap export directories.
         if layers_root().symlink_metadata().is_err() {
-            assert_eq!(
-                default_dirs(home),
-                applications_dirs(home, data_dirs_under(None))
+            let dirs = default_dirs(home);
+            let base = applications_dirs(home, data_dirs_under(None));
+            let positions: Vec<_> = base
+                .iter()
+                .map(|dir| dirs.iter().position(|found| found == dir))
+                .collect();
+            assert!(positions.iter().all(Option::is_some), "{dirs:?}");
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{dirs:?}"
             );
+            assert!(!dirs.iter().any(|dir| dir.starts_with(layers_root())));
         }
     }
 
@@ -2103,5 +2383,47 @@ mod tests {
                 dir.0.join("vendor/deeper"),
             ]
         );
+    }
+
+    #[test]
+    fn user_flatpak_exports_resolve_inside_flatpak_root_and_refuse_escapes() {
+        use std::os::unix::fs::symlink;
+        let home = Dir::new("flatpak-home");
+        let outside = Dir::new("flatpak-outside");
+        let flatpak = home.0.join(".local/share/flatpak");
+        let exports = flatpak.join("exports/share/applications");
+        let commit =
+            flatpak.join("app/org.example.Notes/aarch64/stable/abc123/export/share/applications");
+        fs::create_dir_all(&exports).expect("exports");
+        fs::create_dir_all(&commit).expect("commit");
+        fs::write(
+            commit.join("org.example.Notes.desktop"),
+            app("Flatpak Notes", "flatpak"),
+        )
+        .expect("writes valid");
+        symlink(
+            "abc123",
+            flatpak.join("app/org.example.Notes/aarch64/stable/active"),
+        )
+        .expect("active link");
+        symlink(
+            "aarch64/stable",
+            flatpak.join("app/org.example.Notes/current"),
+        )
+        .expect("current link");
+        symlink(
+            "../../../app/org.example.Notes/current/active/export/share/applications/org.example.Notes.desktop",
+            exports.join("org.example.Notes.desktop"),
+        )
+        .expect("export link");
+
+        // Escape symlink pointing outside flatpak root must be rejected.
+        fs::write(outside.0.join("evil.desktop"), app("Evil", "evil")).expect("writes evil");
+        symlink(outside.0.join("evil.desktop"), exports.join("evil.desktop")).expect("evil link");
+
+        let trust = Trust::new(vec![home.0.clone()]);
+        let apps = discover_apps(&[exports], &[], OsStr::new(""), &trust);
+        let names: Vec<&str> = apps.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["Flatpak Notes"]);
     }
 }

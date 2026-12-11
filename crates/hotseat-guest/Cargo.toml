@@ -23,8 +23,8 @@ image-webp.workspace = true
 lzma-rust2.workspace = true
 mousiki.workspace = true
 openh264.workspace = true
-# `process` for apps' users and the reaper, on every Unix.
-rustix = { workspace = true, features = ["process"] }
+# `net` and `process` for non-blocking local sockets, apps' users and the reaper, on every Unix.
+rustix = { workspace = true, features = ["net", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 swash.workspace = true

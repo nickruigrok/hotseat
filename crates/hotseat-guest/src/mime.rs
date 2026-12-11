@@ -1307,10 +1307,16 @@ mod tests {
             ]
         );
         let defaults = default_mimeapps_paths(home);
-        assert_eq!(
-            defaults.last(),
-            Some(&PathBuf::from("/usr/share/applications/mimeapps.list"))
+        let xdg = defaults
+            .iter()
+            .position(|path| path == Path::new("/etc/xdg/mimeapps.list"));
+        let share = defaults
+            .iter()
+            .position(|path| path == Path::new("/usr/share/applications/mimeapps.list"));
+        assert!(
+            xdg.is_some() && share.is_some() && xdg < share,
+            "{defaults:?}"
         );
-        assert!(default_mime_types_paths().contains(&PathBuf::from("/etc/mime.types")));
+        assert!(default_mime_types_paths().contains(&Path::new("/etc/mime.types").to_path_buf()));
     }
 }

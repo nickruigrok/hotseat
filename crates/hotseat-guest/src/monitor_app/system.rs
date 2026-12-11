@@ -73,6 +73,18 @@ pub trait SystemSource {
     /// When it no longer runs, its PID was reused, it runs as another user,
     /// or it can't be ended.
     fn kill(&mut self, pid: u32, uid: u32, started: u64) -> io::Result<()>;
+    /// Asks process `pid` to quit, as [`SystemSource::kill`] checks it,
+    /// letting it save and close first.
+    ///
+    /// # Errors
+    ///
+    /// As [`SystemSource::kill`]; and when the source can only force-quit.
+    fn terminate(&mut self, _pid: u32, _uid: u32, _started: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "processes can only be force quit here",
+        ))
+    }
 }
 
 /// Why a process may not be force-quit by the monitor running as process
@@ -80,7 +92,8 @@ pub trait SystemSource {
 /// process, the monitor itself and another user's processes are refused.
 #[must_use]
 pub fn refusal(process: &Process, (pid, uid): (u32, u32)) -> Option<&'static str> {
-    if process.pid == 1 {
+    // Signalled, 0 would be the Monitor's own process group.
+    if process.pid <= 1 {
         Some("The system's first process can't be quit.")
     } else if process.pid == pid {
         Some("The Activity Monitor can't quit itself.")
@@ -265,8 +278,20 @@ impl SystemSource for ProcSource {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn kill(&mut self, pid: u32, uid: u32, started: u64) -> io::Result<()> {
+        self.signal(pid, uid, started, true)
+    }
+
+    fn terminate(&mut self, pid: u32, uid: u32, started: u64) -> io::Result<()> {
+        self.signal(pid, uid, started, false)
+    }
+}
+
+impl ProcSource {
+    /// Ends process `pid`, by force or asking it to, once it is pinned and
+    /// seen to still run as `uid` since `started`.
+    #[cfg(target_os = "linux")]
+    fn signal(&self, pid: u32, uid: u32, started: u64, force: bool) -> io::Result<()> {
         use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
         if pid <= 1 || pid == std::process::id() {
             return Err(io::Error::new(
@@ -297,12 +322,14 @@ impl SystemSource for ProcSource {
                 "it runs as another user now",
             ));
         }
-        pidfd_send_signal(&handle, Signal::KILL)?;
+        let signal = if force { Signal::KILL } else { Signal::TERM };
+        pidfd_send_signal(&handle, signal)?;
         Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn kill(&mut self, _pid: u32, _uid: u32, _started: u64) -> io::Result<()> {
+    #[expect(clippy::unused_self, reason = "Linux's reads the process")]
+    fn signal(&self, _pid: u32, _uid: u32, _started: u64, _force: bool) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "processes can be quit only on Linux",

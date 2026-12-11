@@ -24,7 +24,7 @@ use crate::shell::{Palette, TextStyle, to_f32, to_i32};
 pub const TOGGLE_SIZE: (i32, i32) = (38, 22);
 /// A sidebar entry's height, and the gap between entries.
 pub const NAV_ITEM_HEIGHT: i32 = 32;
-const NAV_ITEM_GAP: i32 = 2;
+pub const NAV_ITEM_GAP: i32 = 2;
 /// The widest a page's cards grow.
 pub const MAX_CONTENT: i32 = 680;
 /// A read-only row's height.
@@ -558,6 +558,13 @@ pub fn properties_layout(area: Rect, rows: usize) -> PropertiesLayout {
     PropertiesLayout { card, close }
 }
 
+/// How much of its color a dimmed menu item or disabled button keeps.
+const DIMMED_ALPHA: u8 = 120;
+/// An empty list's group: its chip, and its height, lifted a little
+/// above center to look centered.
+const EMPTY_CHIP: i32 = 40;
+const EMPTY_GROUP: i32 = 88;
+const EMPTY_LIFT: i32 = 8;
 /// A faint shadow line under raised controls, and a toggle's knob shadow.
 const RAISED_EDGE: ColorU8 = ColorU8::from_rgba(0, 0, 0, 31);
 /// The hairline around raised parts in the light scheme.
@@ -1178,6 +1185,82 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         );
     }
 
+    /// An empty list's chip with `glyph` on it, its title and subtitle,
+    /// centered in a list `size` big from the top-left corner.
+    pub fn empty_state(
+        &mut self,
+        (width, height): (i32, i32),
+        glyph: Glyph,
+        (title, subtitle): (&str, &str),
+    ) {
+        let palette = self.palette;
+        let top = (height - EMPTY_GROUP) / 2 - EMPTY_LIFT;
+        let chip = Rect::new_clamped((width - EMPTY_CHIP) / 2, top, EMPTY_CHIP, EMPTY_CHIP);
+        self.fill(chip, to_f32(CARD_RADIUS), palette.hover);
+        let center = (chip.x() + EMPTY_CHIP / 2, chip.y() + EMPTY_CHIP / 2);
+        self.glyph(glyph, center, palette.text_muted);
+        let room = width - 48;
+        for (text, style, color, center_y) in [
+            (title, STRONG, palette.text, chip.bottom() + 12 + 8),
+            (
+                subtitle,
+                CAPTION,
+                palette.text_muted,
+                chip.bottom() + 12 + 16 + 4 + 8,
+            ),
+        ] {
+            let text_width = self.text_width(text, style).min(room);
+            self.label_centered(
+                text,
+                ((width - text_width) / 2, center_y),
+                style,
+                color,
+                room,
+            );
+        }
+    }
+
+    /// The small arrow a link's icon, filling `icon`, wears at its lower
+    /// left corner, as an alias does; faded by half when `faded`.
+    pub fn link_badge(&mut self, icon: Rect, faded: bool) {
+        let palette = self.palette;
+        let fade = |color: ColorU8| {
+            if faded {
+                with_alpha(color, color.alpha() / 2)
+            } else {
+                color
+            }
+        };
+        let transform = self.transform();
+        let radius = (to_f32(icon.width()) * 0.3).max(4.5);
+        let (x, y) = (
+            to_f32(icon.x()) + radius - 1.5,
+            to_f32(icon.bottom()) - radius + 1.5,
+        );
+        draw::fill_circle(self.pixmap, (x, y), radius, fade(palette.card), transform);
+        let edge = fade(palette.border);
+        draw::stroke_circle(self.pixmap, (x, y), radius - 0.5, 1.0, edge, transform);
+        // An arrow out to the upper right.
+        let reach = radius * 0.42;
+        let mut path = PathBuilder::new();
+        path.move_to(x - reach, y + reach);
+        path.line_to(x + reach, y - reach);
+        path.move_to(x - reach * 0.15, y - reach);
+        path.line_to(x + reach, y - reach);
+        path.line_to(x + reach, y + reach * 0.15);
+        if let Some(path) = path.finish() {
+            let stroke = Stroke {
+                width: 1.25,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            let color = draw::solid(fade(palette.text));
+            self.pixmap
+                .stroke_path(&path, &color, &stroke, transform, None);
+        }
+    }
+
     /// Strokes the line through `points` of a mark `size` pixels across,
     /// rounded, as wide as a check mark of that size.
     fn mark(&mut self, points: [(f32, f32); 3], size: f32, color: ColorU8) {
@@ -1206,18 +1289,31 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
 
     /// A raised button filling `rect`.
     pub fn button(&mut self, rect: Rect, text: &str, action: A) {
-        let (hovered, pressed) = self.press(rect, action);
+        self.button_or_disabled(rect, text, Some(action));
+    }
+
+    /// A raised button filling `rect`; without an action it is disabled:
+    /// flat, its label faint, and never hit.
+    pub fn button_or_disabled(&mut self, rect: Rect, text: &str, action: Option<A>) {
+        let (hovered, pressed) = action.map_or((false, false), |action| self.press(rect, action));
         let palette = self.palette;
         let radius = to_f32(CONTROL_RADIUS);
-        self.fill(rect.translate(0, 1), radius, RAISED_EDGE);
-        self.fill(rect, radius, palette.card);
+        if action.is_some() {
+            self.fill(rect.translate(0, 1), radius, RAISED_EDGE);
+            self.fill(rect, radius, palette.card);
+        }
         if pressed {
             self.fill(rect, radius, palette.pressed);
         } else if hovered {
             self.fill(rect, radius, palette.hover);
         }
         self.outline(rect, radius, palette.border);
-        self.label_in(text, rect, STRONG, palette.text, true);
+        let color = if action.is_some() {
+            palette.text
+        } else {
+            with_alpha(palette.text_muted, DIMMED_ALPHA)
+        };
+        self.label_in(text, rect, STRONG, color, true);
     }
 
     /// The button that does what a window is for, filling `rect`: raised
@@ -1419,13 +1515,38 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         let palette = self.palette;
         self.fill(rect, to_f32(PILL_RADIUS), with_alpha(palette.close, 30));
         let mut room = rect.inset(12);
+        self.notice_text(rect, &mut room, text, dismiss);
+    }
+
+    /// A notice as [`Ui::notice`] draws it, as a card of its own: a faint
+    /// edge in its tint and an `i` before its text.
+    pub fn notice_card(&mut self, rect: Rect, text: &str, dismiss: Option<A>) {
+        let palette = self.palette;
+        let radius = to_f32(PILL_RADIUS);
+        self.fill(rect, radius, with_alpha(palette.close, 24));
+        self.outline(rect, radius, with_alpha(palette.close, 72));
+        let center_y = rect.y() + rect.height() / 2;
+        self.glyph(Glyph::About, (rect.x() + 20, center_y), palette.close);
+        let mut room = Rect::new_clamped(
+            rect.x() + 36,
+            rect.y(),
+            rect.width() - 36 - 12,
+            rect.height(),
+        );
+        self.notice_text(rect, &mut room, text, dismiss);
+    }
+
+    /// A notice's `text` in `room`, after its dismiss button at the right
+    /// of `rect` when there is one.
+    fn notice_text(&mut self, rect: Rect, room: &mut Rect, text: &str, dismiss: Option<A>) {
+        let palette = self.palette;
         if let Some(dismiss) = dismiss {
             let side = rect.height() - 4;
             let button = Rect::new_clamped(rect.right() - 2 - side, rect.y() + 2, side, side);
             self.tool_button(button, Glyph::Close, false, Some(dismiss));
-            room = Rect::new_clamped(room.x(), room.y(), room.width() - side, room.height());
+            *room = Rect::new_clamped(room.x(), room.y(), room.width() - side, room.height());
         }
-        self.label_in(text, room, CAPTION, palette.close, false);
+        self.label_in(text, *room, CAPTION, palette.close, false);
     }
 
     /// A popup menu of `entries` with its top-left corner at `at`, flipped
@@ -1437,9 +1558,22 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         entries: &[MenuEntry<'_, A>],
         highlight: Option<usize>,
     ) -> Rect {
+        self.menu_dimmed(at, entries, highlight, &[])
+    }
+
+    /// A popup menu as [`Ui::menu`] draws it, the items on the `dimmed`
+    /// lines muted and never hit: what can't be done now, still shown
+    /// where the person expects it.
+    pub fn menu_dimmed(
+        &mut self,
+        at: (i32, i32),
+        entries: &[MenuEntry<'_, A>],
+        highlight: Option<usize>,
+        dimmed: &[usize],
+    ) -> Rect {
         let width = self.menu_width(entries);
         let card = menu_card_rect(at, self.bounds(), width, &menu_heights(entries));
-        self.menu_in(card, entries, highlight);
+        self.menu_lines(card, entries, highlight, (0, dimmed));
         card
     }
 
@@ -1491,13 +1625,25 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         highlight: Option<usize>,
         scroll: i32,
     ) {
+        self.menu_lines(card, entries, highlight, (scroll, &[]));
+    }
+
+    /// As [`Ui::menu_in_scrolled`], the items on the `dimmed` lines muted
+    /// and never hit.
+    fn menu_lines(
+        &mut self,
+        card: Rect,
+        entries: &[MenuEntry<'_, A>],
+        highlight: Option<usize>,
+        (scroll, dimmed): (i32, &[usize]),
+    ) {
         let heights = menu_heights(entries);
         let content = menu_content_height(&heights);
         let max_scroll = (content - card.height()).max(0);
         let scroll = scroll.clamp(0, max_scroll);
         self.menu_card(card);
         if max_scroll == 0 {
-            self.menu_rows(card, &heights, entries, highlight, 0);
+            self.menu_rows(card, &heights, entries, highlight, (0, dimmed));
             return;
         }
         let viewport = Rect::new_clamped(
@@ -1531,7 +1677,7 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
                 self.pointer,
                 self.hits,
             );
-            inner.menu_rows(inner_card, &heights, entries, highlight, scroll);
+            inner.menu_rows(inner_card, &heights, entries, highlight, (scroll, dimmed));
         }
         draw::blit(self.pixmap, &layer, shown.x(), shown.y());
         self.scrollbar(card, scroll, content);
@@ -1543,7 +1689,7 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         heights: &[i32],
         entries: &[MenuEntry<'_, A>],
         highlight: Option<usize>,
-        scroll: i32,
+        (scroll, dimmed): (i32, &[usize]),
     ) {
         let palette = self.palette;
         let lead = if menu_checks(entries) {
@@ -1566,8 +1712,11 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
             let center_y = row.y() + row.height() / 2;
             match entry {
                 MenuEntry::Item(item) => {
-                    self.hit(row, item.action);
-                    if highlight == Some(index) {
+                    let dim = dimmed.contains(&index);
+                    if !dim {
+                        self.hit(row, item.action);
+                    }
+                    if highlight == Some(index) && !dim {
                         let fill = if item.danger {
                             with_alpha(palette.close, 30)
                         } else {
@@ -1575,9 +1724,18 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
                         };
                         self.fill(row, to_f32(CONTROL_RADIUS), fill);
                     }
+                    // A dimmed line's marks fade with its label.
+                    let faded = |color| {
+                        if dim {
+                            with_alpha(color, DIMMED_ALPHA)
+                        } else {
+                            color
+                        }
+                    };
                     let chevron = if item.submenu {
                         let x = row.right() - MENU_LEAD - 3;
-                        self.chevron((to_f32(x), to_f32(center_y)), 10.0, palette.text_muted);
+                        let color = faded(palette.text_muted);
+                        self.chevron((to_f32(x), to_f32(center_y)), 10.0, color);
                         MENU_CHEVRON
                     } else {
                         0
@@ -1585,19 +1743,20 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
                     let shortcut = item.shortcut.map_or(0, |shortcut| {
                         let width = self.text_width(shortcut, CAPTION);
                         let at = (row.right() - MENU_LEAD - chevron - width, center_y);
-                        self.label_centered(shortcut, at, CAPTION, palette.text_muted, width);
+                        let color = faded(palette.text_muted);
+                        self.label_centered(shortcut, at, CAPTION, color, width);
                         MENU_SHORTCUT_GAP + width
                     });
-                    let color = if item.danger {
-                        palette.close
-                    } else {
-                        palette.text
+                    let color = match (dim, item.danger) {
+                        (true, _) => with_alpha(palette.text_muted, DIMMED_ALPHA),
+                        (false, true) => palette.close,
+                        (false, false) => palette.text,
                     };
                     let room = row.width() - lead - MENU_LEAD - chevron - shortcut;
                     self.label_centered(item.label, (row.x() + lead, center_y), BODY, color, room);
                     if item.checked == Some(true) {
                         let check = (to_f32(row.x() + 15), to_f32(center_y));
-                        self.check(check, 11.0, palette.accent);
+                        self.check(check, 11.0, faded(palette.accent));
                     }
                 }
                 MenuEntry::Caption(text) => {

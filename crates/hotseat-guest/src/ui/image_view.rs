@@ -55,6 +55,9 @@ pub const MAX_PIXELS: u64 = 64_000_000;
 const MAX_DECODED_BYTES: u64 = MAX_PIXELS * 4;
 /// The longer side an SVG is drawn at, sharp at any zoom on a screen.
 const SVG_SIDE: f32 = 2048.0;
+/// How deep an SVG's elements may nest: far past what drawings use, and
+/// shallow enough that parsing and drawing it never run out of stack.
+const MAX_SVG_DEPTH: u32 = 128;
 /// The least and most a picture is zoomed, and each step's factor.
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 8.0;
@@ -209,15 +212,7 @@ pub fn decode(bytes: Vec<u8>, fallback: Option<ImageFormat>) -> Result<Picture, 
 ///
 /// When it doesn't parse, or has no size.
 pub fn decode_svg(bytes: &[u8]) -> Result<Picture, ImageError> {
-    let options = usvg::Options::default();
-    let resolvers = usvg::Resolvers {
-        image_href: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _, _| None),
-            resolve_string: Box::new(|_, _, _| None),
-        },
-    };
-    let tree =
-        usvg::Tree::from_data(bytes, &options, &resolvers).map_err(|_| ImageError::Corrupt)?;
+    let tree = parse_svg(bytes)?;
     let size = tree.size();
     let longest = size.width().max(size.height());
     let scale = SVG_SIDE / longest;
@@ -244,6 +239,26 @@ pub fn decode_svg(bytes: &[u8]) -> Result<Picture, ImageError> {
         vector: true,
         opaque,
     })
+}
+
+/// The SVG document in `bytes`, parsed: only images inside it are kept,
+/// and nothing it names is read from the disk.
+///
+/// # Errors
+///
+/// When it doesn't parse.
+pub(crate) fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, ImageError> {
+    let options = usvg::Options {
+        max_depth: MAX_SVG_DEPTH,
+        ..usvg::Options::default()
+    };
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+    };
+    usvg::Tree::from_data(bytes, &options, &resolvers).map_err(|_| ImageError::Corrupt)
 }
 
 /// A decoder's error, as the person reads it.

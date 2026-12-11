@@ -159,6 +159,10 @@ pub trait AppView {
     /// The largest a person can make the window, when bounded (compact
     /// dialogs and progress sheets).
     const MAX_SIZE: Option<(i32, i32)> = None;
+    /// Whether files dropped on it may be moved to it. A view that only
+    /// reads what is dropped, as a viewer does, takes copies alone, so the
+    /// dragging app never deletes the files it dropped.
+    const TAKES_MOVES: bool = true;
     /// The window's title.
     fn title(&self) -> &str;
     /// The app's id, matching its desktop entry.
@@ -241,15 +245,16 @@ pub trait AppView {
     fn on_deadline(&mut self, _now: Instant) -> bool {
         false
     }
-    /// Something else the window waits on besides the compositor, such as
-    /// folders watched ([`crate::watch::DirWatch`]) or a worker's pipe:
-    /// once it is readable, the window wakes for [`AppView::on_watch`],
-    /// which reads it until it no longer is.
-    fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
-        None
+    /// What else the window waits on besides the compositor, such as
+    /// folders watched ([`crate::watch::DirWatch`]), a socket or a
+    /// worker's pipe: once any is readable, the window wakes for
+    /// [`AppView::on_watch`], which reads what each holds until it no
+    /// longer does, never waiting on one that holds nothing.
+    fn watch_fds(&self) -> Vec<BorrowedFd<'_>> {
+        Vec::new()
     }
-    /// [`AppView::watch_fd`] is readable. Returns whether the window must
-    /// be drawn again.
+    /// One of [`AppView::watch_fds`] is readable. Returns whether the
+    /// window must be drawn again.
     fn on_watch(&mut self) -> bool {
         false
     }
@@ -372,8 +377,11 @@ pub fn run_on<V: AppView + 'static>(
 
     let font = view.font().map(str::to_owned);
     let labels = LabelCache::new(TextRenderer::new(font.as_deref()));
+    let title = view.title().to_owned();
     let mut state = State {
         view,
+        toplevel,
+        title,
         font,
         labels,
         surface,
@@ -434,8 +442,8 @@ pub fn read_wakes(wake: &mut impl Read) -> bool {
 }
 
 /// Dispatches what the compositor sent, waiting for it, or for the view's
-/// [`AppView::watch_fd`], no later than `deadline`, or for ever without
-/// one. Returns whether the view's watch is readable.
+/// [`AppView::watch_fds`], no later than `deadline`, or for ever without
+/// one. Returns whether any of the view's watches is readable.
 fn dispatch_until<V: AppView + 'static>(
     queue: &mut EventQueue<State<V>>,
     state: &mut State<V>,
@@ -456,14 +464,12 @@ fn dispatch_until<V: AppView + 'static>(
         });
         let readable = {
             let fd = guard.connection_fd();
-            let watch = state.view.watch_fd();
+            let views = state.view.watch_fds();
             let mut fds = vec![PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
-            if let Some(watch) = &watch {
-                fds.push(PollFd::new(watch, PollFlags::IN));
-            }
+            fds.extend(views.iter().map(|view| PollFd::new(view, PollFlags::IN)));
             match poll(&mut fds, timeout.as_ref()) {
                 Ok(_) => {
-                    watched = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
+                    watched = fds.iter().skip(1).any(|fd| !fd.revents().is_empty());
                     fds.first().is_some_and(|fd| !fd.revents().is_empty())
                 }
                 Err(rustix::io::Errno::INTR) => false,
@@ -716,6 +722,10 @@ impl ScrollFrame {
 
 struct State<V> {
     view: V,
+    toplevel: xdg_toplevel::XdgToplevel,
+    /// The title the compositor was last told, told again once the view's
+    /// changes, as Quick Look's does when it shows another file in place.
+    title: String,
     font: Option<String>,
     labels: LabelCache,
     surface: wl_surface::WlSurface,
@@ -770,6 +780,10 @@ impl<V: AppView + 'static> State<V> {
     /// Draws the view into a free buffer and shows it; with none free,
     /// waits for one to come back.
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<(), WindowError> {
+        if self.view.title() != self.title {
+            self.view.title().clone_into(&mut self.title);
+            self.toplevel.set_title(self.title.clone());
+        }
         let (width, height) = self.size;
         let scale = self.buffer_scale();
         let physical = (width * scale, height * scale);
@@ -1010,7 +1024,9 @@ impl<V: AppView + 'static> State<V> {
             DropAction::Copy
         };
         let taken = !too_many && !paths.is_empty() && self.view.on_drop(x, y, paths, action);
-        if taken {
+        // A move to a view that takes none is never finished, so the
+        // dragging app keeps its files whatever was agreed.
+        if taken && (action == DropAction::Copy || V::TAKES_MOVES) {
             offer.finish();
         }
         offer.destroy();
@@ -1506,7 +1522,11 @@ impl<V: AppView + 'static> Dispatch<wl_data_device::WlDataDevice, ()> for State<
                     return;
                 }
                 offer.accept(serial, Some(URI_LIST.to_owned()));
-                offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+                if V::TAKES_MOVES {
+                    offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+                } else {
+                    offer.set_actions(DndAction::Copy, DndAction::Copy);
+                }
                 let (x, y) = at(x, y);
                 let drag = DragOver {
                     offer,

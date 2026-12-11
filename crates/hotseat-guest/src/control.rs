@@ -1311,6 +1311,9 @@ pub struct Session {
     held: HeldInput,
     /// The desktop portal, which tells apps the desktop's color scheme.
     portal: Option<PortalHandle>,
+    /// Where the Start menu's apps are read from, for the built-in apps
+    /// that start one, and the apps' home.
+    apps: Option<AppSources>,
 }
 
 impl fmt::Debug for Session {
@@ -1339,7 +1342,16 @@ impl Session {
             saves: None,
             held: HeldInput::default(),
             portal: None,
+            apps: None,
         }
+    }
+
+    /// Starts the apps the built-in apps ask for from `apps`, as the Start
+    /// menu does, and previews only folders in its home.
+    #[must_use]
+    pub fn with_apps(mut self, apps: AppSources) -> Self {
+        self.apps = Some(apps);
+        self
     }
 
     /// Tells the built-in apps that files go to `files`, which drops and
@@ -1410,6 +1422,11 @@ impl Session {
             xwayland_active: compositor.xwayland_active(),
             files_dir: self.files.dir().to_path_buf(),
             apps_count: compositor.apps_count(),
+            browser: self
+                .apps
+                .as_ref()
+                .map(|apps| apps.browser.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }
@@ -1606,6 +1623,13 @@ impl Session {
                     return ShellResponse::Error(error.to_string());
                 }
             }
+            // Only an app the Start menu offers, by its id, started as it
+            // starts it.
+            ShellRequest::Launch { app_id } => {
+                if let Err(error) = self.launch_app(compositor, &app_id) {
+                    return ShellResponse::Error(error.to_string());
+                }
+            }
             // Only a real folder in the apps' home, reached through no
             // link; the terminal runs as the apps' user.
             ShellRequest::OpenTerminal { path } => {
@@ -1646,6 +1670,35 @@ impl Session {
             }
         }
         ShellResponse::Info(self.shell_info(compositor))
+    }
+
+    /// Starts the app `app_id` names, as the Start menu would.
+    fn launch_app(&self, compositor: &mut Compositor, app_id: &str) -> io::Result<()> {
+        let app = self
+            .apps
+            .as_ref()
+            .and_then(|apps| apps.find(app_id))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no app \"{app_id}\" is installed"),
+                )
+            })?;
+        if app.is_browser {
+            return compositor.launch(None);
+        }
+        let text = |value: &std::ffi::OsStr| {
+            value.to_str().map(str::to_owned).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "the app's command isn't text")
+            })
+        };
+        let program = text(&app.program)?;
+        let args = app
+            .args
+            .iter()
+            .map(|arg| text(arg))
+            .collect::<io::Result<Vec<_>>>()?;
+        compositor.launch_program(&program, &args)
     }
 
     /// A viewer's frame: input, clipboard and drops only while a person
@@ -2420,7 +2473,8 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         .with_jobs(jobs_out)
         .with_a11y(config.a11y_backend())
         .with_shell(config.files(), chosen_theme, saves)
-        .with_portal(portal);
+        .with_portal(portal)
+        .with_apps(config.app_sources());
     drop(encoder);
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command, !commands_in.is_empty())
