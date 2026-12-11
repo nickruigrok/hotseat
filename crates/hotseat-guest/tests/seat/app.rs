@@ -103,6 +103,9 @@ pub(crate) struct App {
     pub(crate) finished: usize,
     /// What its sources heard of their drags, in order.
     pub(crate) source_events: Vec<SourceEvent>,
+    /// The types the apps its drags are over took, in order, as its
+    /// sources heard: `None` when nothing takes it.
+    pub(crate) source_targets: Vec<Option<String>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
@@ -414,6 +417,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
             }
             wl_data_source::Event::Cancelled => app.cancelled += 1,
             wl_data_source::Event::DndFinished => app.finished += 1,
+            wl_data_source::Event::Target { mime_type } => app.source_targets.push(mime_type),
             wl_data_source::Event::Action {
                 dnd_action: WEnum::Value(action),
             } => app.source_events.push(SourceEvent::Action(action.bits())),

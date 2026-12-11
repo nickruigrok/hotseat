@@ -40,7 +40,7 @@ use crate::ui::widgets::{
     Dwell, MenuEntry, MenuItem, PropertiesLayout, Ui, draw_marquee, menu_heights, menu_row_rect,
     menu_step, properties_layout,
 };
-use crate::ui::window::{AppView, Copied, PointerEvent, Request};
+use crate::ui::window::{AppView, Copied, DropAction, PointerEvent, Request};
 use crate::wayland::keys::{
     ALT, CONTROL, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC,
     KEY_F, KEY_F2, KEY_F5, KEY_H, KEY_HOME, KEY_KPENTER, KEY_L, KEY_LEFT, KEY_N, KEY_PAGEDOWN,
@@ -1356,13 +1356,25 @@ impl FilesView {
     fn paste(&mut self, cut: bool, paths: &[PathBuf]) {
         let dir = self.dir.clone();
         if cut {
-            if self.move_to(paths, &dir) && self.notice.is_none() {
+            if self.move_to(paths, &dir) {
                 self.requests.push_back(Request::ClearClipboard);
             }
-        } else if !self.refuse_into_itself(paths, &dir) {
-            let copied = paths.iter().map(|path| (path, copy_into(path, &dir)));
-            self.finish("paste", collect(copied));
+        } else {
+            self.copy_to(paths, &dir, "paste");
         }
+    }
+
+    /// Copies `paths` into `dir`, never over anything and never a folder
+    /// into itself; whether all were copied. What failed, saying it
+    /// couldn't `verb`, is said in the notice.
+    fn copy_to(&mut self, paths: &[PathBuf], dir: &Path, verb: &str) -> bool {
+        if self.refuse_into_itself(paths, dir) {
+            return false;
+        }
+        let (made, failures) = collect(paths.iter().map(|path| (path, copy_into(path, dir))));
+        let copied = failures.is_empty();
+        self.finish(verb, (made, failures));
+        copied
     }
 
     /// Whether any of `paths` is a folder `dir` is in, saying so.
@@ -1375,7 +1387,7 @@ impl FilesView {
     }
 
     /// Moves `paths` into `dir`, never over anything and never a folder
-    /// into itself, so `Ctrl+Z` takes it back; whether it tried.
+    /// into itself, so `Ctrl+Z` takes it back; whether all of them moved.
     fn move_to(&mut self, paths: &[PathBuf], dir: &Path) -> bool {
         if self.refuse_into_itself(paths, dir) {
             return false;
@@ -1402,12 +1414,14 @@ impl FilesView {
                 .collect();
             self.push_undo(Undo::Move(tracked));
         }
+        let all_moved = failures.is_empty();
         self.finish("move", (made, failures));
-        true
+        all_moved
     }
 
-    /// Moves `paths` to the Trash, so `Ctrl+Z` takes it back.
-    fn move_to_trash(&mut self, paths: &[PathBuf]) {
+    /// Moves `paths` to the Trash, so `Ctrl+Z` takes it back; whether all
+    /// of them went.
+    fn move_to_trash(&mut self, paths: &[PathBuf]) -> bool {
         let mut trashed = Vec::new();
         let mut failures = Vec::new();
         let files = trash::files_dir(&self.home);
@@ -1431,7 +1445,9 @@ impl FilesView {
         if !trashed.is_empty() {
             self.push_undo(Undo::Trash(trashed));
         }
+        let all = failures.is_empty();
         self.finish("move to the Trash", (Vec::new(), failures));
+        all
     }
 
     /// Moves the Trash's items `names` back where they were.
@@ -1884,7 +1900,9 @@ impl FilesView {
                     self.start_rename(&target);
                 }
             }
-            Item::MoveToTrash => self.move_to_trash(&self.target_paths()),
+            Item::MoveToTrash => {
+                self.move_to_trash(&self.target_paths());
+            }
             Item::Restore => self.restore(&self.targets()),
             Item::DeletePermanently => self.confirm_delete(menu.at),
             Item::EmptyTrash => self.confirm_empty_trash(menu.at),
@@ -2170,20 +2188,24 @@ impl FilesView {
     }
 
     /// Drops `paths` on `action`, where [`FilesView::drop_target`] puts
-    /// them: moved into a folder or the Trash, so `Ctrl+Z` takes it back.
-    fn drop_on(&mut self, action: Option<Action>, paths: &[PathBuf]) {
-        match self.drop_target(action, paths) {
-            Some(Target::Trash) => self.move_to_trash(paths),
-            Some(Target::Folder(dir)) => {
+    /// them, as `how` says: moved into a folder or the Trash, so `Ctrl+Z`
+    /// takes it back, or copied into a folder; the Trash takes no copies.
+    /// Returns whether all of them landed.
+    fn drop_on(&mut self, action: Option<Action>, paths: &[PathBuf], how: DropAction) -> bool {
+        match (self.drop_target(action, paths), how) {
+            (Some(Target::Trash), DropAction::Move) => self.move_to_trash(paths),
+            (Some(Target::Folder(dir)), _) => {
                 let ready = match action {
                     Some(Action::Place(place)) => self.place_dir(place).is_some(),
                     _ => true,
                 };
-                if ready {
-                    self.move_to(paths, &dir);
-                }
+                ready
+                    && match how {
+                        DropAction::Move => self.move_to(paths, &dir),
+                        DropAction::Copy => self.copy_to(paths, &dir, "copy"),
+                    }
             }
-            None => {}
+            (Some(Target::Trash), DropAction::Copy) | (None, _) => false,
         }
     }
 
@@ -2257,7 +2279,7 @@ impl FilesView {
             return false;
         };
         if drag.moving {
-            self.drop_on(self.hit_at(x, y), &drag.paths);
+            self.drop_on(self.hit_at(x, y), &drag.paths, DropAction::Move);
             true
         } else if let Some(name) = drag.collapse {
             self.click_row(name, (x, y), 0);
@@ -2508,7 +2530,9 @@ impl FilesView {
                 }
             }
             KEY_DELETE if shift || trash => self.delete_key(),
-            KEY_DELETE => self.move_to_trash(&self.target_paths()),
+            KEY_DELETE => {
+                self.move_to_trash(&self.target_paths());
+            }
             KEY_Z if ctrl => self.undo(),
             KEY_A if ctrl => {
                 self.selected = self.shown_names().collect();
@@ -2906,10 +2930,9 @@ impl AppView for FilesView {
         true
     }
 
-    fn on_drop(&mut self, x: i32, y: i32, paths: Vec<PathBuf>) -> bool {
+    fn on_drop(&mut self, x: i32, y: i32, paths: Vec<PathBuf>, action: DropAction) -> bool {
         self.drag_over = None;
-        self.drop_on(self.hit_at(x, y), &paths);
-        true
+        self.drop_on(self.hit_at(x, y), &paths, action)
     }
 
     fn on_too_many_files(&mut self) -> bool {

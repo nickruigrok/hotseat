@@ -270,7 +270,7 @@ pub(super) struct DesktopFiles {
 
 impl DesktopFiles {
     /// Tells the dragging app, if it is still there, how its drop went:
-    /// finished when anything `landed`, else cancelled, so that a source
+    /// finished when all of it `landed`, else cancelled, so that a source
     /// told to move never deletes what didn't land.
     pub(super) fn answer(&self, landed: bool) {
         if !self.source.is_alive() {

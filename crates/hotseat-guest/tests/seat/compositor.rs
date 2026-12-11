@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, SendError, Sender, bounded, unbounded};
 use hotseat_guest::encoder::EncoderPipeline;
 use hotseat_guest::file_uri;
+use hotseat_guest::files_app::FilesView;
 use hotseat_guest::settings::SettingsView;
 use hotseat_guest::shell::DesktopDir;
 use hotseat_guest::shell::wm::{DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH};
@@ -1357,28 +1358,43 @@ fn an_apps_drag_dropped_on_another_app_is_offered_read_and_finished_through_the_
     assert_eq!((from.app.finished, from.app.cancelled), (1, 1));
 }
 
-#[test]
-fn a_built_in_app_finishes_only_a_drop_whose_files_it_read() {
-    let seat = Seat::start(Viewport::default());
+/// A desktop described as an app on its own sees it, its files in
+/// `files_dir`.
+fn shell_info(files_dir: PathBuf) -> ShellInfo {
+    ShellInfo {
+        theme: Theme::Mode(ColorScheme::Light),
+        scheme: ColorScheme::Light,
+        viewport: Viewport::default(),
+        xwayland_active: false,
+        files_dir,
+        apps_count: 0,
+        version: "0.0.0".to_owned(),
+    }
+}
+
+/// Runs the built-in app `view` makes in a window on `seat`, on a thread
+/// of its own, detached: it ends with the compositor. Returns its window,
+/// titled `title`, once it opened, tiled to the left, then a red app's,
+/// tiled to the right, which drags from its surface through `data`.
+fn built_in_beside_an_app<V: window::AppView + 'static>(
+    seat: &Seat,
+    title: &str,
+    view: impl FnOnce() -> V + Send + 'static,
+) -> (
+    WindowInfo,
+    Client,
+    wl_surface::WlSurface,
+    (
+        wl_data_device_manager::WlDataDeviceManager,
+        wl_data_device::WlDataDevice,
+    ),
+    WindowInfo,
+) {
     let socket = seat.socket.clone();
-    // Detached: it ends with the compositor.
     thread::spawn(move || {
         let stream = UnixStream::connect(&socket).expect("connects");
         let conn = wayland_client::Connection::from_socket(stream).expect("connection");
-        let info = ShellInfo {
-            theme: Theme::Mode(ColorScheme::Light),
-            scheme: ColorScheme::Light,
-            viewport: Viewport::default(),
-            xwayland_active: false,
-            files_dir: PathBuf::from("/home/seat/Files"),
-            apps_count: 0,
-            version: "0.0.0".to_owned(),
-        };
-        let _ = window::run_on(
-            &conn,
-            SettingsView::new(info, "seat".to_owned()),
-            (600, 400),
-        );
+        let _ = window::run_on(&conn, view(), (600, 400));
     });
     let find = |title: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1391,46 +1407,75 @@ fn a_built_in_app_finishes_only_a_drop_whose_files_it_read() {
             thread::sleep(Duration::from_millis(20));
         }
     };
-    find("Settings");
-    chord(&seat, "MetaLeft", "ArrowLeft");
+    find(title);
+    chord(seat, "MetaLeft", "ArrowLeft");
     let mut from = Client::connect(&seat.socket);
     let surface = open_red_window(&mut from);
     let data = data_device(&mut from);
     from.roundtrip();
-    chord(&seat, "MetaLeft", "ArrowRight");
+    chord(seat, "MetaLeft", "ArrowRight");
     from.roundtrip();
     let windows = seat.with(|compositor| compositor.windows());
     let red = windows
         .iter()
-        .find(|window| window.title != "Settings")
+        .find(|window| window.title != title)
         .expect("the app's window")
         .clone();
-    let settings = find("Settings");
-    let (x, y) = at(&red, 30, 40);
-    let (to_x, to_y) = at(&settings, 300, 200);
-    let button = MouseButton::Left;
+    (find(title), from, surface, data, red)
+}
 
-    // A drop of what names no file is let go unfinished: the dragging app
-    // hears it was cancelled. Then one of files is finished.
-    for (body, outcome) in [(b"not a file\r\n".as_slice(), (0, 1)), (URIS, (1, 1))] {
-        seat.input(InputEvent::PointerMove { x, y });
-        seat.input(InputEvent::PointerDown { x, y, button });
-        from.roundtrip();
-        let serial = from.app.button_serial;
-        from.app.copy_body = Some(body.to_vec());
-        from.app.source_events.clear();
-        start_drag(&mut from, &data, &surface, serial);
-        seat.input(InputEvent::PointerMove { x: to_x, y: to_y });
-        // The built-in app takes the offer, as a move, on its own thread.
-        let moving = SourceEvent::Action(wl_data_device_manager::DndAction::Move.bits());
-        assert!(waits_for(&seat, &mut from, |from| {
-            from.app.source_events.last() == Some(&moving)
-        }));
-        seat.input(InputEvent::PointerUp {
-            x: to_x,
-            y: to_y,
-            button,
+/// Drags `body` as a file list from the red app's window `red` to `to`,
+/// and lets go once the built-in app there took the offer, as a move, on
+/// its own thread.
+fn drag_to_built_in(
+    seat: &Seat,
+    from: &mut Client,
+    (surface, data, red): (
+        &wl_surface::WlSurface,
+        &(
+            wl_data_device_manager::WlDataDeviceManager,
+            wl_data_device::WlDataDevice,
+        ),
+        &WindowInfo,
+    ),
+    body: &[u8],
+    (to_x, to_y): (u16, u16),
+) {
+    let (x, y) = at(red, 30, 40);
+    let button = MouseButton::Left;
+    seat.input(InputEvent::PointerMove { x, y });
+    seat.input(InputEvent::PointerDown { x, y, button });
+    from.roundtrip();
+    let serial = from.app.button_serial;
+    from.app.copy_body = Some(body.to_vec());
+    from.app.source_events.clear();
+    start_drag(from, data, surface, serial);
+    seat.input(InputEvent::PointerMove { x: to_x, y: to_y });
+    let moving = SourceEvent::Action(wl_data_device_manager::DndAction::Move.bits());
+    assert!(waits_for(seat, from, |from| {
+        from.app.source_events.last() == Some(&moving)
+    }));
+    seat.input(InputEvent::PointerUp {
+        x: to_x,
+        y: to_y,
+        button,
+    });
+}
+
+#[test]
+fn a_built_in_app_that_takes_no_files_lets_every_drop_go_unfinished() {
+    let seat = Seat::start(Viewport::default());
+    let (settings, mut from, surface, data, red) =
+        built_in_beside_an_app(&seat, "Settings", || {
+            let info = shell_info(PathBuf::from("/home/seat/Files"));
+            SettingsView::new(info, "seat".to_owned())
         });
+    let to = at(&settings, 300, 200);
+
+    // Settings takes the offer, but refuses the drop, of files or not: the
+    // dragging app hears it was cancelled, so a move keeps its files.
+    for (body, outcome) in [(b"not a file\r\n".as_slice(), (0, 1)), (URIS, (0, 2))] {
+        drag_to_built_in(&seat, &mut from, (&surface, &data, &red), body, to);
         assert!(
             waits_for(&seat, &mut from, |from| {
                 (from.app.finished, from.app.cancelled) == outcome
@@ -1439,6 +1484,143 @@ fn a_built_in_app_finishes_only_a_drop_whose_files_it_read() {
             (from.app.finished, from.app.cancelled),
             String::from_utf8_lossy(body)
         );
+    }
+}
+
+#[test]
+fn files_finishes_only_a_drop_whose_files_it_read_and_took() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    let files_dir = home.0.join("Files");
+    let elsewhere = home.0.join("Elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("folder");
+    let dragged = elsewhere.join("report.txt");
+    std::fs::write(&dragged, "report").expect("writes");
+    let (view_home, view_files) = (home.0.clone(), files_dir.clone());
+    let (files, mut from, surface, data, red) = built_in_beside_an_app(&seat, "Files", move || {
+        FilesView::new(shell_info(view_files), view_home)
+    });
+    let to = at(&files, 500, 300);
+
+    // What names no file is let go unfinished.
+    let drag = (&surface, &data, &red);
+    drag_to_built_in(&seat, &mut from, drag, b"not a file\r\n", to);
+    assert!(waits_for(&seat, &mut from, |from| from.app.cancelled == 1));
+    assert_eq!(from.app.finished, 0);
+
+    // A file Files moved into its folder is finished.
+    let list = format!("file://{}\r\n", dragged.display()).into_bytes();
+    drag_to_built_in(&seat, &mut from, drag, &list, to);
+    assert!(
+        waits_for(&seat, &mut from, |from| from.app.finished == 1),
+        "{:?}",
+        (from.app.finished, from.app.cancelled)
+    );
+    assert_eq!(from.app.cancelled, 1);
+    assert!(files_dir.join("report.txt").is_file());
+    assert!(!dragged.exists());
+
+    // One it can't take, gone before it is dropped, is let go unfinished.
+    drag_to_built_in(&seat, &mut from, drag, &list, to);
+    assert!(waits_for(&seat, &mut from, |from| from.app.cancelled == 2));
+    assert_eq!(from.app.finished, 1);
+}
+
+#[test]
+fn an_app_a_held_drag_is_over_that_goes_away_hears_it_leave_and_the_drag_lets_go_cleanly() {
+    let seat = Seat::start(Viewport::default());
+    let mut from = Client::connect(&seat.socket);
+    let surface = open_red_window(&mut from);
+    let data = data_device(&mut from);
+    from.roundtrip();
+    chord(&seat, "MetaLeft", "ArrowRight");
+    let button = MouseButton::Left;
+
+    // The app the drag is over unmaps its window, then a subsurface of
+    // another window it is over is destroyed: each time it hears the drag
+    // leave, the dragging app hears nothing takes it, and the drag let go
+    // there is cancelled, never dropped on what went.
+    for (round, gone) in ["unmapped", "destroyed"].into_iter().enumerate() {
+        let mut to = Client::connect(&seat.socket);
+        let (to_surface, _xdg, toplevel) = open_red_toplevel(&mut to);
+        let _device = data_device(&mut to);
+        to.roundtrip();
+        chord(&seat, "MetaLeft", "ArrowLeft");
+        from.roundtrip();
+        to.roundtrip();
+        let child = (gone == "destroyed").then(|| {
+            let red = [0, 0, 255, 255].repeat(40 * 40);
+            mapped_subsurface(
+                &mut to,
+                &to_surface,
+                (40, 40, &red),
+                1,
+                wl_output::Transform::Normal,
+            )
+        });
+        let windows = seat.with(|compositor| compositor.windows());
+        let right = windows
+            .iter()
+            .max_by_key(|window| window.x)
+            .expect("the dragging app's window")
+            .clone();
+        let left = windows
+            .iter()
+            .min_by_key(|window| window.x)
+            .expect("the window dragged over")
+            .clone();
+        let (x, y) = at(&right, 30, 40);
+        seat.input(InputEvent::PointerMove { x, y });
+        seat.input(InputEvent::PointerDown { x, y, button });
+        from.roundtrip();
+        let serial = from.app.button_serial;
+        start_drag(&mut from, &data, &surface, serial);
+        let (to_x, to_y) = at(&left, 10, 10);
+        seat.input(InputEvent::PointerMove { x: to_x, y: to_y });
+        to.roundtrip();
+        assert_eq!(
+            to.app.drag.last(),
+            Some(&DragEvent::Enter(10.0, 10.0)),
+            "{gone}"
+        );
+        let offer = to.app.drag_offer.clone().expect("offered");
+        offer.accept(to.app.drag_serial, Some("text/uri-list".to_owned()));
+        offer.set_actions(
+            wl_data_device_manager::DndAction::Move,
+            wl_data_device_manager::DndAction::Move,
+        );
+        to.roundtrip();
+        from.roundtrip();
+        assert_eq!(
+            from.app.source_targets.last(),
+            Some(&Some("text/uri-list".to_owned())),
+            "{gone}"
+        );
+
+        match &child {
+            Some(child) => child.destroy(),
+            None => toplevel.destroy(),
+        }
+        to.roundtrip();
+        from.roundtrip();
+        assert_eq!(to.app.drag.last(), Some(&DragEvent::Leave), "{gone}");
+        assert_eq!(from.app.source_targets.last(), Some(&None), "{gone}");
+
+        seat.input(InputEvent::PointerUp {
+            x: to_x,
+            y: to_y,
+            button,
+        });
+        assert!(
+            waits_for(&seat, &mut from, |from| from.app.cancelled == round + 1),
+            "{gone}: {:?}",
+            (from.app.finished, from.app.cancelled)
+        );
+        to.roundtrip();
+        assert!(!to.app.drag.contains(&DragEvent::Drop), "{gone}");
+        assert_eq!(from.app.finished, 0, "{gone}");
+        drop(to);
+        from.roundtrip();
     }
 }
 
@@ -1804,6 +1986,59 @@ fn an_apps_drop_on_the_desktop_hears_it_finished_only_once_its_files_land() {
     assert!(waits_for(&seat, &mut client, |client| client.app.cancelled == 1));
     assert_eq!(client.app.finished, 1);
     assert!(b.is_file());
+}
+
+#[test]
+fn an_apps_drop_into_a_desktop_folder_gone_before_it_lands_is_cancelled_and_moves_nothing() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    std::fs::create_dir_all(home.0.join("Desktop/Projects")).expect("folder");
+    std::fs::create_dir_all(home.0.join("Files")).expect("files");
+    let paths: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"]
+        .iter()
+        .map(|name| home.0.join("Files").join(name))
+        .collect();
+    for path in &paths {
+        std::fs::write(path, "x").expect("writes");
+    }
+    home.show(&seat);
+    let (jobs_out, jobs) = unbounded();
+    seat.with(move |compositor| {
+        compositor.set_desktop_jobs(Box::new(move |job| {
+            jobs_out.send(job).err().map(SendError::into_inner)
+        }));
+    });
+    let mut client = Client::connect(&seat.socket);
+    let surface = open_red_window(&mut client);
+    let data = data_device(&mut client);
+    client.roundtrip();
+    chord(&seat, "MetaLeft", "ArrowRight");
+    client.roundtrip();
+    let window = only_window(&seat);
+
+    // Three files let go on the folder, which goes before they land: the
+    // batch fails as one, and the app hears it was cancelled, so its move
+    // deletes nothing.
+    let list = file_uri::uri_list(&paths);
+    let moving = wl_data_device_manager::DndAction::Move;
+    drag_list_to(
+        &seat,
+        &mut client,
+        &data,
+        (&surface, &window),
+        (list, moving),
+        desktop_icon(1),
+    );
+    assert!(waits_for(&seat, &mut client, |_| !jobs.is_empty()));
+    let job = jobs.try_recv().expect("handed off");
+    std::fs::remove_dir(home.0.join("Desktop/Projects")).expect("removes the folder");
+    let done = job.run();
+    seat.with(move |compositor| compositor.finish_desktop_job(done));
+    client.roundtrip();
+    assert_eq!((client.app.finished, client.app.cancelled), (0, 1));
+    for path in &paths {
+        assert!(path.is_file(), "{} stays", path.display());
+    }
 }
 
 #[test]

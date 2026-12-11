@@ -618,6 +618,10 @@ impl State {
         if self.pointer.grab.as_ref() == Some(resource) {
             self.pointer.grab = None;
             self.pointer.buttons.clear();
+            self.pointer.press_serial = None;
+        }
+        if self.held_drag_over() == Some(resource) {
+            self.drag_leave();
         }
         if self.keyboard.focus.as_ref() == Some(resource) {
             self.keyboard.focus = None;

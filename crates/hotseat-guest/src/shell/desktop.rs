@@ -785,7 +785,7 @@ impl DesktopDir {
                     // folder by now.
                     let source = open_dir(from, name)?;
                     self.check_owner(&fstat(&source)?)?;
-                    for child in children(&source)? {
+                    for child in budget.children(&source)? {
                         let child = OsStr::from_bytes(child.as_bytes());
                         self.copy_at((&source, child), (&made, child), depth + 1, budget)?;
                     }
@@ -954,22 +954,44 @@ impl CopyBudget {
     /// Takes one entry of `bytes` bytes, or fails, taking nothing, when
     /// the paste would copy too much.
     fn take(&mut self, bytes: u64) -> io::Result<()> {
-        let too_much = |what| {
-            io::Error::new(
-                io::ErrorKind::QuotaExceeded,
-                format!("can't copy more than {what} at once"),
-            )
-        };
         let Some(entries) = self.entries.checked_sub(1) else {
-            return Err(too_much(format!("{MAX_COPY_ENTRIES} items")));
+            return Err(too_much(&format!("{MAX_COPY_ENTRIES} items")));
         };
         let Some(left) = self.bytes.checked_sub(bytes) else {
-            return Err(too_much(format!("{} MiB", MAX_COPY_BYTES >> 20)));
+            return Err(too_much(&format!("{} MiB", MAX_COPY_BYTES >> 20)));
         };
         self.entries = entries;
         self.bytes = left;
         Ok(())
     }
+
+    /// The names in the folder `dir`, read one at a time: as soon as there
+    /// are more than the entries left, which each would take, it fails as
+    /// [`CopyBudget::take`] would, taking nothing and never reading the
+    /// rest, so a folder of millions is never listed whole.
+    fn children(&self, dir: &OwnedFd) -> io::Result<Vec<CString>> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if names.len() == self.entries {
+                return Err(too_much(&format!("{MAX_COPY_ENTRIES} items")));
+            }
+            names.push(name.to_owned());
+        }
+        Ok(names)
+    }
+}
+
+/// Why a paste copying more than `what` fails.
+fn too_much(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::QuotaExceeded,
+        format!("can't copy more than {what} at once"),
+    )
 }
 
 /// Opens the directory `path` names in `dir`, refusing a symbolic link.
@@ -2187,16 +2209,20 @@ mod tests {
         }
         let desktop = home.desktop_dir();
 
+        // The folder fails as soon as it is seen to hold too much, before
+        // anything of it is copied, so what comes after it still fits.
         let pasted = desktop.paste(&[files.join("tree"), files.join("small.txt")], false, None);
-        assert_eq!(outcome(&pasted), (vec![], vec!["tree", "small.txt"]));
-        for (_, error) in &pasted.failed {
-            assert_eq!(error.kind(), io::ErrorKind::QuotaExceeded);
-        }
-        assert_eq!(home.names(), Vec::<String>::new(), "nothing left behind");
+        assert_eq!(outcome(&pasted), (vec!["small.txt"], vec!["tree"]));
+        assert_eq!(pasted.failed[0].1.kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!(
+            home.names(),
+            ["small.txt"],
+            "nothing of the folder left behind"
+        );
 
         // The budget is each paste's own.
         let pasted = desktop.paste(&[files.join("small.txt")], false, None);
-        assert_eq!(outcome(&pasted), (vec!["small.txt"], vec![]));
+        assert!(pasted.failed.is_empty(), "{:?}", pasted.failed);
     }
 
     #[test]

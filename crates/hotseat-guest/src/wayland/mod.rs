@@ -761,7 +761,7 @@ impl Compositor {
     /// and a toast saying what couldn't be put there. A cut pasted whole
     /// empties the clipboard, so it pastes once, unless something else was
     /// copied meanwhile. The app that dragged files here hears only now
-    /// whether any landed.
+    /// whether they all landed.
     pub fn finish_desktop_job(&mut self, done: DesktopDone) {
         self.refresh_desktop();
         match done.0 {
@@ -783,9 +783,10 @@ impl Compositor {
                 self.report_failures(&pasted.failed, |items| format!("Couldn't paste {items}"));
             }
             Done::Dropped { files, pasted } => {
-                // Each path either failed or landed: on the desktop, in its
-                // folder or in the Trash.
-                files.answer(pasted.failed.len() < files.paths.len());
+                // Finished only when nothing failed: a folder gone fails
+                // the whole batch as one, and a move partly done must not
+                // tell the dragging app to delete its originals.
+                files.answer(pasted.failed.is_empty() && !files.paths.is_empty());
                 if files.target == DesktopDrop::Desktop && !pasted.made.is_empty() {
                     self.state.wm.place_dropped_items(&pasted.made, files.at);
                 }
@@ -2226,6 +2227,31 @@ impl State {
         None
     }
 
+    /// Whether a surface is `window`'s root surface or hangs off it through
+    /// subsurfaces and popups. It reads only the window's root id, so it
+    /// still answers once the root has lost its toplevel role or is gone,
+    /// as it has by the time its window unmaps.
+    fn surface_in_window(&self, surface: &ObjectId, window: WindowId) -> bool {
+        let Some(root) = self.windows.get(&window) else {
+            return false;
+        };
+        let mut id = surface.clone();
+        for _ in 0..MAX_TREE_DEPTH {
+            if id == *root {
+                return true;
+            }
+            match self.surfaces.get(&id).map(|surface| &surface.role) {
+                Some(Role::Subsurface(sub)) => id = sub.parent.clone(),
+                Some(Role::Xdg(Xdg {
+                    kind: XdgKind::Popup(popup),
+                    ..
+                })) => id = popup.parent.clone(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn window_of(&self, surface: &ObjectId) -> Option<WindowId> {
         let root = self.root_of(surface.clone())?;
         match &self.surfaces.get(&root)?.role {
@@ -2502,7 +2528,7 @@ impl State {
             .pointer
             .grab
             .as_ref()
-            .is_some_and(|surface| self.window_of(&surface.id()) == Some(window));
+            .is_some_and(|surface| self.surface_in_window(&surface.id(), window));
         if grab_belongs {
             self.pointer.grab = None;
             self.pointer.buttons.clear();
@@ -2512,13 +2538,13 @@ impl State {
             .pointer
             .focus
             .as_ref()
-            .is_some_and(|surface| self.window_of(&surface.id()) == Some(window));
+            .is_some_and(|surface| self.surface_in_window(&surface.id(), window));
         if focus_belongs {
             self.pointer_leave();
         }
         let drag_over = self
             .held_drag_over()
-            .is_some_and(|surface| self.window_of(&surface.id()) == Some(window));
+            .is_some_and(|surface| self.surface_in_window(&surface.id(), window));
         if drag_over {
             self.drag_leave();
         }

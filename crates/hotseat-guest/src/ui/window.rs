@@ -109,6 +109,17 @@ impl Copied {
     }
 }
 
+/// How dropped files are to be taken, as the dragging app and the window
+/// agreed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropAction {
+    /// Copied, the originals left where they are.
+    Copy,
+    /// Moved: the dragging app deletes its originals once the drop is
+    /// finished.
+    Move,
+}
+
 /// What a view asks of its window, after an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -217,8 +228,12 @@ pub trait AppView {
     fn on_drag_leave(&mut self) -> bool {
         false
     }
-    /// Files were dropped at `x`, `y`.
-    fn on_drop(&mut self, _x: i32, _y: i32, _paths: Vec<PathBuf>) -> bool {
+    /// Files were dropped at `x`, `y`, to be moved or copied as `action`
+    /// says. Returns whether the view took them all: only then is the
+    /// drop finished, so a dragging app that moves deletes its originals;
+    /// a drop refused or failed is let go, and the dragging app hears it
+    /// was cancelled. A view that takes no files refuses every drop.
+    fn on_drop(&mut self, _x: i32, _y: i32, _paths: Vec<PathBuf>, _action: DropAction) -> bool {
         false
     }
     /// Files pasted or dropped were refused whole: too many to take
@@ -398,6 +413,14 @@ fn dispatch_until<V: AppView + 'static>(
     Ok(())
 }
 
+/// A drag of files over the window: its offer, where it is, and the
+/// action the compositor agreed for it.
+struct DragOver {
+    offer: wl_data_offer::WlDataOffer,
+    at: (i32, i32),
+    action: DndAction,
+}
+
 /// Two buffers in one shared-memory pool, drawn into in turn.
 struct Buffers {
     file: File,
@@ -473,8 +496,8 @@ struct State<V> {
     copied: Option<(wl_data_source::WlDataSource, Arc<Copied>)>,
     /// The files this window drags out of it, while the drag lasts.
     dragging: Option<(wl_data_source::WlDataSource, Arc<Copied>)>,
-    /// A drag of files over the window, and where it is.
-    drag: Option<(wl_data_offer::WlDataOffer, i32, i32)>,
+    /// A drag of files over the window.
+    drag: Option<DragOver>,
     /// The frame the view draws into, kept between frames.
     frame: Option<Pixmap>,
     /// The frame in the compositor's byte order.
@@ -680,7 +703,12 @@ impl<V: AppView + 'static> State<V> {
     /// were all read is finished; any other is let go unfinished, so the
     /// dragging app hears it was cancelled and a move keeps its files.
     fn drop_files(&mut self, conn: &Connection) {
-        let Some((offer, x, y)) = self.drag.take() else {
+        let Some(DragOver {
+            offer,
+            at: (x, y),
+            action,
+        }) = self.drag.take()
+        else {
             return;
         };
         // Its own files are never read through the compositor: that
@@ -699,16 +727,21 @@ impl<V: AppView + 'static> State<V> {
             });
             file_uri::paths(&list)
         };
-        let dropped = !too_many && !paths.is_empty();
-        if dropped {
+        // Only a move the dragging app agreed to moves; anything else,
+        // as no action agreed, copies.
+        let action = if action == DndAction::Move {
+            DropAction::Move
+        } else {
+            DropAction::Copy
+        };
+        let taken = !too_many && !paths.is_empty() && self.view.on_drop(x, y, paths, action);
+        if taken {
             offer.finish();
         }
         offer.destroy();
-        self.dirty |= if dropped {
-            self.view.on_drop(x, y, paths)
-        } else {
-            self.view.on_drag_leave()
-        };
+        // Taken or not, the drag is over.
+        let left = self.view.on_drag_leave();
+        self.dirty |= taken | left;
         if too_many {
             self.dirty |= self.view.on_too_many_files();
         }
@@ -1187,8 +1220,13 @@ impl<V: AppView + 'static> Dispatch<wl_data_device::WlDataDevice, ()> for State<
                 offer.accept(serial, Some(URI_LIST.to_owned()));
                 offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
                 let (x, y) = at(x, y);
-                if let Some((old, _, _)) = state.drag.replace((offer, x, y)) {
-                    old.destroy();
+                let drag = DragOver {
+                    offer,
+                    at: (x, y),
+                    action: DndAction::empty(),
+                };
+                if let Some(old) = state.drag.replace(drag) {
+                    old.offer.destroy();
                 }
                 let paths = state.dragged().to_vec();
                 state.dirty |= state.view.on_drag_motion(x, y, &paths);
@@ -1196,14 +1234,14 @@ impl<V: AppView + 'static> Dispatch<wl_data_device::WlDataDevice, ()> for State<
             wl_data_device::Event::Motion { x, y, .. } => {
                 let (x, y) = at(x, y);
                 if let Some(drag) = &mut state.drag {
-                    (drag.1, drag.2) = (x, y);
+                    drag.at = (x, y);
                     let paths = state.dragged().to_vec();
                     state.dirty |= state.view.on_drag_motion(x, y, &paths);
                 }
             }
             wl_data_device::Event::Leave => {
-                if let Some((offer, _, _)) = state.drag.take() {
-                    offer.destroy();
+                if let Some(drag) = state.drag.take() {
+                    drag.offer.destroy();
                     state.dirty |= state.view.on_drag_leave();
                 }
             }
@@ -1225,18 +1263,30 @@ impl<V: AppView + 'static> Dispatch<wl_data_device::WlDataDevice, ()> for State<
 
 impl<V: AppView + 'static> Dispatch<wl_data_offer::WlDataOffer, Mutex<Vec<String>>> for State<V> {
     fn event(
-        _: &mut Self,
-        _: &wl_data_offer::WlDataOffer,
+        state: &mut Self,
+        offer: &wl_data_offer::WlDataOffer,
         event: wl_data_offer::Event,
         mimes: &Mutex<Vec<String>>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            mimes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(mime_type);
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                mimes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(mime_type);
+            }
+            // The action the compositor agreed for the drag over the
+            // window, which the drop is done as.
+            wl_data_offer::Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => {
+                if let Some(drag) = state.drag.as_mut().filter(|drag| drag.offer == *offer) {
+                    drag.action = action;
+                }
+            }
+            _ => {}
         }
     }
 }

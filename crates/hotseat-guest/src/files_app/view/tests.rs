@@ -644,9 +644,32 @@ fn files_dropped_on_a_folder_move_into_it() {
     let dropped = home.0.join("upload.png");
     std::fs::write(&dropped, "png").expect("file");
     let (x, y) = center(&view, row(&view, "Inbox"));
-    assert!(view.on_drop(x, y, vec![dropped.clone()]));
+    assert!(view.on_drop(x, y, vec![dropped.clone()], DropAction::Move));
     assert!(home.files().join("Inbox/upload.png").is_file());
     assert!(!dropped.exists());
+}
+
+#[test]
+fn files_dropped_as_a_copy_are_copied_and_the_originals_stay() {
+    let home = Home::new();
+    let mut view = home.view(&["Inbox/"]);
+    let dropped = home.0.join("upload.png");
+    std::fs::write(&dropped, "png").expect("file");
+    let (x, y) = center(&view, row(&view, "Inbox"));
+    assert!(view.on_drop(x, y, vec![dropped.clone()], DropAction::Copy));
+    assert_eq!(
+        std::fs::read(home.files().join("Inbox/upload.png")).expect("copied"),
+        b"png"
+    );
+    assert_eq!(std::fs::read(&dropped).expect("still there"), b"png");
+
+    // The Trash takes no copies, and a drop refused or failed says so.
+    let trash = center(&view, Action::Place(Place::Trash));
+    assert!(!view.on_drop(trash.0, trash.1, vec![dropped.clone()], DropAction::Copy));
+    assert!(dropped.is_file());
+    let gone = home.0.join("gone.png");
+    assert!(!view.on_drop(x, y, vec![gone], DropAction::Copy));
+    assert!(view.notice.is_some());
 }
 
 #[test]
@@ -1828,7 +1851,7 @@ fn files_dragged_over_the_window_ring_where_they_would_drop_and_drop_there() {
     assert!(view.dragged().is_none());
 
     // Dropped on a file's row, they land in the folder shown.
-    assert!(view.on_drop(notes.0, notes.1, vec![dropped.clone()]));
+    assert!(view.on_drop(notes.0, notes.1, vec![dropped.clone()], DropAction::Move));
     assert!(home.files().join("upload.png").is_file());
     assert!(!dropped.exists());
     assert!(view.dragged().is_none());
@@ -1844,7 +1867,7 @@ fn files_dragged_over_the_window_ring_where_they_would_drop_and_drop_there() {
     assert_eq!(view.drop_target(view.hit_at(at.0, at.1), &own), None);
     let at = center(&view, trash);
     view.on_drag_motion(at.0, at.1, &own);
-    assert!(view.on_drop(at.0, at.1, own));
+    assert!(view.on_drop(at.0, at.1, own, DropAction::Move));
     assert!(home.trashed().join("Inbox").is_dir());
 }
 
