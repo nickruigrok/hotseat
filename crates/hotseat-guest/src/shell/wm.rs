@@ -9,6 +9,7 @@
 
 mod desktop;
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -19,8 +20,9 @@ use hotseat_proto::{
 use tiny_skia::Pixmap;
 
 pub use self::desktop::{
-    ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL_TOP, DESKTOP_LINE,
-    DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, DesktopDrop, MenuCommand, MenuLine,
+    Cell, ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL, DESKTOP_LABEL_TOP,
+    DESKTOP_LINE, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, DesktopDrop, DragGhost, DropMark,
+    GHOST_EXTENT, MenuCommand, MenuLine, RENAME_PADDING, SortKey, Submenu,
 };
 use super::text::clip_label;
 use super::theme::ShellStyle;
@@ -270,18 +272,41 @@ pub enum ShellAction {
         /// The name it gets.
         to: String,
     },
-    /// Delete this desktop icon's file or folder for good.
-    DesktopDelete(String),
-    /// Move this desktop icon's file or folder to the Trash.
-    DesktopTrash(String),
+    /// Delete these desktop icons' files and folders for good.
+    DesktopDelete(Vec<String>),
+    /// Move these desktop icons' files and folders to the Trash.
+    DesktopTrash(Vec<String>),
+    /// Move these desktop icons' files and folders into the desktop's
+    /// folder of this name.
+    DesktopMoveInto {
+        /// Their file names.
+        names: Vec<String>,
+        /// The folder's file name.
+        folder: String,
+    },
+    /// Drop these desktop icons' files on what is at `x`, `y` on screen,
+    /// as a drag from Files drops them.
+    DesktopDropOnWindow {
+        x: i32,
+        y: i32,
+        /// Their file names.
+        names: Vec<String>,
+    },
     /// Open the Trash in Files.
     OpenTrash,
     /// Delete everything in the Trash for good.
     EmptyTrash,
     /// List the desktop's folder again.
     DesktopRefresh,
-    /// Put a shortcut to this app on the desktop.
-    AddToDesktop(AppEntry),
+    /// Put a shortcut to this app on the desktop, in the first free cell
+    /// from `at`, or in the first free cell.
+    AddToDesktop { app: AppEntry, at: Option<Cell> },
+    /// Open Settings, where the desktop's look is chosen.
+    OpenSettings,
+    /// Put this text on the clipboard.
+    CopyText(String),
+    /// Paste the clipboard's text into the desktop name being edited.
+    PasteIntoRename,
 }
 
 /// One window.
@@ -698,7 +723,7 @@ enum Hit {
     Desktop,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Drag {
     Move {
         id: WindowId,
@@ -728,8 +753,31 @@ enum Drag {
         current_x: i32,
         dragging: bool,
     },
-    /// A Start menu app is held down: it starts on release over it.
-    Tile(usize),
+    /// A Start menu app is held down: it starts on release over it, and
+    /// dragged past [`DRAG_THRESHOLD`] it is carried to the desktop.
+    Tile { index: usize, start: (i32, i32) },
+    /// A Start menu app carried to the desktop: dropped there, it gets a
+    /// shortcut in the cell under the pointer.
+    LauncherApp { app: AppEntry },
+    /// A press on the desktop around its icons: dragged past
+    /// [`DRAG_THRESHOLD`], a marquee from `start` to `current` that selects
+    /// the icons it touches besides those in `base`.
+    Marquee {
+        start: (i32, i32),
+        current: Option<(i32, i32)>,
+        base: HashSet<String>,
+    },
+    /// A press on a selected desktop icon, `pressed`: dragged past
+    /// [`DRAG_THRESHOLD`], the selection is carried, with the pointer at
+    /// `grab` in the pressed icon's tile; released unmoved with
+    /// `collapse`, only the pressed icon stays selected.
+    DesktopItems {
+        start: (i32, i32),
+        grab: (i32, i32),
+        moved: bool,
+        pressed: String,
+        collapse: bool,
+    },
     /// A press in a window's client area: the app keeps the pointer, and
     /// gets every other press and release, until all its buttons are up,
     /// wherever the pointer goes.
@@ -741,14 +789,17 @@ enum Drag {
 }
 
 impl Drag {
-    const fn window(self) -> Option<WindowId> {
-        match self {
+    const fn window(&self) -> Option<WindowId> {
+        match *self {
             Self::Move { id, .. }
             | Self::Resize { id, .. }
             | Self::Button(id, _)
             | Self::Pill { id, .. }
             | Self::Client { id, .. } => Some(id),
-            Self::Tile(_) => None,
+            Self::Tile { .. }
+            | Self::LauncherApp { .. }
+            | Self::Marquee { .. }
+            | Self::DesktopItems { .. } => None,
         }
     }
 }
@@ -1123,7 +1174,7 @@ impl WindowManager {
     /// the pointer is on it: slid off, it no longer looks pressed.
     #[must_use]
     pub fn pressed_tile(&self) -> Option<usize> {
-        let Some(Drag::Tile(index)) = self.drag else {
+        let Some(Drag::Tile { index, .. }) = self.drag else {
             return None;
         };
         let (x, y) = self.pointer;
@@ -2250,8 +2301,8 @@ impl WindowManager {
         match self.drag {
             Some(Drag::Button(id, button)) => self.damage_button(id, button),
             Some(Drag::Pill { .. }) => self.damage_taskbar(),
-            Some(Drag::Tile(index)) => self.damage_menu_item(index),
-            _ => {}
+            Some(Drag::Tile { index, .. }) => self.damage_menu_item(index),
+            _ => self.end_desktop_drag(),
         }
         self.drag = None;
         self.scrolled = (0, 0);
@@ -2292,7 +2343,6 @@ impl WindowManager {
         self.launcher_menu = None;
         self.closing_menu = None;
         self.desktop.menu_closed();
-        self.clamp_desktop_scroll();
         self.menu_rise = Tween::settled(0.0);
         self.switcher_shown = Tween::settled(0.0);
         self.snap_preview = None;
@@ -2301,6 +2351,7 @@ impl WindowManager {
         self.hover = None;
         self.cursor = DEFAULT_CURSOR;
         if !matches!(self.drag, Some(Drag::Client { .. })) {
+            self.end_desktop_drag();
             self.drag = None;
         }
     }
@@ -2363,6 +2414,7 @@ impl WindowManager {
 
     fn pointer_move(&mut self, x: i32, y: i32, now: Instant) -> Option<ShellAction> {
         let pressed = (self.pressed_pill(), self.pressed_tile());
+        let old_ghost = self.drag_ghost().map(|ghost| ghost.rect);
         self.pointer = (x, y);
         // A taskbar button or Start menu app held looks let go while the
         // pointer is off it, and pressed again back on it.
@@ -2383,7 +2435,16 @@ impl WindowManager {
                 self.drag_resize(id, edges, from, (x - start.0, y - start.1));
                 None
             }
-            Some(Drag::Button(..) | Drag::Tile(_)) => None,
+            Some(Drag::Button(..)) => None,
+            Some(
+                Drag::Tile { .. }
+                | Drag::LauncherApp { .. }
+                | Drag::Marquee { .. }
+                | Drag::DesktopItems { .. },
+            ) => {
+                self.drag_desktop(x, y, old_ghost);
+                None
+            }
             Some(Drag::Pill { .. }) => {
                 self.drag_pill(x);
                 None
@@ -2543,6 +2604,14 @@ impl WindowManager {
         if button != MouseButton::Left {
             return None;
         }
+        if let Some(Drag::LauncherApp { .. } | Drag::Marquee { .. } | Drag::DesktopItems { .. }) =
+            self.drag
+        {
+            let action = self.drop_desktop(x, y);
+            let hit = self.hit_test(x, y);
+            self.update_hover(hit);
+            return action;
+        }
         let action = match self.drag.take() {
             Some(Drag::Move { id, .. }) => {
                 if let Some(target) = self.snap_preview {
@@ -2552,7 +2621,14 @@ impl WindowManager {
                 }
                 None
             }
-            Some(Drag::Resize { .. } | Drag::Client { .. }) | None => None,
+            Some(
+                Drag::Resize { .. }
+                | Drag::Client { .. }
+                | Drag::LauncherApp { .. }
+                | Drag::Marquee { .. }
+                | Drag::DesktopItems { .. },
+            )
+            | None => None,
             Some(Drag::Pill {
                 id,
                 grab_x,
@@ -2570,7 +2646,7 @@ impl WindowManager {
                 }
                 None
             }
-            Some(Drag::Tile(index)) => {
+            Some(Drag::Tile { index, .. }) => {
                 self.damage_menu_item(index);
                 let layout = self.launcher_menu_layout();
                 if layout.and_then(|layout| layout.item_at(x, y)) == Some(index) {
@@ -2689,6 +2765,21 @@ impl WindowManager {
 
     fn key_down(&mut self, code: &str, keysym: u32) -> Option<ShellAction> {
         self.modifiers.update(code, true);
+        // Escape drops what a drag on the desktop carries, where it was;
+        // it reaches no window while one is under way.
+        if code == "Escape"
+            && matches!(
+                self.drag,
+                Some(Drag::DesktopItems { .. } | Drag::Marquee { .. } | Drag::LauncherApp { .. })
+            )
+        {
+            self.end_desktop_drag();
+            self.drag = None;
+            let (x, y) = self.pointer;
+            let hit = self.hit_test(x, y);
+            self.update_hover(hit);
+            return None;
+        }
         // An open context menu takes every key, then the open Start menu;
         // none reaches a window.
         if self.context_menu().is_some() {
@@ -3064,7 +3155,10 @@ impl WindowManager {
         let index = self.launcher_menu_layout()?.item_at(x, y)?;
         match button {
             MouseButton::Left => {
-                self.drag = Some(Drag::Tile(index));
+                self.drag = Some(Drag::Tile {
+                    index,
+                    start: (x, y),
+                });
                 self.damage_menu_item(index);
                 None
             }
@@ -3223,7 +3317,7 @@ impl WindowManager {
 
     /// Lets go of a Start menu app held, which then doesn't start.
     fn let_go_of_tile(&mut self) {
-        if let Some(Drag::Tile(index)) = self.drag {
+        if let Some(Drag::Tile { index, .. }) = self.drag {
             self.damage_menu_item(index);
             self.drag = None;
         }
@@ -3237,7 +3331,7 @@ impl WindowManager {
                     self.damage.add(pill);
                 }
             }
-            Some(Drag::Tile(index)) => self.damage_menu_item(index),
+            Some(Drag::Tile { index, .. }) => self.damage_menu_item(index),
             _ => {}
         }
     }
@@ -3450,7 +3544,11 @@ impl WindowManager {
 
     /// Ends a drag of `id`, which is going away from under the pointer.
     fn cancel_drag_of(&mut self, id: WindowId) {
-        if self.drag.is_some_and(|drag| drag.window() == Some(id)) {
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.window() == Some(id))
+        {
             self.drag = None;
             self.set_snap_preview(None);
         }
@@ -3700,6 +3798,8 @@ impl WindowManager {
                 self.damage_frame(rect);
             }
         }
+        // The work area's height sets how many icons a column holds.
+        self.layout_desktop();
     }
 
     fn index(&self, id: WindowId) -> Option<usize> {
@@ -3731,10 +3831,8 @@ impl WindowManager {
         if let Some(focused) = self.focused().and_then(|id| self.window(id)) {
             let rect = focused.rect;
             self.damage_frame(rect);
-        } else if self.desktop_focused()
-            && let Some(index) = self.desktop_selected()
-        {
-            self.damage_desktop_item(index);
+        } else if self.desktop_focused() {
+            self.damage_desktop_selection();
         }
         self.damage_taskbar();
     }

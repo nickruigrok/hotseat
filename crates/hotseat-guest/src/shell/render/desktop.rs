@@ -8,24 +8,21 @@ use tiny_skia::{Pixmap, PremultipliedColorU8, Transform};
 
 use super::{CachedWallpaper, Canvas};
 use crate::damage::Rect;
-use crate::shell::desktop::DesktopKind;
-use crate::shell::text::TextStyle;
 use crate::shell::wm::{
-    ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL_TOP, DESKTOP_LINE, Hover,
-    SHADOW_EXTENT, WindowManager,
+    ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL, DESKTOP_LABEL_TOP, DESKTOP_LINE,
+    DropMark, Hover, RENAME_PADDING, SHADOW_EXTENT, WindowManager,
 };
 use crate::shell::{to_f32, to_i32, to_u8};
 use crate::ui::draw::{Label, LabelCache, WHITE, pixmap_height, rgb, with_alpha};
-use crate::ui::icons::AppIcon;
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS, MENU_RISE};
 use crate::ui::widgets::{MENU_SHADOW_EXTENT, Ui};
 
-/// A label's room in its tile, and its style: semibold so white text stays
-/// smooth and easy to read over any wallpaper.
+/// A label's room in its tile.
 const LABEL_INSET: i32 = 5;
-const LABEL: TextStyle = TextStyle::new(12.5, 600);
 const BLACK: tiny_skia::ColorU8 = rgb(0, 0, 0);
+/// How an icon a drag carries shows where it was.
+const DRAGGED_OPACITY: f32 = 0.4;
 /// Padding around the icon for its hover/selection plate.
 const ICON_PLATE_PAD: i32 = 5;
 /// Padding around a selected label's accent pill.
@@ -37,8 +34,6 @@ const SHADOW_PAD: i32 = 4;
 const SHADOW_WIDE_RADIUS: usize = 2;
 const SHADOW_TIGHT_RADIUS: usize = 1;
 const SHADOW_OFFSET_Y: i32 = 1;
-/// The name box's text inset from its sides, as Files' rename box.
-const RENAME_PADDING: i32 = 6;
 /// The most labels [`DesktopLabels`] keeps; past this it starts over.
 const MAX_DESKTOP_LABELS: usize = 256;
 
@@ -69,7 +64,7 @@ impl DesktopLabels {
         let lines = [Some(first), second]
             .into_iter()
             .flatten()
-            .filter_map(|line| labels.get(line, LABEL, WHITE, room).cloned())
+            .filter_map(|line| labels.get(line, DESKTOP_LABEL, WHITE, room).cloned())
             .map(|line| {
                 let shadow = soft_label_shadow(line.pixmap(), scale);
                 (line, shadow)
@@ -100,22 +95,16 @@ pub(super) fn draw_desktop(
 ) {
     let palette = canvas.palette;
     let focused = wm.desktop_focused();
-    let selected = wm.desktop_selected();
     let rename = wm.desktop_rename();
     for (index, item) in wm.desktop_items().iter().enumerate() {
-        let Some(tile) = wm.desktop_tile(index) else {
+        let Some(tile) = wm.desktop_drawn_tile(index) else {
             continue;
         };
         if !canvas.visible(tile) {
             continue;
         }
-        let icon = Rect::new_clamped(
-            tile.x() + (tile.width() - DESKTOP_ICON) / 2,
-            tile.y() + DESKTOP_ICON_TOP,
-            DESKTOP_ICON,
-            DESKTOP_ICON,
-        );
-        let is_selected = selected == Some(index);
+        let icon = icon_rect(tile);
+        let is_selected = wm.desktop_is_selected(index);
         let is_hovered = wm.hover() == Some(Hover::DesktopIcon(index));
         if is_selected || is_hovered {
             let plate = icon.outset(ICON_PLATE_PAD);
@@ -138,21 +127,14 @@ pub(super) fn draw_desktop(
                 canvas.fill_round(plate, radii, tint);
             }
         }
-        match &item.kind {
-            DesktopKind::Shortcut(app) => {
-                canvas.icon(&AppIcon::for_app(app), icon, palette.dark, labels);
-            }
-            DesktopKind::Folder => canvas.icon(&AppIcon::Files, icon, palette.dark, labels),
-            DesktopKind::Trash { full } => {
-                canvas.icon(&AppIcon::Trash { full: *full }, icon, palette.dark, labels);
-            }
-            DesktopKind::File(glyph) => {
-                let page = match wm.desktop_handler_icon(index) {
-                    Some(app) => AppIcon::Document(Box::new(app.clone())),
-                    None => AppIcon::File(*glyph),
-                };
-                canvas.icon(&page, icon, palette.dark, labels);
-            }
+        if let Some(app_icon) = wm.desktop_icon(index) {
+            // What a drag carries draws faded where it was.
+            let opacity = if wm.desktop_dragged(index) {
+                DRAGGED_OPACITY
+            } else {
+                1.0
+            };
+            canvas.icon_faded(&app_icon, icon, palette.dark, labels, opacity);
         }
         match rename {
             Some((renamed, field, text)) if renamed == index => {
@@ -165,6 +147,34 @@ pub(super) fn draw_desktop(
             }
         }
     }
+}
+
+/// Where a drag over the desktop would drop: a free cell's outline, or a
+/// ring around the folder or the Trash it would go into.
+pub(super) fn draw_drop_mark(canvas: &mut Canvas<'_>, wm: &WindowManager) {
+    let accent = canvas.palette.accent;
+    let radii = [to_f32(CARD_RADIUS); 4];
+    match wm.desktop_drop_mark() {
+        Some(DropMark::Slot(tile)) => {
+            let slot = tile.inset(2);
+            canvas.fill_round(slot, radii, with_alpha(accent, 24));
+            canvas.outline(slot, radii, 1.5, with_alpha(accent, 160));
+        }
+        Some(DropMark::Ring(tile)) => {
+            canvas.outline(icon_rect(tile).outset(ICON_PLATE_PAD), radii, 2.0, accent);
+        }
+        None => {}
+    }
+}
+
+/// The icon's square in a `tile`, centered near its top.
+const fn icon_rect(tile: Rect) -> Rect {
+    Rect::new_clamped(
+        tile.x() + (tile.width() - DESKTOP_ICON) / 2,
+        tile.y() + DESKTOP_ICON_TOP,
+        DESKTOP_ICON,
+        DESKTOP_ICON,
+    )
 }
 
 /// An icon's label, centered under it in up to two lines, the second cut
@@ -300,7 +310,7 @@ fn box_blur_2d(values: &mut [f32], width: usize, height: usize, radius: usize, l
 /// the last space that fits, or else between characters; the second is
 /// the rest, which drawing cuts with an ellipsis.
 fn wrap<'a>(labels: &mut LabelCache, text: &'a str, room: i32) -> (&'a str, Option<&'a str>) {
-    let width = |labels: &mut LabelCache, bytes: usize| labels.cursor_x(text, bytes, LABEL);
+    let width = |labels: &mut LabelCache, bytes: usize| labels.cursor_x(text, bytes, DESKTOP_LABEL);
     if width(labels, text.len()) <= room {
         return (text, None);
     }
@@ -350,10 +360,10 @@ fn draw_rename(canvas: &mut Canvas<'_>, field: Rect, text: &TextField, labels: &
         field.width() - 2 * RENAME_PADDING,
         field.height(),
     );
-    ui.field_line(inner, text, LABEL, true, "");
+    ui.field_line(inner, text, DESKTOP_LABEL, true, "");
 }
 
-/// The open context menu and its `Open with` submenu, drawn over
+/// The open context menu and its `Open with` or `Sort by` submenu, drawn over
 /// everything by the same widget as Files' menus, with the items under the
 /// pointer or the arrow keys lit: rising into place as it fades in, and
 /// fading out where it was.
@@ -397,13 +407,13 @@ fn draw_menu_cards(canvas: &mut Canvas<'_>, menu: &ContextMenu, labels: &mut Lab
     );
     let card = menu.rect.translate(-area.x(), -area.y());
     ui.menu_in(card, &menu.entries(), menu.hovered);
-    if let (Some(submenu), Some(open_with)) = (menu.submenu(), &menu.open_with) {
-        let card = submenu.translate(-area.x(), -area.y());
+    if let (Some(card), Some(submenu)) = (menu.submenu(), &menu.submenu) {
+        let card = card.translate(-area.x(), -area.y());
         ui.menu_in_scrolled(
             card,
-            &open_with.entries(|index| index),
-            open_with.hovered(),
-            open_with.scroll_offset(),
+            &submenu.entries(|index| index),
+            submenu.hovered(),
+            submenu.scroll_offset(),
         );
     }
 }

@@ -158,14 +158,31 @@ impl State {
             }
         }
         if from_app {
-            self.outbox
-                .push(GuestMessage::Stream(StreamFrame::Clipboard {
-                    mime: clip.kind.mimes()[0].to_owned(),
-                    data: clip.data.to_vec(),
-                }));
+            self.send_clipboard(&clip);
         }
         self.clipboard = Some(clip);
         self.offer_selection();
+    }
+
+    /// Puts `text` the shell copied on the clipboard: newer than any
+    /// app's copy, offered to the focused app and sent to the host, as an
+    /// app's copy is.
+    pub(super) fn copy_text(&mut self, text: &str) {
+        let clip = Clip {
+            kind: ClipKind::Text,
+            data: Arc::from(text.as_bytes()),
+        };
+        self.send_clipboard(&clip);
+        self.set_clipboard(clip, false);
+    }
+
+    /// Sends the host what the clipboard holds now.
+    fn send_clipboard(&mut self, clip: &Clip) {
+        self.outbox
+            .push(GuestMessage::Stream(StreamFrame::Clipboard {
+                mime: clip.kind.mimes()[0].to_owned(),
+                data: clip.data.to_vec(),
+            }));
     }
 
     /// Offers the clipboard to the focused app's data devices.

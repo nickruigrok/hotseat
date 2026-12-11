@@ -8,7 +8,7 @@ use super::draw::{
     self, BADGE, BODY, CAPTION, HEADING, Label, LabelCache, PAGE_TITLE, STRONG, WHITE, mix, rgb,
     with_alpha,
 };
-use super::icons::{self, Glyph};
+use super::icons::{self, AppIcon, Glyph};
 #[cfg(unix)]
 use super::text_field::TextField;
 use super::tokens::{
@@ -64,6 +64,59 @@ pub const MENU_SHADOW_EXTENT: i32 = 12 + 6;
 /// A text field's selection band and caret.
 const SELECTION_HEIGHT: i32 = 18;
 const CARET: (i32, i32) = (2, 16);
+
+/// How far a field's line is scrolled left to keep its caret, `caret_x`
+/// pixels from the line's start, inside a field `width` wide.
+const fn line_offset(caret_x: i32, width: i32) -> i32 {
+    let offset = caret_x - width + CARET.0;
+    if offset > 0 { offset } else { 0 }
+}
+
+/// A marquee selecting what it touches: the accent faintly over `rect`,
+/// inside a 1 pixel line of it.
+pub fn draw_marquee(pixmap: &mut Pixmap, rect: Rect, accent: ColorU8, transform: Transform) {
+    draw::fill_rect(pixmap, rect, with_alpha(accent, 36), transform);
+    draw::stroke_rounded(pixmap, rect, [0.0; 4], 1.0, accent, transform);
+}
+
+/// The character boundary of `field`'s text a click `x` pixels from the
+/// left of its line, `width` wide and scrolled as drawn, lands nearest:
+/// `cursor_x` measures the width of the text's first bytes. Found by
+/// halving the boundaries.
+#[cfg(unix)]
+pub fn caret_at(
+    field: &TextField,
+    x: i32,
+    width: i32,
+    mut cursor_x: impl FnMut(usize) -> i32,
+) -> usize {
+    let x = x + line_offset(cursor_x(field.caret()), width);
+    let text = field.text();
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain([text.len()])
+        .collect();
+    let (mut low, mut high) = (0, boundaries.len() - 1);
+    while low < high {
+        let middle = usize::midpoint(low, high);
+        if cursor_x(boundaries[middle]) < x {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    // `low` is the first boundary at or past `x`: the one before it may
+    // be nearer.
+    if low > 0 {
+        let before = cursor_x(boundaries[low - 1]);
+        let after = cursor_x(boundaries[low]);
+        if x - before < after - x {
+            return boundaries[low - 1];
+        }
+    }
+    boundaries[low]
+}
 
 /// A popup menu's line.
 #[derive(Debug, Clone, Copy)]
@@ -373,6 +426,18 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
     pub fn transform(&self) -> Transform {
         let scale = to_f32(self.scale());
         Transform::from_scale(scale, scale)
+    }
+
+    /// Draws `icon` filling the square `rect`, at `opacity`.
+    pub fn app_icon_faded(&mut self, icon: &AppIcon, rect: Rect, opacity: f32) {
+        let transform = self.transform();
+        icon.draw_faded(
+            self.pixmap,
+            self.labels,
+            rect,
+            (self.palette.dark, opacity),
+            transform,
+        );
     }
 
     /// Draws `kind` centered at `center`.
@@ -1000,9 +1065,11 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         placeholder: &str,
     ) {
         if let Some(window_x) = field.take_click() {
-            let offset = self.field_offset(field, BODY, inner.width());
-            let x = window_x - inner.x() - self.origin.0 + offset;
-            let caret = self.nearest_boundary(field.text(), x);
+            let x = window_x - inner.x() - self.origin.0;
+            let labels = &mut *self.labels;
+            let caret = caret_at(field, x, inner.width(), |bytes| {
+                labels.cursor_x(field.text(), bytes, BODY)
+            });
             field.select(caret..caret);
         }
         self.field_line(inner, field, BODY, focused, placeholder);
@@ -1072,43 +1139,10 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
     /// caret inside a field `width` wide.
     #[cfg(unix)]
     fn field_offset(&mut self, field: &TextField, style: TextStyle, width: i32) -> i32 {
-        (self.labels.cursor_x(field.text(), field.caret(), style) - width + CARET.0).max(0)
-    }
-
-    /// The width of `text`'s first `bytes`, shaped as part of `text`.
-    #[cfg(unix)]
-    fn prefix_width(&mut self, text: &str, bytes: usize) -> i32 {
-        self.labels.cursor_x(text, bytes, BODY)
-    }
-
-    /// The character boundary of `text` nearest `x` pixels from its start,
-    /// found by halving the boundaries.
-    #[cfg(unix)]
-    fn nearest_boundary(&mut self, text: &str, x: i32) -> usize {
-        let boundaries: Vec<usize> = text
-            .char_indices()
-            .map(|(index, _)| index)
-            .chain([text.len()])
-            .collect();
-        let (mut low, mut high) = (0, boundaries.len() - 1);
-        while low < high {
-            let middle = usize::midpoint(low, high);
-            if self.prefix_width(text, boundaries[middle]) < x {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        // `low` is the first boundary at or past `x`: the one before it
-        // may be nearer.
-        if low > 0 {
-            let before = self.prefix_width(text, boundaries[low - 1]);
-            let after = self.prefix_width(text, boundaries[low]);
-            if x - before < after - x {
-                return boundaries[low - 1];
-            }
-        }
-        boundaries[low]
+        line_offset(
+            self.labels.cursor_x(field.text(), field.caret(), style),
+            width,
+        )
     }
 
     /// A tinted notice of what went wrong, with a button that runs

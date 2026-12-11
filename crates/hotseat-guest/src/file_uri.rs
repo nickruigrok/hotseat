@@ -14,6 +14,17 @@ pub fn encode(path: &Path) -> String {
     format!("file://{}", escape(path))
 }
 
+/// `paths` as a `text/uri-list`, a `file:` URI a line, each ending in CRLF.
+#[must_use]
+pub fn uri_list<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Vec<u8> {
+    let mut list = Vec::new();
+    for path in paths {
+        list.extend_from_slice(encode(path.as_ref()).as_bytes());
+        list.extend_from_slice(b"\r\n");
+    }
+    list
+}
+
 /// `path` with RFC 3986's unreserved characters and `/` as they are, and
 /// every other byte as `%XX`: a URI's path, and a `.trashinfo`'s `Path`.
 #[must_use]

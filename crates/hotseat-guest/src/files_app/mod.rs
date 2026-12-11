@@ -18,13 +18,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
+use rustix::process::geteuid;
 use thiserror::Error;
 
 pub use view::FilesView;
 
+use crate::apps;
 use crate::shell_ipc::{self, ShellClient, ShellRequest};
 use crate::trash;
-use crate::ui::icons::Glyph;
+use crate::ui::icons::{AppIcon, Glyph};
 use crate::ui::window::{self, WindowError};
 
 /// The window's size when it opens.
@@ -142,14 +144,17 @@ fn extension(name: &OsStr) -> Option<String> {
 }
 
 /// A listed item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Entry {
     name: OsString,
-    /// The name as shown: lossy where it isn't UTF-8.
+    /// The name as shown: lossy where it isn't UTF-8, or the app's name
+    /// for a shortcut.
     label: String,
     kind: Kind,
-    /// "Folder", "File" or "PNG image" and the like.
+    /// "Folder", "File", "PNG image", "Application" and the like.
     type_label: String,
+    /// A shortcut's app's icon, drawn in place of its kind's glyph.
+    icon: Option<AppIcon>,
     /// A file's size; none for a folder or a broken link.
     size: Option<u64>,
     modified: Option<SystemTime>,
@@ -185,6 +190,7 @@ impl Entry {
             name,
             kind,
             type_label,
+            icon: None,
             size: metadata.filter(|_| !folder).map(Metadata::len),
             modified: metadata.and_then(|metadata| metadata.modified().ok()),
             regular,
@@ -200,14 +206,27 @@ impl Entry {
     }
 }
 
-/// The items in `dir`, unsorted. A link is shown as what it points at.
-fn list(dir: &Path) -> io::Result<Vec<Entry>> {
+/// The items in `dir`, unsorted. A link is shown as what it points at,
+/// and a shortcut the user owns as its app, its icon found in `icon_dirs`,
+/// read as the desktop reads it ([`apps::read_shortcut`]).
+fn list(dir: &Path, icon_dirs: &[PathBuf]) -> io::Result<Vec<Entry>> {
+    let owner = Some(geteuid().as_raw());
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
         let Ok(item) = item else {
             continue;
         };
-        entries.push(entry_at(item.file_name(), &item.path()));
+        let path = item.path();
+        let mut entry = entry_at(item.file_name(), &path);
+        if entry.regular
+            && let (Some(app), _) =
+                apps::read_shortcut(CWD, &path, icon_dirs, OsStr::new(""), owner)
+        {
+            entry.icon = Some(AppIcon::for_app(&app));
+            entry.label = app.name;
+            "Application".clone_into(&mut entry.type_label);
+        }
+        entries.push(entry);
     }
     Ok(entries)
 }
@@ -291,7 +310,7 @@ fn sort(entries: &mut [Entry], column: Column, descending: bool) {
 /// Names in the order people expect: ignoring case, with runs of digits
 /// compared as numbers, so "file 9" comes before "file 10"; equal names
 /// differing only in case or leading zeros fall back to their bytes.
-fn natural(a: &str, b: &str) -> Ordering {
+pub(crate) fn natural(a: &str, b: &str) -> Ordering {
     let (mut left, mut right) = (a.chars().peekable(), b.chars().peekable());
     loop {
         let order = match (left.peek(), right.peek()) {

@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -799,6 +799,46 @@ pub(crate) fn is_browser(program: &OsStr, browser: &OsStr) -> bool {
     };
     let chromium = |name: &str| CHROMIUM_FAMILY.contains(&name);
     program == browser || (chromium(browser) && chromium(program))
+}
+
+/// The app the shortcut file `name` in `dir` starts: a regular file
+/// `owner_uid` owns, when given, read without following a link, taking a
+/// terminal or waiting on a FIFO, and parsed as an untrusted entry
+/// ([`parse_untrusted_entry`]) named after the file without `.desktop`.
+/// Also returns the `fstat` of the file read, so a stamp matches the
+/// bytes parsed. The desktop, Files and opening a shortcut all read it so.
+pub(crate) fn read_shortcut(
+    dir: impl AsFd,
+    name: &Path,
+    icon_dirs: &[PathBuf],
+    browser: &OsStr,
+    owner_uid: Option<u32>,
+) -> (Option<AppEntry>, Option<Stat>) {
+    let Some(id) = name
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|file| file.strip_suffix(".desktop"))
+        .filter(|id| !id.is_empty())
+    else {
+        return (None, None);
+    };
+    let Ok(fd) = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | FILE_FLAGS,
+        Mode::empty(),
+    ) else {
+        return (None, None);
+    };
+    let Ok(stat) = fstat(&fd) else {
+        return (None, None);
+    };
+    if owner_uid.is_some_and(|owner| stat.st_uid != owner) {
+        return (None, Some(stat));
+    }
+    let app = read_entry_file(File::from(fd))
+        .and_then(|text| parse_untrusted_entry(id, &text, icon_dirs, browser, owner_uid));
+    (app, Some(stat))
 }
 
 /// The app the desktop entry `text`, named `id`, describes, for an

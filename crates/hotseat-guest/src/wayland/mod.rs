@@ -217,6 +217,19 @@ pub enum LaunchRequest<'a> {
     },
 }
 
+/// What starts `app`: the Seat's browser, with its flags, when it is
+/// the browser, or else its program and arguments.
+fn app_request(app: &AppEntry) -> LaunchRequest<'_> {
+    if app.is_browser {
+        LaunchRequest::Browser(None)
+    } else {
+        LaunchRequest::Program {
+            program: &app.program,
+            args: &app.args,
+        }
+    }
+}
+
 /// Starts an app: `Launch` actions' browser, or the Start menu's choice.
 pub type Launcher = Box<dyn FnMut(LaunchRequest<'_>) -> io::Result<()>>;
 
@@ -384,6 +397,15 @@ impl Compositor {
     /// When `app_id` names no app that opens the file or one whose command
     /// can't take it, or when the app can't be started.
     pub fn open_file(&mut self, path: &Path, app_id: Option<&str>) -> io::Result<()> {
+        // A shortcut starts its app, as on the desktop.
+        if app_id.is_none()
+            && let Some(app) = self
+                .desktop
+                .as_ref()
+                .and_then(|desktop| desktop.shortcut_at(path))
+        {
+            return (self.launcher)(app_request(&app));
+        }
         let command = {
             let handlers = self.state.wm.file_handlers(path);
             let app = match app_id {
@@ -471,8 +493,20 @@ impl Compositor {
     /// Shows the icons of `desktop` under the windows, kept up to date with
     /// its folder.
     pub fn set_desktop(&mut self, desktop: DesktopDir) {
+        self.state.wm.set_desktop_layout(desktop.load_layout());
         self.desktop = Some(desktop);
         self.refresh_desktop();
+    }
+
+    /// Saves where the person arranged the desktop's icons, once they did.
+    fn save_desktop_layout(&mut self) {
+        let (Some(layout), Some(desktop)) = (self.state.wm.take_desktop_layout(), &self.desktop)
+        else {
+            return;
+        };
+        if let Err(error) = desktop.save_layout(&layout) {
+            tracing::warn!(%error, "couldn't save where the desktop's icons are");
+        }
     }
 
     /// Lists the desktop's folder again and shows what is in it, after the
@@ -561,16 +595,36 @@ impl Compositor {
                 if self
                     .change_desktop(|desktop| desktop.rename(&from, &to))
                     .is_some()
-                    && keep_selected
                 {
-                    self.state.wm.select_desktop_item(&to);
+                    self.state.wm.rename_desktop_slot(&from, &to);
+                    if keep_selected {
+                        self.state.wm.select_desktop_item(&to);
+                    }
                 }
             }
-            ShellAction::DesktopDelete(name) => {
-                self.change_desktop(|desktop| desktop.delete(&name));
+            ShellAction::DesktopDelete(names) => {
+                self.change_desktop(|desktop| each(&names, |name| desktop.delete(name)));
             }
-            ShellAction::DesktopTrash(name) => {
-                self.change_desktop(|desktop| desktop.trash(&name));
+            ShellAction::DesktopTrash(names) => {
+                self.change_desktop(|desktop| each(&names, |name| desktop.trash(name)));
+            }
+            ShellAction::DesktopMoveInto { names, folder } => {
+                self.change_desktop(|desktop| desktop.move_into_folder(&names, &folder));
+            }
+            ShellAction::DesktopDropOnWindow { x, y, names } => {
+                if let Some(desktop) = &self.desktop {
+                    let paths = names.iter().map(|name| desktop.path().join(name));
+                    let list = file_uri::uri_list(paths);
+                    self.state.drop_uris(x, y, Arc::from(list));
+                }
+            }
+            ShellAction::OpenSettings => self.open_guest_app("settings", &[]),
+            ShellAction::CopyText(text) => self.state.copy_text(&text),
+            ShellAction::PasteIntoRename => {
+                if let Some(text) = self.clipboard() {
+                    let line = text.lines().next().unwrap_or_default();
+                    self.state.wm.paste_into_desktop_rename(line);
+                }
             }
             ShellAction::EmptyTrash => {
                 self.change_desktop(DesktopDir::empty_trash);
@@ -580,8 +634,11 @@ impl Compositor {
                 self.reload_apps();
                 self.refresh_desktop();
             }
-            ShellAction::AddToDesktop(app) => {
-                self.change_desktop(|desktop| desktop.add_app_shortcut(&app));
+            ShellAction::AddToDesktop { app, at } => {
+                let name = self.change_desktop(|desktop| desktop.add_app_shortcut(&app));
+                if let (Some(name), Some(cell)) = (name, at) {
+                    self.state.wm.place_desktop_item(&name, cell);
+                }
             }
             ShellAction::Pointer { .. }
             | ShellAction::Key { .. }
@@ -590,11 +647,16 @@ impl Compositor {
         }
     }
 
-    /// Opens Files with `args`: the guest is the Files app too, run as the
-    /// apps' user.
+    /// Opens Files with `args`.
     fn open_files(&mut self, args: &[OsString]) {
+        self.open_guest_app("files", args);
+    }
+
+    /// Opens the built-in app `name` with `args`: the guest is Files and
+    /// Settings too, run as the apps' user.
+    fn open_guest_app(&mut self, name: &str, args: &[OsString]) {
         let started = std::env::current_exe().and_then(|program| {
-            let args: Vec<OsString> = std::iter::once("files".into())
+            let args: Vec<OsString> = std::iter::once(name.into())
                 .chain(args.iter().cloned())
                 .collect();
             (self.launcher)(LaunchRequest::Program {
@@ -603,7 +665,7 @@ impl Compositor {
             })
         });
         if let Err(error) = started {
-            tracing::warn!(%error, "couldn't open Files");
+            tracing::warn!(%error, app = name, "couldn't open a built-in app");
         }
     }
 
@@ -838,15 +900,7 @@ impl Compositor {
             self.state.sync_windows();
         }
         for app in std::mem::take(&mut self.state.launches) {
-            let request = if app.is_browser {
-                LaunchRequest::Browser(None)
-            } else {
-                LaunchRequest::Program {
-                    program: &app.program,
-                    args: &app.args,
-                }
-            };
-            if let Err(error) = (self.launcher)(request) {
+            if let Err(error) = (self.launcher)(app_request(&app)) {
                 tracing::warn!(%error, app = app.id, "couldn't start an app from the Start menu");
             }
         }
@@ -863,6 +917,7 @@ impl Compositor {
         while let Some(action) = self.state.wm.take_deferred_action() {
             self.desktop_action(action);
         }
+        self.save_desktop_layout();
         self.damage.extend(self.state.wm.take_damage());
         self.update_cursor();
         self.report_windows();
@@ -1074,6 +1129,7 @@ impl Compositor {
         while let Some(action) = self.state.wm.take_deferred_action() {
             self.desktop_action(action);
         }
+        self.save_desktop_layout();
         self.state.sync_windows();
     }
 
@@ -2394,6 +2450,15 @@ impl State {
 
 /// The taskbar clock's text for `now`, `HH:MM` in UTC, the Seat's time
 /// zone, and how long until it turns.
+/// Does `change` to each of `names`, every one tried: the first error, if
+/// any.
+fn each(names: &[String], mut change: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+    names
+        .iter()
+        .map(|name| change(name))
+        .fold(Ok(()), Result::and)
+}
+
 fn wall_clock(now: SystemTime) -> (String, Duration) {
     const MINUTE: u64 = 60;
     const DAY: u64 = 24 * 60 * MINUTE;

@@ -6,6 +6,7 @@ use hotseat_proto::{ColorScheme, Theme, Viewport};
 
 use super::*;
 use crate::shell::TextRenderer;
+use crate::ui::icons::AppIcon;
 use crate::wayland::keys::evdev_char;
 
 /// A home of its own for one test, removed when it ends.
@@ -360,6 +361,53 @@ fn shift_delete_asks_first() {
         view.empty_state().map(|(_, title, _)| title),
         Some("This folder is empty")
     );
+}
+
+#[test]
+fn a_shortcut_shows_as_its_app_and_opens_through_the_desktop() {
+    let home = Home::new();
+    let entry = "[Desktop Entry]\nType=Application\nName=Calculator\nExec=gnome-calculator\n";
+    std::fs::write(home.files().join("calc.desktop"), entry).expect("writes");
+    std::fs::write(home.files().join("broken.desktop"), "not an entry").expect("writes");
+    let (client, asked, desktop) = desktop(&home, &[]);
+    let mut view = home.view(&["Banana.txt"]).with_client(client);
+    // The Name sort and the search go by the app's name.
+    assert_eq!(shown(&view), ["Banana.txt", "broken.desktop", "Calculator"]);
+    let calc = view.entry(OsStr::new("calc.desktop")).expect("listed");
+    assert_eq!(calc.type_label, "Application");
+    assert!(
+        matches!(calc.icon, Some(AppIcon::Other { .. })),
+        "its app's icon"
+    );
+    let broken = view.entry(OsStr::new("broken.desktop")).expect("listed");
+    assert_eq!(
+        (broken.type_label.as_str(), &broken.icon),
+        ("DESKTOP file", &None)
+    );
+    key(&mut view, KEY_F, CONTROL);
+    type_text(&mut view, "calc");
+    assert_eq!(shown(&view), ["Calculator"]);
+    key(&mut view, KEY_ESC, 0);
+
+    // Enter opens it through the desktop, which starts its app.
+    click_row(&mut view, "calc.desktop", 0);
+    key(&mut view, KEY_ENTER, 0);
+    assert_eq!(
+        asked.try_recv(),
+        Ok(ShellRequest::Open {
+            path: home.files().join("calc.desktop"),
+            app_id: None,
+        })
+    );
+    // A rename edits the file's own name.
+    key(&mut view, KEY_F2, 0);
+    let rename = view.rename.as_ref().expect("renaming");
+    assert_eq!(rename.field.text(), "calc.desktop");
+    assert_eq!(rename.field.selection(), 0..4);
+    key(&mut view, KEY_ESC, 0);
+
+    drop(view);
+    desktop.join().expect("the desktop ran");
 }
 
 #[test]

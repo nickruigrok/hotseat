@@ -45,9 +45,9 @@ use hotseat_proto::{ColorScheme, SeatMode, Wallpaper, WindowControlsPosition};
 use super::text::{TextRenderer, TextStyle};
 use super::theme::{Palette, ShellStyle};
 use super::wm::{
-    BAR, Hover, LauncherMenu, LauncherMenuLayout, MENU_HEADER_Y, MENU_RISE, MODE_DOT, MODE_DOT_GAP,
-    MODE_HEIGHT, PILL_ICON, PILL_ICON_GAP, PILL_PADDING, Placement, SHADOW_EXTENT, Switcher,
-    TitleButton, Window, WindowId, WindowManager, WindowMotion, pill_label_room,
+    BAR, GHOST_EXTENT, Hover, LauncherMenu, LauncherMenuLayout, MENU_HEADER_Y, MENU_RISE, MODE_DOT,
+    MODE_DOT_GAP, MODE_HEIGHT, PILL_ICON, PILL_ICON_GAP, PILL_PADDING, Placement, SHADOW_EXTENT,
+    Switcher, TitleButton, Window, WindowId, WindowManager, WindowMotion, pill_label_room,
 };
 use super::{to_f32, to_i32, to_u8};
 use crate::damage::Rect;
@@ -62,6 +62,7 @@ use crate::ui::tokens::{
     TITLEBAR_ICON_GAP, WINDOW_RADIUS,
 };
 use crate::ui::wallpaper;
+use crate::ui::widgets::draw_marquee;
 
 /// The Start menu's search placeholder and empty states.
 const SEARCH_PLACEHOLDER: &str = "Search apps...";
@@ -1383,6 +1384,12 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// How a drag's ghost shows, and its count badge's height and the room
+/// around its number.
+const GHOST_OPACITY: f32 = 0.85;
+const GHOST_BADGE: i32 = 18;
+const GHOST_BADGE_PAD: i32 = 5;
+
 fn draw_scene(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
@@ -1413,6 +1420,15 @@ fn draw_scene(
     if hidden.is_none() {
         canvas.wallpaper();
         desktop::draw_desktop(canvas, wm, labels, desktop_labels);
+        desktop::draw_drop_mark(canvas, wm);
+        if let Some(marquee) = wm.desktop_marquee() {
+            draw_marquee(
+                &mut canvas.pixmap,
+                marquee,
+                palette.accent,
+                canvas.transform,
+            );
+        }
     }
     for &window in windows.iter().skip(hidden.unwrap_or(0)) {
         let focused = wm.is_drawn_focused(window);
@@ -1456,6 +1472,40 @@ fn draw_scene(
         draw_switcher(canvas, wm, shadows.popup(), glass, labels);
     }
     desktop::draw_context_menu(canvas, wm, labels);
+    draw_drag_ghost(canvas, wm, labels);
+}
+
+/// What a drag carries under the pointer, over everything: its icon, and
+/// when it carries more than one item their count in an accent badge on
+/// the icon's top-right corner, within [`GHOST_EXTENT`] of it.
+fn draw_drag_ghost(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
+    let Some(ghost) = wm.drag_ghost() else {
+        return;
+    };
+    let palette = canvas.palette;
+    canvas.icon_faded(&ghost.icon, ghost.rect, palette.dark, labels, GHOST_OPACITY);
+    if ghost.count < 2 {
+        return;
+    }
+    let Some(label) = labels
+        .get(&ghost.count.to_string(), BADGE, WHITE, i32::MAX)
+        .cloned()
+    else {
+        return;
+    };
+    let width = (label.width() + 2 * GHOST_BADGE_PAD).max(GHOST_BADGE);
+    let badge = Rect::new_clamped(
+        ghost.rect.right() + GHOST_EXTENT - width,
+        ghost.rect.y() - GHOST_EXTENT / 2,
+        width,
+        GHOST_BADGE,
+    );
+    canvas.fill_round(badge, [to_f32(GHOST_BADGE) / 2.0; 4], palette.accent);
+    canvas.label_centered(
+        &label,
+        badge.x() + (width - label.width()) / 2,
+        badge.y() + GHOST_BADGE / 2,
+    );
 }
 
 /// Whether `window`'s app is drawn over all of `canvas`, opaque: its
@@ -2573,10 +2623,7 @@ mod tests {
         let id = wm.add_window("Files");
         wm.set_desktop(
             "/home/seat/Desktop".into(),
-            vec![DesktopItem {
-                name: "notes.md".to_owned(),
-                kind: DesktopKind::File(Glyph::Text),
-            }],
+            vec![DesktopItem::new("notes.md", DesktopKind::File(Glyph::Text))],
         );
         let client = wm.client_rect(wm.window(id).expect("window"));
         let side = |pixels: i32| u32::try_from(pixels * scale).expect("side");
@@ -3368,18 +3415,12 @@ mod tests {
             incremental.render(&wm, &damage);
             let bare = incremental.frame().clone();
             let items = vec![
-                DesktopItem {
-                    name: "Projects".to_owned(),
-                    kind: DesktopKind::Folder,
-                },
-                DesktopItem {
-                    name: "files.desktop".to_owned(),
-                    kind: DesktopKind::Shortcut(Box::new(app("Files", None))),
-                },
-                DesktopItem {
-                    name: "notes.md".to_owned(),
-                    kind: DesktopKind::File(Glyph::Text),
-                },
+                DesktopItem::new("Projects", DesktopKind::Folder),
+                DesktopItem::new(
+                    "files.desktop",
+                    DesktopKind::Shortcut(Box::new(app("Files", None))),
+                ),
+                DesktopItem::new("notes.md", DesktopKind::File(Glyph::Text)),
             ];
             wm.set_desktop("/home/seat/Desktop".into(), items);
             let damage = wm.take_damage();

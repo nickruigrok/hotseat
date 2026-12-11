@@ -1,3 +1,5 @@
+mod grid;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -6,7 +8,7 @@ use hotseat_proto::{InputEvent, MouseButton, SeatMode, TaskbarPosition, Theme, T
 use super::super::{BAR, ShellAction, WindowManager};
 use super::{
     DESKTOP_GAP, DESKTOP_MARGIN, DESKTOP_TILE_HEIGHT, DESKTOP_TILE_WIDTH, DesktopDrop, MenuCommand,
-    MenuLine,
+    MenuLine, Submenu,
 };
 use crate::apps::AppEntry;
 use crate::damage::Rect;
@@ -36,10 +38,7 @@ fn app(id: &str, name: &str) -> AppEntry {
 }
 
 fn item(name: &str, kind: DesktopKind) -> DesktopItem {
-    DesktopItem {
-        name: name.to_owned(),
-        kind,
-    }
+    DesktopItem::new(name, kind)
 }
 
 /// A folder, a shortcut and two files, in the grid's order.
@@ -389,7 +388,7 @@ fn delete_and_f2_act_on_the_selected_icon_and_a_rename_commits_with_enter() {
     desk.click(desk.icon(2));
     assert_eq!(
         desk.key("Delete"),
-        Some(ShellAction::DesktopTrash("notes.md".to_owned())),
+        Some(ShellAction::DesktopTrash(vec!["notes.md".to_owned()])),
         "Delete moves it to the Trash at once"
     );
     assert!(desk.wm.context_menu().is_none());
@@ -400,7 +399,7 @@ fn delete_and_f2_act_on_the_selected_icon_and_a_rename_commits_with_enter() {
     );
     assert_eq!(
         desk.key("Enter"),
-        Some(ShellAction::DesktopDelete("notes.md".to_owned()))
+        Some(ShellAction::DesktopDelete(vec!["notes.md".to_owned()]))
     );
     assert!(desk.wm.context_menu().is_none());
 
@@ -449,17 +448,19 @@ fn a_click_elsewhere_commits_a_rename_and_still_does_what_it_does() {
     desk.click(desk.icon(0));
     desk.key("F2");
     let (_, field, _) = desk.wm.desktop_rename().expect("renaming");
-    // A click in the box keeps editing.
-    desk.click((field.x() + 4, field.y() + 4));
-    assert!(desk.wm.desktop_rename().is_some());
-    desk.type_text("Work");
+    // A click in the box keeps editing, the caret where it landed: after
+    // the name.
+    desk.click((field.right() - 4, field.y() + 4));
+    let (_, _, text) = desk.wm.desktop_rename().expect("still renaming");
+    assert_eq!(text.selection(), 8..8);
+    desk.type_text(" Work");
     assert_eq!(desk.click(desk.icon(3)), None);
     assert!(desk.wm.desktop_rename().is_none());
     assert_eq!(
         desk.wm.take_deferred_action(),
         Some(ShellAction::DesktopRename {
             from: "Projects".to_owned(),
-            to: "Work".to_owned(),
+            to: "Projects Work".to_owned(),
         })
     );
     assert_eq!(desk.selected(), Some("photo.png"));
@@ -477,12 +478,22 @@ fn the_desktops_context_menu_makes_folders_opens_files_and_refreshes() {
         [
             MenuLine::Item(MenuCommand::NewFolder),
             MenuLine::Divider,
+            MenuLine::Item(MenuCommand::SortBy),
+            MenuLine::Item(MenuCommand::CleanUp),
+            MenuLine::Divider,
             MenuLine::Item(MenuCommand::OpenInFiles),
             MenuLine::Item(MenuCommand::Refresh),
+            MenuLine::Divider,
+            MenuLine::Item(MenuCommand::Appearance),
         ]
     );
     let menu = desk.wm.context_menu().expect("open").rect;
     assert_eq!((menu.x(), menu.y()), EMPTY, "at the pointer");
+    assert_eq!(
+        desk.pick(MenuCommand::Appearance),
+        Some(ShellAction::OpenSettings)
+    );
+    desk.right_click(EMPTY);
     assert_eq!(
         desk.pick(MenuCommand::NewFolder),
         Some(ShellAction::DesktopNewFolder)
@@ -517,6 +528,9 @@ fn the_desktops_context_menu_makes_folders_opens_files_and_refreshes() {
     desk.right_click(EMPTY);
     desk.key("ArrowDown");
     desk.key("ArrowDown");
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::SortBy)));
+    desk.key("ArrowDown");
+    desk.key("ArrowDown");
     assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::OpenInFiles)));
     assert_eq!(
         desk.key("Enter"),
@@ -545,7 +559,7 @@ fn an_icons_context_menu_opens_renames_and_deletes_it() {
     desk.right_click(desk.icon(3));
     assert_eq!(
         desk.pick(MenuCommand::MoveToTrash),
-        Some(ShellAction::DesktopTrash("photo.png".to_owned())),
+        Some(ShellAction::DesktopTrash(vec!["photo.png".to_owned()])),
         "at once, as it can be restored"
     );
     desk.right_click(desk.icon(3));
@@ -594,7 +608,10 @@ impl Desk {
     /// The open context menu's `Open with` submenu.
     fn open_with(&self) -> &OpenWith {
         let menu = self.wm.context_menu().expect("a menu");
-        menu.open_with.as_ref().expect("an Open with submenu")
+        match menu.submenu.as_ref() {
+            Some(Submenu::OpenWith(open_with)) => open_with,
+            other => panic!("an Open with submenu, not {other:?}"),
+        }
     }
 
     /// The open submenu's lines as text: each item's label, its mark and
@@ -1026,7 +1043,10 @@ fn a_start_menu_apps_context_menu_adds_it_to_the_desktop() {
     assert!(desk.wm.launcher_menu().is_some(), "over the Start menu");
     assert_eq!(
         desk.pick(MenuCommand::AddToDesktop),
-        Some(ShellAction::AddToDesktop(calculator))
+        Some(ShellAction::AddToDesktop {
+            app: calculator,
+            at: None
+        })
     );
     assert!(desk.wm.context_menu().is_none());
     assert!(desk.wm.launcher_menu().is_some());

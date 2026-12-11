@@ -241,8 +241,9 @@ const KEY_R: u32 = 19;
 const KEY_F2: u32 = 60;
 const CONTROL: u32 = 1 << 2;
 
-/// A home whose files folder looks like a person's: two folders and a
-/// file of each kind, of real sizes and ages. Removed when dropped.
+/// A home whose files folder looks like a person's: two folders, a file
+/// of each kind, of real sizes and ages, and a shortcut to an app, shown
+/// as the app. Removed when dropped.
 struct SampleHome(PathBuf);
 
 impl SampleHome {
@@ -272,6 +273,13 @@ impl SampleHome {
                 .expect("file");
             age_of(&path, age);
         }
+        let shortcut = files.join("text-editor.desktop");
+        std::fs::write(
+            &shortcut,
+            "[Desktop Entry]\nType=Application\nName=Text Editor\nExec=gnome-text-editor\n",
+        )
+        .expect("shortcut");
+        age_of(&shortcut, minutes(7 * 24 * 60));
         Self(home)
     }
 
@@ -326,8 +334,8 @@ fn files(
     view.on_focus(true);
     draw(&mut view);
     // Sorted folders first: Exports, Reports, backup.tar.gz,
-    // dashboard.png, deploy.rs, notes.md, Q4-Summary.pdf, a row of 36
-    // pixels each from 84.
+    // dashboard.png, deploy.rs, notes.md, Q4-Summary.pdf, Text Editor, a
+    // row of 36 pixels each from 84.
     let row = |index: i32| (420, 84 + 36 * index + 18);
     let press = |view: &mut FilesView, (x, y): (i32, i32)| {
         view.on_pointer(PointerEvent::Motion { x, y });
@@ -440,10 +448,7 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     wm.set_mime_apps(MimeApps::parse(
         "[Default Applications]\ntext/markdown=text-editor.desktop\n",
     ));
-    let item = |name: &str, kind: DesktopKind| DesktopItem {
-        name: name.to_owned(),
-        kind,
-    };
+    let item = |name: &str, kind: DesktopKind| DesktopItem::new(name, kind);
     let shortcut = |id: &str, name: &str, comment: &str| {
         DesktopKind::Shortcut(Box::new(app(id, name, comment)))
     };
@@ -523,6 +528,69 @@ fn desktop_icons(scheme: ColorScheme) -> Pixmap {
     renderer.frame().clone()
 }
 
+/// The desktop, 1280 by 800, with two icons selected, a shortcut among
+/// them, carried over a free cell: they draw faded where they were, the
+/// cell shows where they would land, and the ghost under the pointer
+/// counts them.
+fn desktop_drag(scheme: ColorScheme) -> Pixmap {
+    let (width, height) = (1280, 800);
+    let mut wm = WindowManager::new(width, height, Theme::Mode(scheme), SeatMode::Human);
+    wm.measure_menus_with(text());
+    wm.set_clock("09:41");
+    let item = |name: &str, kind: DesktopKind| DesktopItem::new(name, kind);
+    wm.set_desktop(
+        PathBuf::from("/home/seat/Desktop"),
+        vec![
+            DesktopItem::trash(false),
+            item("Projects", DesktopKind::Folder),
+            item(
+                "chromium.desktop",
+                DesktopKind::Shortcut(Box::new(app("chromium", "Chromium", "Browse the web"))),
+            ),
+            item("notes.md", DesktopKind::File(Glyph::Text)),
+        ],
+    );
+    let now = Instant::now();
+    let at = |index: usize, wm: &WindowManager| {
+        let tile = wm.desktop_tile(index).expect("a tile");
+        let x = u16::try_from(tile.x() + tile.width() / 2).expect("x");
+        let y = u16::try_from(tile.y() + 24).expect("y");
+        (x, y)
+    };
+    let button = MouseButton::Left;
+    let (x, y) = at(2, &wm);
+    wm.handle_input(&InputEvent::PointerDown { x, y, button }, now);
+    wm.handle_input(&InputEvent::PointerUp { x, y, button }, now);
+    let ctrl = || "ControlLeft".to_owned();
+    wm.handle_input(
+        &InputEvent::KeyDown {
+            keysym: 0,
+            code: ctrl(),
+        },
+        now,
+    );
+    let (x, y) = at(3, &wm);
+    wm.handle_input(&InputEvent::PointerDown { x, y, button }, now);
+    wm.handle_input(&InputEvent::PointerUp { x, y, button }, now);
+    wm.handle_input(
+        &InputEvent::KeyUp {
+            keysym: 0,
+            code: ctrl(),
+        },
+        now,
+    );
+    let (x, y) = at(2, &wm);
+    wm.handle_input(&InputEvent::PointerDown { x, y, button }, now);
+    for (x, y) in [(x + 60, y + 20), (x + 230, y + 12)] {
+        wm.handle_input(&InputEvent::PointerMove { x, y }, now);
+    }
+    assert_eq!(wm.drag_ghost().expect("carried").count, 2);
+    assert!(wm.desktop_drop_mark().is_some(), "a free cell");
+    let mut renderer = ShellRenderer::with_text(&wm, text()).expect("renderer");
+    renderer.render(&wm, &[Rect::new_clamped(0, 0, width.into(), height.into())]);
+    renderer.frame().clone()
+}
+
 #[test]
 fn render_ui_previews() {
     let out = std::env::var_os("HOTSEAT_RENDER_PREVIEWS_DIR").map(PathBuf::from);
@@ -573,6 +641,7 @@ fn render_ui_previews() {
             desktop_files(&home, scheme),
         ));
         previews.push((format!("desktop-icons-{name}.png"), desktop_icons(scheme)));
+        previews.push((format!("desktop-drag-{name}.png"), desktop_drag(scheme)));
         for (file, pixmap) in previews {
             let first = pixmap.pixels().first().copied();
             assert!(
