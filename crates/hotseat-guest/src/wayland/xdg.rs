@@ -27,16 +27,18 @@ use crate::damage::Rect;
 use crate::shell::{Horizontal, Placement, ResizeEdges, Vertical};
 
 pub(super) fn create_globals(dh: &DisplayHandle) {
-    dh.create_global::<State, XdgWmBase, ()>(3, ());
+    dh.create_global::<State, XdgWmBase, ()>(6, ());
     dh.create_global::<State, ZxdgDecorationManagerV1, ()>(1, ());
 }
 
 /// The toplevel states for a window, as the `configure` array carries
-/// them: native-endian `u32`s.
+/// them: native-endian `u32`s. A minimized window is suspended, for an
+/// app that knows the state (version 6), so it stops drawing.
 pub(super) fn toplevel_states(
     placement: Placement,
     activated: bool,
     resizing: bool,
+    minimized: bool,
     version: u32,
 ) -> Vec<u8> {
     let mut states = Vec::new();
@@ -45,6 +47,9 @@ pub(super) fn toplevel_states(
     }
     if resizing {
         states.push(xdg_toplevel::State::Resizing);
+    }
+    if minimized && version >= 6 {
+        states.push(xdg_toplevel::State::Suspended);
     }
     match placement {
         Placement::Maximized => states.push(xdg_toplevel::State::Maximized),
@@ -63,6 +68,20 @@ pub(super) fn toplevel_states(
         .into_iter()
         .flat_map(|state| (state as u32).to_ne_bytes())
         .collect()
+}
+
+/// What the shell does with a toplevel's requests, as `wm_capabilities`
+/// carries them (version 5): maximizing, full screen (shown maximized) and
+/// minimizing; it has no window menu.
+pub(super) fn wm_capabilities() -> Vec<u8> {
+    [
+        xdg_toplevel::WmCapabilities::Maximize,
+        xdg_toplevel::WmCapabilities::Fullscreen,
+        xdg_toplevel::WmCapabilities::Minimize,
+    ]
+    .into_iter()
+    .flat_map(|capability| (capability as u32).to_ne_bytes())
+    .collect()
 }
 
 /// After an `xdg_surface` commit: maps a new toplevel as a window, or
@@ -899,5 +918,48 @@ impl Dispatch<ZxdgToplevelDecorationV1, WlSurface> for State {
         {
             toplevel.decoration = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_states(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| u32::from_ne_bytes(chunk))
+            .collect()
+    }
+
+    #[test]
+    fn toplevel_states_gates_tiled_and_suspended_by_protocol_version() {
+        let suspended = xdg_toplevel::State::Suspended as u32;
+        let tiled_left = xdg_toplevel::State::TiledLeft as u32;
+        for version in [1, 4, 5] {
+            let states = decode_states(&toplevel_states(
+                Placement::SnappedLeft,
+                false,
+                false,
+                true,
+                version,
+            ));
+            assert!(
+                !states.contains(&suspended),
+                "v{version} must omit Suspended"
+            );
+            assert_eq!(states.contains(&tiled_left), version >= 2);
+        }
+        let v6 = decode_states(&toplevel_states(
+            Placement::SnappedLeft,
+            false,
+            false,
+            true,
+            6,
+        ));
+        assert!(v6.contains(&suspended));
+        assert!(v6.contains(&tiled_left));
     }
 }

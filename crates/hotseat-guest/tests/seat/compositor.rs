@@ -233,6 +233,65 @@ fn an_app_window_is_framed_drawn_and_streamed() {
     assert!(client.app.frames >= 1, "the frame callback fired");
 }
 
+/// Until the compositor shows the client's window `minimized` or not,
+/// and the client heard so.
+fn await_minimized(seat: &Seat, client: &mut Client, minimized: bool) {
+    let suspended = xdg_toplevel::State::Suspended as u32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        client.roundtrip();
+        if only_window(seat).minimized == minimized
+            && client.app.states.contains(&suspended) == minimized
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never minimized: {minimized}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_minimized_window_is_suspended_and_asked_for_no_frames_until_restored() {
+    let seat = Seat::start(Viewport {
+        width: 1280,
+        height: 800,
+        dpr: 1.0,
+    });
+    let mut client = Client::connect(&seat.socket);
+    let (surface, _xdg, toplevel) = open_red_toplevel(&mut client);
+    let capability = |capability: xdg_toplevel::WmCapabilities| capability as u32;
+    assert_eq!(
+        client.app.capabilities,
+        [
+            capability(xdg_toplevel::WmCapabilities::Maximize),
+            capability(xdg_toplevel::WmCapabilities::Fullscreen),
+            capability(xdg_toplevel::WmCapabilities::Minimize),
+        ],
+        "told before the first configure"
+    );
+    assert!(waits_for(&seat, &mut client, |client| client.app.frames >= 1));
+
+    toplevel.set_minimized();
+    await_minimized(&seat, &mut client, true);
+    // A frame asked for while minimized is held, however many frames the
+    // desktop draws meanwhile.
+    let qh = client.queue.handle();
+    surface.frame(&qh, ());
+    surface.commit();
+    client.roundtrip();
+    let frames = client.app.frames;
+    seat.with(|compositor| compositor.show_toast("Redraws the desktop"));
+    thread::sleep(Duration::from_millis(100));
+    client.roundtrip();
+    assert_eq!(client.app.frames, frames, "no frame for a minimized window");
+
+    // Restored, it hears it may draw again, and its frame comes.
+    let id = only_window(&seat).id;
+    assert!(seat.with(move |compositor| compositor.focus_window(&id)));
+    await_minimized(&seat, &mut client, false);
+    assert!(waits_for(&seat, &mut client, |client| client.app.frames > frames));
+}
+
 /// The color at screen point `x`, `y` of a screenshot.
 fn screen_pixel(seat: &Seat, x: i32, y: i32) -> [u8; 4] {
     let screenshot = seat.with(|compositor| compositor.screenshot().expect("screenshot"));

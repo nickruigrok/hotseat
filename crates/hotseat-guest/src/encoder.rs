@@ -12,6 +12,9 @@
 //! - A recorded Seat sends every change as H.264, small ones too, since its
 //!   replay keeps the video alone; the crisp tile still follows for
 //!   viewers.
+//! - `OpenH264`, and the reference frames it holds, is let go once no
+//!   video was sent for [`VIDEO_RELEASE`], and started again, from a
+//!   keyframe, by the next motion.
 //! - Audio sends 20 ms Opus packets, and nothing while the speaker is
 //!   silent.
 //!
@@ -42,6 +45,9 @@ use crate::damage::{DamageTracker, Rect, area_ratio};
 
 /// How long after motion stops the crisp refresh follows.
 pub const IDLE_REFRESH: Duration = Duration::from_millis(100);
+/// How long after the last video frame `OpenH264` is let go, its tens of
+/// megabytes of reference frames with it.
+pub const VIDEO_RELEASE: Duration = Duration::from_secs(30);
 /// Damage covering this share of the screen or more is motion.
 pub const MOTION_AREA: f64 = 0.25;
 /// This many sizeable updates within [`MOTION_WINDOW`] is motion:
@@ -145,7 +151,10 @@ pub struct VideoFrame {
 /// Encodes frames as WebP tiles or H.264, whichever suits the change.
 #[derive(Debug)]
 pub struct VideoEncoder {
-    h264: H264,
+    /// `None` while let go, after [`VIDEO_RELEASE`] without video.
+    h264: Option<H264>,
+    /// When the last video frame was encoded.
+    last_video: Option<Instant>,
     epoch: Instant,
     /// When the last [`MOTION_RATE`] updates happened, for the update rate.
     recent: VecDeque<Instant>,
@@ -166,7 +175,8 @@ impl VideoEncoder {
     /// [`EncodeError::H264`] when `OpenH264` can't start.
     pub fn new(epoch: Instant) -> Result<Self, EncodeError> {
         Ok(Self {
-            h264: H264::new()?,
+            h264: Some(H264::new()?),
+            last_video: None,
             epoch,
             recent: VecDeque::new(),
             last_motion: None,
@@ -182,7 +192,7 @@ impl VideoEncoder {
     /// the next H.264 frame a keyframe, where a replay can start.
     pub fn set_recording(&mut self, on: bool) {
         if on && !self.recording {
-            self.h264.encoder.force_intra_frame();
+            self.restart_video();
         }
         self.recording = on;
     }
@@ -197,8 +207,7 @@ impl VideoEncoder {
     /// then [resyncs](VideoEncoder::resync).
     pub fn encode(&mut self, frame: VideoFrame) -> Result<Vec<StreamFrame>, EncodeError> {
         if frame.restart {
-            self.h264.encoder.force_intra_frame();
-            self.h264.invalidate();
+            self.restart_video();
         }
         let damage = coalesce(&frame.pixmap, &frame.damage)?;
         if damage.is_empty() {
@@ -225,15 +234,18 @@ impl VideoEncoder {
         let motion = share >= MOTION_AREA || self.recent.len() >= MOTION_RATE;
         let result = if (motion || self.recording) && fits_h264(&frame.pixmap) {
             self.last_motion = Some(at);
+            self.last_video = Some(at);
             self.refresh_row = 0;
             let ts_us = self.timestamp(at);
-            self.h264
-                .encode(&frame.pixmap, &damage, ts_us)
+            self.video()
+                .and_then(|h264| h264.encode(&frame.pixmap, &damage, ts_us))
                 .map(Vec::from_iter)
         } else {
             // The picture moves on without the H.264 copy: the next video
             // frame converts the whole screen again.
-            self.h264.invalidate();
+            if let Some(h264) = &mut self.h264 {
+                h264.invalidate();
+            }
             tiles(&frame.pixmap, &damage)
         };
         self.last_frame = Some(frame.pixmap);
@@ -286,10 +298,47 @@ impl VideoEncoder {
     /// Makes the next H.264 frame a keyframe and schedules a crisp full
     /// refresh, so a viewer that missed frames sees the whole screen again.
     pub fn resync(&mut self, now: Instant) {
-        self.h264.encoder.force_intra_frame();
-        self.h264.invalidate();
+        self.restart_video();
         self.last_motion = Some(now.checked_sub(IDLE_REFRESH).unwrap_or(now));
         self.refresh_row = 0;
+    }
+
+    /// When [`VideoEncoder::release_idle`] lets `OpenH264` go, if it holds
+    /// one that has encoded.
+    #[must_use]
+    pub fn release_deadline(&self) -> Option<Instant> {
+        self.h264
+            .as_ref()
+            .and(self.last_video)
+            .map(|at| at + VIDEO_RELEASE)
+    }
+
+    /// Lets `OpenH264` go once no video was encoded for
+    /// [`VIDEO_RELEASE`]: the next motion starts a new one, whose first
+    /// frame is a keyframe.
+    pub fn release_idle(&mut self, now: Instant) {
+        if self.release_deadline().is_some_and(|due| due <= now) {
+            self.h264 = None;
+            self.last_video = None;
+        }
+    }
+
+    /// Makes the next H.264 frame a keyframe that converts the whole
+    /// screen; a new `OpenH264` starts with one anyway.
+    fn restart_video(&mut self) {
+        if let Some(h264) = &mut self.h264 {
+            h264.encoder.force_intra_frame();
+            h264.invalidate();
+        }
+    }
+
+    /// `OpenH264`, started again when it was let go.
+    fn video(&mut self) -> Result<&mut H264, EncodeError> {
+        let h264 = match self.h264.take() {
+            Some(h264) => h264,
+            None => H264::new()?,
+        };
+        Ok(self.h264.insert(h264))
     }
 
     /// Microseconds since the epoch, strictly increasing.
@@ -1019,7 +1068,12 @@ fn run(
         stop,
     } = inputs;
     loop {
-        let idle = video.idle_deadline().map_or_else(never, at);
+        let due = video
+            .idle_deadline()
+            .into_iter()
+            .chain(video.release_deadline())
+            .min();
+        let idle = due.map_or_else(never, at);
         let encoded = select! {
             recv(stop) -> _ => return,
             recv(frames) -> frame => {
@@ -1041,10 +1095,14 @@ fn run(
             // stale, and followed by another once that frame is encoded.
             // One band at a time, sent at once, so a frame that arrives
             // meanwhile waits for one band at most.
-            recv(idle) -> _ => if frames.is_empty() {
-                video.poll_idle_refresh(Instant::now())
-            } else {
-                continue;
+            recv(idle) -> _ => {
+                let now = Instant::now();
+                video.release_idle(now);
+                if frames.is_empty() {
+                    video.poll_idle_refresh(now)
+                } else {
+                    continue;
+                }
             },
         };
         // A failed frame is lost; the encoder resynced, so the next one
@@ -1496,6 +1554,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_idle_encoder_lets_openh264_go_and_the_next_motion_starts_from_a_keyframe() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let mut screen = pixmap(64, 48, ColorU8::from_rgba(30, 30, 30, 255));
+        let full = rect(0, 0, 64, 48);
+        let keyframe = |frames: &[StreamFrame]| match frames {
+            [StreamFrame::Video { keyframe, .. }] => *keyframe,
+            _ => panic!("expected video, got {frames:?}"),
+        };
+        // Nothing to let go before any video.
+        assert_eq!(video.release_deadline(), None);
+
+        assert!(keyframe(
+            &video
+                .encode(frame(&screen, vec![full], start))
+                .expect("encodes")
+        ));
+        let moved = start + Duration::from_millis(16);
+        let part = rect(0, 0, 40, 24);
+        paint(
+            &mut screen,
+            part,
+            ColorU8::from_rgba(90, 90, 90, 255).premultiply(),
+        );
+        assert!(!keyframe(
+            &video
+                .encode(frame(&screen, vec![part], moved))
+                .expect("encodes")
+        ));
+        assert_eq!(video.release_deadline(), Some(moved + VIDEO_RELEASE));
+
+        // Tiles alone don't keep it, nor make it go early.
+        let corner = rect(0, 0, 4, 4);
+        paint(
+            &mut screen,
+            corner,
+            ColorU8::from_rgba(250, 250, 250, 255).premultiply(),
+        );
+        let typed = moved + Duration::from_secs(10);
+        let tile = video
+            .encode(frame(&screen, vec![corner], typed))
+            .expect("encodes");
+        assert!(matches!(tile.as_slice(), [StreamFrame::Tile { .. }]));
+        let just_before = (moved + VIDEO_RELEASE)
+            .checked_sub(Duration::from_millis(1))
+            .expect("instant");
+        video.release_idle(just_before);
+        assert_eq!(video.release_deadline(), Some(moved + VIDEO_RELEASE));
+        video.release_idle(moved + VIDEO_RELEASE);
+        assert_eq!(video.release_deadline(), None);
+
+        // The next motion starts a new encoder from a keyframe that a new
+        // viewer's decoder shows on its own.
+        let later = moved + VIDEO_RELEASE + Duration::from_secs(5);
+        paint(
+            &mut screen,
+            full,
+            ColorU8::from_rgba(200, 200, 200, 255).premultiply(),
+        );
+        let restarted = video
+            .encode(frame(&screen, vec![full], later))
+            .expect("encodes");
+        assert!(keyframe(&restarted));
+        let [StreamFrame::Video { h264, .. }] = restarted.as_slice() else {
+            panic!("expected video");
+        };
+        let mut decoder = openh264::decoder::Decoder::new().expect("decoder");
+        let picture = decoder.decode(h264).expect("decodes").expect("a picture");
+        assert_eq!(picture.dimensions(), (64, 48));
+        assert_eq!(video.release_deadline(), Some(later + VIDEO_RELEASE));
     }
 
     #[test]

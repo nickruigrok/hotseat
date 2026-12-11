@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use swash::scale::{Render, ScaleContext, Source};
 use swash::shape::ShapeContext;
@@ -65,6 +66,11 @@ const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The file extensions of font files.
 const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
+
+/// The font files read, by path, while any renderer of the process uses
+/// them: the compositor's shell, its menus and its screenshots, or an
+/// app's windows, share one copy of a font rather than read one each.
+static FONT_FILES: Mutex<Vec<(PathBuf, Weak<[u8]>)>> = Mutex::new(Vec::new());
 
 /// The largest label size in pixels; a label is one line of a bar.
 const MAX_FONT_SIZE: f32 = 256.0;
@@ -151,7 +157,8 @@ impl fmt::Debug for TextRenderer {
 }
 
 struct LoadedFont {
-    data: Vec<u8>,
+    /// The font file, shared with every renderer using it.
+    data: Arc<[u8]>,
     offset: u32,
     key: CacheKey,
     /// Whether the font has a weight axis, which sets every weight.
@@ -161,7 +168,7 @@ struct LoadedFont {
 }
 
 impl LoadedFont {
-    fn parse(data: Vec<u8>, weight: u16) -> Option<Self> {
+    fn parse(data: Arc<[u8]>, weight: u16) -> Option<Self> {
         let font = FontRef::from_index(&data, 0)?;
         let variable = font
             .variations()
@@ -220,7 +227,7 @@ impl TextRenderer {
     /// when it isn't one.
     #[must_use]
     pub fn from_font_bytes(data: Vec<u8>) -> Option<Self> {
-        LoadedFont::parse(data, 400).map(|font| Self::with_faces(vec![font]))
+        LoadedFont::parse(data.into(), 400).map(|font| Self::with_faces(vec![font]))
     }
 
     fn with_faces(faces: Vec<LoadedFont>) -> Self {
@@ -645,7 +652,7 @@ const FONT_5X7: [[u8; 5]; 95] = [
 /// weights of [`STATIC_WEIGHTS`] found beside it, from light to heavy.
 /// A sibling must be a file in the same folder, through every link.
 fn load_family(path: &Path) -> Option<Vec<LoadedFont>> {
-    let primary = LoadedFont::parse(read_font(path)?, 400)?;
+    let primary = LoadedFont::parse(shared_font(path)?, 400)?;
     let stem = path.file_stem().and_then(|stem| stem.to_str());
     let base = stem.and_then(|stem| stem.strip_suffix("-Regular"));
     let (Some(base), false) = (base, primary.variable) else {
@@ -662,7 +669,7 @@ fn load_family(path: &Path) -> Option<Vec<LoadedFont>> {
         let beside =
             fs::canonicalize(&sibling).is_ok_and(|real| real.parent() == Some(folder.as_path()));
         if let Some(face) = beside
-            .then(|| read_font(&sibling))
+            .then(|| shared_font(&sibling))
             .flatten()
             .and_then(|data| LoadedFont::parse(data, weight))
         {
@@ -725,6 +732,23 @@ fn find_font(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
     subdirs
         .into_iter()
         .find_map(|subdir| find_font(&subdir, name, depth))
+}
+
+/// The font file at `path`, read once while any renderer of the process
+/// holds it ([`FONT_FILES`]), as [`read_font`] reads it.
+fn shared_font(path: &Path) -> Option<Arc<[u8]>> {
+    let mut files = FONT_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    files.retain(|(_, data)| data.strong_count() > 0);
+    if let Some(data) = files
+        .iter()
+        .find(|(read, _)| read == path)
+        .and_then(|(_, data)| data.upgrade())
+    {
+        return Some(data);
+    }
+    let data: Arc<[u8]> = read_font(path)?.into();
+    files.push((path.to_path_buf(), Arc::downgrade(&data)));
+    Some(data)
 }
 
 /// A regular file of at most [`MAX_FONT_BYTES`]. Devices, pipes, sockets
@@ -851,7 +875,9 @@ mod tests {
         let Some(data) = SYSTEM_FONTS
             .iter()
             .filter_map(|path| read_font(Path::new(path)))
-            .find(|data| LoadedFont::parse(data.clone(), 400).is_some_and(|font| !font.variable))
+            .find(|data| {
+                LoadedFont::parse(data.clone().into(), 400).is_some_and(|font| !font.variable)
+            })
         else {
             return;
         };
@@ -871,6 +897,29 @@ mod tests {
         assert_eq!(picked(650), Some(700));
         assert_eq!(picked(900), Some(700));
         assert_eq!(picked(300), Some(400));
+    }
+
+    #[test]
+    fn renderers_share_one_copy_of_a_font_file_while_they_hold_it() {
+        let Some(path) = SYSTEM_FONTS
+            .iter()
+            .map(Path::new)
+            .find(|path| load_family(path).is_some())
+        else {
+            return;
+        };
+        let first = load_family(path).expect("family");
+        let second = load_family(path).expect("family");
+        assert!(Arc::ptr_eq(&first[0].data, &second[0].data));
+        drop((first, second));
+        // Let go once no renderer holds it, and read again when needed.
+        let again = load_family(path).expect("family");
+        let files = FONT_FILES.lock().expect("fonts");
+        let held = files
+            .iter()
+            .filter(|(read, data)| read == path && data.strong_count() > 0);
+        assert_eq!(held.count(), 1);
+        drop(again);
     }
 
     #[test]

@@ -20,6 +20,10 @@ use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::shell::{to_f32, to_i32};
 
+/// The most icons [`IconCache`] keeps, and the most bytes of them; past
+/// either it starts over.
+const MAX_CACHED_ICONS: usize = 256;
+const MAX_CACHED_ICON_BYTES: usize = 4 * 1024 * 1024;
 /// The grid app icons are drawn on, scaled to their size.
 const GRID: f32 = 40.0;
 /// The largest an app's own icon is kept, on its longer side: more than
@@ -240,7 +244,9 @@ impl AppIcon {
         self.draw_faded(pixmap, labels, rect, (dark, 1.0), transform);
     }
 
-    /// Draws the icon as [`AppIcon::draw`] does, at `opacity`.
+    /// Draws the icon as [`AppIcon::draw`] does, at `opacity`: painted
+    /// once for its size and surface, then copied from `labels`'
+    /// [`IconCache`].
     pub fn draw_faded(
         &self,
         pixmap: &mut Pixmap,
@@ -249,9 +255,27 @@ impl AppIcon {
         (dark, opacity): (bool, f32),
         transform: Transform,
     ) {
-        offscreen(pixmap, rect, transform, opacity, |icon| {
-            self.paint(icon, labels, dark);
+        offscreen(pixmap, rect, transform, opacity, |width, height| {
+            if let Some(icon) = labels.icons().get(self, (width, height), dark) {
+                return Some(icon);
+            }
+            let mut icon = Pixmap::new(width, height)?;
+            self.paint(&mut icon, labels, dark);
+            Some(labels.icons().insert(self, (width, height), dark, icon))
         });
+    }
+
+    /// Whether `other` is drawn as this icon is: the same app image,
+    /// compared by identity rather than pixel by pixel, or the same kind.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Image(image), Self::Image(other)) => Arc::ptr_eq(image, other),
+            (Self::Document(app), Self::Document(other)) => app.same(other),
+            (Self::Image(_) | Self::Document(_), _) | (_, Self::Image(_) | Self::Document(_)) => {
+                false
+            }
+            _ => self == other,
+        }
     }
 
     /// Paints the icon filling `pixmap`, a square.
@@ -394,16 +418,78 @@ pub fn shrink(image: Pixmap) -> Option<Pixmap> {
     }
 }
 
-/// Paints `paint` into a pixmap of `rect`'s size at `transform`'s
-/// whole-pixel scale, then copies it onto `pixmap` at `rect` mapped by
-/// `transform`: curves rasterized at one origin come out the same wherever
-/// they are drawn, so a partial redraw matches a full one.
+/// Icons painted once at a size, on a light or dark surface, so a
+/// redraw of the desktop, the taskbar, the Start menu or a file list only
+/// copies them. Kept by a [`LabelCache`], which forgets them with its
+/// labels when the scale or the font changes; bounded by
+/// [`MAX_CACHED_ICONS`] and [`MAX_CACHED_ICON_BYTES`].
+#[derive(Debug, Default)]
+pub struct IconCache {
+    icons: Vec<CachedIcon>,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct CachedIcon {
+    icon: AppIcon,
+    size: (u32, u32),
+    dark: bool,
+    pixmap: Arc<Pixmap>,
+}
+
+impl IconCache {
+    /// `icon` as painted at `size` on a `dark` surface, if kept.
+    fn get(&self, icon: &AppIcon, size: (u32, u32), dark: bool) -> Option<Arc<Pixmap>> {
+        self.icons
+            .iter()
+            .find(|cached| cached.size == size && cached.dark == dark && cached.icon.same(icon))
+            .map(|cached| Arc::clone(&cached.pixmap))
+    }
+
+    /// Keeps `pixmap`, `icon` painted at `size` on a `dark` surface,
+    /// starting over when full, and returns it.
+    fn insert(
+        &mut self,
+        icon: &AppIcon,
+        size: (u32, u32),
+        dark: bool,
+        pixmap: Pixmap,
+    ) -> Arc<Pixmap> {
+        let pixmap = Arc::new(pixmap);
+        let bytes = pixmap.data().len();
+        if bytes > MAX_CACHED_ICON_BYTES {
+            return pixmap;
+        }
+        if self.icons.len() >= MAX_CACHED_ICONS || self.bytes + bytes > MAX_CACHED_ICON_BYTES {
+            self.clear();
+        }
+        self.bytes += bytes;
+        self.icons.push(CachedIcon {
+            icon: icon.clone(),
+            size,
+            dark,
+            pixmap: Arc::clone(&pixmap),
+        });
+        pixmap
+    }
+
+    /// Forgets every icon.
+    pub fn clear(&mut self) {
+        self.icons = Vec::new();
+        self.bytes = 0;
+    }
+}
+
+/// Copies the layer `layer` gives for `rect`'s size at `transform`'s
+/// whole-pixel scale onto `pixmap` at `rect` mapped by `transform`:
+/// curves rasterized at one origin come out the same wherever they are
+/// drawn, so a partial redraw matches a full one.
 fn offscreen(
     pixmap: &mut Pixmap,
     rect: Rect,
     transform: Transform,
     opacity: f32,
-    paint: impl FnOnce(&mut Pixmap),
+    layer: impl FnOnce(u32, u32) -> Option<Arc<Pixmap>>,
 ) {
     let scale = to_i32(transform.sx.round()).max(1);
     let shown = rect.scale(scale);
@@ -411,10 +497,9 @@ fn offscreen(
     else {
         return;
     };
-    let Some(mut layer) = Pixmap::new(width, height) else {
+    let Some(layer) = layer(width, height) else {
         return;
     };
-    paint(&mut layer);
     let x = shown.x() + to_i32(transform.tx);
     let y = shown.y() + to_i32(transform.ty);
     draw::blit_faded(pixmap, &layer, (x, y), opacity);
@@ -804,14 +889,16 @@ fn fnv1a(text: &str) -> u32 {
 pub fn launcher_glyph(pixmap: &mut Pixmap, button: Rect, color: ColorU8, t: Transform) {
     let middle = (to_f32(button.width()) / 2.0, to_f32(button.height()) / 2.0);
     let scale = t.sx.round().max(1.0);
-    offscreen(pixmap, button, t, 1.0, |layer| {
+    offscreen(pixmap, button, t, 1.0, |width, height| {
+        let mut layer = Pixmap::new(width, height)?;
         for row in [-5.0, 0.0, 5.0] {
             for column in [-5.0, 0.0, 5.0] {
                 let center = (middle.0 + column, middle.1 + row);
                 let at = Transform::from_scale(scale, scale);
-                draw::fill_circle(layer, center, 1.4, color, at);
+                draw::fill_circle(&mut layer, center, 1.4, color, at);
             }
         }
+        Some(Arc::new(layer))
     });
 }
 
@@ -1515,6 +1602,53 @@ mod tests {
             })
             .collect();
         assert!(hues.len() > 1, "apps get different hues: {hues:?}");
+    }
+
+    /// An icon drawn again comes from the cache, pixel for pixel as a
+    /// fresh paint draws it, faded or not; another size, surface or app
+    /// image is painted anew, and a new scale forgets them all.
+    #[test]
+    fn cached_icons_draw_the_same_pixels_as_fresh_ones() {
+        let image = Arc::new(Pixmap::new(24, 24).expect("image"));
+        let icons = [
+            AppIcon::Files,
+            AppIcon::Trash { full: true },
+            AppIcon::for_window("", "Notes"),
+            AppIcon::Image(Arc::clone(&image)),
+            AppIcon::Document(Box::new(AppIcon::Settings)),
+        ];
+        let draw = |labels: &mut LabelCache, icon: &AppIcon, dark: bool, opacity: f32| {
+            let mut pixmap = Pixmap::new(48, 48).expect("pixmap");
+            let rect = Rect::new_clamped(4, 6, 32, 32);
+            let at = Transform::from_translate(3.0, 2.0);
+            icon.draw_faded(&mut pixmap, labels, rect, (dark, opacity), at);
+            pixmap
+        };
+        let mut cached = LabelCache::new(TextRenderer::bitmap());
+        for icon in &icons {
+            for (dark, opacity) in [(false, 1.0), (true, 1.0), (true, 0.5)] {
+                let fresh = draw(
+                    &mut LabelCache::new(TextRenderer::bitmap()),
+                    icon,
+                    dark,
+                    opacity,
+                );
+                assert_eq!(draw(&mut cached, icon, dark, opacity), fresh, "{icon:?}");
+                assert_eq!(
+                    draw(&mut cached, icon, dark, opacity),
+                    fresh,
+                    "{icon:?} again"
+                );
+            }
+        }
+        // Once per icon and surface; the same image by identity only.
+        assert_eq!(cached.icons().icons.len(), icons.len() * 2);
+        let copy = AppIcon::Image(Arc::new(Pixmap::clone(&image)));
+        draw(&mut cached, &copy, false, 1.0);
+        assert_eq!(cached.icons().icons.len(), icons.len() * 2 + 1);
+
+        cached.set_scale(2);
+        assert_eq!(cached.icons().icons.len(), 0);
     }
 
     /// Every icon draws at every size, lit from above: lighter at its top

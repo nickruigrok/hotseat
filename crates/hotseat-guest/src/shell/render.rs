@@ -22,7 +22,9 @@
 //! The frame is shared with the encoder without copying it: while the
 //! encoder still reads one frame, or two (the one it encodes and the one
 //! it keeps), the next is drawn into a spare of a ring of three, which
-//! only needs what was drawn since it was last current copied over.
+//! only needs what was drawn since it was last current copied over. Once
+//! the desktop has been still for [`TRIM_AFTER`], the spares and the
+//! scratch pixels are let go: the next frame copies the current one.
 //!
 //! A damaged rectangle wholly inside an opaque window's app draws neither
 //! the wallpaper nor anything under that window.
@@ -128,6 +130,9 @@ const SPARE_FRAMES: usize = 2;
 /// The most rectangles a spare frame is kept behind by; past this, they
 /// merge into one.
 const MAX_BEHIND: usize = 32;
+/// How long after the last frame the spares and scratch pixels, which
+/// only drawing needs, are let go.
+pub const TRIM_AFTER: Duration = Duration::from_secs(2);
 /// How long a new wallpaper or scheme crossfades, and a new accent eases.
 const WALLPAPER_FADE: Duration = Duration::from_millis(300);
 const ACCENT_FADE: Duration = Duration::from_millis(180);
@@ -478,6 +483,24 @@ impl ShellRenderer {
     #[must_use]
     pub const fn has_active_animations(&self) -> bool {
         self.animating
+    }
+
+    /// When [`ShellRenderer::trim`] lets go of what only drawing needs,
+    /// while it holds any and no fade runs.
+    #[must_use]
+    pub fn trim_deadline(&self) -> Option<Instant> {
+        let holds = !self.spares.is_empty() || self.scratch.capacity() > 0;
+        (holds && !self.animating).then(|| self.now + TRIM_AFTER)
+    }
+
+    /// Lets go of the spare frames and the scratch pixels once nothing was
+    /// drawn for [`TRIM_AFTER`]. Nothing shown changes: the next frame
+    /// drawn while the encoder holds this one copies it.
+    pub fn trim(&mut self, now: Instant) {
+        if self.trim_deadline().is_some_and(|due| due <= now) {
+            self.spares = Vec::new();
+            self.scratch = Vec::new();
+        }
     }
 
     /// The current frame, in buffer pixels at the scale.
@@ -959,15 +982,14 @@ impl<'a> Canvas<'a> {
         labels: &mut LabelCache,
         opacity: f32,
     ) {
-        if opacity >= 1.0 {
-            return self.icon(icon, rect, dark, labels);
-        }
-        if !self.visible(rect) {
-            return;
-        }
-        if let Some(mut layer) = self.layer(rect) {
-            layer.icon(icon, rect, dark, labels);
-            self.composite(&layer, opacity, Transform::identity());
+        if self.visible(rect) {
+            icon.draw_faded(
+                &mut self.pixmap,
+                labels,
+                rect,
+                (dark, opacity),
+                self.transform,
+            );
         }
     }
 
@@ -3292,6 +3314,41 @@ mod tests {
             assert_matches_full_redraw(&wm, &renderer);
         }
         assert_eq!(frames.len(), 3, "three frames, reused");
+    }
+
+    #[test]
+    fn a_still_desktop_lets_its_spare_frames_go_and_draws_the_same() {
+        let mut wm = WindowManager::new(400, 300, Theme::default(), SeatMode::Agent);
+        let mut renderer = renderer(&wm);
+        let start = Instant::now();
+        renderer.tick(&wm, start);
+        let (width, height) = wm.size();
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, width, height)]);
+        let held = renderer.shared_frame();
+        wm.add_window("One");
+        let damage = wm.take_damage();
+        renderer.render(&wm, &damage);
+        assert_eq!(renderer.trim_deadline(), Some(start + TRIM_AFTER));
+
+        let just_before = (start + TRIM_AFTER)
+            .checked_sub(Duration::from_millis(1))
+            .expect("instant");
+        renderer.trim(just_before);
+        assert_eq!(renderer.spares.len(), 1, "kept while drawing is recent");
+        renderer.trim(start + TRIM_AFTER);
+        assert_eq!(renderer.spares.len(), 0);
+        assert_eq!(renderer.scratch.capacity(), 0);
+        assert_eq!(renderer.trim_deadline(), None);
+
+        // The encoder still holds a frame: the next is drawn into a copy,
+        // the same as a full redraw.
+        let encoding = renderer.shared_frame();
+        wm.add_window("Two");
+        let damage = wm.take_damage();
+        renderer.render(&wm, &damage);
+        assert!(!Arc::ptr_eq(&encoding, &renderer.shared_frame()));
+        assert_matches_full_redraw(&wm, &renderer);
+        drop(held);
     }
 
     /// Damage inside an opaque app shows only the app, and damage where

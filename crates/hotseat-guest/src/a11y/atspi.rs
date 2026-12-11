@@ -4,13 +4,15 @@
 //! The registry lists each app; each app lists its windows, named by
 //! their titles. A window's elements are read depth first, each by its role,
 //! name and extents in the window, until the depth, [`MAX_VISITED`] elements
-//! or [`SNAPSHOT_TIMEOUT`] runs out. An element is scrolled into view with
-//! `Component.ScrollTo`, each call its own connection.
+//! or [`SNAPSHOT_TIMEOUT`] runs out. What is asked of a few siblings at a
+//! time goes out at once ([`PIPELINED`]), so the walk waits on the bus
+//! once for them rather than four times for each. An element is scrolled
+//! into view with `Component.ScrollTo`, each call its own connection.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::dbus::{Connection, DbusError, Writer};
+use super::dbus::{Connection, DbusError, Message, Writer};
 use super::{A11yBackend, A11yError, Accessible, MAX_NODES, RawA11yNode};
 use crate::damage::Rect;
 
@@ -20,6 +22,10 @@ pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_VISITED: usize = 4 * MAX_NODES;
 /// How long one scroll or extents call may take, connecting included.
 const CALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// How many siblings' role, name, extents and children are asked for at
+/// once: few enough that the calls, a few KiB, never fill a socket's
+/// buffer before the bus reads them.
+const PIPELINED: usize = 4;
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -132,80 +138,136 @@ impl Walk {
         if depth == 0 {
             return Ok(Vec::new());
         }
+        let children = tolerate(self.children_of(object))?.unwrap_or_default();
+        self.nodes(&children, depth)
+    }
+
+    /// `children`'s nodes, each with its own children `depth - 1` levels
+    /// down, read depth first: what is asked of [`PIPELINED`] siblings at
+    /// a time is sent at once, their own children's lists too.
+    fn nodes(&mut self, children: &[Accessible], depth: u8) -> Result<Vec<RawA11yNode>, DbusError> {
+        let deeper = depth > 1;
         let mut nodes = Vec::new();
-        for child in tolerate(self.children_of(object))?.unwrap_or_default() {
-            if self.visited >= MAX_VISITED {
+        for batch in children.chunks(PIPELINED) {
+            let room = MAX_VISITED.saturating_sub(self.visited);
+            if room == 0 {
                 break;
             }
-            self.visited += 1;
-            let role = tolerate(self.role(&child))?.unwrap_or_default();
-            let name = tolerate(self.name(&child))?.unwrap_or_default();
-            let bounds = tolerate(extents(&mut self.bus, &child))?.flatten();
-            let children = self.children(&child, depth - 1)?;
-            nodes.push(RawA11yNode {
-                role,
-                name,
-                bounds,
-                object: Some(child),
-                children,
-            });
+            let batch = batch.get(..batch.len().min(room)).unwrap_or_default();
+            let calls = batch
+                .iter()
+                .flat_map(|child| {
+                    let listed = deeper.then(|| get_children(child));
+                    [get_role(child), get_name(child), get_extents(child)]
+                        .into_iter()
+                        .chain(listed)
+                })
+                .collect();
+            let mut answers = self.bus.send_all(calls)?.into_iter();
+            let mut next = || {
+                answers
+                    .next()
+                    .unwrap_or(Err(DbusError::Protocol("a call went unanswered")))
+            };
+            for child in batch {
+                if self.visited >= MAX_VISITED {
+                    return Ok(nodes);
+                }
+                self.visited += 1;
+                let role = tolerate(next().and_then(|reply| role_in(&reply)))?;
+                let name = tolerate(next().and_then(|reply| name_in(&reply)))?;
+                let bounds = tolerate(next().and_then(|reply| extents_in(&reply)))?.flatten();
+                let children = if deeper {
+                    let listed = tolerate(next().and_then(|reply| children_in(&reply)))?;
+                    self.nodes(&listed.unwrap_or_default(), depth - 1)?
+                } else {
+                    Vec::new()
+                };
+                nodes.push(RawA11yNode {
+                    role: role.unwrap_or_default(),
+                    name: name.unwrap_or_default(),
+                    bounds,
+                    object: Some(child.clone()),
+                    children,
+                });
+            }
         }
         Ok(nodes)
     }
 
-    fn children_of(&mut self, (name, path): &Accessible) -> Result<Vec<Accessible>, DbusError> {
-        let reply = self
-            .bus
-            .call(name, path, ACCESSIBLE, "GetChildren", "", Vec::new())?;
-        if reply.signature != "a(so)" {
-            return Err(DbusError::Protocol("GetChildren answered another type"));
-        }
-        let mut body = reply.reader();
-        let end = body.array(8)?;
-        let mut children = Vec::new();
-        while body.position() < end {
-            body.pad(8)?;
-            let child = (body.string()?, body.string()?);
-            // A null or detached child names no object, and a call with
-            // no destination makes the bus hang up: skip it.
-            let (name, path) = &child;
-            if !name.is_empty() && !path.is_empty() && path != NULL_PATH {
-                children.push(child);
-            }
-        }
-        Ok(children)
+    fn children_of(&mut self, object: &Accessible) -> Result<Vec<Accessible>, DbusError> {
+        children_in(&self.bus.send(get_children(object))?)
     }
 
-    fn name(&mut self, (name, path): &Accessible) -> Result<String, DbusError> {
-        let mut args = Writer::default();
-        args.string(ACCESSIBLE);
-        args.string("Name");
-        let reply = self
-            .bus
-            .call(name, path, PROPERTIES, "Get", "ss", args.buf)?;
-        let mut body = reply.reader();
-        if reply.signature != "v" || body.signature()? != "s" {
-            return Err(DbusError::Protocol("Name isn't a string"));
-        }
-        body.string()
-    }
-
-    fn role(&mut self, (name, path): &Accessible) -> Result<String, DbusError> {
-        let reply = self
-            .bus
-            .call(name, path, ACCESSIBLE, "GetRoleName", "", Vec::new())?;
-        if reply.signature != "s" {
-            return Err(DbusError::Protocol("GetRoleName answered another type"));
-        }
-        reply.reader().string()
+    fn name(&mut self, object: &Accessible) -> Result<String, DbusError> {
+        name_in(&self.bus.send(get_name(object))?)
     }
 }
 
-/// Where `object` is in its window, or `None` when it has no extent.
-fn extents(bus: &mut Connection, (name, path): &Accessible) -> Result<Option<Rect>, DbusError> {
+/// Asks for `object`'s children.
+fn get_children((name, path): &Accessible) -> Message {
+    Message::call(name, path, ACCESSIBLE, "GetChildren", "", Vec::new())
+}
+
+/// The children a `GetChildren` answer lists, but those naming no object.
+fn children_in(reply: &Message) -> Result<Vec<Accessible>, DbusError> {
+    if reply.signature != "a(so)" {
+        return Err(DbusError::Protocol("GetChildren answered another type"));
+    }
+    let mut body = reply.reader();
+    let end = body.array(8)?;
+    let mut children = Vec::new();
+    while body.position() < end {
+        body.pad(8)?;
+        let child = (body.string()?, body.string()?);
+        // A null or detached child names no object, and a call with
+        // no destination makes the bus hang up: skip it.
+        let (name, path) = &child;
+        if !name.is_empty() && !path.is_empty() && path != NULL_PATH {
+            children.push(child);
+        }
+    }
+    Ok(children)
+}
+
+/// Asks for `object`'s name.
+fn get_name((name, path): &Accessible) -> Message {
+    let mut args = Writer::default();
+    args.string(ACCESSIBLE);
+    args.string("Name");
+    Message::call(name, path, PROPERTIES, "Get", "ss", args.buf)
+}
+
+fn name_in(reply: &Message) -> Result<String, DbusError> {
+    let mut body = reply.reader();
+    if reply.signature != "v" || body.signature()? != "s" {
+        return Err(DbusError::Protocol("Name isn't a string"));
+    }
+    body.string()
+}
+
+/// Asks for `object`'s role, by its name.
+fn get_role((name, path): &Accessible) -> Message {
+    Message::call(name, path, ACCESSIBLE, "GetRoleName", "", Vec::new())
+}
+
+fn role_in(reply: &Message) -> Result<String, DbusError> {
+    if reply.signature != "s" {
+        return Err(DbusError::Protocol("GetRoleName answered another type"));
+    }
+    reply.reader().string()
+}
+
+/// Asks where `object` is in its window.
+fn get_extents((name, path): &Accessible) -> Message {
     let mut args = Writer::default();
     args.u32(COORD_WINDOW);
-    let reply = bus.call(name, path, COMPONENT, "GetExtents", "u", args.buf)?;
+    Message::call(name, path, COMPONENT, "GetExtents", "u", args.buf)
+}
+
+/// Where a `GetExtents` answer puts its object, or `None` when it has no
+/// extent.
+fn extents_in(reply: &Message) -> Result<Option<Rect>, DbusError> {
     if reply.signature != "(iiii)" {
         return Err(DbusError::Protocol("GetExtents answered another type"));
     }
@@ -217,6 +279,11 @@ fn extents(bus: &mut Connection, (name, path): &Accessible) -> Result<Option<Rec
         body.i32()?,
         body.i32()?,
     ))
+}
+
+/// Where `object` is in its window, or `None` when it has no extent.
+fn extents(bus: &mut Connection, object: &Accessible) -> Result<Option<Rect>, DbusError> {
+    extents_in(&bus.send(get_extents(object))?)
 }
 
 /// An error answer from one element (it went, or lacks the interface) is
@@ -234,7 +301,8 @@ mod tests {
     use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::thread;
 
     use super::super::dbus::{Kind, Message};
@@ -253,7 +321,15 @@ mod tests {
     /// A bus at a fresh socket answering AT-SPI calls about `elements`,
     /// by path, one connection after another; every element belongs to the
     /// app `:1.7`. Returns its socket.
-    fn fake_bus(mut elements: HashMap<&'static str, Element>) -> PathBuf {
+    fn fake_bus(elements: HashMap<&'static str, Element>) -> PathBuf {
+        fake_bus_counting(elements).0
+    }
+
+    /// [`fake_bus`], with the most calls it found waiting at once, sent
+    /// before it answered the first of them.
+    fn fake_bus_counting(
+        mut elements: HashMap<&'static str, Element>,
+    ) -> (PathBuf, Arc<AtomicUsize>) {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "hs-atspi-{}-{}",
@@ -262,15 +338,21 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).expect("binds");
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let most = Arc::clone(&waiting);
         thread::spawn(move || {
             for stream in listener.incoming() {
-                serve(stream.expect("accepts"), &mut elements);
+                serve(stream.expect("accepts"), &mut elements, &most);
             }
         });
-        path
+        (path, waiting)
     }
 
-    fn serve(mut stream: UnixStream, elements: &mut HashMap<&'static str, Element>) {
+    fn serve(
+        mut stream: UnixStream,
+        elements: &mut HashMap<&'static str, Element>,
+        most_waiting: &AtomicUsize,
+    ) {
         let mut received = Vec::new();
         let mut chunk = [0; 4096];
         // Authentication: the NUL and `AUTH EXTERNAL <hex uid>`, then
@@ -292,6 +374,13 @@ mod tests {
             }
             if let Some((call, used)) = Message::decode(&received).expect("valid") {
                 received.drain(..used);
+                let mut waiting = 1;
+                let mut rest = &received[..];
+                while let Some((_, used)) = Message::decode(rest).expect("valid") {
+                    waiting += 1;
+                    rest = &rest[used..];
+                }
+                most_waiting.fetch_max(waiting, Ordering::Relaxed);
                 // As `dbus-daemon` does, hang up on a call to nobody.
                 let hello = call.member.as_deref() == Some("Hello");
                 if !hello && call.destination.as_deref().unwrap_or_default().is_empty() {
@@ -463,6 +552,38 @@ mod tests {
                 ],
             }]
         );
+    }
+
+    #[test]
+    fn what_is_asked_of_siblings_goes_out_at_once_and_reads_in_order() {
+        let buttons = ["/b0", "/b1", "/b2", "/b3", "/b4", "/b5"];
+        let names = ["Zero", "One", "Two", "Three", "Four", "Five"];
+        let mut elements = HashMap::from([
+            (ROOT, element("desktop frame", "main", None, &["/app"])),
+            ("/app", element("application", "mail", None, &["/win"])),
+            ("/win", element("frame", "Inbox", None, &buttons)),
+        ]);
+        for (index, (path, name)) in buttons.into_iter().zip(names).enumerate() {
+            let y = i32::try_from(index).expect("index") * 30;
+            elements.insert(
+                path,
+                element("push button", name, Some((0, y, 80, 24)), &[]),
+            );
+        }
+        let (bus, most_waiting) = fake_bus_counting(elements);
+        let nodes = AtSpi::new(bus).snapshot("Inbox", 2).expect("reads");
+        let read: Vec<(&str, Option<Rect>)> = nodes
+            .iter()
+            .map(|node| (node.name.as_str(), node.bounds))
+            .collect();
+        let expected: Vec<(&str, Option<Rect>)> = (0..)
+            .zip(names)
+            .map(|(index, name)| (name, Rect::new(0, index * 30, 80, 24)))
+            .collect();
+        assert_eq!(read, expected);
+        // Role, name, extents and children of several buttons, waiting
+        // together.
+        assert!(most_waiting.load(Ordering::Relaxed) > 4);
     }
 
     #[test]

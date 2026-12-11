@@ -2,6 +2,12 @@
 //! [`AppView`] draws with `tiny-skia`, double-buffered in shared memory,
 //! which can put text and files on the clipboard and paste them from it,
 //! take files dropped on it, and drag files out of it.
+//!
+//! Each frame is drawn whole and compared with the one shown before it:
+//! only the rectangle that changed is written to shared memory and
+//! damaged, so a keystroke or a hover sends the compositor, and the
+//! viewers, a few rows rather than the whole window. A frame that changed
+//! nothing isn't committed at all.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -36,6 +42,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use super::draw::LabelCache;
+use crate::damage::Rect;
 use crate::file_uri::{self, COPIED_FILES, MAX_LIST_BYTES, URI_LIST};
 use crate::shell::TextRenderer;
 use crate::wayland::cursor_shape::shape_value;
@@ -391,6 +398,7 @@ pub fn run_on<V: AppView + 'static>(
         dragging: None,
         drag: None,
         frame: None,
+        shown: None,
         bytes: Vec::new(),
     };
     state.view.on_resize(size.0, size.1);
@@ -490,7 +498,147 @@ struct Buffers {
     handles: [wl_buffer::WlBuffer; 2],
     /// Whether the compositor still holds each.
     busy: [bool; 2],
+    /// What each lacks of the frame shown last.
+    stale: Stale,
     size: (u32, u32),
+    /// The buffer scale they were made for: a new one shows every pixel
+    /// anew.
+    scale: u32,
+}
+
+/// Where each of two buffers drawn into in turn differs from the frame
+/// shown last: all of it until it is first written, then what frames
+/// shown from the other buffer changed since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stale([Option<Rect>; 2]);
+
+impl Stale {
+    /// Two buffers of `whole`, neither written yet.
+    const fn new(whole: Rect) -> Self {
+        Self([Some(whole); 2])
+    }
+
+    /// Shows a frame from buffer `slot`, `changed` being what differs from
+    /// the frame shown before it: returns what must be written into that
+    /// buffer to hold the new frame, and counts the change against the
+    /// other buffer.
+    fn show(&mut self, slot: usize, changed: Option<Rect>) -> Option<Rect> {
+        let mut write = None;
+        for (index, stale) in self.0.iter_mut().enumerate() {
+            if index == slot {
+                write = union(stale.take(), changed);
+            } else {
+                *stale = union(*stale, changed);
+            }
+        }
+        write
+    }
+}
+
+/// Both rectangles' bounds, or either alone.
+fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The smallest rectangle holding every pixel where `after` differs from
+/// `before`; all of `after` when their sizes differ, and `None` when no
+/// pixel changed. Rows are compared whole first, so an unchanged row costs
+/// one comparison of its bytes.
+fn changed_rect(before: Option<&Pixmap>, after: &Pixmap) -> Option<Rect> {
+    let side = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
+    let whole = || Rect::new(0, 0, side(after.width()), side(after.height()));
+    let Some(before) = before
+        .filter(|before| (before.width(), before.height()) == (after.width(), after.height()))
+    else {
+        return whole();
+    };
+    let stride = usize::try_from(after.width())
+        .unwrap_or(usize::MAX)
+        .saturating_mul(4);
+    // Left, right (exclusive), top and bottom (exclusive) in pixels.
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    let rows = before
+        .data()
+        .chunks_exact(stride)
+        .zip(after.data().chunks_exact(stride));
+    for (y, (old, new)) in rows.enumerate() {
+        if old == new {
+            continue;
+        }
+        let (old, new) = (old.as_chunks::<4>().0, new.as_chunks::<4>().0);
+        let differs = |(a, b): (&[u8; 4], &[u8; 4])| a != b;
+        let (Some(left), Some(from_right)) = (
+            old.iter().zip(new).position(differs),
+            old.iter().rev().zip(new.iter().rev()).position(differs),
+        ) else {
+            continue;
+        };
+        let right = old.len() - from_right;
+        bounds = Some(match bounds {
+            Some((l, r, top, _)) => (l.min(left), r.max(right), top, y + 1),
+            None => (left, right, y, y + 1),
+        });
+    }
+    let (left, right, top, bottom) = bounds?;
+    let to_side = |pixels: usize| i32::try_from(pixels).unwrap_or(i32::MAX);
+    Rect::new(
+        to_side(left),
+        to_side(top),
+        to_side(right - left),
+        to_side(bottom - top),
+    )
+}
+
+/// Writes `rect` of `frame` through `write`, at byte offsets into a
+/// buffer of the frame's size, as the little-endian ARGB words `wl_shm`
+/// takes: one write for whole rows, else one per row. `bytes` holds the
+/// converted pixels, reused from frame to frame.
+fn write_rect(
+    frame: &Pixmap,
+    rect: Rect,
+    bytes: &mut Vec<u8>,
+    mut write: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let outside = || io::Error::new(io::ErrorKind::InvalidInput, "rectangle outside the frame");
+    let pixels = |value: i32| usize::try_from(value).map_err(|_| outside());
+    let (x, y, width, height) = (
+        pixels(rect.x())?,
+        pixels(rect.y())?,
+        pixels(rect.width())?,
+        pixels(rect.height())?,
+    );
+    let stride = usize::try_from(frame.width()).map_err(|_| outside())? * 4;
+    let row_bytes = width * 4;
+    if x * 4 + row_bytes > stride {
+        return Err(outside());
+    }
+    bytes.clear();
+    for row in y..y + height {
+        let start = row * stride + x * 4;
+        let source = frame
+            .data()
+            .get(start..start + row_bytes)
+            .ok_or_else(outside)?;
+        // Premultiplied RGBA to the little-endian ARGB words `wl_shm` takes.
+        bytes.extend(
+            source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b, a]| [b, g, r, a]),
+        );
+    }
+    let offset = |byte: usize| u64::try_from(byte).map_err(|_| outside());
+    if row_bytes == stride {
+        return write(offset(y * stride)?, bytes);
+    }
+    for (index, row) in bytes.chunks_exact(row_bytes).enumerate() {
+        write(offset((y + index) * stride + x * 4)?, row)?;
+    }
+    Ok(())
 }
 
 impl Drop for Buffers {
@@ -612,7 +760,9 @@ struct State<V> {
     drag: Option<DragOver>,
     /// The frame the view draws into, kept between frames.
     frame: Option<Pixmap>,
-    /// The frame in the compositor's byte order.
+    /// The frame shown last, which the next is compared with.
+    shown: Option<Pixmap>,
+    /// The changed pixels in the compositor's byte order.
     bytes: Vec<u8>,
 }
 
@@ -626,11 +776,12 @@ impl<V: AppView + 'static> State<V> {
         if self
             .buffers
             .as_ref()
-            .is_none_or(|buffers| buffers.size != physical)
+            .is_none_or(|buffers| (buffers.size, buffers.scale) != (physical, scale))
         {
             self.buffers = None;
+            self.shown = None;
             self.generation = self.generation.wrapping_add(1);
-            self.buffers = Some(self.make_buffers(qh, physical)?);
+            self.buffers = Some(self.make_buffers(qh, physical, scale)?);
         }
         let Some(buffers) = &mut self.buffers else {
             return Ok(());
@@ -655,28 +806,39 @@ impl<V: AppView + 'static> State<V> {
         self.labels.set_scale(i32::try_from(scale).unwrap_or(1));
         frame.fill(tiny_skia::Color::TRANSPARENT);
         self.view.render(frame, &mut self.labels, width, height);
-        // Premultiplied RGBA to the little-endian ARGB words `wl_shm` takes.
-        self.bytes.clear();
-        self.bytes.extend(
-            frame
-                .data()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|&[r, g, b, a]| [b, g, r, a]),
-        );
-        let offset = u64::try_from(free * self.bytes.len()).unwrap_or(u64::MAX);
-        buffers.file.write_all_at(&self.bytes, offset)?;
-        let side = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
-        self.surface.attach(Some(&buffers.handles[free]), 0, 0);
-        self.surface.set_buffer_scale(side(scale));
-        self.surface
-            .damage_buffer(0, 0, side(physical.0), side(physical.1));
-        if self.view.animating() && self.frame_callback.is_none() {
+        let changed = changed_rect(self.shown.as_ref(), frame);
+        let animating = self.view.animating();
+        if let Some(rect) = changed {
+            // The buffer gets what changed, and what it missed of frames
+            // shown from the other one.
+            let mut lacking = buffers.stale;
+            if let Some(write) = lacking.show(free, changed) {
+                let base = u64::from(physical.0) * u64::from(physical.1) * 4;
+                let base = base * u64::try_from(free).unwrap_or(u64::MAX);
+                write_rect(frame, write, &mut self.bytes, |offset, bytes| {
+                    buffers.file.write_all_at(bytes, base + offset)
+                })?;
+            }
+            buffers.stale = lacking;
+            let side = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
+            self.surface.attach(Some(&buffers.handles[free]), 0, 0);
+            self.surface.set_buffer_scale(side(scale));
+            self.surface
+                .damage_buffer(rect.x(), rect.y(), rect.width(), rect.height());
+            buffers.busy[free] = true;
+            // The frame drawn is now the one shown; the one shown before
+            // is drawn over next.
+            std::mem::swap(&mut self.frame, &mut self.shown);
+        }
+        // An animation whose frame changed nothing still waits for the
+        // next; otherwise, with nothing changed, nothing is committed.
+        let wait = animating && self.frame_callback.is_none();
+        if wait {
             self.frame_callback = Some(self.surface.frame(qh, ()));
         }
-        self.surface.commit();
-        buffers.busy[free] = true;
+        if changed.is_some() || wait {
+            self.surface.commit();
+        }
         self.dirty = false;
         // What is under a pointer that stayed put may have changed with
         // the frame, as a key or a scroll changes what shows.
@@ -879,11 +1041,12 @@ impl<V: AppView + 'static> State<V> {
         }
     }
 
-    /// Two buffers of `size` pixels.
+    /// Two buffers of `size` pixels, for buffer scale `scale`.
     fn make_buffers(
         &self,
         qh: &QueueHandle<Self>,
         (width, height): (u32, u32),
+        scale: u32,
     ) -> Result<Buffers, WindowError> {
         if width == 0 || height == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "window has no size").into());
@@ -920,7 +1083,9 @@ impl<V: AppView + 'static> State<V> {
             pool,
             handles,
             busy: [false; 2],
+            stale: Stale::new(Rect::new_clamped(0, 0, stride / 4, rows)),
             size: (width, height),
+            scale,
         })
     }
 }
@@ -1462,6 +1627,92 @@ delegate_noop!(@<V: AppView + 'static> State<V>: ignore wp_cursor_shape_device_v
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `width` by `height` frame of one opaque gray.
+    fn frame(width: u32, height: u32, gray: u8) -> Pixmap {
+        let mut frame = Pixmap::new(width, height).expect("frame");
+        frame.fill(tiny_skia::Color::from_rgba8(gray, gray, gray, 255));
+        frame
+    }
+
+    /// Sets the pixel at `x`, `y` to an opaque color.
+    fn paint(frame: &mut Pixmap, x: usize, y: usize, rgb: [u8; 3]) {
+        let at = (y * usize::try_from(frame.width()).expect("width") + x) * 4;
+        frame.data_mut()[at..at + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+
+    /// `frame` as the compositor reads it: little-endian ARGB words.
+    fn shm_bytes(frame: &Pixmap) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let whole = changed_rect(None, frame).expect("whole");
+        let mut shm = vec![0; frame.data().len()];
+        write_rect(frame, whole, &mut bytes, |offset, data| {
+            let offset = usize::try_from(offset).expect("offset");
+            shm[offset..offset + data.len()].copy_from_slice(data);
+            Ok(())
+        })
+        .expect("written");
+        shm
+    }
+
+    #[test]
+    fn a_repaint_that_changes_nothing_damages_nothing() {
+        let shown = frame(64, 48, 200);
+        assert_eq!(changed_rect(Some(&shown), &shown.clone()), None);
+    }
+
+    #[test]
+    fn a_small_change_damages_only_the_pixels_it_changed() {
+        let shown = frame(64, 48, 200);
+        let mut next = shown.clone();
+        paint(&mut next, 5, 3, [0, 0, 0]);
+        paint(&mut next, 9, 3, [255, 0, 0]);
+        assert_eq!(changed_rect(Some(&shown), &next), Rect::new(5, 3, 5, 1));
+
+        paint(&mut next, 2, 10, [0, 0, 255]);
+        assert_eq!(changed_rect(Some(&shown), &next), Rect::new(2, 3, 8, 8));
+    }
+
+    #[test]
+    fn a_first_frame_or_a_new_size_damages_the_whole_buffer() {
+        let small = frame(64, 48, 200);
+        let large = frame(80, 48, 200);
+        assert_eq!(changed_rect(None, &small), Rect::new(0, 0, 64, 48));
+        assert_eq!(changed_rect(Some(&small), &large), Rect::new(0, 0, 80, 48));
+    }
+
+    #[test]
+    fn each_buffer_holds_every_frame_shown_from_it() {
+        let (width, height) = (32, 24);
+        let mut slots = [vec![0xAB; 32 * 24 * 4], vec![0xCD; 32 * 24 * 4]];
+        let mut stale = Stale::new(Rect::new_clamped(0, 0, width, height));
+        let mut shown: Option<Pixmap> = None;
+        let mut next = frame(32, 24, 120);
+        let mut bytes = Vec::new();
+        // Alternating buffers, and the same one twice as when the other is
+        // still held, each frame changing a different corner.
+        for (step, slot) in [0, 1, 1, 0, 1, 0, 0, 1].into_iter().enumerate() {
+            let step_u8 = u8::try_from(step).expect("step");
+            paint(&mut next, step * 3, step * 2, [step_u8 * 30, 10, 90]);
+            paint(&mut next, 31 - step, 23 - step, [10, step_u8 * 20, 40]);
+            let changed = changed_rect(shown.as_ref(), &next);
+            if let Some(write) = stale.show(slot, changed) {
+                let target = &mut slots[slot];
+                write_rect(&next, write, &mut bytes, |offset, data| {
+                    let offset = usize::try_from(offset).expect("offset");
+                    target[offset..offset + data.len()].copy_from_slice(data);
+                    Ok(())
+                })
+                .expect("written");
+            }
+            assert_eq!(
+                slots[slot],
+                shm_bytes(&next),
+                "buffer {slot} at step {step}"
+            );
+            shown = Some(next.clone());
+        }
+    }
 
     #[test]
     fn what_another_app_hands_over_is_read_whole_or_not_at_all() {

@@ -71,6 +71,8 @@ pub(crate) struct App {
     pub(crate) keyboard_serial: u32,
     pub(crate) configured: Option<(i32, i32)>,
     pub(crate) states: Vec<u32>,
+    /// What the compositor said its window management does.
+    pub(crate) capabilities: Vec<u32>,
     pub(crate) closed: bool,
     pub(crate) decoration: Option<zxdg_toplevel_decoration_v1::Mode>,
     pub(crate) pointer: Vec<PointerEvent>,
@@ -167,6 +169,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
             } => {
                 app.configured = Some((width, height));
                 app.states = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| u32::from_ne_bytes(*bytes))
+                    .collect();
+            }
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                app.capabilities = capabilities
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -467,7 +477,7 @@ impl Client {
         let qh = queue.handle();
         let compositor = globals.bind(&qh, 4..=6, ()).expect("wl_compositor");
         let shm = globals.bind(&qh, 1..=1, ()).expect("wl_shm");
-        let wm_base = globals.bind(&qh, 1..=3, ()).expect("xdg_wm_base");
+        let wm_base = globals.bind(&qh, 1..=6, ()).expect("xdg_wm_base");
         let decorations = globals.bind(&qh, 1..=1, ()).expect("decorations");
         let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=8, ()).expect("wl_seat");
         let _output: wl_output::WlOutput = globals.bind(&qh, 2..=4, ()).expect("wl_output");

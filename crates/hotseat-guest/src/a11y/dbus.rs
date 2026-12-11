@@ -714,32 +714,85 @@ impl Connection {
         signature: &str,
         body: Vec<u8>,
     ) -> Result<Message> {
-        let serial = self.next_serial;
-        self.next_serial = self.next_serial.wrapping_add(1).max(1);
-        let mut call = Message::call(destination, path, interface, member, signature, body);
-        call.serial = serial;
-        self.write(&call.encode())?;
-        loop {
+        self.send(Message::call(
+            destination,
+            path,
+            interface,
+            member,
+            signature,
+            body,
+        ))
+    }
+
+    /// Sends `call`, a [`Message::call`], and waits for its answer, as
+    /// [`Connection::call`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::call`].
+    pub fn send(&mut self, call: Message) -> Result<Message> {
+        self.send_all(vec![call])?
+            .pop()
+            .ok_or(DbusError::Protocol("a call went unanswered"))?
+    }
+
+    /// Sends every one of `calls` at once, each a [`Message::call`], then
+    /// waits for all their answers, skipping the signals between them: the
+    /// bus and the peers work through them while earlier answers travel
+    /// back, rather than one round trip after another. Answers come in the
+    /// order called, each [`DbusError::Remote`] when its peer answered with
+    /// an error.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::open`], when the connection fails: then no call is
+    /// answered.
+    pub fn send_all(&mut self, calls: Vec<Message>) -> Result<Vec<Result<Message>>> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut serials = Vec::with_capacity(calls.len());
+        let mut bytes = Vec::new();
+        for mut call in calls {
+            call.serial = self.next_serial;
+            self.next_serial = self.next_serial.wrapping_add(1).max(1);
+            serials.push(call.serial);
+            bytes.extend(call.encode());
+        }
+        self.write(&bytes)?;
+        let mut answers: Vec<Option<Result<Message>>> = serials.iter().map(|_| None).collect();
+        let mut waiting = serials.len();
+        while waiting > 0 {
             let message = self.next_message()?;
-            if message.reply_serial != Some(serial) {
+            let Some(answer) = message
+                .reply_serial
+                .and_then(|serial| serials.iter().position(|&sent| sent == serial))
+                .and_then(|index| answers.get_mut(index))
+                .filter(|answer| answer.is_none())
+            else {
                 continue;
-            }
-            match message.kind {
-                Kind::Return => return Ok(message),
+            };
+            *answer = match message.kind {
+                Kind::Return => Some(Ok(message)),
                 Kind::Error => {
                     let detail = if message.signature.starts_with('s') {
                         message.reader().string().unwrap_or_default()
                     } else {
                         String::new()
                     };
-                    return Err(DbusError::Remote {
+                    Some(Err(DbusError::Remote {
                         name: message.error_name.unwrap_or_default(),
                         message: detail,
-                    });
+                    }))
                 }
-                Kind::Call | Kind::Signal => {}
-            }
+                Kind::Call | Kind::Signal => continue,
+            };
+            waiting -= 1;
         }
+        Ok(answers
+            .into_iter()
+            .map(|answer| answer.unwrap_or(Err(DbusError::Protocol("a call went unanswered"))))
+            .collect())
     }
 
     fn next_message(&mut self) -> Result<Message> {
@@ -936,5 +989,94 @@ mod tests {
         other[2] = 0x02;
         let (decoded, _) = Message::decode(&other).expect("valid").expect("whole");
         assert!(!decoded.no_reply_expected);
+    }
+
+    #[test]
+    fn send_all_handles_empty_out_of_order_signals_errors_and_duplicate_serials() {
+        let (client, mut server) = UnixStream::pair().expect("socketpair");
+        let mut connection = Connection {
+            stream: client,
+            received: Vec::new(),
+            next_serial: 1,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        assert!(connection.send_all(Vec::new()).expect("empty").is_empty());
+
+        let calls = vec![
+            Message::call("d", "/p", "i.f", "First", "", Vec::new()),
+            Message::call("d", "/p", "i.f", "Second", "", Vec::new()),
+            Message::call("d", "/p", "i.f", "Third", "", Vec::new()),
+        ];
+        let responder = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut decoded = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while decoded.len() < 3 {
+                let n = server.read(&mut chunk).expect("reads calls");
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some((msg, used)) = Message::decode(&buf).expect("valid call") {
+                    buf.drain(..used);
+                    decoded.push(msg);
+                }
+            }
+            // Send interleaved signal, out-of-order reply for 3rd, error for 2nd,
+            // duplicate reply for 3rd (must be ignored), then reply for 1st.
+            let mut signal = Message::signal("/p", "i.f", "Noise", "", Vec::new());
+            signal.serial = 100;
+            let mut reply3 = Message::method_return(&decoded[2], "s", {
+                let mut w = Writer::default();
+                w.string("three");
+                w.buf
+            });
+            reply3.serial = 101;
+            let mut err2 = Message::error_reply(&decoded[1], "e.Boom", "bad second");
+            err2.serial = 102;
+            let mut dup3 = Message::method_return(&decoded[2], "s", {
+                let mut w = Writer::default();
+                w.string("duplicate");
+                w.buf
+            });
+            dup3.serial = 103;
+            let mut reply1 = Message::method_return(&decoded[0], "s", {
+                let mut w = Writer::default();
+                w.string("one");
+                w.buf
+            });
+            reply1.serial = 104;
+            for msg in [signal, reply3, err2, dup3, reply1] {
+                server.write_all(&msg.encode()).expect("writes reply");
+            }
+            // Keep the peer open until the client finishes reading and drops
+            // its end (macOS rejects `SO_RCVTIMEO` on a peer-closed socket).
+            let _ = server.read(&mut [0; 1]);
+        });
+
+        let results = connection.send_all(calls).expect("send_all");
+        drop(connection);
+        responder.join().expect("responder");
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results[0]
+                .as_ref()
+                .expect("first ok")
+                .reader()
+                .string()
+                .expect("s"),
+            "one"
+        );
+        assert!(matches!(
+            &results[1],
+            Err(DbusError::Remote { name, message }) if name == "e.Boom" && message == "bad second"
+        ));
+        assert_eq!(
+            results[2]
+                .as_ref()
+                .expect("third ok")
+                .reader()
+                .string()
+                .expect("s"),
+            "three"
+        );
     }
 }

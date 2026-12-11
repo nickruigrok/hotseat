@@ -405,11 +405,14 @@ impl State {
             self.cursor_dirty = true;
         }
         let time = self.time();
+        let minimized = self.minimized_window_of(&id);
         for callback in std::mem::take(&mut pending.frame) {
-            if self.frame_callbacks.len() < MAX_FRAME_CALLBACKS {
-                self.frame_callbacks.push(callback);
-            } else {
+            if self.frame_callbacks.len() + self.held_callbacks.len() >= MAX_FRAME_CALLBACKS {
                 callback.done(time);
+            } else if let Some(window) = minimized {
+                self.held_callbacks.push((window, callback));
+            } else {
+                self.frame_callbacks.push(callback);
             }
         }
 
