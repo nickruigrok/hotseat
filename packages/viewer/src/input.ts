@@ -38,12 +38,18 @@ const clamp = (value: number, min: number, max: number): number =>
 export const seatPoint = (
   canvas: HTMLCanvasElement,
   seat: Viewport | null,
+  event: MouseEvent
+): SeatPoint | null => pointIn(canvas.getBoundingClientRect(), seat, event);
+
+/** Where a pointer event is on the Seat's screen, for a canvas at `rect`. */
+const pointIn = (
+  rect: DOMRect,
+  seat: Viewport | null,
   { clientX, clientY }: MouseEvent
 ): SeatPoint | null => {
   if (!seat || seat.width === 0 || seat.height === 0) {
     return null;
   }
-  const rect = canvas.getBoundingClientRect();
   const x = Math.floor(((clientX - rect.left) / rect.width) * seat.width);
   const y = Math.floor(((clientY - rect.top) / rect.height) * seat.height);
   // A canvas the page doesn't show has no positions.
@@ -76,6 +82,11 @@ export interface ForwardedInput {
   shiftHeld: () => boolean;
   /** Sends the move or scroll queued for the next frame now. */
   flush: () => void;
+  /**
+   * Where the pointer last moved on the Seat's screen, driving or not,
+   * where pasted files drop.
+   */
+  lastPoint: () => SeatPoint;
 }
 
 type QueuedMove = Extract<InputEvent, { kind: "pointer_move" }>;
@@ -133,15 +144,29 @@ export const forwardInput = (
     canvas.tabIndex = 0;
   }
 
-  const pointOf = (event: MouseEvent): SeatPoint | null =>
-    seatPoint(canvas, viewport(), event);
-
   const view = canvas.ownerDocument.defaultView;
   let queued: Queued | null = null;
   /** The frame that ends the current one's quiet time, while one is armed. */
   let frame: number | null = null;
+  /**
+   * The canvas's box, kept while a frame is armed: a fast pointer or a
+   * touchpad sends many events a frame, and the box may move or change size
+   * between frames without an event of its own to say so.
+   */
+  let box: DOMRect | null = null;
+  const boxOf = (): DOMRect => {
+    const read = box ?? canvas.getBoundingClientRect();
+    if (frame !== null) {
+      box = read;
+    }
+    return read;
+  };
+  const pointOf = (event: MouseEvent): SeatPoint | null =>
+    pointIn(boxOf(), viewport(), event);
+  let lastMove: SeatPoint = { x: 0, y: 0 };
   /** Drops the queued movement and its frame. */
   const drop = (): void => {
+    box = null;
     if (frame !== null) {
       view?.cancelAnimationFrame(frame);
       frame = null;
@@ -172,6 +197,7 @@ export const forwardInput = (
    */
   const tick = (): void => {
     frame = null;
+    box = null;
     if (!queued) {
       return;
     }
@@ -225,13 +251,12 @@ export const forwardInput = (
    * A touchpad scrolls in pixels, scaled to the Seat's screen so its page
    * moves with the fingers; a wheel in 120ths of a notch.
    */
-  const scroll = (event: WheelEvent, point: SeatPoint): void => {
+  const scroll = (event: WheelEvent, point: SeatPoint, width: number): void => {
     const continuous = event.deltaMode === PIXEL_MODE;
     if (continuous !== rest.continuous) {
       Object.assign(rest, { continuous, x: 0, y: 0 });
     }
     const seat = viewport();
-    const { width } = canvas.getBoundingClientRect();
     const scale = continuous
       ? (seat?.width ?? width) / width
       : (NOTCH_PARTS[event.deltaMode] ?? 0);
@@ -297,6 +322,7 @@ export const forwardInput = (
     "pointermove",
     (event) => {
       const point = pointOf(event);
+      lastMove = point ?? lastMove;
       if (!point || !driving()) {
         return;
       }
@@ -353,12 +379,13 @@ export const forwardInput = (
   canvas.addEventListener(
     "wheel",
     (event) => {
-      const point = pointOf(event);
+      const rect = boxOf();
+      const point = pointIn(rect, viewport(), event);
       if (!point || !driving()) {
         return;
       }
       event.preventDefault();
-      scroll(event, point);
+      scroll(event, point, rect.width);
     },
     { passive: false, signal }
   );
@@ -416,6 +443,7 @@ export const forwardInput = (
   return {
     controlHeld: () => held.has("ControlLeft") || held.has("ControlRight"),
     flush,
+    lastPoint: () => lastMove,
     shiftHeld: () => held.has("ShiftLeft") || held.has("ShiftRight"),
     forget: () => {
       held.clear();

@@ -20,15 +20,13 @@ import type {
   StreamFrame,
 } from "./types.ts";
 import { unreachable } from "./unreachable.ts";
-import { Writer } from "./writer.ts";
+import { HEADER_LENGTH, Writer } from "./writer.ts";
 
 /** The largest payload a frame may carry: 16 MiB. */
 export const MAX_PAYLOAD_LENGTH = 16 * 1024 * 1024;
 
 /** The most paths one `file_drop` frame carries. */
 export const MAX_DROP_PATHS = 64;
-
-const HEADER_LENGTH = 5;
 
 /** Each frame type's tag, its first byte. */
 export const FRAME_TAGS = {
@@ -237,19 +235,15 @@ const encodePayload = (frame: StreamFrame, w: Writer): void => {
 
 /** Encodes a frame, header included. Throws a {@link ProtocolError}. */
 export const encodeFrame = (frame: StreamFrame): Uint8Array<ArrayBuffer> => {
-  const payload = new Writer();
-  encodePayload(frame, payload);
-  if (payload.length > MAX_PAYLOAD_LENGTH) {
+  const writer = new Writer();
+  encodePayload(frame, writer);
+  if (writer.length > MAX_PAYLOAD_LENGTH) {
     throw new ProtocolError(
       "payload_too_large",
-      `payload of ${payload.length} bytes exceeds the ${MAX_PAYLOAD_LENGTH}-byte limit`
+      `payload of ${writer.length} bytes exceeds the ${MAX_PAYLOAD_LENGTH}-byte limit`
     );
   }
-  const out = new Writer();
-  out.u8(FRAME_TAGS[frame.type], "tag");
-  out.u32(payload.length, "length");
-  out.bytes(payload.toBytes());
-  return out.toBytes();
+  return writer.frame(FRAME_TAGS[frame.type]);
 };
 
 const decodeCursor = (r: Reader): StreamFrame => {
@@ -394,6 +388,10 @@ const decodePayload = (type: StreamFrame["type"], r: Reader): StreamFrame => {
  * it took, so a byte stream can be read frame by frame. Throws a
  * {@link ProtocolError}; its code is `incomplete` when `bytes` ends before
  * the frame does.
+ *
+ * Binary payload fields (`webp`, `h264`, `opus`, `pixels`, `data`) are
+ * zero-copy views into `bytes`; callers that reuse the backing buffer must
+ * copy any payload they retain.
  */
 export const decodeFrame = (
   bytes: Uint8Array

@@ -70,6 +70,9 @@ const INDEX_RECORD: usize = 16;
 const TAP_QUEUE: usize = 512;
 /// The most sample entries (screen sizes) one replay holds.
 const MAX_SAMPLE_ENTRIES: usize = 256;
+/// Recorded bytes that make the spool write them at once rather than wait
+/// for the rest of a batch.
+const FLUSH_BYTES: usize = 64 * 1024;
 /// Bytes read from the spool at a time when serving a replay.
 const READ_CHUNK: usize = 256 * 1024;
 /// The longest parameter set kept.
@@ -107,8 +110,8 @@ pub enum ReplayError {
 /// One frame on its way to the spool.
 #[derive(Debug)]
 enum Tapped {
-    Video { ts_us: u64, h264: Vec<u8> },
-    Audio { ts_us: u64, opus: Vec<u8> },
+    Video { ts_us: u64, h264: Bytes },
+    Audio { ts_us: u64, opus: Bytes },
     Viewport { width: u16, height: u16 },
 }
 
@@ -150,6 +153,17 @@ impl ReplayTap {
         self.record_at(frame, Instant::now());
     }
 
+    /// Records a video frame's H.264 access unit, as its `Video` frame
+    /// carries it, without copying it.
+    pub fn video(&self, ts_us: u64, h264: Bytes) {
+        self.send(Tapped::Video { ts_us, h264 }, Instant::now());
+    }
+
+    /// Records an audio frame's Opus packet without copying it.
+    pub fn audio(&self, ts_us: u64, opus: Bytes) {
+        self.send(Tapped::Audio { ts_us, opus }, Instant::now());
+    }
+
     /// Ends the connection's segment now: the replay's time stops here
     /// until a later connection starts the next one. Only the first call
     /// counts.
@@ -163,14 +177,24 @@ impl ReplayTap {
 
     fn record_at(&self, frame: StreamFrame, at: Instant) {
         let packet = match frame {
-            StreamFrame::Video { ts_us, h264, .. } => Tapped::Video { ts_us, h264 },
-            StreamFrame::Audio { ts_us, opus } => Tapped::Audio { ts_us, opus },
+            StreamFrame::Video { ts_us, h264, .. } => Tapped::Video {
+                ts_us,
+                h264: Bytes::from(h264),
+            },
+            StreamFrame::Audio { ts_us, opus } => Tapped::Audio {
+                ts_us,
+                opus: Bytes::from(opus),
+            },
             StreamFrame::Config { viewport, .. } => Tapped::Viewport {
                 width: viewport.width,
                 height: viewport.height,
             },
             _ => return,
         };
+        self.send(packet, at);
+    }
+
+    fn send(&self, packet: Tapped, at: Instant) {
         let gap = self.gap.load(Ordering::Relaxed);
         let message = TapMessage::Frame {
             segment: Arc::clone(&self.segment),
@@ -309,10 +333,15 @@ fn remove_dir(dir: &Path) {
 }
 
 /// The spool thread: appends what the taps send until every tap and the
-/// recorder are gone.
+/// recorder are gone, everything waiting at once in one write.
 fn write_spool(mut receiver: mpsc::Receiver<TapMessage>, spool: &Mutex<Spool>) {
     while let Some(message) = receiver.blocking_recv() {
-        lock(spool).take(message);
+        let mut spool = lock(spool);
+        spool.take(message);
+        while let Ok(message) = receiver.try_recv() {
+            spool.take(message);
+        }
+        spool.flush(Instant::now());
     }
 }
 
@@ -343,11 +372,16 @@ struct Clock {
 
 #[derive(Debug)]
 struct Spool {
-    /// Written at the end of what is recorded, unbuffered: a failed write
-    /// leaves only bytes past it, which nothing reads.
+    /// Written at the end of what is recorded, a batch at a time: a failed
+    /// write leaves only bytes past what was written before, which nothing
+    /// reads.
     samples: File,
     index: File,
-    /// Bytes of samples and index records written, in step.
+    /// Samples and index records recorded but not yet written, the end of
+    /// what `samples_len` and `entries` count.
+    pending_samples: Vec<u8>,
+    pending_index: Vec<u8>,
+    /// Bytes of samples and index records recorded, in step.
     samples_len: u64,
     entries: u64,
     limit: u64,
@@ -368,6 +402,10 @@ struct Spool {
     awaiting_keyframe: bool,
     /// The latest sample time in the replay, in microseconds.
     end_us: u64,
+    /// `end_us` at the last completed flush, restored if a batch write fails.
+    flushed_end_us: u64,
+    /// The video sample being made, kept to be made again in place.
+    avcc: Vec<u8>,
 }
 
 impl Spool {
@@ -383,6 +421,8 @@ impl Spool {
         Ok(Self {
             samples: open("samples")?,
             index: open("index")?,
+            pending_samples: Vec::new(),
+            pending_index: Vec::new(),
             samples_len: 0,
             entries: 0,
             limit,
@@ -395,6 +435,8 @@ impl Spool {
             held_us: 0,
             awaiting_keyframe: true,
             end_us: 0,
+            flushed_end_us: 0,
+            avcc: Vec::new(),
         })
     }
 
@@ -405,6 +447,7 @@ impl Spool {
     fn take(&mut self, message: TapMessage) {
         let (segment, gap, at, packet) = match message {
             TapMessage::Flush(done) => {
+                self.flush(Instant::now());
                 let _ = done.send(());
                 return;
             }
@@ -468,7 +511,15 @@ impl Spool {
         if self.stopped_us.is_some() {
             return;
         }
-        let mut avcc = Vec::with_capacity(h264.len() + 16);
+        let mut avcc = std::mem::take(&mut self.avcc);
+        avcc.clear();
+        self.video_sample(ts_us, h264, at, &mut avcc);
+        self.avcc = avcc;
+    }
+
+    /// Records one access unit, made into its length-prefixed sample in
+    /// `avcc`.
+    fn video_sample(&mut self, ts_us: u64, h264: &[u8], at: Instant, avcc: &mut Vec<u8>) {
         let mut sps = None;
         let mut pps = None;
         let mut idr = false;
@@ -520,7 +571,7 @@ impl Spool {
         let replay_us = clock
             .base
             .saturating_add(ts_us.saturating_sub(clock.origin));
-        if self.append(TRACK_VIDEO, idr, config, &avcc, replay_us, at) {
+        if self.append(TRACK_VIDEO, idr, config, avcc, replay_us, at) {
             self.awaiting_keyframe = false;
             clock.last_us = replay_us;
             clock.last_at = at;
@@ -605,26 +656,48 @@ impl Spool {
         record[2..4].copy_from_slice(&config.to_be_bytes());
         record[4..8].copy_from_slice(&size.to_be_bytes());
         record[8..16].copy_from_slice(&at.to_be_bytes());
-        let written = self
-            .samples
-            .write_all_at(data, self.samples_len)
-            .and_then(|()| {
-                let at = self.entries.saturating_mul(INDEX_RECORD as u64);
-                self.index.write_all_at(&record, at)
-            });
-        if let Err(error) = written {
-            tracing::warn!(%error, "writing a replay spool failed; recording stops");
-            self.stop(arrived);
-            return false;
-        }
+        self.pending_samples.extend_from_slice(data);
+        self.pending_index.extend_from_slice(&record);
         self.samples_len += u64::from(size);
         self.entries += 1;
         self.end_us = self.end_us.max(at);
+        self.pending_samples.len() < FLUSH_BYTES || self.flush(arrived)
+    }
+
+    /// Writes what is recorded but not yet written; false when that fails,
+    /// which stops recording at `at`, by the host's clock, keeping only what
+    /// was written before.
+    fn flush(&mut self, at: Instant) -> bool {
+        let pending_entries = (self.pending_index.len() / INDEX_RECORD) as u64;
+        if pending_entries == 0 {
+            return true;
+        }
+        let samples_at = self.samples_len - self.pending_samples.len() as u64;
+        let entries_at = self.entries - pending_entries;
+        let written = self
+            .samples
+            .write_all_at(&self.pending_samples, samples_at)
+            .and_then(|()| {
+                let index_at = entries_at.saturating_mul(INDEX_RECORD as u64);
+                self.index.write_all_at(&self.pending_index, index_at)
+            });
+        self.pending_samples.clear();
+        self.pending_index.clear();
+        if let Err(error) = written {
+            tracing::warn!(%error, "writing a replay spool failed; recording stops");
+            self.samples_len = samples_at;
+            self.entries = entries_at;
+            self.end_us = self.flushed_end_us;
+            self.stop(at);
+            return false;
+        }
+        self.flushed_end_us = self.end_us;
         true
     }
 
     /// What is recorded by `now`, with its own handle on the samples.
-    fn snapshot(&self, now: Instant) -> Result<Recorded, ReplayError> {
+    fn snapshot(&mut self, now: Instant) -> Result<Recorded, ReplayError> {
+        self.flush(now);
         let len = usize::try_from(self.entries)
             .ok()
             .and_then(|entries| entries.checked_mul(INDEX_RECORD))
@@ -684,32 +757,30 @@ impl Spool {
 /// The NAL units of an Annex-B byte stream, without their start codes or
 /// the zero bytes that may trail them.
 fn annex_b_units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= stream.len() {
-        if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .map(|&next| next - 3)
-        .chain(std::iter::once(stream.len()))
-        .collect();
-    starts
-        .into_iter()
-        .zip(ends)
-        .filter_map(move |(start, end)| {
-            let mut unit = stream.get(start..end)?;
-            while let [rest @ .., 0] = unit {
-                unit = rest;
+    let mut rest = start_code(stream).and_then(|at| stream.get(at + 3..));
+    std::iter::from_fn(move || {
+        loop {
+            let current = rest?;
+            let mut unit = if let Some(at) = start_code(current) {
+                rest = current.get(at + 3..);
+                current.get(..at)?
+            } else {
+                rest = None;
+                current
+            };
+            while let [head @ .., 0] = unit {
+                unit = head;
             }
-            (!unit.is_empty()).then_some(unit)
-        })
+            if !unit.is_empty() {
+                return Some(unit);
+            }
+        }
+    })
+}
+
+/// Where the first `00 00 01` start code in `bytes` begins.
+fn start_code(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(3).position(|window| window == [0, 0, 1])
 }
 
 // ---- Parameter sets ---------------------------------------------------------
@@ -1095,38 +1166,38 @@ impl Recorded {
         let ftyp = ftyp();
         let large = self.samples_len > u64::from(u32::MAX) - 8;
         let mdat_header = if large { 16 } else { 8 };
+        let last = video
+            .chunks
+            .iter()
+            .chain(audio.iter().flat_map(|audio| &audio.chunks))
+            .map(|chunk| chunk.offset)
+            .max()
+            .unwrap_or_default();
         // Offsets depend on the `moov`'s size, which depends on whether they
-        // need 64 bits: try 32 first.
+        // need 64 bits: try 32 first, and move them once the size is known.
         let mut wide = false;
-        let header = loop {
-            let probe = moov(&self.configs, &video, audio.as_ref(), 0, wide)?;
-            let base = (ftyp.len() + probe.len() + mdat_header) as u64;
-            let last = video
-                .chunks
-                .iter()
-                .chain(audio.iter().flat_map(|audio| &audio.chunks))
-                .map(|chunk| chunk.offset)
-                .max()
-                .unwrap_or_default();
-            if !wide && base + last > u64::from(u32::MAX) {
+        let (mut moov, base) = loop {
+            let moov = moov(&self.configs, &video, audio.as_ref(), wide)?;
+            let base = (ftyp.len() + moov.bytes.len() + mdat_header) as u64;
+            if !wide && base.saturating_add(last) > u64::from(u32::MAX) {
                 wide = true;
                 continue;
             }
-            let moov = moov(&self.configs, &video, audio.as_ref(), base, wide)?;
-            let mut header = ftyp.clone();
-            header.extend_from_slice(&moov);
-            if large {
-                header.extend_from_slice(&1_u32.to_be_bytes());
-                header.extend_from_slice(b"mdat");
-                header.extend_from_slice(&(self.samples_len + 16).to_be_bytes());
-            } else {
-                let size = u32::try_from(self.samples_len + 8)
-                    .map_err(|_| ReplayError::Invalid("the mdat is too large"))?;
-                header.extend_from_slice(&size.to_be_bytes());
-                header.extend_from_slice(b"mdat");
-            }
-            break header;
+            break (moov, base);
         };
+        moov.rebase(base, wide)?;
+        let mut header = ftyp;
+        header.extend_from_slice(&moov.bytes);
+        if large {
+            header.extend_from_slice(&1_u32.to_be_bytes());
+            header.extend_from_slice(b"mdat");
+            header.extend_from_slice(&(self.samples_len + 16).to_be_bytes());
+        } else {
+            let size = u32::try_from(self.samples_len + 8)
+                .map_err(|_| ReplayError::Invalid("the mdat is too large"))?;
+            header.extend_from_slice(&size.to_be_bytes());
+            header.extend_from_slice(b"mdat");
+        }
         Ok(Replay {
             header: Bytes::from(header),
             samples: self.samples,
@@ -1140,6 +1211,8 @@ struct Boxes {
     out: Vec<u8>,
     open: Vec<usize>,
     overflow: bool,
+    /// Where each chunk offset is in `out`.
+    chunk_offsets: Vec<usize>,
 }
 
 impl Boxes {
@@ -1148,6 +1221,7 @@ impl Boxes {
             out: Vec::new(),
             open: Vec::new(),
             overflow: false,
+            chunk_offsets: Vec::new(),
         }
     }
 
@@ -1203,17 +1277,61 @@ impl Boxes {
         }
     }
 
+    /// A chunk's offset into the samples, to be moved to its place in the
+    /// file by [`Moov::rebase`].
+    fn chunk_offset(&mut self, offset: u64, wide: bool) {
+        self.chunk_offsets.push(self.out.len());
+        self.time(offset, wide);
+    }
+
     fn matrix(&mut self) {
         for value in [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
             self.u32(value);
         }
     }
 
-    fn finish(self) -> Result<Vec<u8>, ReplayError> {
+    fn finish(self) -> Result<Moov, ReplayError> {
         if self.overflow || !self.open.is_empty() {
             return Err(ReplayError::Invalid("a box is larger than 4 GiB"));
         }
-        Ok(self.out)
+        Ok(Moov {
+            bytes: self.out,
+            chunk_offsets: self.chunk_offsets,
+        })
+    }
+}
+
+/// A `moov` whose chunk offsets count from the first sample.
+struct Moov {
+    bytes: Vec<u8>,
+    /// Where each chunk offset is in `bytes`.
+    chunk_offsets: Vec<usize>,
+}
+
+impl Moov {
+    /// Moves every chunk offset `base` bytes on, to where the samples start
+    /// in the file; each is 64 bits when `wide`.
+    fn rebase(&mut self, base: u64, wide: bool) -> Result<(), ReplayError> {
+        const TOO_FAR: ReplayError = ReplayError::Invalid("a chunk offset is past 4 GiB");
+        let width = if wide { 8 } else { 4 };
+        for &at in &self.chunk_offsets {
+            let field = self
+                .bytes
+                .get_mut(at..at + width)
+                .ok_or(ReplayError::Invalid("a chunk offset is out of place"))?;
+            let mut value = [0; 8];
+            value[8 - width..].copy_from_slice(field);
+            let moved = u64::from_be_bytes(value)
+                .checked_add(base)
+                .ok_or(TOO_FAR)?
+                .to_be_bytes();
+            let (high, low) = moved.split_at(8 - width);
+            if high.iter().any(|&byte| byte != 0) {
+                return Err(TOO_FAR);
+            }
+            field.copy_from_slice(low);
+        }
+        Ok(())
     }
 }
 
@@ -1229,15 +1347,14 @@ fn ftyp() -> Vec<u8> {
     boxes.out
 }
 
-/// The `moov`, with chunk offsets `base` bytes into the file, in 64 bits
-/// when `wide`.
+/// The `moov`, with chunk offsets from the first sample, in 64 bits when
+/// `wide`.
 fn moov(
     configs: &[AvcConfig],
     video: &Track,
     audio: Option<&Track>,
-    base: u64,
     wide: bool,
-) -> Result<Vec<u8>, ReplayError> {
+) -> Result<Moov, ReplayError> {
     let video_ms = video.presented(VIDEO_TIMESCALE);
     let audio_ms = audio.map_or(0, |audio| audio.presented(AUDIO_TIMESCALE));
     let movie = video_ms.max(audio_ms);
@@ -1269,11 +1386,10 @@ fn moov(
             height,
         },
         video,
-        base,
         wide,
     );
     if let Some(audio) = audio {
-        track(&mut boxes, &TrackKind::Audio, audio, base, wide);
+        track(&mut boxes, &TrackKind::Audio, audio, wide);
     }
     boxes.end();
     boxes.finish()
@@ -1293,7 +1409,7 @@ enum TrackKind<'a> {
     Audio,
 }
 
-fn track(boxes: &mut Boxes, kind: &TrackKind<'_>, track: &Track, base: u64, wide: bool) {
+fn track(boxes: &mut Boxes, kind: &TrackKind<'_>, track: &Track, wide: bool) {
     let (id, timescale, handler, name): (u32, u32, &[u8; 4], &[u8]) = match kind {
         TrackKind::Video { .. } => (1, VIDEO_TIMESCALE, b"vide", b"VideoHandler\0"),
         TrackKind::Audio => (2, AUDIO_TIMESCALE, b"soun", b"SoundHandler\0"),
@@ -1382,13 +1498,7 @@ fn track(boxes: &mut Boxes, kind: &TrackKind<'_>, track: &Track, base: u64, wide
         }
     }
     boxes.end();
-    sample_tables(
-        boxes,
-        track,
-        base,
-        wide,
-        matches!(kind, TrackKind::Video { .. }),
-    );
+    sample_tables(boxes, track, wide, matches!(kind, TrackKind::Video { .. }));
     boxes.end();
     boxes.end();
     boxes.end();
@@ -1418,7 +1528,7 @@ fn edit_list(boxes: &mut Boxes, edits: &[Edit]) {
     boxes.end();
 }
 
-fn sample_tables(boxes: &mut Boxes, track: &Track, base: u64, wide: bool, sync_table: bool) {
+fn sample_tables(boxes: &mut Boxes, track: &Track, wide: bool, sync_table: bool) {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for &duration in &track.durations {
         match runs.last_mut() {
@@ -1472,7 +1582,7 @@ fn sample_tables(boxes: &mut Boxes, track: &Track, base: u64, wide: bool, sync_t
     boxes.begin_full(if wide { *b"co64" } else { *b"stco" }, 0, 0);
     boxes.u32(u32::try_from(track.chunks.len()).unwrap_or(u32::MAX));
     for chunk in &track.chunks {
-        boxes.time(base + chunk.offset, wide);
+        boxes.chunk_offset(chunk.offset, wide);
     }
     boxes.end();
 }
@@ -1812,6 +1922,7 @@ mod tests {
             while let Ok(message) = self.receiver.try_recv() {
                 self.spool.take(message);
             }
+            self.spool.flush(Instant::now());
         }
 
         /// Frames are dropped, as a full queue drops them.
@@ -1819,7 +1930,7 @@ mod tests {
             self.tap.gap.store(true, Ordering::Relaxed);
         }
 
-        async fn video_samples(&self) -> Vec<Vec<u8>> {
+        async fn video_samples(&mut self) -> Vec<Vec<u8>> {
             let replay = self
                 .spool
                 .snapshot(Instant::now())

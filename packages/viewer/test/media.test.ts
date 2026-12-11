@@ -420,6 +420,33 @@ describe("a Seat's media", () => {
       socket.receive(video(true, 1n));
       expect(viewer.state.connected).toBeTruthy();
     });
+
+    it("lets go of the decoder while the page is hidden and asks for the whole screen once it shows", () => {
+      const decodeImage = vi.fn<typeof createImageBitmap>();
+      vi.stubGlobal("createImageBitmap", decodeImage);
+      const { canvas, socket } = connectedSeat("agent");
+      socket.receive(video(true, 1n));
+      const shown = lastDecoder();
+      const page = canvas.ownerDocument;
+      const hidden = vi.spyOn(page, "hidden", "get").mockReturnValue(true);
+      page.dispatchEvent(new Event("visibilitychange"));
+      socket.receive(video(true, 2n));
+      socket.receive(tile(0, 0));
+
+      // The decoder went, and nothing was decoded or asked for meanwhile.
+      expect([
+        shown.state,
+        FakeDecoder.made.length,
+        decodeImage.mock.calls.length,
+        keyframeRequests(socket),
+      ]).toStrictEqual(["closed", 1, 0, 0]);
+
+      hidden.mockReturnValue(false);
+      page.dispatchEvent(new Event("visibilitychange"));
+      expect(keyframeRequests(socket)).toBe(1);
+      socket.receive(video(true, 3n));
+      expect(chunkTypes(lastDecoder())).toStrictEqual(["key"]);
+    });
   });
 
   describe("Opus audio", () => {

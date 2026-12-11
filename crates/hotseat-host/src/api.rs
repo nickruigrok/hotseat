@@ -38,6 +38,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -55,7 +56,7 @@ use axum::serve::ListenerExt;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use hotseat_proto::{
     ActionData, ActionOutcome, CdpTarget, ControlAction, FrameTag, HostMessage,
     MAX_CDP_MESSAGE_BYTES, MAX_FILE_BYTES, MAX_PAYLOAD_LEN, SeatId, SeatMode, SeatSpec,
@@ -68,8 +69,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Notify;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -77,7 +78,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 
-use crate::guest_conn::{CdpEvent, CdpSession, GuestConn};
+use crate::guest_conn::{CdpEvent, CdpSession, FRAME_BUFFER, GuestConn};
 use crate::manager::SeatManager;
 use crate::tokens::{DEFAULT_TTL_SECONDS, ViewerClaims, ViewerScope};
 use crate::{HostError, viewer_page};
@@ -896,7 +897,7 @@ async fn put_file(
         .is_some_and(|value| value.as_bytes().trim_ascii() == b"*");
     let bytes = state
         .manager
-        .put_file(&id, &path, body.to_vec(), no_replace)
+        .put_file(&id, &path, Vec::from(body), no_replace)
         .await?;
     Ok(Json(json!({ "path": path, "bytes": bytes })).into_response())
 }
@@ -1227,10 +1228,9 @@ async fn stream_session(
         return false;
     }
     let actor = format!("viewer_{}", claims.jti);
-    // Activity restarts the idle clock.
-    let active = Notify::new();
+    let activity = Activity::new();
     let Viewer { socket, expiry } = viewer;
-    let (mut outgoing, mut incoming) = socket.split();
+    let (mut outgoing, incoming) = socket.split();
     let send = async {
         // When it last got the whole screen again for falling behind, and
         // whether it is owed it once more: at most once a
@@ -1238,22 +1238,26 @@ async fn stream_session(
         // can't keep the guest encoding keyframes.
         let mut refreshed: Option<Instant> = None;
         let mut owed = false;
+        // What the stream said instead of a frame while a burst was sent.
+        let mut held: Option<RecvError> = None;
         loop {
-            let due = refreshed.map_or_else(Instant::now, |at| at + KEYFRAME_REQUEST_INTERVAL);
-            let received = tokio::select! {
-                received = frames.recv() => received,
-                () = tokio::time::sleep_until(due), if owed => Err(RecvError::Lagged(0)),
+            // Owed only once refreshed, so the session's start never counts.
+            let due = refreshed.map_or(activity.started, |at| at + KEYFRAME_REQUEST_INTERVAL);
+            let received = if let Some(error) = held.take() {
+                Err(error)
+            } else {
+                tokio::select! {
+                    received = frames.recv() => received,
+                    () = tokio::time::sleep_until(due), if owed => Err(RecvError::Lagged(0)),
+                }
             };
             match received {
                 Ok(frame) if !reaches_viewer(&frame, claims.mode) => {}
                 Ok(frame) => {
-                    let sent = tokio::time::timeout(
-                        VIEWER_SEND_TIMEOUT,
-                        outgoing.send(Message::Binary(frame)),
-                    )
-                    .await;
-                    if !matches!(sent, Ok(Ok(()))) {
-                        return;
+                    let burst = send_burst(&mut outgoing, &mut frames, frame, claims.mode);
+                    match tokio::time::timeout(VIEWER_SEND_TIMEOUT, burst).await {
+                        Ok(Ok(next)) => held = next,
+                        _ => return,
                     }
                 }
                 // Behind: the frames it missed are gone, so it gets the
@@ -1268,53 +1272,138 @@ async fn stream_session(
             }
         }
     };
-    let receive = async {
-        let mut refreshed: Option<Instant> = None;
-        while let Some(Ok(message)) = incoming.next().await {
-            let data = match message {
-                Message::Binary(data) => data,
-                Message::Close(_) => return,
-                _ => continue,
-            };
-            let message = match viewer_frame(&data, claims.mode, &actor) {
-                Some(StreamFrame::RequestKeyframe) => {
-                    if !may_refresh(&mut refreshed) {
-                        continue;
-                    }
-                    HostMessage::Refresh
-                }
-                Some(frame) => {
-                    active.notify_one();
-                    HostMessage::Stream(frame)
-                }
-                None => continue,
-            };
-            if conn.send(&message).await.is_err() {
-                return;
-            }
-        }
-    };
+    let receive = receive_viewer_frames(incoming, conn, claims.mode, &actor, &activity);
     let agent = async {
         while agent_activity.changed().await.is_ok() {
             if conn.mode() == SeatMode::Agent {
-                active.notify_one();
+                activity.note();
             }
         }
-    };
-    let idle = async {
-        while tokio::time::timeout(idle_timeout, active.notified())
-            .await
-            .is_ok()
-        {}
     };
     tokio::select! {
         () = send => false,
         () = receive => false,
         () = agent => false,
-        () = idle => true,
+        () = activity.idle(idle_timeout) => true,
         () = conn.closed() => false,
         () = expired(expiry) => false,
     }
+}
+
+/// Reads incoming viewer WebSocket messages and forwards allowed frames to
+/// the guest, coalescing rate-limited keyframe requests so one still fires
+/// when the cooldown elapses.
+async fn receive_viewer_frames(
+    mut incoming: futures_util::stream::SplitStream<&mut Socket>,
+    conn: &GuestConn,
+    mode: ViewerScope,
+    actor: &str,
+    activity: &Activity,
+) {
+    let mut refreshed: Option<Instant> = None;
+    let mut owed = false;
+    loop {
+        let due = refreshed.map_or(activity.started, |at| at + KEYFRAME_REQUEST_INTERVAL);
+        let next = tokio::select! {
+            message = incoming.next() => message,
+            () = tokio::time::sleep_until(due), if owed => {
+                owed = !may_refresh(&mut refreshed);
+                if !owed && conn.send(&HostMessage::Refresh).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(Ok(message)) = next else {
+            return;
+        };
+        let data = match message {
+            Message::Binary(data) => data,
+            Message::Close(_) => return,
+            _ => continue,
+        };
+        let message = match viewer_frame(&data, mode, actor) {
+            Some(StreamFrame::RequestKeyframe) => {
+                owed = !may_refresh(&mut refreshed);
+                if owed {
+                    continue;
+                }
+                HostMessage::Refresh
+            }
+            Some(frame) => {
+                activity.note();
+                HostMessage::Stream(frame)
+            }
+            None => continue,
+        };
+        if conn.send(&message).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// When a session last saw activity, which restarts its idle clock.
+struct Activity {
+    started: Instant,
+    /// Milliseconds from `started` to the latest activity.
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn note(&self) {
+        let since = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(since, Ordering::Relaxed);
+    }
+
+    /// Resolves once there was no activity for `timeout`. It wakes only
+    /// when that would be so by the latest activity it knew of, not on
+    /// every activity.
+    async fn idle(&self, timeout: Duration) {
+        loop {
+            let last = self.last_ms.load(Ordering::Relaxed);
+            tokio::time::sleep_until(self.started + Duration::from_millis(last) + timeout).await;
+            if self.last_ms.load(Ordering::Relaxed) == last {
+                return;
+            }
+        }
+    }
+}
+
+/// Sends `frame`, and the frames already waiting after it, up to a
+/// buffer's worth, in one write; what the stream said instead of a frame,
+/// if it did, for the caller to take next.
+async fn send_burst<S: Sink<Message> + Unpin>(
+    outgoing: &mut S,
+    frames: &mut broadcast::Receiver<Bytes>,
+    frame: Bytes,
+    scope: ViewerScope,
+) -> Result<Option<RecvError>, S::Error> {
+    outgoing.feed(Message::Binary(frame)).await?;
+    let mut held = None;
+    for _ in 1..FRAME_BUFFER {
+        match frames.try_recv() {
+            Ok(frame) if !reaches_viewer(&frame, scope) => {}
+            Ok(frame) => outgoing.feed(Message::Binary(frame)).await?,
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Lagged(missed)) => {
+                held = Some(RecvError::Lagged(missed));
+                break;
+            }
+            Err(TryRecvError::Closed) => {
+                held = Some(RecvError::Closed);
+                break;
+            }
+        }
+    }
+    outgoing.flush().await?;
+    Ok(held)
 }
 
 /// Whether a frame from the guest goes to a viewer of `scope`: a download
@@ -1440,7 +1529,7 @@ async fn events_session(viewer: &mut Viewer, conn: &GuestConn) {
                                 return;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(TryRecvError::Lagged(_)) => {}
                         Err(_) => return,
                     }
                 }

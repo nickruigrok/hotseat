@@ -234,12 +234,25 @@ export const copyToPage = (mime: string, data: Uint8Array): void => {
   if (mime.toLowerCase().startsWith("text/")) {
     written = clipboard?.writeText?.(new TextDecoder().decode(data));
   } else if (mime === PNG && typeof ClipboardItem !== "undefined") {
-    const image = new Blob([new Uint8Array(data)], { type: PNG });
+    const image = blobOf(data, PNG);
     written = clipboard?.write?.([new ClipboardItem({ [PNG]: image })]);
   }
   written?.catch(() => {
     // No permission, or the page lost focus: the person copies again.
   });
+};
+
+/**
+ * `bytes` as a `Blob` of `type`, without copying them first where they are
+ * a view of an `ArrayBuffer`, as a frame's fields are.
+ */
+export const blobOf = (bytes: Uint8Array, type: string): Blob => {
+  const { buffer, byteOffset, length } = bytes;
+  const part =
+    buffer instanceof ArrayBuffer
+      ? new Uint8Array(buffer, byteOffset, length)
+      : new Uint8Array(bytes);
+  return new Blob([part], { type });
 };
 
 /** Whether this is a Mac, where Command, not Control, pastes. */
@@ -310,9 +323,13 @@ const pngOf = async (image: File): Promise<Uint8Array | null> => {
   }
   try {
     const bitmap = await createImageBitmap(image);
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
-    bitmap.close();
+    let canvas: OffscreenCanvas;
+    try {
+      canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+    } finally {
+      bitmap.close();
+    }
     return await bytesOf(await canvas.convertToBlob({ type: PNG }));
   } catch {
     return null;
@@ -328,6 +345,8 @@ export interface TransferOptions {
   shiftHeld: () => boolean;
   /** Where a pointer event is on the Seat's screen. */
   seatPoint: (event: MouseEvent) => SeatPoint | null;
+  /** Where the pointer last moved on the Seat's screen. */
+  lastPoint: () => SeatPoint;
   send: (frame: StreamFrame) => void;
   /** The Seat's files URL, which uploads go to. */
   files: string;
@@ -353,6 +372,7 @@ export const forwardTransfers = (
     shiftHeld,
     driving: drives,
     seatPoint,
+    lastPoint,
     send,
     files,
     token,
@@ -362,8 +382,6 @@ export const forwardTransfers = (
   const options = { signal };
   // Checked again after every wait: the viewer may have moved to another Seat.
   const driving = (): boolean => !signal.aborted && drives();
-  /** Where the pointer last was on the Seat, where pasted files drop. */
-  let last: SeatPoint = { x: 0, y: 0 };
 
   const sendSafely = (frame: StreamFrame): void => {
     try {
@@ -445,14 +463,6 @@ export const forwardTransfers = (
     }
   };
 
-  canvas.addEventListener(
-    "pointermove",
-    (event) => {
-      last = seatPoint(event) ?? last;
-    },
-    options
-  );
-
   const dragging = (event: DragEvent): boolean =>
     driving() && (event.dataTransfer?.types.includes("Files") ?? false);
   for (const type of ["dragenter", "dragover"] as const) {
@@ -487,7 +497,7 @@ export const forwardTransfers = (
         return;
       }
       event.preventDefault();
-      void drop(seatPoint(event) ?? last, dropped);
+      void drop(seatPoint(event) ?? lastPoint(), dropped);
     },
     options
   );
@@ -505,7 +515,7 @@ export const forwardTransfers = (
       const image = pasted.find((file) => file.type.startsWith("image/"));
       const text = data?.getData("text/plain") ?? "";
       if (pasted.some((file) => !file.type.startsWith("image/"))) {
-        void drop(last, pasted);
+        void drop(lastPoint(), pasted);
       } else if (image) {
         void pasteImage(image, shift);
       } else if (text !== "") {

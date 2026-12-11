@@ -75,9 +75,12 @@ export class Reader {
     return { dpr, height, width };
   }
 
-  /** The bytes left, to the end of the payload. */
+  /**
+   * The bytes left, to the end of the payload: a view of the frame's own
+   * bytes, not a copy.
+   */
   rest(): Uint8Array {
-    const rest = this.#bytes.slice(this.#offset);
+    const rest = this.#bytes.subarray(this.#offset);
     this.#offset = this.#bytes.length;
     return rest;
   }

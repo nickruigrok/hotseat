@@ -14,61 +14,64 @@ const checkInteger = (
   }
 };
 
-/** Writes a frame's fields, refusing values outside their wire type. */
-export class Writer {
-  readonly #chunks: Uint8Array[] = [];
-  #length = 0;
+/** The header before every frame's payload, `[u8 tag][u32 length]`. */
+export const HEADER_LENGTH = 5;
 
+/**
+ * Writes a frame's fields after room for its header, into one buffer that
+ * grows as needed, refusing values outside their wire type.
+ */
+export class Writer {
+  #bytes = new Uint8Array(64);
+  #view = new DataView(this.#bytes.buffer);
+  #end = HEADER_LENGTH;
+
+  /** The payload's length so far. */
   get length(): number {
-    return this.#length;
+    return this.#end - HEADER_LENGTH;
   }
 
   bytes(value: Uint8Array): void {
-    this.#chunks.push(value);
-    this.#length += value.length;
+    // Taken first: taking may grow the buffer.
+    const at = this.#take(value.length);
+    this.#bytes.set(value, at);
   }
 
   u8(value: number, field: string): void {
     checkInteger(value, 0, 0xff, field);
-    this.#number(1, (view) => {
-      view.setUint8(0, value);
-    });
+    const at = this.#take(1);
+    this.#view.setUint8(at, value);
   }
 
   u16(value: number, field: string): void {
     checkInteger(value, 0, 0xff_ff, field);
-    this.#number(2, (view) => {
-      view.setUint16(0, value);
-    });
+    const at = this.#take(2);
+    this.#view.setUint16(at, value);
   }
 
   u32(value: number, field: string): void {
     checkInteger(value, 0, 0xff_ff_ff_ff, field);
-    this.#number(4, (view) => {
-      view.setUint32(0, value);
-    });
+    const at = this.#take(4);
+    this.#view.setUint32(at, value);
   }
 
   i32(value: number, field: string): void {
     checkInteger(value, -0x80_00_00_00, 0x7f_ff_ff_ff, field);
-    this.#number(4, (view) => {
-      view.setInt32(0, value);
-    });
+    const at = this.#take(4);
+    this.#view.setInt32(at, value);
   }
 
   u64(value: bigint, field: string): void {
     if (value < 0n || value > 0xff_ff_ff_ff_ff_ff_ff_ffn) {
       throw new ProtocolError("invalid_value", `${field} is out of range`);
     }
-    this.#number(8, (view) => {
-      view.setBigUint64(0, value);
-    });
+    const at = this.#take(8);
+    this.#view.setBigUint64(at, value);
   }
 
   f32(value: number): void {
-    this.#number(4, (view) => {
-      view.setFloat32(0, value);
-    });
+    const at = this.#take(4);
+    this.#view.setFloat32(at, value);
   }
 
   /** A `u16` byte length, then UTF-8. */
@@ -93,20 +96,27 @@ export class Writer {
     this.f32(viewport.dpr);
   }
 
-  /** Everything written, as one buffer. */
-  toBytes(): Uint8Array<ArrayBuffer> {
-    const out = new Uint8Array(this.#length);
-    let offset = 0;
-    for (const chunk of this.#chunks) {
-      out.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return out;
+  /**
+   * The whole frame, `tag` and the payload's length, then the payload, in a
+   * buffer of its own size.
+   */
+  frame(tag: number): Uint8Array<ArrayBuffer> {
+    this.#view.setUint8(0, tag);
+    this.#view.setUint32(1, this.length);
+    return this.#bytes.slice(0, this.#end);
   }
 
-  #number(size: number, write: (view: DataView) => void): void {
-    const chunk = new Uint8Array(size);
-    write(new DataView(chunk.buffer));
-    this.bytes(chunk);
+  /** Room for `size` more bytes at the end; where they go. */
+  #take(size: number): number {
+    const at = this.#end;
+    const needed = at + size;
+    if (needed > this.#bytes.length) {
+      const grown = new Uint8Array(Math.max(needed, this.#bytes.length * 2));
+      grown.set(this.#bytes.subarray(0, at));
+      this.#bytes = grown;
+      this.#view = new DataView(grown.buffer);
+    }
+    this.#end = needed;
+    return at;
   }
 }

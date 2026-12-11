@@ -17,6 +17,7 @@
 //! The policy changes live: new connections follow it at once, and open
 //! tunnels it no longer allows are cut.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -29,6 +30,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use hotseat_proto::EgressPolicy;
 use http_body_util::{Either, Full};
 use hyper::body::Incoming;
@@ -52,6 +55,11 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long dialing one address may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one dial has before the next address is dialed beside it, as
+/// RFC 8305 recommends.
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+/// How much each direction of a tunnel reads at once.
+const TUNNEL_BUFFER: usize = 64 * 1024;
 /// How long to wait before accepting again after accepting failed, as when
 /// the host is out of file descriptors.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -478,7 +486,9 @@ impl Upstream for SystemUpstream {
     }
 
     async fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
-        TcpStream::connect(address).await
+        let stream = TcpStream::connect(address).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
     }
 }
 
@@ -629,21 +639,56 @@ impl Proxy {
         {
             return Err(forbidden(Some(address.ip())));
         }
-        let mut failure = format!("{host} resolved to no address");
-        for address in addresses {
-            match tokio::time::timeout(CONNECT_TIMEOUT, self.upstream.connect(address)).await {
-                Ok(Ok(stream)) => {
-                    return Ok(Opened {
-                        stream,
-                        target,
-                        ip: address.ip().to_canonical(),
-                    });
-                }
-                Ok(Err(error)) => failure = format!("connecting to {host} ({address}): {error}"),
-                Err(_) => failure = format!("connecting to {host} ({address}) timed out"),
+        let (stream, address) = self.dial(host, addresses).await.map_err(|failure| {
+            Refusal::new(
+                StatusCode::BAD_GATEWAY,
+                failure.unwrap_or_else(|| format!("{host} resolved to no address")),
+            )
+        })?;
+        Ok(Opened {
+            stream,
+            target,
+            ip: address.ip().to_canonical(),
+        })
+    }
+
+    /// Dials `addresses`, all checked already, as Happy Eyeballs does
+    /// (RFC 8305): IPv6 and IPv4 interleaved, the next one starting when
+    /// the last fails or after [`CONNECTION_ATTEMPT_DELAY`], so an address
+    /// that never answers doesn't hold the others up. Up to
+    /// `MAX_CONCURRENT_ATTEMPTS` run at once so large DNS answers bound FD
+    /// use. The first to connect wins and the rest are dropped; otherwise
+    /// why the last one failed.
+    async fn dial(
+        &self,
+        host: &str,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<(TcpStream, SocketAddr), Option<String>> {
+        const MAX_CONCURRENT_ATTEMPTS: usize = 8;
+        let mut pending = interleave(addresses);
+        let mut attempts = FuturesUnordered::new();
+        let mut failure = None;
+        loop {
+            if attempts.len() < MAX_CONCURRENT_ATTEMPTS
+                && let Some(address) = pending.pop_front()
+            {
+                attempts.push(async move {
+                    let result =
+                        tokio::time::timeout(CONNECT_TIMEOUT, self.upstream.connect(address)).await;
+                    (address, result)
+                });
+            }
+            let can_stagger = !pending.is_empty() && attempts.len() < MAX_CONCURRENT_ATTEMPTS;
+            tokio::select! {
+                Some((address, result)) = attempts.next() => match result {
+                    Ok(Ok(stream)) => return Ok((stream, address)),
+                    Ok(Err(error)) => failure = Some(format!("connecting to {host} ({address}): {error}")),
+                    Err(_) => failure = Some(format!("connecting to {host} ({address}) timed out")),
+                },
+                () = tokio::time::sleep(CONNECTION_ATTEMPT_DELAY), if can_stagger => {}
+                else => return Err(failure),
             }
         }
-        Err(Refusal::new(StatusCode::BAD_GATEWAY, failure))
     }
 
     async fn resolve(&self, name: &str, port: u16) -> Result<Vec<SocketAddr>, Refusal> {
@@ -684,6 +729,21 @@ impl Proxy {
             () = until_stopped(self.stopped.clone()) => {}
         }
     }
+}
+
+/// `addresses` with their families alternating, starting with the first
+/// address's, each family in the resolver's order.
+fn interleave(addresses: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
+    let first_is_v6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let (mut first, mut second): (VecDeque<_>, VecDeque<_>) = addresses
+        .into_iter()
+        .partition(|address| address.is_ipv6() == first_is_v6);
+    let mut interleaved = VecDeque::with_capacity(first.len() + second.len());
+    while !first.is_empty() || !second.is_empty() {
+        interleaved.extend(first.pop_front());
+        interleaved.extend(second.pop_front());
+    }
+    interleaved
 }
 
 /// Resolves once the proxy stops.
@@ -820,7 +880,13 @@ async fn tunnel(
                 }
             };
             let mut client = TokioIo::new(upgraded);
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await;
+            let _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut client,
+                &mut stream,
+                TUNNEL_BUFFER,
+                TUNNEL_BUFFER,
+            )
+            .await;
         };
         proxy.while_allowed(join, &target, ip).await;
     });
@@ -910,6 +976,9 @@ mod tests {
 
     /// An address on the public internet (TEST-NET-3).
     const PUBLIC: &str = "203.0.113.10";
+    /// A public IPv6 address whose packets go nowhere: dialing it never
+    /// ends.
+    const BLACKHOLED: &str = "2001:db8::10";
 
     #[test]
     fn deny_blocks_everything() {
@@ -1142,6 +1211,9 @@ mod tests {
 
         async fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
             self.dialed.lock().expect("lock").push(address);
+            if address.ip() == ip(BLACKHOLED) {
+                std::future::pending::<()>().await;
+            }
             TcpStream::connect(self.server).await
         }
     }
@@ -1226,6 +1298,10 @@ mod tests {
                     ("loopback6.example", vec![ip("::1")]),
                     ("ula.example", vec![ip("fd00::1")]),
                     ("mapped.example", vec![ip("::ffff:127.0.0.1")]),
+                    (
+                        "dual.example",
+                        vec![ip(BLACKHOLED), ip("2001:db8::11"), ip(PUBLIC)],
+                    ),
                 ]),
                 server: upstream_server().await,
                 resolved: Mutex::new(Vec::new()),
@@ -1553,6 +1629,38 @@ mod tests {
 
         let (head, _) = harness.connect("other.example:443").await;
         assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_never_answers_doesnt_hold_up_the_next() {
+        let harness = Harness::start(&["dual.example"]).await;
+        // Well inside the dial's own timeout: the IPv4 address starts after
+        // the first attempt's short head start, not after it times out.
+        let (head, mut tunnel) =
+            tokio::time::timeout(CONNECT_TIMEOUT / 2, harness.connect("dual.example:443"))
+                .await
+                .expect("opens before the blackholed dial times out");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(echoes(&mut tunnel).await);
+        // Families alternate: the IPv4 address goes second, ahead of the
+        // other IPv6 one.
+        assert_eq!(
+            harness.dialed(),
+            vec![
+                SocketAddr::new(ip(BLACKHOLED), 443),
+                SocketAddr::new(ip(PUBLIC), 443)
+            ]
+        );
+    }
+
+    #[test]
+    fn interleave_alternates_families_from_the_first() {
+        let addresses = ["2001:db8::1", "2001:db8::2", "2001:db8::3", "203.0.113.1"]
+            .map(|text| SocketAddr::new(ip(text), 443));
+        assert_eq!(
+            Vec::from(interleave(addresses.to_vec())),
+            [addresses[0], addresses[3], addresses[1], addresses[2]]
+        );
     }
 
     #[tokio::test]
