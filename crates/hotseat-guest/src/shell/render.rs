@@ -1435,11 +1435,11 @@ fn draw_scene(
 ) {
     let palette = canvas.palette;
     if wm.is_borderless() {
-        let window = wm.visible_windows().last();
-        if !window.is_some_and(|window| covers(canvas, wm, window)) {
+        let windows: Vec<&Window> = wm.visible_windows().collect();
+        if !windows.iter().any(|window| covers(canvas, wm, window)) {
             canvas.wallpaper();
         }
-        if let Some(window) = window {
+        for window in windows {
             draw_client(canvas, wm, window, 0.0, 0.0);
         }
         draw_overlays(canvas, wm);
@@ -3850,5 +3850,58 @@ mod tests {
         let drawn = renderer.render(&wm, &[]);
         assert_eq!(drawn, vec![Rect::new_clamped(0, 0, 1600, 1200)]);
         assert_matches_full_redraw(&wm, &renderer);
+    }
+
+    #[test]
+    fn borderless_draws_focused_app_behind_quick_look_panel() {
+        let theme = Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+            chrome: Some(hotseat_proto::WindowChrome::Borderless),
+            ..hotseat_proto::ThemeConfig::default()
+        }));
+        let mut wm = WindowManager::new(800, 600, theme, SeatMode::Human);
+        let app_color = ColorU8::from_rgba(20, 120, 210, 255);
+        let panel_color = ColorU8::from_rgba(230, 80, 40, 255);
+        let doc = wm.add_window("Doc");
+        wm.commit_client_buffer(doc, solid_buffer(800, 600, app_color), &[]);
+        let look = wm.add_window("a.png");
+        wm.set_app_id(look, crate::preview_app::APP_ID);
+        let look_rect = wm.window(look).expect("panel").rect();
+        wm.commit_client_buffer(
+            look,
+            solid_buffer(
+                u32::try_from(look_rect.width()).expect("width"),
+                u32::try_from(look_rect.height()).expect("height"),
+                panel_color,
+            ),
+            &[],
+        );
+        // Click outside the panel so the app has focus while the panel stays on top.
+        let now = Instant::now();
+        wm.handle_input(
+            &InputEvent::PointerDown {
+                x: 5,
+                y: 5,
+                button: MouseButton::Left,
+            },
+            now,
+        );
+        wm.handle_input(
+            &InputEvent::PointerUp {
+                x: 5,
+                y: 5,
+                button: MouseButton::Left,
+            },
+            now,
+        );
+        assert_eq!(wm.focused(), Some(doc));
+
+        let mut renderer = ShellRenderer::with_text(&wm, TextRenderer::bitmap()).expect("renderer");
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, 800, 600)]);
+        let frame = renderer.frame();
+        assert_eq!(pixel(frame, 5, 5).demultiply(), app_color);
+        assert_eq!(
+            pixel(frame, look_rect.x() + 10, look_rect.y() + 10).demultiply(),
+            panel_color
+        );
     }
 }
