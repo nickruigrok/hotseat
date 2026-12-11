@@ -8,6 +8,7 @@ import {
 } from "vite-plus/test";
 
 import { encodeFrame } from "../src/frames.ts";
+import { forwardInput } from "../src/input.ts";
 import type { SeatMode } from "../src/types.ts";
 import { FakeSocket } from "./fake-socket.ts";
 import { connectedSeat, sentFrames } from "./seat.ts";
@@ -363,12 +364,13 @@ describe("input from a viewer", () => {
     expect(inputs()).toStrictEqual([{ kind: "pointer_move", x: 4, y: 4 }]);
   });
 
-  it("sends the latest move and a frame's scrolls added up, once a frame and in order", () => {
+  it("sends the first move at once, then the latest move and a frame's scrolls added up at its end, in order", () => {
     const { canvas, inputs } = seatOnPage("human");
     for (const clientX of [12, 14, 16]) {
       pointer(canvas, "pointermove", { clientX, clientY: 20 });
     }
-    expect(inputs()).toStrictEqual([]);
+    // The gesture's first move waits for no frame.
+    expect(inputs()).toStrictEqual([{ kind: "pointer_move", x: 4, y: 0 }]);
     nextFrame();
     // A scroll sends the move queued before it first; a move, the scroll.
     pointer(canvas, "pointermove", { clientX: 18, clientY: 20 });
@@ -376,23 +378,46 @@ describe("input from a viewer", () => {
     canvas.dispatchEvent(wheel({ clientX: 340, clientY: 230, deltaY: 20 }));
     pointer(canvas, "pointermove", { clientX: 20, clientY: 20 });
     nextFrame();
+    // A frame with nothing queued ends the quiet time: the next move goes
+    // at once again.
+    nextFrame();
+    expect(vi.getTimerCount()).toBe(0);
+    pointer(canvas, "pointermove", { clientX: 22, clientY: 20 });
 
     expect(inputs()).toStrictEqual([
+      { kind: "pointer_move", x: 4, y: 0 },
       { kind: "pointer_move", x: 12, y: 0 },
       { kind: "pointer_move", x: 16, y: 0 },
       // At the latest scroll's point.
       { continuous: true, dx: 0, dy: 60, kind: "wheel", x: 660, y: 420 },
       { kind: "pointer_move", x: 20, y: 0 },
+      { kind: "pointer_move", x: 24, y: 0 },
     ]);
-    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("sends a scroll's first turn at once and adds up the rest of its frame", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    const at = { clientX: 330, clientY: 220 };
+    canvas.dispatchEvent(wheel({ ...at, deltaY: 5 }));
+    canvas.dispatchEvent(wheel({ ...at, deltaY: 5 }));
+    canvas.dispatchEvent(wheel({ ...at, deltaY: 5 }));
+    expect(inputs()).toStrictEqual([
+      { continuous: true, dx: 0, dy: 10, kind: "wheel", x: 640, y: 400 },
+    ]);
+    nextFrame();
+
+    expect(inputs().slice(1)).toStrictEqual([
+      { continuous: true, dx: 0, dy: 20, kind: "wheel", x: 640, y: 400 },
+    ]);
   });
 
   it("adds up scrolls only of one kind, within the Seat's range, and drops ones that cancel out", () => {
     const { canvas, inputs } = seatOnPage("human");
     const at = { clientX: 330, clientY: 220 };
+    // Goes at once, and holds the scrolls that follow to the frame's end.
+    pointer(canvas, "pointermove", at);
     canvas.dispatchEvent(wheel({ ...at, deltaX: 5, deltaY: 10 }));
     canvas.dispatchEvent(wheel({ ...at, deltaX: -5, deltaY: -10 }));
-    expect(vi.getTimerCount()).toBe(0);
     // A wheel after a touchpad sends the touchpad's scroll first.
     canvas.dispatchEvent(wheel({ ...at, deltaY: 4 }));
     const line = WheelEvent.DOM_DELTA_LINE;
@@ -403,13 +428,16 @@ describe("input from a viewer", () => {
       canvas.dispatchEvent(wheel({ ...at, deltaMode: line, deltaY }));
     }
     nextFrame();
+    nextFrame();
 
     const point = { kind: "wheel", x: 640, y: 400 } as const;
     expect(inputs()).toStrictEqual([
+      { kind: "pointer_move", x: 640, y: 400 },
       { continuous: true, dx: 0, dy: 8, ...point },
       { continuous: false, dx: 0, dy: 120, ...point },
       { continuous: false, dx: 0, dy: 0x7f_ff_ff_ff, ...point },
     ]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("sends queued movement before a button or a key", () => {
@@ -439,14 +467,48 @@ describe("input from a viewer", () => {
   it("drops queued movement once the person stops driving or the viewer moves on", () => {
     const { canvas, inputs, socket, viewer } = seatOnPage("human");
     pointer(canvas, "pointermove", { clientX: 12, clientY: 22 });
+    pointer(canvas, "pointermove", { clientX: 13, clientY: 23 });
     socket.receive(encodeFrame({ actorId: "a", mode: "agent", type: "mode" }));
     expect(vi.getTimerCount()).toBe(0);
     socket.receive(encodeFrame({ actorId: "a", mode: "human", type: "mode" }));
     pointer(canvas, "pointermove", { clientX: 14, clientY: 24 });
+    pointer(canvas, "pointermove", { clientX: 15, clientY: 25 });
     viewer.close();
     nextFrame();
 
-    expect(inputs()).toStrictEqual([]);
+    // Only each gesture's first move, sent before the queue was dropped.
+    expect(inputs()).toStrictEqual([
+      { kind: "pointer_move", x: 4, y: 4 },
+      { kind: "pointer_move", x: 8, y: 8 },
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("arms no further frame once sending at a frame's end stops the viewer", () => {
+    const canvas = document.createElement("canvas");
+    document.body.append(canvas);
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 640, 400)
+    );
+    const stop = new AbortController();
+    const sent: unknown[] = [];
+    forwardInput(canvas, {
+      driving: () => true,
+      send: (event) => {
+        sent.push(event);
+        // The second send, at the frame's end, ends the connection.
+        if (sent.length === 2) {
+          stop.abort();
+        }
+      },
+      signal: stop.signal,
+      viewport: () => ({ dpr: 1, height: 400, width: 640 }),
+    });
+    pointer(canvas, "pointermove", { clientX: 1, clientY: 1 });
+    pointer(canvas, "pointermove", { clientX: 2, clientY: 2 });
+    nextFrame();
+
+    expect(sent).toHaveLength(2);
     expect(vi.getTimerCount()).toBe(0);
   });
 

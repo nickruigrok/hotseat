@@ -402,10 +402,10 @@ fn pointer_and_keys_reach_the_app_in_surface_coordinates() {
             PointerEvent::Button(0x110, true),
             PointerEvent::Motion(30.0, 40.0),
             PointerEvent::Button(0x110, false),
-            // A notch: 120, and 15 pixels.
+            // A notch: 120, and 10 axis units.
             PointerEvent::Source(wl_pointer::AxisSource::Wheel),
             PointerEvent::Value120(120),
-            PointerEvent::Axis(15.0),
+            PointerEvent::Axis(10.0),
             PointerEvent::Leave,
         ]
     );
@@ -491,7 +491,8 @@ fn a_touchpad_scrolls_pixel_for_pixel_as_a_continuous_source_with_no_momentum_of
     let window = only_window(&seat);
     let (x, y) = at(&window, 30, 40);
     seat.input(InputEvent::PointerMove { x, y });
-    for dy in [3, 7, 1] {
+    // Pixels in axis units of 12, the scale browsers read the axis at.
+    for dy in [36, 84, 12] {
         seat.input(touchpad(x, y, dy));
     }
     // Long after a touchpad's fingers would have lifted: the viewer's
@@ -528,9 +529,9 @@ fn a_touchpad_scroll_goes_to_the_surface_under_the_pointer() {
         wl_output::Transform::Normal,
     );
     let (x, y) = at(&window, 10, 10);
-    seat.input(touchpad(x, y, 3));
+    seat.input(touchpad(x, y, 36));
     let (x, y) = at(&window, 150, 150);
-    seat.input(touchpad(x, y, 5));
+    seat.input(touchpad(x, y, 60));
     client.roundtrip();
     let continuous = PointerEvent::Source(wl_pointer::AxisSource::Continuous);
     assert_eq!(
@@ -554,7 +555,7 @@ fn a_wheel_scrolls_by_notches_and_an_empty_scroll_sends_nothing() {
     let (x, y) = at(&window, 30, 40);
     seat.input(InputEvent::PointerMove { x, y });
     seat.input(touchpad(x, y, 0));
-    seat.input(touchpad(x, y, 3));
+    seat.input(touchpad(x, y, 36));
     seat.input(InputEvent::Wheel {
         x,
         y,
@@ -582,7 +583,7 @@ fn a_wheel_scrolls_by_notches_and_an_empty_scroll_sends_nothing() {
             vec![
                 PointerEvent::Source(wl_pointer::AxisSource::Wheel),
                 PointerEvent::Value120(120),
-                PointerEvent::Axis(15.0),
+                PointerEvent::Axis(10.0),
             ],
         ]
     );

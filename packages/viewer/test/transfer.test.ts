@@ -107,6 +107,13 @@ const key = (
   keysym: number
 ): StreamFrame => ({ event: { code, keysym, kind }, type: "input" });
 
+/** Text put on the Seat's clipboard. */
+const clip = (text: string): StreamFrame => ({
+  data: new TextEncoder().encode(text),
+  mime: "text/plain;charset=utf-8",
+  type: "clipboard",
+});
+
 /** Control+V, as the viewer presses it on the Seat. */
 const CONTROL_V: StreamFrame[] = [
   key("key_down", "ControlLeft", 0xff_e3),
@@ -461,7 +468,7 @@ describe("the clipboard, while a person drives", () => {
       canvas.dispatchEvent(
         new PointerEvent("pointermove", { clientX: 64, clientY: 40 })
       );
-      // The move goes on the next animation frame.
+      // The first move goes at once; the frame ends its quiet time.
       vi.advanceTimersToNextFrame();
     } finally {
       vi.useRealTimers();
@@ -520,6 +527,98 @@ describe("the clipboard, while a person drives", () => {
         ...CONTROL_V,
       ]);
     });
+  });
+
+  it("pastes with Shift as Control+Shift+V, read or native, and a menu's paste without it", async () => {
+    vi.stubGlobal("navigator", { clipboard, platform: "Linux x86_64" });
+    clipboard.read.mockRejectedValue(new Error("denied"));
+    clipboard.readText.mockResolvedValue("read");
+    const { canvas, socket } = seatOnPage("human");
+    const shiftV = { code: "KeyV", ctrlKey: true, key: "V", shiftKey: true };
+    const pasteEvent = (text: string): void => {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      canvas.dispatchEvent(
+        new ClipboardEvent("paste", { cancelable: true, clipboardData: data })
+      );
+    };
+    // The Seat reads Shift from the keys held, so the viewer presses it.
+    const controlShiftV = [
+      key("key_down", "ControlLeft", 0xff_e3),
+      key("key_down", "ShiftLeft", 0xff_e1),
+      key("key_down", "KeyV", 0x56),
+      key("key_up", "KeyV", 0x56),
+      key("key_up", "ShiftLeft", 0xff_e1),
+      key("key_up", "ControlLeft", 0xff_e3),
+    ];
+    // The browser pastes Control+Shift+V itself, firing `paste`, and again
+    // as the key repeats.
+    canvas.dispatchEvent(new KeyboardEvent("keydown", shiftV));
+    pasteEvent("native");
+    canvas.dispatchEvent(
+      new KeyboardEvent("keydown", { ...shiftV, repeat: true })
+    );
+    pasteEvent("again");
+    canvas.dispatchEvent(new KeyboardEvent("keyup", shiftV));
+    // A paste from the page's menu after it presses no Shift.
+    pasteEvent("menu");
+    expect(sent(socket)).toStrictEqual([
+      clip("native"),
+      ...controlShiftV,
+      clip("again"),
+      ...controlShiftV,
+      clip("menu"),
+      ...CONTROL_V,
+    ]);
+
+    // Nor after the canvas lost focus with the keys still down.
+    socket.sent.length = 0;
+    canvas.dispatchEvent(new KeyboardEvent("keydown", shiftV));
+    canvas.dispatchEvent(new FocusEvent("blur"));
+    pasteEvent("menu");
+    expect(sent(socket)).toStrictEqual([clip("menu"), ...CONTROL_V]);
+
+    // Control+Shift+V on a Mac: the viewer reads the clipboard itself.
+    socket.sent.length = 0;
+    vi.stubGlobal("navigator", { clipboard, platform: "MacIntel" });
+    canvas.dispatchEvent(
+      new KeyboardEvent("keydown", { cancelable: true, ...shiftV })
+    );
+    await vi.waitFor(() => {
+      expect(sent(socket)).toStrictEqual([clip("read"), ...controlShiftV]);
+    });
+  });
+
+  it("keeps a Shift the person holds down when it pastes with Shift", () => {
+    const { canvas, socket } = seatOnPage("human");
+    canvas.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        code: "ShiftLeft",
+        key: "Shift",
+        shiftKey: true,
+      })
+    );
+    canvas.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        code: "KeyV",
+        ctrlKey: true,
+        key: "V",
+        shiftKey: true,
+      })
+    );
+    const data = new DataTransfer();
+    data.setData("text/plain", "held");
+    canvas.dispatchEvent(
+      new ClipboardEvent("paste", { cancelable: true, clipboardData: data })
+    );
+    expect(sent(socket)).toStrictEqual([
+      key("key_down", "ShiftLeft", 0xff_e1),
+      clip("held"),
+      key("key_down", "ControlLeft", 0xff_e3),
+      key("key_down", "KeyV", 0x56),
+      key("key_up", "KeyV", 0x56),
+      key("key_up", "ControlLeft", 0xff_e3),
+    ]);
   });
 
   it("keeps a Control the person holds down when it pastes", () => {

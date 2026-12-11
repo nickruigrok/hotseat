@@ -53,6 +53,10 @@ const MAX_SCALE: u32 = 4;
 /// How far one notch of a mouse wheel scrolls, in pixels; a touchpad
 /// scrolls pixel for pixel.
 const WHEEL_NOTCH: f32 = 48.0;
+/// The pixels in one unit of a continuous `wl_pointer.axis`: the
+/// compositor sends a touchpad's pixels divided by this, the scale web
+/// browsers read the axis at.
+const AXIS_PIXELS_PER_UNIT: f32 = 12.0;
 /// The types text is put on the clipboard as.
 const TEXT_MIMES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 /// The types text is pasted from, the best first.
@@ -158,8 +162,10 @@ pub trait AppView {
     fn render(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache, width: u32, height: u32);
     /// The pointer moved, pressed or left.
     fn on_pointer(&mut self, event: PointerEvent) -> bool;
-    /// The wheel turned by `delta` pixels (down is positive) at `x`, `y`.
-    fn on_scroll(&mut self, x: i32, y: i32, delta: f32) -> bool;
+    /// The wheel turned by `delta` pixels (down is positive) at `x`, `y`:
+    /// to glide there when `smooth`, as a wheel's notches do, else to move
+    /// there at once, as a touchpad's already smooth scroll does.
+    fn on_scroll(&mut self, x: i32, y: i32, delta: f32, smooth: bool) -> bool;
     /// A key, by its Linux input code, went down or up with `modifiers`
     /// held (`wl_keyboard`'s depressed modifier mask, and Caps Lock while
     /// it is locked). Returns whether the view took it; Ctrl+V left over
@@ -1139,7 +1145,7 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
                 state.pointer.notched = true;
                 #[expect(clippy::cast_precision_loss, reason = "a wheel turn is a few notches")]
                 let notches = value120 as f32 / 120.0;
-                state.view.on_scroll(x, y, notches * WHEEL_NOTCH)
+                state.view.on_scroll(x, y, notches * WHEEL_NOTCH, true)
             }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
@@ -1150,8 +1156,8 @@ impl<V: AppView + 'static> Dispatch<wl_pointer::WlPointer, ()> for State<V> {
                     clippy::cast_possible_truncation,
                     reason = "a wheel step is a few pixels"
                 )]
-                let delta = value as f32;
-                state.view.on_scroll(x, y, delta)
+                let delta = value as f32 * AXIS_PIXELS_PER_UNIT;
+                state.view.on_scroll(x, y, delta, false)
             }
             wl_pointer::Event::Frame => {
                 state.pointer.notched = false;

@@ -589,6 +589,7 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "crossbeam-channel",
+ "flate2",
  "futures-util",
  "hotseat-proto",
  "image",
@@ -601,6 +602,7 @@ dependencies = [
  "serde",
  "serde_json",
  "swash",
+ "tar",
  "thiserror",
  "tiny-skia",
  "tokio",
@@ -611,6 +613,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-server",
  "x11rb",
+ "zstd",
 ]
 
 [[package]]

@@ -40,8 +40,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use hotseat_proto::{
-    ActionData, CursorImage, GuestMessage, InputEvent, MouseButton, SeatEvent, SeatMode,
-    StreamFrame, Theme, ThemeConfig, Viewport, WindowInfo,
+    ActionData, ColorScheme, CursorImage, GuestMessage, InputEvent, MouseButton, SeatEvent,
+    SeatMode, StreamFrame, Theme, ThemeConfig, Viewport, WindowInfo,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use thiserror::Error;
@@ -97,8 +97,15 @@ const APPS_POLL: Duration = Duration::from_secs(2);
 /// apps' user's login shell is `nologin`.
 const TERMINAL: &str = "foot";
 const TERMINAL_SHELL: &str = "/bin/bash";
-/// A wheel notch's `wl_pointer.axis` distance, as libinput reports it.
-const NOTCH_PIXELS: f64 = 15.0;
+/// A wheel notch's `wl_pointer.axis` distance: 10 units, the scale web
+/// browsers read a notch at.
+const NOTCH_PIXELS: f64 = 10.0;
+/// What a continuous scroll's pixels are divided by for `wl_pointer.axis`.
+/// Chromium reads the axis as 10 units to a 120-pixel notch, 12 pixels a
+/// unit, so pixels sent as they are scroll it 12 times too far; divided,
+/// its page moves pixel for pixel. The built-in apps read it at the same
+/// scale.
+const CONTINUOUS_AXIS_DIVISOR: f64 = 12.0;
 /// How deep popups and subsurfaces may nest before the rest are ignored.
 const MAX_TREE_DEPTH: usize = 16;
 /// The largest client cursor image sent to viewers.
@@ -1573,6 +1580,12 @@ impl Compositor {
     #[must_use]
     pub const fn theme(&self) -> &Theme {
         self.state.wm.theme()
+    }
+
+    /// The desktop's color scheme, as its theme resolves.
+    #[must_use]
+    pub fn color_scheme(&self) -> ColorScheme {
+        self.state.wm.style().scheme
     }
 
     /// Whether an X server runs for X11 apps right now.
@@ -3139,9 +3152,10 @@ fn offset(at: i32, origin: i32) -> f64 {
 }
 
 /// Scrolls the apps behind `pointers` by `dx`, `dy`: pixel for pixel as a
-/// continuous source when `continuous`, which a viewer's touchpad or
-/// Magic Mouse already gave its own momentum, so apps add none; else as a
-/// wheel, by notches of 120.
+/// continuous source when `continuous`, in axis units of
+/// [`CONTINUOUS_AXIS_DIVISOR`] pixels, which a viewer's touchpad or Magic
+/// Mouse already gave its own momentum, so apps add none; else as a wheel,
+/// by notches of 120.
 fn scroll(pointers: &[WlPointer], time: u32, (dx, dy): (i32, i32), continuous: bool) {
     let source = if continuous {
         wl_pointer::AxisSource::Continuous
@@ -3158,7 +3172,7 @@ fn scroll(pointers: &[WlPointer], time: u32, (dx, dy): (i32, i32), continuous: b
         }
         for (axis, delta) in axes.into_iter().filter(|(_, delta)| *delta != 0) {
             if continuous {
-                pointer.axis(time, axis, f64::from(delta));
+                pointer.axis(time, axis, f64::from(delta) / CONTINUOUS_AXIS_DIVISOR);
                 continue;
             }
             if pointer.version() >= 8 {

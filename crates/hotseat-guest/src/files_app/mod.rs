@@ -55,7 +55,9 @@ const CODE: &[&str] = &[
     "htm", "css", "scss", "sh", "bash", "zsh", "c", "h", "cc", "cpp", "hpp", "go", "java", "kt",
     "rb", "php", "swift", "sql", "xml", "lua",
 ];
-const ARCHIVES: &[&str] = &["zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar"];
+const ARCHIVES: &[&str] = &[
+    "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "tzst", "7z", "rar",
+];
 /// Decimal units after bytes, as file sizes are shown.
 const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
 const MONTHS: [&str; 12] = [

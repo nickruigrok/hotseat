@@ -470,10 +470,12 @@ fn it_draws_and_scrolls_long_text_keeping_the_caret_in_view() {
         pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0),
         "draws"
     );
-    assert!(view.on_scroll(100, 100, 120.0));
+    assert!(view.on_scroll(100, 100, 120.0, true));
     view.finish_animations();
     draw(&mut view, (500, 300));
     assert_eq!(view.scroll.offset(), 120);
+    assert!(view.on_scroll(100, 100, -20.0, false));
+    assert_eq!(view.scroll.offset(), 100, "a touchpad moves it at once");
     view.on_key(KEY_END, CONTROL);
     draw(&mut view, (500, 300));
     assert_eq!(
@@ -487,9 +489,9 @@ fn it_draws_and_scrolls_long_text_keeping_the_caret_in_view() {
     draw(&mut view, (500, 300));
     assert!(view.scroll_x > 0, "across to the caret");
     view.set_modifiers(SHIFT);
-    assert!(view.on_scroll(100, 100, -10_000.0));
+    assert!(view.on_scroll(100, 100, -10_000.0, true));
     assert_eq!(view.scroll_x, 0);
-    assert!(!view.on_scroll(9_000, 100, 10.0), "outside");
+    assert!(!view.on_scroll(9_000, 100, 10.0, true), "outside");
     let mut found = TextView::new("abc".to_owned(), false).with_notice("Showing first 256 KB");
     found.open_find();
     let pixmap = draw(&mut found, (400, 200));

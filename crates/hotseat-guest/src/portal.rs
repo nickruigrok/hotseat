@@ -1,0 +1,752 @@
+//! The desktop portal's settings on the apps' session bus: the desktop's
+//! light or dark color scheme, and a signal whenever it changes, so the
+//! browser's own look and its pages' `prefers-color-scheme` follow the
+//! desktop's.
+//!
+//! It serves the scheme twice: as the portal's own
+//! `org.freedesktop.appearance` `color-scheme`, and as GNOME's
+//! `org.gnome.desktop.interface` `color-scheme` and `gtk-theme`, which GTK 3
+//! (and so Chromium) reads through the portal instead when
+//! `GTK_USE_PORTAL=1`.
+//!
+//! It serves on a thread of its own, asleep in `poll` until a call comes
+//! from the bus or the compositor sets another scheme.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use hotseat_proto::ColorScheme;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+use crate::a11y::dbus::{Connection, DbusError, Kind, Message, Reader, Writer};
+
+/// The portal's bus name and object.
+const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const SETTINGS: &str = "org.freedesktop.portal.Settings";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const PEER: &str = "org.freedesktop.DBus.Peer";
+/// The namespaces and keys served.
+const APPEARANCE: &str = "org.freedesktop.appearance";
+const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
+const COLOR_SCHEME: &str = "color-scheme";
+const GTK_THEME: &str = "gtk-theme";
+/// The version of the settings interface served: `ReadOne` came in 2.
+const VERSION: u32 = 2;
+const NOT_FOUND: &str = "org.freedesktop.portal.Error.NotFound";
+const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
+const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+/// How long the bus, started just before, has to come up and take the
+/// portal's name.
+const CONNECT_TIME: Duration = Duration::from_secs(5);
+/// How long to wait between tries while the bus isn't listening yet.
+const CONNECT_RETRY: Duration = Duration::from_millis(20);
+/// How long a write to the bus may block before the portal gives up.
+const WRITE_TIME: Duration = Duration::from_secs(2);
+
+/// A setting's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Value {
+    U32(u32),
+    Str(&'static str),
+}
+
+impl Value {
+    /// Writes it as a `v`.
+    fn write(self, out: &mut Writer) {
+        match self {
+            Self::U32(value) => out.variant("u", |out| out.u32(value)),
+            Self::Str(value) => out.variant_string("s", value),
+        }
+    }
+}
+
+/// One setting: its namespace, key and value.
+type Setting = (&'static str, &'static str, Value);
+
+/// Every setting served while the scheme is `dark`, grouped by namespace.
+const fn settings(dark: bool) -> [Setting; 3] {
+    [
+        // 1 prefers dark, 2 prefers light.
+        (
+            APPEARANCE,
+            COLOR_SCHEME,
+            Value::U32(if dark { 1 } else { 2 }),
+        ),
+        (
+            GNOME_INTERFACE,
+            COLOR_SCHEME,
+            Value::Str(if dark { "prefer-dark" } else { "default" }),
+        ),
+        (
+            GNOME_INTERFACE,
+            GTK_THEME,
+            Value::Str(if dark { "Adwaita-dark" } else { "Adwaita" }),
+        ),
+    ]
+}
+
+/// The value of `namespace`'s `key` while the scheme is `dark`.
+fn setting(dark: bool, namespace: &str, key: &str) -> Option<Value> {
+    settings(dark)
+        .into_iter()
+        .find(|(served, name, _)| *served == namespace && *name == key)
+        .map(|(_, _, value)| value)
+}
+
+/// The portal, serving while this is held; dropping it stops the thread.
+#[derive(Debug)]
+pub struct PortalHandle {
+    dark: Arc<AtomicBool>,
+    /// Wakes the thread to tell apps of a new scheme, and closes to stop it.
+    wake: UnixStream,
+}
+
+impl PortalHandle {
+    /// Serves the portal's settings on the session bus whose socket is at
+    /// `bus`, from `scheme`, on a thread of its own. A bus that can't be
+    /// reached leaves apps with their own color scheme.
+    ///
+    /// # Errors
+    ///
+    /// When the thread can't start.
+    pub fn start(bus: PathBuf, scheme: ColorScheme) -> io::Result<Self> {
+        Self::spawn(scheme, move |woken| connect(&bus, woken))
+    }
+
+    /// Serves on the bus `connect` joins, which gives `None` when the
+    /// handle was dropped first.
+    fn spawn(
+        scheme: ColorScheme,
+        connect: impl FnOnce(&UnixStream) -> Result<Option<Bus>, DbusError> + Send + 'static,
+    ) -> io::Result<Self> {
+        let (wake, woken) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        let dark = Arc::new(AtomicBool::new(scheme == ColorScheme::Dark));
+        let shared = Arc::clone(&dark);
+        thread::Builder::new()
+            .name("hotseat-portal".to_owned())
+            .spawn(move || {
+                let served = connect(&woken).and_then(|bus| match bus {
+                    Some(bus) => serve(bus, &woken, &shared),
+                    None => Ok(()),
+                });
+                if let Err(error) = served {
+                    tracing::warn!(%error, "the desktop portal stopped; apps keep their own color scheme");
+                }
+            })?;
+        Ok(Self { dark, wake })
+    }
+
+    /// Serves `scheme` from now on, and tells apps when it changed.
+    pub fn set_scheme(&self, scheme: ColorScheme) {
+        let dark = scheme == ColorScheme::Dark;
+        if self.dark.swap(dark, Ordering::Relaxed) != dark {
+            // A full socket already holds a wake-up; a thread that stopped
+            // needs none.
+            let _ = (&self.wake).write(&[1]);
+        }
+    }
+}
+
+/// The portal's connection to the bus, serving calls.
+#[derive(Debug)]
+struct Bus {
+    stream: UnixStream,
+    /// What was read and not yet taken as messages.
+    received: Vec<u8>,
+    next_serial: u32,
+}
+
+impl Bus {
+    fn send(&mut self, mut message: Message) -> io::Result<()> {
+        message.serial = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1).max(1);
+        self.stream.write_all(&message.encode())
+    }
+}
+
+/// Waits up to `timeout` for `woken` to say something, and takes what it
+/// says: whether the handle was dropped.
+fn dropped(mut woken: &UnixStream, timeout: Duration) -> io::Result<bool> {
+    let timeout =
+        Timespec::try_from(timeout).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut fds = [PollFd::new(&woken, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => return Ok(false),
+        Ok(_) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    let mut drain = [0; 64];
+    match woken.read(&mut drain) {
+        Ok(read) => Ok(read == 0),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Joins the bus at `path` and takes the portal's name, trying again while
+/// the bus, started just before, isn't listening yet: `None` when the
+/// handle is dropped meanwhile (`woken` closes).
+fn connect(path: &std::path::Path, woken: &UnixStream) -> Result<Option<Bus>, DbusError> {
+    let deadline = Instant::now() + CONNECT_TIME;
+    let mut connection = loop {
+        match Connection::open(path, deadline) {
+            Err(DbusError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && Instant::now() + CONNECT_RETRY < deadline =>
+            {
+                if dropped(woken, CONNECT_RETRY)? {
+                    return Ok(None);
+                }
+            }
+            opened => break opened?,
+        }
+    };
+    connection.request_name(PORTAL_NAME)?;
+    let (stream, received, next_serial) = connection.into_parts();
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(WRITE_TIME))?;
+    Ok(Some(Bus {
+        stream,
+        received,
+        next_serial,
+    }))
+}
+
+/// Answers calls on `bus` and signals each new scheme, until the handle
+/// is dropped (`woken` closes) or the bus hangs up.
+fn serve(mut bus: Bus, woken: &UnixStream, dark: &AtomicBool) -> Result<(), DbusError> {
+    let mut told = dark.load(Ordering::Relaxed);
+    loop {
+        while let Some((message, used)) = Message::decode(&bus.received)? {
+            bus.received.drain(..used);
+            if let Some(answer) = answer(&message, dark.load(Ordering::Relaxed)) {
+                bus.send(answer)?;
+            }
+        }
+        let mut fds = [
+            PollFd::new(&bus.stream, PollFlags::IN),
+            PollFd::new(&woken, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(errno) => return Err(io::Error::from(errno).into()),
+        }
+        let [from_bus, wake] = fds.map(|fd| !fd.revents().is_empty());
+        if wake {
+            if dropped(woken, Duration::ZERO)? {
+                return Ok(());
+            }
+            let now = dark.load(Ordering::Relaxed);
+            if now != told {
+                for signal in changed(now) {
+                    bus.send(signal)?;
+                }
+                told = now;
+            }
+        }
+        if from_bus {
+            let mut chunk = [0; 16 * 1024];
+            match bus.stream.read(&mut chunk) {
+                Ok(0) => return Err(DbusError::Protocol("the bus hung up")),
+                Ok(read) => bus.received.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+/// A body written by `write`.
+fn body(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
+    let mut out = Writer::default();
+    write(&mut out);
+    out.buf
+}
+
+/// A `SettingChanged` for each setting, all of which follow the scheme.
+fn changed(dark: bool) -> [Message; 3] {
+    settings(dark).map(|(namespace, key, value)| {
+        Message::signal(
+            PORTAL_PATH,
+            SETTINGS,
+            "SettingChanged",
+            "ssv",
+            body(|out| {
+                out.string(namespace);
+                out.string(key);
+                value.write(out);
+            }),
+        )
+    })
+}
+
+/// The strings of a call whose body is exactly `count` of them.
+fn strings(call: &Message, count: usize) -> Option<Vec<String>> {
+    if call.signature != "s".repeat(count) {
+        return None;
+    }
+    let mut reader = call.reader();
+    (0..count).map(|_| reader.string().ok()).collect()
+}
+
+/// The namespaces of `ReadAll`'s `as`.
+fn namespaces(call: &Message) -> Option<Vec<String>> {
+    if call.signature != "as" {
+        return None;
+    }
+    let mut reader: Reader<'_> = call.reader();
+    let end = reader.array(4).ok()?;
+    let mut namespaces = Vec::new();
+    while reader.position() < end {
+        namespaces.push(reader.string().ok()?);
+    }
+    Some(namespaces)
+}
+
+/// Whether `ReadAll` of `namespaces` includes `namespace`: every one when
+/// none is named or one is empty, else one named exactly or by a trailing
+/// glob.
+fn reads(namespaces: &[String], namespace: &str) -> bool {
+    namespaces.is_empty()
+        || namespaces
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => namespace.starts_with(prefix),
+                None => pattern.is_empty() || pattern == namespace,
+            })
+}
+
+/// What answers `message` while the scheme is `dark`: `None` for anything
+/// but a method call, and for a call that wants no reply.
+fn answer(message: &Message, dark: bool) -> Option<Message> {
+    if message.kind != Kind::Call || message.no_reply_expected {
+        return None;
+    }
+    let ours = message.path.as_deref() == Some(PORTAL_PATH);
+    let member = message.member.as_deref().unwrap_or_default();
+    let not_found = || Message::error_reply(message, NOT_FOUND, "Requested setting not found");
+    let invalid = || Message::error_reply(message, INVALID_ARGS, "Invalid arguments");
+    // `None` for arguments that aren't two strings, `Some(None)` for a
+    // setting not served.
+    let read = || match strings(message, 2).as_deref() {
+        Some([namespace, key]) => Some(setting(dark, namespace, key)),
+        _ => None,
+    };
+    Some(match (ours, message.interface.as_deref(), member) {
+        (true, Some(SETTINGS), "Read") => match read() {
+            // `Read` wraps the value in a second variant, as the first
+            // version of the interface did.
+            Some(Some(value)) => Message::method_return(
+                message,
+                "v",
+                body(|out| out.variant("v", |out| value.write(out))),
+            ),
+            Some(None) => not_found(),
+            None => invalid(),
+        },
+        (true, Some(SETTINGS), "ReadOne") => match read() {
+            Some(Some(value)) => Message::method_return(message, "v", body(|out| value.write(out))),
+            Some(None) => not_found(),
+            None => invalid(),
+        },
+        (true, Some(SETTINGS), "ReadAll") => match namespaces(message) {
+            Some(namespaces) => {
+                let served = settings(dark);
+                Message::method_return(
+                    message,
+                    "a{sa{sv}}",
+                    body(|out| {
+                        out.array(8, |out| {
+                            for group in served.chunk_by(|a, b| a.0 == b.0) {
+                                let namespace = group[0].0;
+                                if !reads(&namespaces, namespace) {
+                                    continue;
+                                }
+                                out.dict_entry(namespace, |out| {
+                                    out.array(8, |out| {
+                                        for (_, key, value) in group {
+                                            out.dict_entry(key, |out| value.write(out));
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                    }),
+                )
+            }
+            None => invalid(),
+        },
+        (true, Some(PROPERTIES), "Get") => match strings(message, 2) {
+            Some(args) if args == [SETTINGS, "version"] => Message::method_return(
+                message,
+                "v",
+                body(|out| out.variant("u", |out| out.u32(VERSION))),
+            ),
+            _ => invalid(),
+        },
+        // An empty interface asks for every interface's properties.
+        (true, Some(PROPERTIES), "GetAll") => match strings(message, 1).as_deref() {
+            Some([interface]) if interface.is_empty() || interface == SETTINGS => {
+                Message::method_return(
+                    message,
+                    "a{sv}",
+                    body(|out| {
+                        out.array(8, |out| {
+                            out.dict_entry("version", |out| {
+                                out.variant("u", |out| out.u32(VERSION));
+                            });
+                        });
+                    }),
+                )
+            }
+            _ => invalid(),
+        },
+        (_, Some(PEER), "Ping") => Message::method_return(message, "", Vec::new()),
+        _ => Message::error_reply(message, UNKNOWN_METHOD, "No such method"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call of `member` on `interface` at the portal, from `:1.9`, with
+    /// the body `write` writes as `signature`.
+    fn call(
+        interface: &str,
+        member: &str,
+        signature: &str,
+        write: impl FnOnce(&mut Writer),
+    ) -> Message {
+        let mut call = Message::call(
+            PORTAL_NAME,
+            PORTAL_PATH,
+            interface,
+            member,
+            signature,
+            body(write),
+        );
+        call.serial = 3;
+        call.sender = Some(":1.9".to_owned());
+        call
+    }
+
+    fn read(member: &str, namespace: &str, key: &str) -> Message {
+        call(SETTINGS, member, "ss", |out| {
+            out.string(namespace);
+            out.string(key);
+        })
+    }
+
+    fn read_all(namespaces: &[&str]) -> Message {
+        call(SETTINGS, "ReadAll", "as", |out| {
+            out.array(4, |out| {
+                for namespace in namespaces {
+                    out.string(namespace);
+                }
+            });
+        })
+    }
+
+    /// A variant's signature, read past.
+    fn variant(reader: &mut Reader<'_>, signature: &str) {
+        assert_eq!(reader.signature().expect("g"), signature);
+    }
+
+    /// A `v` of a `u` or an `s`, as `u 1` or `s default`.
+    fn value(reader: &mut Reader<'_>) -> String {
+        match reader.signature().expect("g").as_str() {
+            "u" => format!("u {}", reader.u32().expect("u")),
+            "s" => format!("s {}", reader.string().expect("s")),
+            other => panic!("a variant of {other}"),
+        }
+    }
+
+    /// The answer, as it would cross the wire.
+    fn answered(call: &Message, dark: bool) -> Message {
+        let mut answer = answer(call, dark).expect("answers");
+        answer.serial = 8;
+        let (decoded, _) = Message::decode(&answer.encode())
+            .expect("valid")
+            .expect("whole");
+        assert_eq!(decoded.reply_serial, Some(3));
+        assert_eq!(decoded.destination.as_deref(), Some(":1.9"));
+        decoded
+    }
+
+    /// The `(namespace, key, value)`s of a `ReadAll` answer.
+    fn read_settings(answer: &Message) -> Vec<(String, String, String)> {
+        assert_eq!(answer.signature, "a{sa{sv}}");
+        let mut reader = answer.reader();
+        let mut found = Vec::new();
+        let end = reader.array(8).expect("a");
+        while reader.position() < end {
+            reader.pad(8).expect("{");
+            let namespace = reader.string().expect("s");
+            let inner = reader.array(8).expect("a");
+            while reader.position() < inner {
+                reader.pad(8).expect("{");
+                let key = reader.string().expect("s");
+                found.push((namespace.clone(), key, value(&mut reader)));
+            }
+        }
+        found
+    }
+
+    /// Every setting while the scheme is `dark`, as `read_settings` says
+    /// them.
+    fn every(dark: bool) -> Vec<(String, String, String)> {
+        let (scheme, gnome, theme) = if dark {
+            ("u 1", "s prefer-dark", "s Adwaita-dark")
+        } else {
+            ("u 2", "s default", "s Adwaita")
+        };
+        [
+            (APPEARANCE, COLOR_SCHEME, scheme),
+            (GNOME_INTERFACE, COLOR_SCHEME, gnome),
+            (GNOME_INTERFACE, GTK_THEME, theme),
+        ]
+        .map(|(namespace, key, value)| (namespace.to_owned(), key.to_owned(), value.to_owned()))
+        .to_vec()
+    }
+
+    #[test]
+    fn read_answers_each_setting_in_two_variants_and_read_one_in_one() {
+        for dark in [true, false] {
+            for (namespace, key, expected) in every(dark) {
+                let twice = answered(&read("Read", &namespace, &key), dark);
+                assert_eq!((twice.kind, twice.signature.as_str()), (Kind::Return, "v"));
+                let mut reader = twice.reader();
+                variant(&mut reader, "v");
+                assert_eq!(value(&mut reader), expected, "{namespace} {key}");
+
+                let once = answered(&read("ReadOne", &namespace, &key), dark);
+                assert_eq!((once.kind, once.signature.as_str()), (Kind::Return, "v"));
+                assert_eq!(value(&mut once.reader()), expected, "{namespace} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_setting_it_doesnt_have_is_not_found() {
+        for (namespace, key) in [
+            (APPEARANCE, "accent-color"),
+            (GNOME_INTERFACE, "font-name"),
+            ("org.gnome.desktop.wm.preferences", COLOR_SCHEME),
+        ] {
+            for member in ["Read", "ReadOne"] {
+                let answer = answered(&read(member, namespace, key), true);
+                assert_eq!(answer.kind, Kind::Error);
+                assert_eq!(answer.error_name.as_deref(), Some(NOT_FOUND));
+            }
+        }
+        let wrong = call(SETTINGS, "Read", "s", |out| out.string(APPEARANCE));
+        assert_eq!(
+            answered(&wrong, true).error_name.as_deref(),
+            Some(INVALID_ARGS)
+        );
+    }
+
+    #[test]
+    fn read_all_gives_each_namespace_named_exactly_or_by_a_glob() {
+        let all = every(true);
+        let (appearance, gnome) = all.split_at(1);
+        for (namespaces, expected) in [
+            (&[][..], &all[..]),
+            (&[""], &all),
+            (&["*"], &all),
+            (&["org.*"], &all),
+            (&["org.gnome.*", "org.freedesktop.appearance*"], &all),
+            (&[APPEARANCE], appearance),
+            (&["org.freedesktop.*"], appearance),
+            (&["org.gnome.*"], gnome),
+            (&[GNOME_INTERFACE], gnome),
+            (&["org.gnome.desktop.interface*"], gnome),
+            (&["org.freedesktop.appearance.x"], &[]),
+            (&["org.kde.*"], &[]),
+        ] {
+            assert_eq!(
+                read_settings(&answered(&read_all(namespaces), true)),
+                expected,
+                "{namespaces:?}"
+            );
+        }
+        assert_eq!(
+            read_settings(&answered(&read_all(&["org.gnome.*"]), false)),
+            every(false)[1..]
+        );
+    }
+
+    #[test]
+    fn its_properties_say_version_2_and_it_answers_a_ping() {
+        let get = call(PROPERTIES, "Get", "ss", |out| {
+            out.string(SETTINGS);
+            out.string("version");
+        });
+        let answer = answered(&get, false);
+        let mut reader = answer.reader();
+        variant(&mut reader, "u");
+        assert_eq!(reader.u32().expect("u"), 2);
+
+        for interface in [SETTINGS, ""] {
+            let all = answered(
+                &call(PROPERTIES, "GetAll", "s", |out| out.string(interface)),
+                false,
+            );
+            assert_eq!(all.signature, "a{sv}");
+            let mut reader = all.reader();
+            reader.array(8).expect("a");
+            reader.pad(8).expect("{");
+            assert_eq!(reader.string().expect("s"), "version");
+            variant(&mut reader, "u");
+            assert_eq!(reader.u32().expect("u"), 2);
+        }
+
+        let other = call(PROPERTIES, "Get", "ss", |out| {
+            out.string(SETTINGS);
+            out.string("color");
+        });
+        let elsewhere = call(PROPERTIES, "GetAll", "s", |out| out.string(PEER));
+        for invalid in [other, elsewhere] {
+            assert_eq!(
+                answered(&invalid, false).error_name.as_deref(),
+                Some(INVALID_ARGS)
+            );
+        }
+
+        let ping = answered(&call(PEER, "Ping", "", |_| {}), false);
+        assert_eq!((ping.kind, ping.body.len()), (Kind::Return, 0));
+    }
+
+    #[test]
+    fn anything_else_is_an_unknown_method_and_only_calls_are_answered() {
+        for unknown in [
+            call(SETTINGS, "Write", "", |_| {}),
+            call("org.example.Other", "Read", "", |_| {}),
+            Message {
+                path: Some("/elsewhere".to_owned()),
+                ..read("Read", APPEARANCE, COLOR_SCHEME)
+            },
+        ] {
+            assert_eq!(
+                answered(&unknown, true).error_name.as_deref(),
+                Some(UNKNOWN_METHOD)
+            );
+        }
+        let signal = Message::signal(PORTAL_PATH, SETTINGS, "Read", "", Vec::new());
+        assert!(answer(&signal, true).is_none());
+    }
+
+    #[test]
+    fn a_call_that_wants_no_reply_gets_none() {
+        for call in [
+            read("ReadOne", APPEARANCE, COLOR_SCHEME),
+            read("Read", APPEARANCE, "accent-color"),
+            call(PEER, "Ping", "", |_| {}),
+            call(SETTINGS, "Write", "", |_| {}),
+        ] {
+            let quiet = Message {
+                no_reply_expected: true,
+                ..call
+            };
+            let (decoded, _) = Message::decode(&quiet.encode())
+                .expect("valid")
+                .expect("whole");
+            assert!(answer(&decoded, true).is_none(), "{:?}", decoded.member);
+        }
+    }
+
+    /// Reads the next message from the portal, as the bus would.
+    fn next(bus: &mut UnixStream, received: &mut Vec<u8>) -> Message {
+        loop {
+            if let Some((message, used)) = Message::decode(received).expect("valid") {
+                received.drain(..used);
+                return message;
+            }
+            let mut chunk = [0; 4096];
+            let read = bus.read(&mut chunk).expect("reads");
+            assert!(read > 0, "the portal hung up");
+            received.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// The `(namespace, key, value)` of a `SettingChanged`.
+    fn setting_changed(signal: &Message) -> (String, String, String) {
+        assert_eq!(signal.kind, Kind::Signal);
+        assert_eq!(signal.path.as_deref(), Some(PORTAL_PATH));
+        assert_eq!(signal.interface.as_deref(), Some(SETTINGS));
+        assert_eq!(signal.member.as_deref(), Some("SettingChanged"));
+        assert_eq!(signal.signature, "ssv");
+        let mut reader = signal.reader();
+        let namespace = reader.string().expect("s");
+        let key = reader.string().expect("s");
+        (namespace, key, value(&mut reader))
+    }
+
+    #[test]
+    fn it_answers_over_the_bus_and_signals_each_new_scheme_until_dropped() {
+        let (portal, mut bus) = UnixStream::pair().expect("pair");
+        bus.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        // A call the portal had read before it served, and one after.
+        let early = read("ReadOne", APPEARANCE, COLOR_SCHEME).encode();
+        let handle = PortalHandle::spawn(ColorScheme::Light, move |_| {
+            Ok(Some(Bus {
+                stream: portal,
+                received: early,
+                next_serial: 5,
+            }))
+        })
+        .expect("starts");
+        let mut received = Vec::new();
+        let first = next(&mut bus, &mut received);
+        assert_eq!((first.kind, first.serial), (Kind::Return, 5));
+        assert_eq!(value(&mut first.reader()), "u 2", "light");
+
+        // Every setting follows the scheme, so each says it changed.
+        for dark in [true, false] {
+            handle.set_scheme(if dark {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            });
+            let signals: Vec<_> = (0..3)
+                .map(|_| setting_changed(&next(&mut bus, &mut received)))
+                .collect();
+            assert_eq!(signals, every(dark));
+        }
+
+        // The same scheme again says nothing: the next message is the
+        // answer to the read after it.
+        handle.set_scheme(ColorScheme::Light);
+        bus.write_all(&read("Read", GNOME_INTERFACE, GTK_THEME).encode())
+            .expect("writes");
+        let answer = next(&mut bus, &mut received);
+        assert_eq!(answer.kind, Kind::Return);
+        let mut reader = answer.reader();
+        variant(&mut reader, "v");
+        assert_eq!(value(&mut reader), "s Adwaita");
+
+        drop(handle);
+        let mut rest = Vec::new();
+        assert_eq!(bus.read_to_end(&mut rest).expect("closes"), 0, "it stops");
+    }
+
+    #[test]
+    fn a_handle_dropped_while_the_bus_isnt_up_stops_connecting() {
+        let (wake, woken) = UnixStream::pair().expect("pair");
+        drop(wake);
+        let missing = std::env::temp_dir().join("hotseat-portal-no-such-dir/bus");
+        assert!(matches!(connect(&missing, &woken), Ok(None)));
+    }
+}

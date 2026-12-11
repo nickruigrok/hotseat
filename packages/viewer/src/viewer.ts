@@ -265,6 +265,7 @@ export class HotseatViewer extends EventTarget {
           this.#send(frame);
         }
       },
+      shiftHeld: input.shiftHeld,
       signal,
       token,
     });

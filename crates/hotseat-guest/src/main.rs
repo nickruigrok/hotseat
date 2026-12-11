@@ -212,6 +212,12 @@ mod guest {
             #[arg(allow_hyphen_values = true)]
             target: OsString,
         },
+        /// Extracts an archive beside itself, as double-clicking it does.
+        Extract {
+            /// The archive.
+            #[arg(allow_hyphen_values = true)]
+            path: PathBuf,
+        },
         /// The app container's init (`hotseat_guest::contain`).
         #[command(name = hotseat_guest::contain::APP_HOST, hide = true)]
         Container,
@@ -268,6 +274,12 @@ mod guest {
             }
             Some(App::Open { target }) => {
                 return app_exit("open", hotseat_guest::open::run(&target));
+            }
+            Some(App::Extract { path }) => {
+                return app_exit(
+                    "Archive Extractor",
+                    hotseat_guest::archive::run(&absolute(path)),
+                );
             }
             Some(App::Container) => return app_host(),
             None => {}
@@ -502,6 +514,11 @@ mod guest {
                 Ok(Some(App::Edit { path: Some(path) })) if path == std::path::Path::new("notes.md")
             ));
             assert!(matches!(parse(&["monitor"]), Ok(Some(App::Monitor))));
+            assert!(matches!(
+                parse(&["extract", "-code.tar.gz"]),
+                Ok(Some(App::Extract { path })) if path == std::path::Path::new("-code.tar.gz")
+            ));
+            assert!(parse(&["extract"]).is_err());
             assert!(parse(&["image"]).is_err());
             assert!(parse(&["preview"]).is_err());
         }

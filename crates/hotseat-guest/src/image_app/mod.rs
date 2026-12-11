@@ -318,7 +318,7 @@ impl AppView for ImageViewer {
         self.image.on_pointer(event) || lit
     }
 
-    fn on_scroll(&mut self, x: i32, y: i32, delta: f32) -> bool {
+    fn on_scroll(&mut self, x: i32, y: i32, delta: f32, _smooth: bool) -> bool {
         self.image
             .on_scroll(x, y, delta, self.modifiers & CONTROL != 0)
     }

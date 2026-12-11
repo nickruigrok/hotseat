@@ -13,6 +13,8 @@
 //! - [`encoder`]: WebP tiles, H.264 and Opus for the live stream.
 //! - [`wayland`]: the compositor apps draw into.
 //! - [`a11y`]: windows' accessibility trees, and the refs agents click.
+//! - [`portal`]: the desktop portal's settings, the color scheme apps
+//!   follow.
 //! - [`audio`]: the speaker, into the encoder.
 //! - [`control`]: the link to the host, and the session behind it.
 //! - [`contain`]: the app container, where a microVM Seat's apps may use
@@ -21,6 +23,8 @@
 //! - [`file_uri`]: `file:` URIs and the `text/uri-list`s that carry them.
 //! - [`shell_ipc`]: the desktop's local socket for the built-in apps.
 //! - [`open`]: `hotseat-guest open`, the apps' `xdg-open`.
+//! - [`archive`]: `hotseat-guest extract`, archives opened beside
+//!   themselves.
 //! - [`settings`]: the built-in Settings app.
 //! - [`files_app`]: the built-in Files app.
 //! - [`image_app`]: the built-in Image Viewer.
@@ -40,6 +44,8 @@
 pub mod a11y;
 pub mod apps;
 pub mod arbiter;
+#[cfg(unix)]
+pub mod archive;
 #[cfg(unix)]
 pub mod audio;
 pub mod calendar;
@@ -72,6 +78,8 @@ pub mod monitor_app;
 mod netdev;
 #[cfg(unix)]
 pub mod open;
+#[cfg(unix)]
+pub mod portal;
 #[cfg(unix)]
 pub mod preview_app;
 #[cfg(unix)]
