@@ -19,7 +19,7 @@ pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 /// The most paths one [`StreamFrame::FileDrop`] carries.
 pub const MAX_DROP_PATHS: usize = 64;
 
-const HEADER_LEN: usize = 5;
+pub(crate) const HEADER_LEN: usize = 5;
 
 /// Why a frame could not be encoded or decoded.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -310,19 +310,56 @@ impl StreamFrame {
     /// [`ProtocolError::PayloadTooLarge`] for a payload over
     /// [`MAX_PAYLOAD_LEN`].
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut payload = Writer::default();
-        self.encode_payload(&mut payload)?;
-        let payload = payload.0;
-        if payload.len() > MAX_PAYLOAD_LEN {
-            return Err(ProtocolError::PayloadTooLarge(payload.len()));
-        }
-        let len = u32::try_from(payload.len())
-            .map_err(|_| ProtocolError::PayloadTooLarge(payload.len()))?;
-        let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
-        frame.push(self.tag() as u8);
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(&payload);
+        let mut frame = Vec::new();
+        self.encode_into(&mut frame)?;
         Ok(frame)
+    }
+
+    /// Appends the encoded frame, header included, to `out`, writing the
+    /// payload in place rather than through a buffer of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`StreamFrame::encode`]; `out` is then left as it was.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+        let start = out.len();
+        out.reserve(HEADER_LEN + self.payload_size_hint());
+        out.extend_from_slice(&[self.tag() as u8, 0, 0, 0, 0]);
+        let written = self.encode_payload(&mut Writer(out)).and_then(|()| {
+            let len = out.len() - start - HEADER_LEN;
+            if len > MAX_PAYLOAD_LEN {
+                return Err(ProtocolError::PayloadTooLarge(len));
+            }
+            u32::try_from(len).map_err(|_| ProtocolError::PayloadTooLarge(len))
+        });
+        match written {
+            Ok(len) => {
+                out[start + 1..start + HEADER_LEN].copy_from_slice(&len.to_be_bytes());
+                Ok(())
+            }
+            Err(error) => {
+                out.truncate(start);
+                Err(error)
+            }
+        }
+    }
+
+    /// About how many payload bytes the frame encodes to: its raw bytes
+    /// field plus room for the fixed fields before it.
+    pub(crate) fn payload_size_hint(&self) -> usize {
+        const FIELDS: usize = 16;
+        FIELDS
+            + match self {
+                Self::Tile { webp: bytes, .. }
+                | Self::Video { h264: bytes, .. }
+                | Self::Audio { opus: bytes, .. }
+                | Self::Clipboard { data: bytes, .. }
+                | Self::Cursor {
+                    image: CursorImage::Rgba { pixels: bytes, .. },
+                    ..
+                } => bytes.len(),
+                _ => 0,
+            }
     }
 
     /// Decodes the first frame in `buf`, returning it and the number of
@@ -354,7 +391,7 @@ impl StreamFrame {
         Ok((frame, HEADER_LEN + len))
     }
 
-    fn encode_payload(&self, w: &mut Writer) -> Result<(), ProtocolError> {
+    fn encode_payload(&self, w: &mut Writer<'_>) -> Result<(), ProtocolError> {
         match self {
             Self::Config {
                 viewport,
@@ -547,7 +584,7 @@ const INPUT_WHEEL: u8 = 0x04;
 const INPUT_KEY_DOWN: u8 = 0x10;
 const INPUT_KEY_UP: u8 = 0x11;
 
-fn encode_input(event: &InputEvent, w: &mut Writer) -> Result<(), ProtocolError> {
+fn encode_input(event: &InputEvent, w: &mut Writer<'_>) -> Result<(), ProtocolError> {
     match event {
         InputEvent::PointerMove { x, y } => {
             w.u8(INPUT_POINTER_MOVE);
@@ -671,10 +708,9 @@ fn button_from_byte(byte: u8) -> Result<MouseButton, ProtocolError> {
     }
 }
 
-#[derive(Default)]
-struct Writer(Vec<u8>);
+struct Writer<'a>(&'a mut Vec<u8>);
 
-impl Writer {
+impl Writer<'_> {
     fn u8(&mut self, value: u8) {
         self.0.push(value);
     }

@@ -26,6 +26,9 @@ pub const NO_PROXY: &str = "localhost,127.0.0.1,::1";
 /// How long to wait before accepting again after accepting failed, as when
 /// the guest is out of file descriptors.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// How much each direction of a connection reads at once: few reads, and
+/// few vsock exits, for a large download.
+const BUFFER: usize = 64 * 1024;
 
 /// Where the host's egress proxy listens for the guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +115,10 @@ impl Bridge {
                 _ = shutdown.changed() => return Ok(()),
             };
             let client = match accepted {
-                Ok((client, _)) => client,
+                Ok((client, _)) => {
+                    let _ = client.set_nodelay(true);
+                    client
+                }
                 Err(error) => {
                     tracing::warn!(%error, "accepting an app's proxy connection failed");
                     tokio::select! {
@@ -139,11 +145,11 @@ impl Bridge {
 async fn carry(mut client: TcpStream, upstream: &Upstream) {
     let joined = match upstream.connect().await {
         Ok(UpstreamStream::Unix(mut server)) => {
-            tokio::io::copy_bidirectional(&mut client, &mut server).await
+            tokio::io::copy_bidirectional_with_sizes(&mut client, &mut server, BUFFER, BUFFER).await
         }
         #[cfg(target_os = "linux")]
         Ok(UpstreamStream::Vsock(mut server)) => {
-            tokio::io::copy_bidirectional(&mut client, &mut server).await
+            tokio::io::copy_bidirectional_with_sizes(&mut client, &mut server, BUFFER, BUFFER).await
         }
         Err(error) => {
             tracing::warn!(%error, "the host's egress proxy can't be reached");

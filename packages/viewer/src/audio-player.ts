@@ -119,7 +119,11 @@ export class AudioPlayer {
   }
 
   decode({ opus, tsUs }: Extract<StreamFrame, { type: "audio" }>): void {
-    const decoder = this.#muted ? null : this.#decoderOrNew();
+    // Nothing plays muted or before the worklet is up: nothing is decoded.
+    if (this.#muted || !this.#node) {
+      return;
+    }
+    const decoder = this.#decoderOrNew();
     if (!decoder) {
       return;
     }

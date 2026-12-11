@@ -9,6 +9,7 @@ import type { Fill } from "./painter.ts";
 import { watchSize } from "./resize.ts";
 import type { Size } from "./resize.ts";
 import {
+  blobOf,
   copyToPage,
   filesUrl,
   forwardTransfers,
@@ -170,12 +171,13 @@ const decodeTile = async (
   frame: Extract<StreamFrame, { type: "tile" }>,
   fill: Fill
 ): Promise<void> => {
-  const image = new Blob([new Uint8Array(frame.webp)], {
-    type: "image/webp",
-  });
   let bitmap: ImageBitmap;
   try {
-    bitmap = await createImageBitmap(image);
+    // Tiles are opaque screen pixels, drawn as they are.
+    bitmap = await createImageBitmap(blobOf(frame.webp, "image/webp"), {
+      colorSpaceConversion: "none",
+      premultiplyAlpha: "none",
+    });
   } catch {
     // An undecodable tile is skipped; the next tile repaints its area.
     fill(null);
@@ -257,6 +259,7 @@ export class HotseatViewer extends EventTarget {
       controlHeld: input.controlHeld,
       driving,
       files,
+      lastPoint: input.lastPoint,
       seatPoint: (event) => seatPoint(canvas, this.#state.viewport, event),
       send: (frame) => {
         if (current()) {
@@ -316,6 +319,22 @@ export class HotseatViewer extends EventTarget {
       "message",
       (event) => {
         this.#receive(connection, event);
+      },
+      { signal }
+    );
+    // A hidden page shows nothing: its pictures go, and the decoder that
+    // makes them, until it shows again and asks for the whole screen.
+    const page = canvas.ownerDocument;
+    page.addEventListener(
+      "visibilitychange",
+      () => {
+        if (page.hidden) {
+          connection.video.reset();
+          connection.painter.clear();
+        } else if (current()) {
+          connection.video.noteKeyframeRequest();
+          this.#send({ type: "request_keyframe" });
+        }
       },
       { signal }
     );
@@ -450,12 +469,16 @@ export class HotseatViewer extends EventTarget {
         break;
       }
       case "tile": {
-        void decodeTile(frame, connection.painter.hold());
-        connection.video.settle();
+        if (!canvas.ownerDocument.hidden) {
+          void decodeTile(frame, connection.painter.hold());
+          connection.video.settle();
+        }
         break;
       }
       case "video": {
-        connection.video.decode(frame);
+        if (!canvas.ownerDocument.hidden) {
+          connection.video.decode(frame);
+        }
         break;
       }
       case "audio": {
@@ -463,7 +486,10 @@ export class HotseatViewer extends EventTarget {
         break;
       }
       case "cursor": {
-        canvas.style.cursor = cursorStyle(frame);
+        const next = cursorStyle(frame);
+        if (canvas.style.cursor !== next) {
+          canvas.style.cursor = next;
+        }
         break;
       }
       case "clipboard": {

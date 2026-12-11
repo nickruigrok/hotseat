@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use hotseat_proto::{
     ActionOutcome, BudgetedReceiver, BudgetedSender, ByteBudget, CdpTarget, ControlAction,
     FileOutcome, FrameTag, GuestMessage, HostMessage, MAX_CDP_QUEUED_BYTES, MAX_MESSAGE_LEN,
@@ -42,8 +42,14 @@ use crate::{HostError, Result};
 const MESSAGE_HEADER_LEN: usize = 5;
 /// The header before every frame's payload, `[u8 tag][u32 length]`.
 const FRAME_HEADER_LEN: usize = 5;
-/// How long to wait between attempts to reach a guest still booting.
-const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// A video or audio frame's presentation time, first in its payload.
+const MEDIA_TIME_LEN: usize = 8;
+/// How long to wait after the first attempt to reach a guest still booting;
+/// each wait doubles, up to [`MAX_RETRY_INTERVAL`], so a guest that comes up
+/// fast is reached fast.
+const FIRST_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+/// The longest wait between attempts to reach a guest still booting.
+const MAX_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// Bytes read from the guest at a time, at least.
 const READ_CHUNK: usize = 64 * 1024;
 /// Messages waiting for the writer; past this, senders wait.
@@ -51,7 +57,7 @@ const OUTGOING_QUEUE: usize = 256;
 /// Stream frames a viewer may fall behind by before it skips ahead: a few
 /// seconds of motion at most, as a viewer far behind is better off taking a
 /// fresh screen than replaying a stale backlog.
-const FRAME_BUFFER: usize = 16;
+pub(crate) const FRAME_BUFFER: usize = 16;
 /// Events a listener may fall behind by before it misses some.
 const EVENT_BUFFER: usize = 256;
 /// How long an agent action or a file transfer may take.
@@ -278,24 +284,37 @@ impl Shared {
     }
 
     /// Hands the picture or sound frame at the front of `buffer` to viewers
-    /// unread, when no replay records it: nothing in it concerns the host,
-    /// and it is most of the bytes. True when it took one.
+    /// and the replay unread: nothing in it concerns the host, and it is
+    /// most of the bytes. With no one to hand it to, it is skipped. True
+    /// when it took one.
     fn pass_on(&self, buffer: &mut BytesMut) -> bool {
-        if self.tap.is_some() {
-            return false;
-        }
-        let Some(used) = media_message(buffer) else {
+        let Some((tag, used)) = media_message(buffer) else {
             return false;
         };
-        let raw = buffer.split_to(used).freeze();
+        if (self.tap.is_none() || tag == FrameTag::Tile) && self.frames.receiver_count() == 0 {
+            buffer.advance(used);
+            return true;
+        }
+        let frame = buffer.split_to(used).freeze().slice(MESSAGE_HEADER_LEN..);
+        if let Some(tap) = &self.tap {
+            record_media(tap, tag, &frame);
+        }
         // No viewer is no error.
-        let _ = self.frames.send(raw.slice(MESSAGE_HEADER_LEN..));
+        let _ = self.frames.send(frame);
         true
     }
 
-    fn dispatch(&self, message: GuestMessage, raw: &Bytes) {
+    /// Takes the message `decode_guest_message` read from the front of
+    /// `buffer`, `used` bytes long. Only a stream frame's bytes are kept, to
+    /// pass on; the rest of `buffer` stays this connection's own, to read
+    /// into again in place.
+    fn dispatch(&self, message: GuestMessage, buffer: &mut BytesMut, used: usize) {
+        if !matches!(message, GuestMessage::Stream(_)) {
+            buffer.advance(used);
+        }
         match message {
             GuestMessage::Stream(frame) => {
+                let raw = buffer.split_to(used).freeze();
                 self.stream(&frame, raw.slice(MESSAGE_HEADER_LEN..));
                 if let Some(tap) = &self.tap {
                     tap.record(frame);
@@ -460,7 +479,15 @@ impl Shared {
     /// Remembers what a joining viewer needs and passes the frame on. Both
     /// under one lock, so a viewer joining sees each frame exactly once:
     /// in its initial frames or live.
-    fn stream(&self, frame: &StreamFrame, raw: Bytes) {
+    fn stream(&self, frame: &StreamFrame, mut raw: Bytes) {
+        if matches!(
+            frame,
+            StreamFrame::Config { .. } | StreamFrame::Mode { .. } | StreamFrame::Cursor { .. }
+        ) {
+            // Kept for joining viewers: a copy of its own, so it never holds
+            // on to the larger read buffer it came in.
+            raw = Bytes::copy_from_slice(&raw);
+        }
         let mut latest = lock(&self.latest);
         match frame {
             StreamFrame::Config { viewport, mode, .. } => {
@@ -940,6 +967,7 @@ async fn until_closed(mut closed: watch::Receiver<bool>) {
 async fn dial_until_ready(
     transport: &GuestTransport,
 ) -> Result<(UnixStream, GuestReady, BytesMut)> {
+    let mut retry = FIRST_RETRY_INTERVAL;
     loop {
         match open(transport).await {
             Ok(mut stream) => {
@@ -953,7 +981,8 @@ async fn dial_until_ready(
             }
             Err(error) => tracing::trace!(%error, "the guest isn't listening yet"),
         }
-        tokio::time::sleep(RETRY_INTERVAL).await;
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(MAX_RETRY_INTERVAL);
     }
 }
 
@@ -983,12 +1012,13 @@ async fn read_ready(stream: &mut UnixStream) -> Result<Option<(GuestReady, Bytes
     }
 }
 
-/// The length of the complete stream message at the front of `buffer`
-/// when it carries a tile, video or audio frame whose own length agrees
-/// with the message's and whose fixed fields `StreamFrame::decode` would
-/// take, so it reaches a viewer framed as it would decoded. Any other
-/// message is decoded, and a bad one closes the guest as ever.
-fn media_message(buffer: &[u8]) -> Option<usize> {
+/// The frame's tag and the length of the complete stream message at the
+/// front of `buffer` when it carries a tile, video or audio frame whose own
+/// length agrees with the message's and whose fixed fields
+/// `StreamFrame::decode` would take, so it reaches a viewer framed as it
+/// would decoded. Any other message is decoded, and a bad one closes the
+/// guest as ever.
+fn media_message(buffer: &[u8]) -> Option<(FrameTag, usize)> {
     let (&[channel, len @ ..], rest) = buffer.split_first_chunk::<MESSAGE_HEADER_LEN>()?;
     let len = usize::try_from(u32::from_be_bytes(len)).ok()?;
     if channel != CHANNEL_STREAM || len > MAX_MESSAGE_LEN {
@@ -998,12 +1028,34 @@ fn media_message(buffer: &[u8]) -> Option<usize> {
     let inner = usize::try_from(u32::from_be_bytes(inner)).ok()?;
     // A tile's position and size, a video's timestamp and keyframe flag,
     // an audio frame's timestamp.
-    let fixed = match FrameTag::try_from(tag).ok()? {
+    let tag = FrameTag::try_from(tag).ok()?;
+    let fixed = match tag {
         FrameTag::Tile | FrameTag::Audio => payload.len() >= 8,
-        FrameTag::Video => matches!(payload.get(8), Some(0 | 1)),
+        FrameTag::Video => matches!(payload.get(MEDIA_TIME_LEN), Some(0 | 1)),
         _ => false,
     };
-    (fixed && inner.checked_add(FRAME_HEADER_LEN) == Some(len)).then_some(MESSAGE_HEADER_LEN + len)
+    (fixed && inner.checked_add(FRAME_HEADER_LEN) == Some(len))
+        .then_some((tag, MESSAGE_HEADER_LEN + len))
+}
+
+/// Hands a video or audio frame, header included, whose fixed fields
+/// [`media_message`] checked, to `tap` as a slice of it: its time, then a
+/// video frame's keyframe flag, then the H.264 or Opus to the end.
+fn record_media(tap: &ReplayTap, tag: FrameTag, frame: &Bytes) {
+    let time = FRAME_HEADER_LEN..FRAME_HEADER_LEN + MEDIA_TIME_LEN;
+    let Some(ts_us) = frame
+        .get(time.clone())
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_be_bytes)
+    else {
+        return;
+    };
+    match tag {
+        // After the keyframe flag.
+        FrameTag::Video if frame.len() > time.end => tap.video(ts_us, frame.slice(time.end + 1..)),
+        FrameTag::Audio => tap.audio(ts_us, frame.slice(time.end..)),
+        _ => {}
+    }
 }
 
 async fn read_guest(mut read: OwnedReadHalf, mut buffer: BytesMut, shared: Arc<Shared>) {
@@ -1013,10 +1065,7 @@ async fn read_guest(mut read: OwnedReadHalf, mut buffer: BytesMut, shared: Arc<S
                 continue;
             }
             match decode_guest_message(&buffer) {
-                Ok((message, used)) => {
-                    let raw = buffer.split_to(used).freeze();
-                    shared.dispatch(message, &raw);
-                }
+                Ok((message, used)) => shared.dispatch(message, &mut buffer, used),
                 Err(RpcError::Incomplete { .. }) => break,
                 Err(error) => {
                     tracing::warn!(%error, "the guest sent a bad message; closing its connection");
@@ -1046,6 +1095,8 @@ async fn write_host(
     mut queue: mpsc::Receiver<Vec<u8>>,
     shared: Arc<Shared>,
 ) {
+    let closed = until_closed(shared.closed.subscribe());
+    tokio::pin!(closed);
     loop {
         tokio::select! {
             message = queue.recv() => {
@@ -1056,7 +1107,7 @@ async fn write_host(
                     break;
                 }
             }
-            () = until_closed(shared.closed.subscribe()) => break,
+            () = &mut closed => break,
         }
     }
     let _ = write.shutdown().await;

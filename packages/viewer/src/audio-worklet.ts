@@ -42,7 +42,8 @@ export const registerJitterBuffer = (
 ): void => {
   const target = sampleRate * 0.05;
   const max = sampleRate * 0.1;
-  const capacity = sampleRate * 0.25;
+  // Over 250 ms; a power of two, which wraps cheaply.
+  const capacity = 16_384;
 
   class JitterBuffer extends AudioWorkletProcessor {
     declare channels: [Float32Array, Float32Array];
@@ -75,15 +76,21 @@ export const registerJitterBuffer = (
 
     push(left: Float32Array, right: Float32Array): void {
       const [leftBuffer, rightBuffer] = this.channels;
-      for (let i = 0; i < left.length; i += 1) {
-        if (this.size === capacity) {
-          this.start = (this.start + 1) % capacity;
-          this.size -= 1;
-        }
+      // Only the newest samples that fit are kept, the oldest dropped.
+      const length = Math.min(left.length, right.length);
+      let from = Math.max(length - capacity, 0);
+      const overflow = this.size + (length - from) - capacity;
+      if (overflow > 0) {
+        this.start = (this.start + overflow) % capacity;
+        this.size -= overflow;
+      }
+      while (from < length) {
         const at = (this.start + this.size) % capacity;
-        leftBuffer[at] = left[i] ?? 0;
-        rightBuffer[at] = right[i] ?? 0;
-        this.size += 1;
+        const run = Math.min(length - from, capacity - at);
+        leftBuffer.set(left.subarray(from, from + run), at);
+        rightBuffer.set(right.subarray(from, from + run), at);
+        from += run;
+        this.size += run;
       }
       if (this.size > max) {
         this.start = (this.start + this.size - target) % capacity;
@@ -98,22 +105,24 @@ export const registerJitterBuffer = (
       }
       const [left, right] = this.channels;
       const frames = output[0]?.length ?? 0;
-      const channels = output.length;
-      for (let frame = 0; frame < frames; frame += 1) {
-        if (this.size === 0) {
-          this.playing = false;
-          break;
+      let written = 0;
+      while (written < frames && this.size > 0) {
+        const run = Math.min(
+          frames - written,
+          this.size,
+          capacity - this.start
+        );
+        for (const [channel, samples] of output.entries()) {
+          const source = channel === 0 ? left : right;
+          samples.set(source.subarray(this.start, this.start + run), written);
         }
-        const leftSample = left[this.start] ?? 0;
-        const rightSample = right[this.start] ?? 0;
-        for (let channel = 0; channel < channels; channel += 1) {
-          const samples = output[channel];
-          if (samples) {
-            samples[frame] = channel === 0 ? leftSample : rightSample;
-          }
-        }
-        this.start = (this.start + 1) % capacity;
-        this.size -= 1;
+        written += run;
+        this.start = (this.start + run) % capacity;
+        this.size -= run;
+      }
+      // Ran dry: it plays again once it holds enough.
+      if (written < frames) {
+        this.playing = false;
       }
       return true;
     }

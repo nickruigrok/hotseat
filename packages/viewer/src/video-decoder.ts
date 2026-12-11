@@ -61,7 +61,7 @@ export class VideoPlayer {
   /** Takes the codec from the stream's `config` frame, starting over. */
   configure(codec: string): void {
     this.#codec = H264_CODEC.test(codec) ? codec : FALLBACK_CODEC;
-    this.#reset();
+    this.reset();
   }
 
   decode({
@@ -75,7 +75,7 @@ export class VideoPlayer {
       this.#decoder?.state === "configured" &&
       this.#decoder.decodeQueueSize >= MAX_DECODE_QUEUE
     ) {
-      this.#reset();
+      this.reset();
       if (!keyframe) {
         this.#requestKeyframe();
         return;
@@ -98,7 +98,7 @@ export class VideoPlayer {
         })
       );
     } catch {
-      this.#reset();
+      this.reset();
       this.#requestKeyframe();
       return;
     }
@@ -132,7 +132,7 @@ export class VideoPlayer {
 
   close(): void {
     this.#closed = true;
-    this.#reset();
+    this.reset();
   }
 
   /** The decoder, made and configured if there is no working one. */
@@ -141,7 +141,7 @@ export class VideoPlayer {
       return this.#decoder;
     }
     // The browser may have closed it, such as to reclaim its hardware.
-    this.#reset();
+    this.reset();
     if (this.#closed || typeof VideoDecoder === "undefined") {
       return null;
     }
@@ -149,7 +149,7 @@ export class VideoPlayer {
       error: () => {
         if (this.#decoder === decoder) {
           this.#software = true;
-          this.#reset();
+          this.reset();
           this.#requestKeyframe();
         }
       },
@@ -207,6 +207,11 @@ export class VideoPlayer {
     });
   }
 
+  /** Notes that the caller already asked for a keyframe just now. */
+  noteKeyframeRequest(): void {
+    this.#requested = performance.now();
+  }
+
   /** Asks for a keyframe, at most once a second. */
   #requestKeyframe(): void {
     const now = performance.now();
@@ -222,7 +227,11 @@ export class VideoPlayer {
     this.#options.requestKeyframe();
   }
 
-  #reset(): void {
+  /**
+   * Lets go of the decoder and the frames waiting on it; video starts again
+   * at the next keyframe.
+   */
+  reset(): void {
     const decoder = this.#decoder;
     this.#decoder = null;
     if (decoder?.state !== "closed") {

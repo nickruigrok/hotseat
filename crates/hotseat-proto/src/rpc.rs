@@ -371,24 +371,27 @@ pub fn decode_guest_message(buf: &[u8]) -> Result<(GuestMessage, usize), RpcErro
 }
 
 fn encode_stream(frame: &StreamFrame) -> Result<Vec<u8>, RpcError> {
-    let inner = frame.encode().map_err(RpcError::Frame)?;
-    with_header(CHANNEL_STREAM, &inner)
+    let mut message =
+        Vec::with_capacity(HEADER_LEN + crate::frame::HEADER_LEN + frame.payload_size_hint());
+    message.extend_from_slice(&[CHANNEL_STREAM, 0, 0, 0, 0]);
+    frame.encode_into(&mut message).map_err(RpcError::Frame)?;
+    with_length(message)
 }
 
 fn encode_control<T: Serialize>(message: &T) -> Result<Vec<u8>, RpcError> {
-    let json = serde_json::to_vec(message).map_err(|error| RpcError::Json(error.to_string()))?;
-    with_header(CHANNEL_CONTROL, &json)
+    let mut out = vec![CHANNEL_CONTROL, 0, 0, 0, 0];
+    serde_json::to_writer(&mut out, message).map_err(|error| RpcError::Json(error.to_string()))?;
+    with_length(out)
 }
 
-fn with_header(channel: u8, payload: &[u8]) -> Result<Vec<u8>, RpcError> {
-    if payload.len() > MAX_MESSAGE_LEN {
-        return Err(RpcError::PayloadTooLarge(payload.len()));
+/// Writes the length of the payload after the header into the header.
+fn with_length(mut message: Vec<u8>) -> Result<Vec<u8>, RpcError> {
+    let len = message.len() - HEADER_LEN;
+    if len > MAX_MESSAGE_LEN {
+        return Err(RpcError::PayloadTooLarge(len));
     }
-    let len = u32::try_from(payload.len()).map_err(|_| RpcError::PayloadTooLarge(payload.len()))?;
-    let mut message = Vec::with_capacity(HEADER_LEN + payload.len());
-    message.push(channel);
-    message.extend_from_slice(&len.to_be_bytes());
-    message.extend_from_slice(payload);
+    let len = u32::try_from(len).map_err(|_| RpcError::PayloadTooLarge(len))?;
+    message[1..HEADER_LEN].copy_from_slice(&len.to_be_bytes());
     Ok(message)
 }
 
@@ -437,19 +440,33 @@ fn decode<T: DeserializeOwned>(
 mod base64_bytes {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::de::{Error, Visitor};
+    use serde::{Deserializer, Serializer};
 
     pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    /// Owned, not borrowed: a string with JSON escapes, or one from a
-    /// reader or a `Value`, can't be borrowed from the input.
+    /// Decodes a borrowed string in place; a string with JSON escapes, or
+    /// one from a reader or a `Value`, arrives owned instead.
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        STANDARD.decode(text).map_err(serde::de::Error::custom)
+        deserializer.deserialize_str(Base64)
+    }
+
+    struct Base64;
+
+    impl Visitor<'_> for Base64 {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a base64 string")
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<Vec<u8>, E> {
+            STANDARD.decode(text).map_err(E::custom)
+        }
     }
 }
 
@@ -460,6 +477,12 @@ mod tests {
     use super::*;
     use crate::frame::{FrameTag, InputEvent};
     use crate::seat::{ColorScheme, MouseButton, Theme};
+
+    fn with_header(channel: u8, payload: &[u8]) -> Result<Vec<u8>, RpcError> {
+        let mut message = vec![channel, 0, 0, 0, 0];
+        message.extend_from_slice(payload);
+        with_length(message)
+    }
 
     fn control_payload(bytes: &[u8]) -> Value {
         assert_eq!(bytes[0], CHANNEL_CONTROL);

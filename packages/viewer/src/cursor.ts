@@ -51,6 +51,9 @@ const MAX_CURSOR_SIZE = 128;
 const clamp = (value: number, max: number): number =>
   Math.min(Math.max(value, 0), max);
 
+/** Where RGBA cursors are drawn to be made PNGs, made once per document. */
+const scratches = new WeakMap<Document, HTMLCanvasElement>();
+
 /** An RGBA bitmap as a PNG `url(…)` cursor, or `null` if it can't be drawn. */
 const bitmapCursor = (
   frame: Extract<StreamFrame, { type: "cursor" }>,
@@ -63,7 +66,12 @@ const bitmapCursor = (
   if (width > MAX_CURSOR_SIZE || height > MAX_CURSOR_SIZE) {
     return null;
   }
-  const canvas = document.createElement("canvas");
+  let canvas = scratches.get(document);
+  if (!canvas) {
+    canvas = document.createElement("canvas");
+    scratches.set(document, canvas);
+  }
+  // Sizing it clears it, even to the size it has.
   canvas.width = width;
   canvas.height = height;
   const context = canvas.getContext("2d");

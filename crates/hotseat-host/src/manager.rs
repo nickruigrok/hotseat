@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use hotseat_proto::{
     ActionOutcome, CdpTarget, ControlAction, FileOutcome, HostMessage, SeatEvent, SeatId, SeatInfo,
     SeatMode, SeatSpec, SeatStatus, UpdateSeatSpec, file_path_segments,
@@ -715,18 +716,19 @@ impl SeatManager {
         Ok(seat.info())
     }
 
-    /// Destroys every Seat, as the host stops, and starts no more.
+    /// Destroys every Seat at once, as the host stops, and starts no more.
     pub async fn shutdown_all(&self) {
         let ids: Vec<_> = {
             let seats = lock(&self.seats);
             self.shutting_down.store(true, Ordering::Release);
             seats.keys().cloned().collect()
         };
-        for id in ids {
-            if let Err(error) = self.destroy_seat(&id).await {
+        join_all(ids.iter().map(|id| async move {
+            if let Err(error) = self.destroy_seat(id).await {
                 tracing::warn!(%error, seat = %id, "destroying a Seat on shutdown failed");
             }
-        }
+        }))
+        .await;
     }
 }
 
