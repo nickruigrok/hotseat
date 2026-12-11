@@ -226,7 +226,7 @@ fn open_dir_nofollow(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<Own
 }
 
 /// Makes the open directory `dir` `user`'s, with its owner's read, write
-/// and search bits; whether it is so now.
+/// and search bits; whether it is writable and owned by `user` now.
 fn make_owned(dir: &OwnedFd, user: SeatUser) -> io::Result<bool> {
     let mut stat = fstat(dir)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
@@ -234,6 +234,17 @@ fn make_owned(dir: &OwnedFd, user: SeatUser) -> io::Result<bool> {
             io::ErrorKind::InvalidInput,
             "not a directory",
         ));
+    }
+    // On a read-only root (shared virtiofs or squashfs without a data disk),
+    // `/home/seat` may already match `user.uid` and `0755`, so check the
+    // mount's flags before accepting it and let `prepare_home` mount a
+    // writable `tmpfs` over it.
+    #[cfg(target_os = "linux")]
+    if rustix::fs::fstatvfs(dir)?
+        .f_flag
+        .contains(rustix::fs::StatVfsMountFlags::RDONLY)
+    {
+        return Ok(false);
     }
     if stat.st_uid != user.uid {
         if let Err(error) = fchown(dir, Some(user.uid), Some(user.gid)) {
@@ -245,11 +256,16 @@ fn make_owned(dir: &OwnedFd, user: SeatUser) -> io::Result<bool> {
             return Ok(false);
         }
     }
+    // Unconditionally `fchmod` (not only when bits are missing): on a
+    // host-enforced read-only virtiofs mount (`PassthroughFsRo`), the guest
+    // kernel mounts `/` `rw` and `fuse_kstatfs` carries no `ST_RDONLY` flag,
+    // so `fchmod` is what hits `FUSE_SETATTR` and surfaces `EROFS`.
     let mode = Mode::from_raw_mode(stat.st_mode);
-    if !mode.contains(Mode::RWXU) {
-        fchmod(dir, mode | Mode::RWXU)?;
+    match fchmod(dir, mode | Mode::RWXU) {
+        Ok(()) => Ok(true),
+        Err(Errno::ROFS) => Ok(false),
+        Err(errno) => Err(errno.into()),
     }
-    Ok(true)
 }
 
 /// Mounts an empty file system in memory over `home`.

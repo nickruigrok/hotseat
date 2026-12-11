@@ -81,8 +81,9 @@ pub struct SpawnRequest {
 
 impl SpawnRequest {
     /// The command that starts the app on its own: in its own process
-    /// group, with no input or output but errors, and no supplementary
-    /// groups when it drops root.
+    /// group, with no input or output, and no supplementary groups when it
+    /// drops root. Its errors go nowhere either: a chatty app would
+    /// otherwise flood the guest's console, which the host logs.
     #[must_use]
     pub fn command(&self) -> Command {
         let mut command = self.base_command();
@@ -108,6 +109,7 @@ impl SpawnRequest {
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .process_group(0);
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);

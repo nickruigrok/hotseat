@@ -7,9 +7,12 @@
 //! the VM ([`enter_vm`]). One `hotseat serve` then runs many Seats, and
 //! destroying a Seat kills and reaps its child and deletes its directory.
 //!
-//! Each Seat boots its own copy of the root file system, in its directory,
-//! copy-on-write where the file system can: what one Seat writes no other
-//! sees, and it goes with the Seat.
+//! Every Seat boots the one root file system, which no Seat can change: a
+//! `rootfs.squashfs` image, attached read-only as the VM's first disk and
+//! mounted as its root, or a directory, shared read-only over virtiofs. A
+//! `libkrun` too old to share a directory read-only boots each Seat on its
+//! own copy of it instead, copy-on-write where the file system can, in the
+//! Seat's directory.
 //!
 //! A `libkrun` built with block devices (`blk`) gives each Seat a sparse
 //! data disk too, for `/home/seat` and the writable layers of the system
@@ -17,8 +20,10 @@
 //! memory: its persistent profile's `home.ext4`, or its own in its
 //! directory. The host only makes a blank sparse file; the guest formats a
 //! disk that is all zeros on its first boot, so macOS needs no
-//! `mkfs.ext4`. A `libkrun` without block devices runs Seats without a
-//! data disk, and refuses a Seat with a profile.
+//! `mkfs.ext4`. A Seat's own disk goes with it, so libkrun never flushes
+//! it to the host's drive; a profile's is flushed as the guest asks. A
+//! `libkrun` without block devices runs Seats without a data disk, boots no
+//! image, and refuses a Seat with a profile.
 //!
 //! The guest listens on vsock; libkrun bridges that port to a Unix socket in
 //! the Seat's directory, which the host dials. The VM gets no network
@@ -34,8 +39,9 @@
 //! The VM process never shares the terminal `hotseat` runs in: libkrun puts
 //! a terminal on its standard streams into raw mode, which would garble the
 //! CLI's output and swallow Ctrl+C. Its streams are pipes instead, logged at
-//! `debug` level under the `hotseat_guest` target, and it runs in its own
-//! process group, so Ctrl+C reaches `hotseat`, which stops the VM itself.
+//! `debug` level under the `hotseat_guest` target, or nothing when that
+//! level is off there, and it runs in its own process group, so Ctrl+C
+//! reaches `hotseat`, which stops the VM itself.
 
 use std::convert::Infallible;
 use std::ffi::{CString, OsStr, OsString, c_char};
@@ -68,7 +74,8 @@ const SOCKET_NAME: &str = "guest.sock";
 /// The egress proxy's socket, in the Seat's directory, which libkrun dials
 /// for each guest connection to [`EGRESS_VSOCK_PORT`].
 const EGRESS_SOCKET_NAME: &str = "egress.sock";
-/// The Seat's own root file system, in its directory.
+/// The Seat's own copy of the root file system, in its directory, for a
+/// `libkrun` that can't share one read-only.
 const ROOTFS_NAME: &str = "rootfs";
 /// The Seat's own data disk, in its directory, when it has no profile.
 const DATA_DISK_NAME: &str = "data.ext4";
@@ -178,13 +185,22 @@ pub fn probe() -> LibkrunStatus {
 /// (the default data directory when `None`) included.
 #[must_use]
 pub fn probe_in(data_dir: Option<&Path>) -> LibkrunStatus {
+    match load_in(data_dir) {
+        Ok((path, _)) => LibkrunStatus::Available(path),
+        Err(tried) => LibkrunStatus::Missing { tried },
+    }
+}
+
+/// Loads the first `libkrun` of [`candidates_in`] that loads, and says
+/// where it came from; every path tried when none does.
+fn load_in(data_dir: Option<&Path>) -> std::result::Result<(PathBuf, ffi::Krun), Vec<PathBuf>> {
     let tried = candidates_in(data_dir);
     for path in &tried {
-        if ffi::Krun::load(path).is_ok() {
-            return LibkrunStatus::Available(path.clone());
+        if let Ok(krun) = ffi::Krun::load(path) {
+            return Ok((path.clone(), krun));
         }
     }
-    LibkrunStatus::Missing { tried }
+    Err(tried)
 }
 
 /// [`candidate_paths`] for this process, with `data_dir` ahead of the
@@ -216,10 +232,23 @@ pub fn library_search_env(library: &Path, current: Option<&OsStr>) -> Option<OsS
     std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)).ok()
 }
 
+/// How Seats boot the driver's root file system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootMode {
+    /// A squashfs image every Seat attaches read-only as its first disk.
+    Image,
+    /// A directory every Seat shares read-only over virtiofs.
+    SharedDir,
+    /// A directory each Seat boots its own copy of, for a `libkrun` that
+    /// can't share one read-only.
+    OwnCopy,
+}
+
 /// Runs Seats as libkrun microVMs.
 #[derive(Debug)]
 pub struct LibkrunDriver {
     rootfs: PathBuf,
+    root: RootMode,
     helper: PathBuf,
     /// The `libkrun` that loaded, which each VM process loads too.
     library: PathBuf,
@@ -229,14 +258,14 @@ pub struct LibkrunDriver {
 }
 
 impl LibkrunDriver {
-    /// A driver booting the root file system directory at `rootfs`, which
-    /// holds the guest at [`GUEST_PATH`].
+    /// A driver booting the root file system at `rootfs`: a squashfs image,
+    /// or a directory that holds the guest at [`GUEST_PATH`].
     ///
     /// # Errors
     ///
     /// [`HostError::Driver`] when `libkrun` doesn't load, the root file
-    /// system has no guest, or this executable can't be found to start VMs
-    /// with.
+    /// system is neither, this `libkrun` can't boot an image, or this
+    /// executable can't be found to start VMs with.
     pub fn new(rootfs: &Path) -> Result<Self> {
         Self::new_in(rootfs, None)
     }
@@ -250,25 +279,49 @@ impl LibkrunDriver {
     /// As [`LibkrunDriver::new`], or [`HostError::Io`] when the data
     /// directory has no absolute path.
     pub fn new_in(rootfs: &Path, data_dir: Option<&Path>) -> Result<Self> {
-        let LibkrunStatus::Available(library) = probe_in(data_dir) else {
+        let Ok((library, krun)) = load_in(data_dir) else {
             return Err(HostError::Driver(format!(
                 "libkrun is not installed: {INSTALL_GUIDANCE}"
             )));
         };
-        let guest = rootfs.join(GUEST_PATH.trim_start_matches('/'));
-        if !guest.is_file() {
+        let supports_disk = krun.has_disk();
+        let root = if rootfs.is_file() {
+            if !supports_disk {
+                return Err(HostError::Driver(format!(
+                    "this libkrun can't boot the root file system image {}: it lacks block \
+                     devices (blk); pass --rootfs a directory built with image/rootfs/build.sh \
+                     --format=dir",
+                    rootfs.display()
+                )));
+            }
+            if !krun.has_root_disk_remount() {
+                return Err(HostError::Driver(format!(
+                    "this libkrun can't boot the root file system image {}: it lacks \
+                     krun_set_root_disk_remount (update libkrun, or pass --rootfs a directory \
+                     built with image/rootfs/build.sh --format=dir)",
+                    rootfs.display()
+                )));
+            }
+            RootMode::Image
+        } else if rootfs.join(GUEST_PATH.trim_start_matches('/')).is_file() {
+            if krun.has_read_only_virtiofs() {
+                RootMode::SharedDir
+            } else {
+                RootMode::OwnCopy
+            }
+        } else {
             return Err(HostError::Driver(format!(
-                "{} is not a Seat root file system: it has no {GUEST_PATH}; build one with \
-                 image/rootfs/build.sh --format=dir",
+                "{} is not a Seat root file system: neither a squashfs image nor a directory \
+                 with {GUEST_PATH}; build one with image/rootfs/build.sh",
                 rootfs.display()
             )));
-        }
+        };
         let rootfs = rootfs.canonicalize()?;
         let helper = std::env::current_exe()?;
-        let supports_disk = ffi::Krun::load(&library).is_ok_and(|krun| krun.has_disk());
         let data_dir = std::path::absolute(data_dir.map_or_else(default_data_dir, Path::to_owned))?;
         Ok(Self {
             rootfs,
+            root,
             helper,
             library,
             supports_disk,
@@ -332,12 +385,28 @@ impl SeatDriver for LibkrunDriver {
         // Deleted with everything in it if the Seat doesn't start.
         let dir = SeatDir::create()?;
         let disk = self.data_disk(lease.as_ref(), &dir, spec.resources.disk_bytes())?;
-        let root = dir.path().join(ROOTFS_NAME);
-        clone_path(&self.rootfs, &root).await?;
+        let root = match self.root {
+            RootMode::Image | RootMode::SharedDir => self.rootfs.clone(),
+            RootMode::OwnCopy => {
+                let root = dir.path().join(ROOTFS_NAME);
+                clone_path(&self.rootfs, &root).await?;
+                root
+            }
+        };
         let socket = dir.path().join(SOCKET_NAME);
         let egress_socket = dir.path().join(EGRESS_SOCKET_NAME);
         let proxy =
             EgressProxy::start(&egress_socket, Arc::clone(egress), Arc::new(SystemUpstream))?;
+        // What the VM writes to the console, and its errors, are read only
+        // when someone would see them.
+        let logged = tracing::enabled!(target: "hotseat_guest", tracing::Level::DEBUG);
+        let output = || {
+            if logged {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }
+        };
         let mut command = Command::new(&self.helper);
         command
             .arg(VM_SUBCOMMAND)
@@ -355,14 +424,20 @@ impl SeatDriver for LibkrunDriver {
             // first in the VM process.
             .env(LIBRARY_ENV, &self.library)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(output())
+            .stderr(output())
             // Out of the terminal's foreground group: Ctrl+C stops
             // `hotseat`, which stops the VM.
             .process_group(0)
             .kill_on_drop(true);
+        if self.root != RootMode::OwnCopy {
+            command.arg("--shared-root");
+        }
         if let Some(disk) = &disk {
             command.arg("--disk").arg(disk);
+            if lease.is_some() {
+                command.arg("--persistent-disk");
+            }
         }
         let current = std::env::var_os(LIBRARY_SEARCH_VAR);
         if let Some(search) = library_search_env(&self.library, current.as_deref()) {
@@ -471,8 +546,12 @@ impl RunningSeat for KrunSeat {
 /// What `hotseat _krun-vm` boots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KrunVm {
-    /// The root file system directory.
+    /// The root file system: a squashfs image, which the VM only reads, or
+    /// a directory.
     pub root: PathBuf,
+    /// Whether the root directory is shared with other Seats, so the VM
+    /// may only read it.
+    pub shared_root: bool,
     /// The Unix socket the guest's vsock port is bridged to.
     pub socket: PathBuf,
     /// The egress proxy's Unix socket, which the guest's connections to
@@ -484,6 +563,9 @@ pub struct KrunVm {
     pub memory_mb: u32,
     /// The raw disk image attached as the guest's data disk, if any.
     pub disk: Option<PathBuf>,
+    /// Whether that disk outlives the Seat, a profile's, so guest flushes
+    /// reach the host's OS buffers (`KRUN_SYNC_RELAXED`).
+    pub persistent_disk: bool,
 }
 
 /// Turns this process into the VM `vm` describes. Returns only on failure;
@@ -494,16 +576,24 @@ pub struct KrunVm {
 /// [`HostError::Driver`] when `libkrun` doesn't load or refuses the VM.
 pub fn enter_vm(vm: &KrunVm) -> Result<Infallible> {
     // The driver names the library it probed in LIBRARY_ENV, tried first.
-    let krun = candidates_in(None)
-        .iter()
-        .find_map(|path| ffi::Krun::load(path).ok())
-        .ok_or_else(|| {
-            HostError::Driver(format!("libkrun is not installed: {INSTALL_GUIDANCE}"))
-        })?;
-    let root = c_path(&vm.root)?;
+    let (_, krun) = load_in(None)
+        .map_err(|_| HostError::Driver(format!("libkrun is not installed: {INSTALL_GUIDANCE}")))?;
+    let root_path = c_path(&vm.root)?;
+    let root = if vm.root.is_file() {
+        ffi::Root::Image(&root_path)
+    } else {
+        ffi::Root::Dir {
+            path: &root_path,
+            read_only: vm.shared_root,
+        }
+    };
     let socket = c_path(&vm.socket)?;
     let egress_socket = c_path(&vm.egress_socket)?;
-    let disk = vm.disk.as_deref().map(c_path).transpose()?;
+    let disk_path = vm.disk.as_deref().map(c_path).transpose()?;
+    let disk = disk_path.as_deref().map(|path| ffi::DataDisk {
+        path,
+        persistent: vm.persistent_disk,
+    });
     let exec = c_string(GUEST_PATH)?;
     let args = [
         c_string("--vsock-port")?,
@@ -519,8 +609,8 @@ pub fn enter_vm(vm: &KrunVm) -> Result<Infallible> {
     krun.enter(&ffi::VmConfig {
         vcpus: vm.vcpus,
         memory_mb: vm.memory_mb,
-        root: &root,
-        disk: disk.as_deref(),
+        root,
+        disk,
         socket: &socket,
         port: GUEST_VSOCK_PORT,
         egress_socket: &egress_socket,
@@ -571,7 +661,12 @@ mod ffi {
     type SetVmConfig = unsafe extern "C" fn(u32, u8, u32) -> i32;
     type SetFreePageReportingMode = unsafe extern "C" fn(u32, u32) -> i32;
     type SetRoot = unsafe extern "C" fn(u32, *const c_char) -> i32;
+    type AddVirtiofs3 = unsafe extern "C" fn(u32, *const c_char, *const c_char, u64, bool) -> i32;
     type AddDisk = unsafe extern "C" fn(u32, *const c_char, *const c_char, bool) -> i32;
+    type AddDisk3 =
+        unsafe extern "C" fn(u32, *const c_char, *const c_char, u32, bool, bool, u32) -> i32;
+    type SetRootDiskRemount =
+        unsafe extern "C" fn(u32, *const c_char, *const c_char, *const c_char) -> i32;
     type DisableImplicitVsock = unsafe extern "C" fn(u32) -> i32;
     type AddVsock = unsafe extern "C" fn(u32, u32) -> i32;
     type AddVsockPort2 = unsafe extern "C" fn(u32, u32, *const c_char, bool) -> i32;
@@ -584,6 +679,27 @@ mod ffi {
     const NO_TSI_FEATURES: u32 = 0;
     /// The data disk's id in the VM.
     const DATA_DISK_ID: &CStr = c"data";
+    /// The root image's id in the VM.
+    const ROOT_DISK_ID: &CStr = c"root";
+    /// The device the root image is, as the first disk attached.
+    const ROOT_DEVICE: &CStr = c"/dev/vda";
+    /// `KRUN_FS_ROOT_TAG`: the virtiofs tag libkrun boots from.
+    const ROOT_TAG: &CStr = c"/dev/root";
+    /// Attaches a disk with a format and a sync mode; older `libkrun`s lack
+    /// it.
+    const ADD_DISK3: &str = "krun_add_disk3";
+    /// Shares a directory read-only; older `libkrun`s lack it.
+    const ADD_VIRTIOFS3: &str = "krun_add_virtiofs3";
+    /// Mounts a disk as the root; older `libkrun`s lack it.
+    const SET_ROOT_DISK_REMOUNT: &str = "krun_set_root_disk_remount";
+    /// `KRUN_DISK_FORMAT_RAW`: never probed for another format.
+    const DISK_FORMAT_RAW: u32 = 0;
+    /// `KRUN_SYNC_NONE`: the guest's flushes are ignored, for a disk that
+    /// goes with the Seat.
+    const SYNC_NONE: u32 = 0;
+    /// `KRUN_SYNC_RELAXED`: the guest's flushes reach the host's file
+    /// system, though macOS isn't asked to flush its drive.
+    const SYNC_RELAXED: u32 = 1;
     /// Sets how the guest's freed memory goes back to the host; older
     /// `libkrun`s lack it.
     const SET_FREE_PAGE_REPORTING_MODE: &str = "krun_set_balloon_free_page_reporting_mode";
@@ -592,12 +708,27 @@ mod ffi {
     /// `madvise`, releases on macOS the pages the guest wrote to.
     const FREE_PAGE_REPORTING_MODE_REPLACE: u32 = 1;
 
+    /// The root file system a VM boots.
+    pub(super) enum Root<'a> {
+        /// A squashfs image, attached read-only as the first disk.
+        Image(&'a CStr),
+        /// A directory, shared over virtiofs.
+        Dir { path: &'a CStr, read_only: bool },
+    }
+
+    /// The raw image a VM keeps its data on.
+    pub(super) struct DataDisk<'a> {
+        pub(super) path: &'a CStr,
+        /// Whether it outlives the VM, so its flushes must reach the host.
+        pub(super) persistent: bool,
+    }
+
     /// What [`Krun::enter`] boots.
     pub(super) struct VmConfig<'a> {
         pub(super) vcpus: u8,
         pub(super) memory_mb: u32,
-        pub(super) root: &'a CStr,
-        pub(super) disk: Option<&'a CStr>,
+        pub(super) root: Root<'a>,
+        pub(super) disk: Option<DataDisk<'a>>,
         pub(super) socket: &'a CStr,
         pub(super) port: u32,
         pub(super) egress_socket: &'a CStr,
@@ -628,6 +759,53 @@ mod ffi {
         /// `krun_add_disk`.
         pub(super) fn has_disk(&self) -> bool {
             self.has::<AddDisk>("krun_add_disk")
+        }
+
+        /// Whether this `libkrun` mounts a disk as the root.
+        pub(super) fn has_root_disk_remount(&self) -> bool {
+            self.has::<SetRootDiskRemount>(SET_ROOT_DISK_REMOUNT)
+        }
+
+        /// Whether this `libkrun` shares a directory read-only.
+        pub(super) fn has_read_only_virtiofs(&self) -> bool {
+            self.has::<AddVirtiofs3>(ADD_VIRTIOFS3)
+        }
+
+        /// Attaches the raw image `path` as the disk `id`, flushed to the
+        /// host as `sync` says where this `libkrun` can say so: one without
+        /// `krun_add_disk3` honours every flush.
+        fn add_disk(
+            &self,
+            ctx: u32,
+            id: &CStr,
+            path: &CStr,
+            read_only: bool,
+            sync: u32,
+        ) -> Result<()> {
+            if self.has::<AddDisk3>(ADD_DISK3) {
+                self.call::<AddDisk3>(ADD_DISK3, |f| {
+                    // SAFETY: `id` and `path` are NUL-terminated strings
+                    // that outlive the call; the rest are integers.
+                    unsafe {
+                        f(
+                            ctx,
+                            id.as_ptr(),
+                            path.as_ptr(),
+                            DISK_FORMAT_RAW,
+                            read_only,
+                            false,
+                            sync,
+                        )
+                    }
+                })?;
+            } else {
+                self.call::<AddDisk>("krun_add_disk", |f| {
+                    // SAFETY: `id` and `path` are NUL-terminated strings
+                    // that outlive the call.
+                    unsafe { f(ctx, id.as_ptr(), path.as_ptr(), read_only) }
+                })?;
+            }
+            Ok(())
         }
 
         /// Whether this `libkrun` has `name`, a function of type `F`.
@@ -679,18 +857,55 @@ mod ffi {
             {
                 tracing::warn!(%error, "freed guest memory stays with the VM");
             }
-            self.call::<SetRoot>("krun_set_root", |f| {
-                // SAFETY: `vm.root` is a NUL-terminated string that outlives
-                // the call.
-                unsafe { f(ctx, vm.root.as_ptr()) }
-            })?;
-            // A raw image, never probed for another format, written to.
-            if let Some(disk) = vm.disk {
-                self.call::<AddDisk>("krun_add_disk", |f| {
-                    // SAFETY: `DATA_DISK_ID` and `disk` are NUL-terminated
-                    // strings that outlive the call.
-                    unsafe { f(ctx, DATA_DISK_ID.as_ptr(), disk.as_ptr(), false) }
-                })?;
+            match vm.root {
+                // The first disk, so `/dev/vda`, read-only and never
+                // flushed; libkrun boots its init from a virtiofs root of
+                // its own, then switches to it.
+                Root::Image(image) => {
+                    self.add_disk(ctx, ROOT_DISK_ID, image, true, SYNC_NONE)?;
+                    self.call::<SetRootDiskRemount>(SET_ROOT_DISK_REMOUNT, |f| {
+                        // SAFETY: three NUL-terminated strings that outlive
+                        // the call.
+                        unsafe {
+                            f(
+                                ctx,
+                                ROOT_DEVICE.as_ptr(),
+                                c"squashfs".as_ptr(),
+                                c"ro".as_ptr(),
+                            )
+                        }
+                    })?;
+                }
+                // Shared with other Seats: read-only, or not at all.
+                Root::Dir {
+                    path,
+                    read_only: true,
+                } => {
+                    self.call::<AddVirtiofs3>(ADD_VIRTIOFS3, |f| {
+                        // SAFETY: `ROOT_TAG` and `path` are NUL-terminated
+                        // strings that outlive the call; no DAX window.
+                        unsafe { f(ctx, ROOT_TAG.as_ptr(), path.as_ptr(), 0, true) }
+                    })?;
+                }
+                Root::Dir {
+                    path,
+                    read_only: false,
+                } => {
+                    self.call::<SetRoot>("krun_set_root", |f| {
+                        // SAFETY: `path` is a NUL-terminated string that
+                        // outlives the call.
+                        unsafe { f(ctx, path.as_ptr()) }
+                    })?;
+                }
+            }
+            // Written to; after the root image, so `/dev/vdb` beside one.
+            if let Some(disk) = &vm.disk {
+                let sync = if disk.persistent {
+                    SYNC_RELAXED
+                } else {
+                    SYNC_NONE
+                };
+                self.add_disk(ctx, DATA_DISK_ID, disk.path, false, sync)?;
             }
             // Replaces the default vsock device, which impersonates the
             // guest's sockets on the host's network, with one that doesn't.
@@ -952,6 +1167,7 @@ mod tests {
     fn driver(data: &Path, supports_disk: bool) -> LibkrunDriver {
         LibkrunDriver {
             rootfs: PathBuf::from("/nonexistent-rootfs"),
+            root: RootMode::SharedDir,
             helper: PathBuf::from("/nonexistent-helper"),
             library: PathBuf::from("/nonexistent-libkrun"),
             supports_disk,
@@ -1082,6 +1298,101 @@ mod tests {
                 .profiles
                 .acquire("work")
                 .expect("released on destroy"),
+        );
+    }
+
+    /// The arguments a stand-in VM process, which records them in `log`
+    /// and waits, was started with.
+    async fn vm_args(log: &Path) -> Vec<String> {
+        for _ in 0..500 {
+            if let Ok(args) = fs::read_to_string(log) {
+                return args.lines().map(str::to_owned).collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the VM process didn't start");
+    }
+
+    #[tokio::test]
+    async fn seats_share_the_root_unless_libkrun_cant_keep_it_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = SeatDir::create().expect("creates");
+        let template = template();
+        let log = data.path().join("args.log");
+        let helper = data.path().join("helper");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 60\n",
+                log.display()
+            ),
+        )
+        .expect("writes");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let squashfs = data.path().join("rootfs.squashfs");
+        fs::write(&squashfs, b"hsqs").expect("writes squashfs");
+        let egress = Arc::new(EgressGuard::new(EgressRules::deny()));
+        let profile = profile_spec("work");
+        for (root, rootfs, spec) in [
+            (RootMode::Image, squashfs.clone(), &SeatSpec::default()),
+            (
+                RootMode::SharedDir,
+                template.path().to_owned(),
+                &SeatSpec::default(),
+            ),
+            (RootMode::SharedDir, template.path().to_owned(), &profile),
+            (
+                RootMode::OwnCopy,
+                template.path().to_owned(),
+                &SeatSpec::default(),
+            ),
+        ] {
+            let driver = LibkrunDriver {
+                rootfs: rootfs.clone(),
+                root,
+                helper: helper.clone(),
+                library: PathBuf::from("/nonexistent-libkrun"),
+                supports_disk: true,
+                profiles: Profiles::new(data.path()),
+            };
+            let seat = driver.create(spec, &egress).await.expect("starts");
+            let GuestTransport::Unix(socket) = seat.transport().clone() else {
+                panic!("a Unix socket");
+            };
+            let dir = socket.parent().expect("the Seat's directory").to_owned();
+            let args = vm_args(&log).await;
+            let arg = |name: &str| {
+                args.iter()
+                    .position(|arg| arg == name)
+                    .and_then(|at| args.get(at + 1))
+                    .map(PathBuf::from)
+            };
+            let own = dir.join(ROOTFS_NAME);
+            if root == RootMode::OwnCopy {
+                assert_eq!(arg("--root"), Some(own.clone()), "{args:?}");
+                assert!(own.join("etc/hostname").is_file(), "its own copy");
+            } else {
+                assert_eq!(arg("--root"), Some(rootfs), "{args:?}");
+                assert!(!own.exists(), "no copy");
+            }
+            let shared = args.iter().any(|arg| arg == "--shared-root");
+            assert_eq!(shared, root != RootMode::OwnCopy, "{args:?}");
+            // Only a profile's disk outlives the Seat.
+            let persistent = args.iter().any(|arg| arg == "--persistent-disk");
+            assert_eq!(persistent, spec.profile.is_some(), "{args:?}");
+            let disk = arg("--disk").expect("a data disk");
+            if spec.profile.is_some() {
+                assert_eq!(disk, data.path().join("profiles/work/home.ext4"));
+            } else {
+                assert_eq!(disk, dir.join(DATA_DISK_NAME));
+            }
+            seat.destroy().await.expect("destroys");
+            fs::remove_file(&log).expect("removes the log");
+        }
+        assert_eq!(
+            fs::read_to_string(template.path().join("etc/hostname")).expect("reads"),
+            "template"
         );
     }
 

@@ -28,7 +28,7 @@
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -75,19 +75,23 @@ const GUEST_CID: u32 = 3;
 const API_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one API call may take; a snapshot of a large VM takes a while.
 const API_TIMEOUT: Duration = Duration::from_secs(60);
-/// How often to look for the API socket while Firecracker starts.
-const API_POLL: Duration = Duration::from_millis(10);
+/// How long to wait before looking for the API socket again while
+/// Firecracker starts, at first; each wait doubles, up to [`API_POLL_MAX`].
+const API_POLL_MIN: Duration = Duration::from_millis(2);
+/// The longest wait between two looks for the API socket.
+const API_POLL_MAX: Duration = Duration::from_millis(25);
 /// The largest answer read from the API.
 const MAX_API_RESPONSE: usize = 64 * 1024;
 
 /// The kernel command line: the guest is PID 1, listening on vsock, and
 /// sends its apps' traffic to the egress proxy at host port
-/// [`EGRESS_VSOCK_PORT`]. Firecracker adds `root=/dev/vda ro` for the
-/// read-only root drive.
+/// [`EGRESS_VSOCK_PORT`]. The kernel prints only what is urgent, as every
+/// line on the serial console slows the boot. Firecracker adds
+/// `root=/dev/vda ro` for the read-only root drive.
 fn boot_args() -> String {
     format!(
-        "console=ttyS0 reboot=k panic=1 pci=off init={GUEST_PATH} -- --vsock-port \
-         {GUEST_VSOCK_PORT} --egress-vsock-port {EGRESS_VSOCK_PORT}"
+        "console=ttyS0 quiet loglevel=1 reboot=k panic=1 pci=off init={GUEST_PATH} -- \
+         --vsock-port {GUEST_VSOCK_PORT} --egress-vsock-port {EGRESS_VSOCK_PORT}"
     )
 }
 
@@ -125,6 +129,9 @@ impl FirecrackerConfig {
 pub struct FirecrackerDriver {
     config: FirecrackerConfig,
     profiles: Profiles,
+    /// The major and minor version of `config.firecracker_bin`, once one
+    /// of its VMs said, as every later one is the same binary.
+    version: OnceLock<(u64, u64)>,
 }
 
 impl FirecrackerDriver {
@@ -156,7 +163,11 @@ impl FirecrackerDriver {
             config.firecracker_bin = std::path::absolute(&config.firecracker_bin)?;
         }
         let profiles = Profiles::new(&config.data_dir);
-        Ok(Self { config, profiles })
+        Ok(Self {
+            config,
+            profiles,
+            version: OnceLock::new(),
+        })
     }
 
     /// The Seat's `/home/seat` disk: its profile's, or its own scratch
@@ -263,6 +274,7 @@ impl FirecrackerDriver {
                 ))
             })?;
         let deadline = Instant::now() + API_START_TIMEOUT;
+        let mut poll = API_POLL_MIN;
         while UnixStream::connect(&socket).await.is_err() {
             if let Some(status) = child.try_wait()? {
                 return Err(HostError::Driver(format!(
@@ -274,10 +286,18 @@ impl FirecrackerDriver {
                     "firecracker's API didn't come up in time".to_owned(),
                 ));
             }
-            tokio::time::sleep(API_POLL).await;
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(API_POLL_MAX);
         }
         let api = Api { socket };
-        let version = api.version().await?;
+        // Asked of the first VM only; one refused is asked again, so its
+        // error stays the answer.
+        let version = if let Some(version) = self.version.get() {
+            *version
+        } else {
+            let version = api.version().await?;
+            *self.version.get_or_init(|| version)
+        };
         Ok(Vmm {
             child,
             api,
@@ -397,8 +417,6 @@ impl SeatDriver for FirecrackerDriver {
             &json!({
                 "vcpu_count": spec.resources.vcpus,
                 "mem_size_mib": spec.resources.memory_mb,
-                // Lets later snapshots save only what changed.
-                "track_dirty_pages": true,
             }),
         )
         .await?;
@@ -505,7 +523,6 @@ impl SeatDriver for FirecrackerDriver {
                         "backend_path": utf8(&memory)?,
                         "backend_type": "File",
                     },
-                    "enable_diff_snapshots": true,
                     "resume_vm": true,
                 }),
             )
@@ -954,15 +971,15 @@ mod tests {
                     "/boot-source",
                     json!({
                         "kernel_image_path": kernel.to_str(),
-                        "boot_args": "console=ttyS0 reboot=k panic=1 pci=off \
-                                      init=/sbin/hotseat-guest -- --vsock-port 1024 \
-                                      --egress-vsock-port 1080",
+                        "boot_args": "console=ttyS0 quiet loglevel=1 reboot=k panic=1 \
+                                      pci=off init=/sbin/hotseat-guest -- --vsock-port \
+                                      1024 --egress-vsock-port 1080",
                     }),
                 ),
                 call(
                     Method::PUT,
                     "/machine-config",
-                    json!({ "vcpu_count": 4, "mem_size_mib": 2048, "track_dirty_pages": true }),
+                    json!({ "vcpu_count": 4, "mem_size_mib": 2048 }),
                 ),
                 call(
                     Method::PUT,
@@ -1175,21 +1192,18 @@ mod tests {
         let [_, restored_dir] = mock.seat_dirs().try_into().expect("two VMs");
         assert_ne!(restored_dir, dir);
         assert!(restored_dir.join("overlay.ext4").is_file());
+        // The driver asked the first VM its version already.
         assert_eq!(
             mock.take_calls(),
-            vec![
-                version_call(),
-                call(
-                    Method::PUT,
-                    "/snapshot/load",
-                    json!({
-                        "snapshot_path": state.to_str(),
-                        "mem_backend": { "backend_path": memory.to_str(), "backend_type": "File" },
-                        "enable_diff_snapshots": true,
-                        "resume_vm": true,
-                    })
-                ),
-            ]
+            vec![call(
+                Method::PUT,
+                "/snapshot/load",
+                json!({
+                    "snapshot_path": state.to_str(),
+                    "mem_backend": { "backend_path": memory.to_str(), "backend_type": "File" },
+                    "resume_vm": true,
+                })
+            )]
         );
 
         seat.destroy().await.expect("destroys the paused Seat");

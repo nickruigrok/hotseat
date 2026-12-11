@@ -346,12 +346,49 @@ fn prerequisites_met(kind: DriverKind, config: &DriverConfig) -> bool {
 /// What a release publishes for Seats to boot from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asset {
-    /// The root file system as a tree, for libkrun and gVisor.
+    /// The root file system as a tree, for gVisor, and libkrun on amd64.
     RootfsTree,
-    /// The root file system as a squashfs image, for Firecracker.
+    /// The root file system as a squashfs image, for Firecracker, and
+    /// libkrun on arm64.
     RootfsImage,
     /// The guest kernel, for Firecracker.
     Kernel,
+}
+
+/// The root file system tree's name in an images directory.
+const ROOTFS_TREE: &str = "rootfs";
+/// The root file system image's name in an images directory.
+const ROOTFS_IMAGE: &str = "rootfs.squashfs";
+
+/// The root file system the `kind` driver boots by default on a host of
+/// `arch` (as `std::env::consts::ARCH` names it): the squashfs image for
+/// Firecracker, and for libkrun where libkrunfw's kernel reads squashfs, as
+/// its arm64 kernel does and its amd64 one doesn't; the tree otherwise.
+fn rootfs_asset(kind: DriverKind, arch: &str) -> Asset {
+    match kind {
+        DriverKind::Firecracker => Asset::RootfsImage,
+        DriverKind::Libkrun if arch == "aarch64" => Asset::RootfsImage,
+        DriverKind::Libkrun | DriverKind::Gvisor => Asset::RootfsTree,
+    }
+}
+
+/// The root file system the `kind` driver boots by default from `images`
+/// ([`default_images_dir`]). Where that is the image, a tree that is there
+/// when the image isn't, as `image/rootfs/build.sh --format=dir` leaves in a
+/// development build's, boots instead.
+pub(crate) fn default_rootfs(kind: DriverKind, images: &Path) -> PathBuf {
+    let tree = images.join(ROOTFS_TREE);
+    match rootfs_asset(kind, std::env::consts::ARCH) {
+        Asset::RootfsImage => {
+            let image = images.join(ROOTFS_IMAGE);
+            if kind == DriverKind::Libkrun && will_download(None, &image) && tree.is_dir() {
+                tree
+            } else {
+                image
+            }
+        }
+        Asset::RootfsTree | Asset::Kernel => tree,
+    }
 }
 
 impl Asset {
@@ -386,16 +423,15 @@ fn missing<'a>(
     config: &'a DriverConfig,
 ) -> Vec<(Asset, &'a Path)> {
     let rootfs = will_download(sandbox.rootfs.as_deref(), &config.rootfs);
-    let kernel = will_download(sandbox.kernel.as_deref(), &config.kernel);
-    let wanted = match kind {
-        DriverKind::Libkrun | DriverKind::Gvisor => {
-            vec![(rootfs, Asset::RootfsTree, config.rootfs.as_path())]
-        }
-        DriverKind::Firecracker => vec![
-            (rootfs, Asset::RootfsImage, config.rootfs.as_path()),
-            (kernel, Asset::Kernel, config.kernel.as_path()),
-        ],
-    };
+    let mut wanted = vec![(
+        rootfs,
+        rootfs_asset(kind, std::env::consts::ARCH),
+        config.rootfs.as_path(),
+    )];
+    if kind == DriverKind::Firecracker {
+        let kernel = will_download(sandbox.kernel.as_deref(), &config.kernel);
+        wanted.push((kernel, Asset::Kernel, config.kernel.as_path()));
+    }
     wanted
         .into_iter()
         .filter(|(wanted, _, _)| *wanted)
@@ -1686,7 +1722,11 @@ pub(crate) mod tests {
         let data = TempDir::new();
         let name = format!("rootfs-{}.tar.zst", arch());
         let server = release(published(&name, tar_zst(merged_usr))).await;
-        for kind in [DriverKind::Libkrun, DriverKind::Gvisor] {
+        // libkrun boots the tree only where its kernel reads no squashfs.
+        let trees = [DriverKind::Libkrun, DriverKind::Gvisor]
+            .into_iter()
+            .filter(|&kind| rootfs_asset(kind, std::env::consts::ARCH) == Asset::RootfsTree);
+        for kind in trees {
             let sandbox = sandbox(&data.path().join(kind.name()));
             fetch(&server.base, kind, &sandbox).await.expect("installs");
             let rootfs = sandbox.config(kind).rootfs;
@@ -1726,6 +1766,62 @@ pub(crate) mod tests {
         extract_tar_zst_limited(&archive, &dest, MAX_UNPACKED_LEN, &AtomicBool::new(false))
             .expect("unpacks");
         assert_eq!(fs::metadata(&dest).expect("dest").mode() & 0o777, 0o755);
+    }
+
+    #[tokio::test]
+    async fn libkrun_downloads_the_squashfs_image_without_a_kernel_on_arm64() {
+        if rootfs_asset(DriverKind::Libkrun, std::env::consts::ARCH) != Asset::RootfsImage {
+            return;
+        }
+        let data = TempDir::new();
+        let name = format!("rootfs-{}.squashfs", arch());
+        let server = release(published(&name, b"hsqs-image".to_vec())).await;
+        let sandbox = sandbox(data.path());
+        fetch(&server.base, DriverKind::Libkrun, &sandbox)
+            .await
+            .expect("installs squashfs");
+        let rootfs = sandbox.config(DriverKind::Libkrun).rootfs;
+        assert_eq!(fs::read(&rootfs).expect("reads"), b"hsqs-image");
+        assert_eq!(
+            names(&images(&sandbox.config(DriverKind::Libkrun).data_dir)),
+            ["rootfs.squashfs"]
+        );
+    }
+
+    #[test]
+    fn libkrun_boots_the_image_where_its_kernel_reads_squashfs() {
+        assert_eq!(
+            rootfs_asset(DriverKind::Libkrun, "aarch64"),
+            Asset::RootfsImage
+        );
+        assert_eq!(
+            rootfs_asset(DriverKind::Libkrun, "x86_64"),
+            Asset::RootfsTree
+        );
+        for arch in ["aarch64", "x86_64"] {
+            assert_eq!(
+                rootfs_asset(DriverKind::Firecracker, arch),
+                Asset::RootfsImage
+            );
+            assert_eq!(rootfs_asset(DriverKind::Gvisor, arch), Asset::RootfsTree);
+        }
+
+        let data = TempDir::new();
+        let image = data.path().join("rootfs.squashfs");
+        let tree = data.path().join("rootfs");
+        assert_eq!(default_rootfs(DriverKind::Gvisor, data.path()), tree);
+        assert_eq!(default_rootfs(DriverKind::Firecracker, data.path()), image);
+        if rootfs_asset(DriverKind::Libkrun, std::env::consts::ARCH) == Asset::RootfsTree {
+            assert_eq!(default_rootfs(DriverKind::Libkrun, data.path()), tree);
+            return;
+        }
+        assert_eq!(default_rootfs(DriverKind::Libkrun, data.path()), image);
+        // A tree there boots when the image isn't, for libkrun alone.
+        fs::create_dir(&tree).expect("mkdir");
+        assert_eq!(default_rootfs(DriverKind::Libkrun, data.path()), tree);
+        assert_eq!(default_rootfs(DriverKind::Firecracker, data.path()), image);
+        fs::write(&image, b"squashfs").expect("writes");
+        assert_eq!(default_rootfs(DriverKind::Libkrun, data.path()), image);
     }
 
     #[tokio::test]
@@ -1930,7 +2026,7 @@ pub(crate) mod tests {
             &format!("{}  {name}\n", sha256_hex(b"something else")),
         );
         let server = release(files).await;
-        let error = fetch(&server.base, DriverKind::Libkrun, &sandbox(data.path()))
+        let error = fetch(&server.base, DriverKind::Gvisor, &sandbox(data.path()))
             .await
             .expect_err("refused");
         assert!(error.to_string().contains("SHA-256"), "{error}");
@@ -1947,7 +2043,7 @@ pub(crate) mod tests {
             format!("{sum}\n"),
         ] {
             let server = release(with_sums(published(&name, archive.clone()), &sums)).await;
-            let error = fetch(&server.base, DriverKind::Libkrun, &sandbox(data.path()))
+            let error = fetch(&server.base, DriverKind::Gvisor, &sandbox(data.path()))
                 .await
                 .expect_err("refused");
             assert!(
@@ -1957,7 +2053,7 @@ pub(crate) mod tests {
             assert_eq!(names(data.path()), Vec::<String>::new(), "{sums}");
         }
         let server = release(Vec::new()).await;
-        let error = fetch(&server.base, DriverKind::Libkrun, &sandbox(data.path()))
+        let error = fetch(&server.base, DriverKind::Gvisor, &sandbox(data.path()))
             .await
             .expect_err("refused");
         assert!(error.to_string().contains("couldn't download"), "{error}");
@@ -2039,7 +2135,7 @@ pub(crate) mod tests {
         for (why, archive) in cases {
             let data = TempDir::new();
             let server = release(published(&name, archive)).await;
-            let error = fetch(&server.base, DriverKind::Libkrun, &sandbox(data.path()))
+            let error = fetch(&server.base, DriverKind::Gvisor, &sandbox(data.path()))
                 .await
                 .expect_err("refused");
             assert!(error.to_string().contains(why), "{why}: {error}");

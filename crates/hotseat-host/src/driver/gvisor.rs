@@ -1,10 +1,12 @@
 //! The gVisor driver: each Seat is a `runsc` sandbox on Linux without KVM,
 //! on the `systrap` platform, with no network at all.
 //!
-//! Each Seat runs an OCI bundle in its own directory: a copy-on-write copy
-//! of the root file system, and a `config.json` with every namespace its
-//! own, a few capabilities, and the Seat's memory and CPU as limits. Two of
-//! its directories are bind-mounted into it, each holding one socket:
+//! Each Seat runs an OCI bundle in its own directory: a `config.json` with
+//! every namespace its own, a few capabilities, and the Seat's memory and
+//! CPU as limits. Every Seat boots the one root file system, which no Seat
+//! changes: gVisor overlays it (`--overlay2`), keeping what the Seat writes
+//! in a file in its directory, which goes with it. Two of its directories
+//! are bind-mounted into it, each holding one socket:
 //!
 //! - `control/` at `/run/hotseat-host`, only root's: the guest, root in the
 //!   sandbox, listens there for the host (`guest.sock`). The Seat's apps run
@@ -33,7 +35,7 @@ use tokio::sync::Mutex;
 
 use crate::driver::{
     DriverConfig, DriverKind, GUEST_PATH, GuestTransport, RunningSeat, SeatDir, SeatDriver,
-    clone_path, remove_all_blocking, stop_child, utf8,
+    remove_all_blocking, stop_child, utf8,
 };
 use crate::network::{EgressGuard, EgressProxy, SystemUpstream};
 use crate::profiles::{ProfileLease, Profiles};
@@ -50,8 +52,6 @@ pub const GUEST_EGRESS_DIR: &str = "/run/hotseat-egress";
 const SANDBOX_ENV: &str = "HOTSEAT_SANDBOX=gvisor";
 /// Where a profile's home goes inside the Seat.
 const SEAT_HOME: &str = "/home/seat";
-/// The Seat's own root file system, in its directory.
-const ROOTFS_NAME: &str = "rootfs";
 /// The directory bind-mounted at [`GUEST_CONTROL_DIR`].
 const CONTROL_DIR: &str = "control";
 /// The directory bind-mounted at [`GUEST_EGRESS_DIR`].
@@ -168,7 +168,7 @@ impl SeatDriver for GvisorDriver {
             .map(|profile| self.profiles.acquire(profile.as_str()))
             .transpose()?;
         let home = lease.as_ref().map(ProfileLease::home_dir).transpose()?;
-        clone_path(&self.config.rootfs, &dir.path().join(ROOTFS_NAME)).await?;
+        let flags = runsc_flags(dir.path())?;
         let control = dir.path().join(CONTROL_DIR);
         let egress_dir = dir.path().join(EGRESS_DIR);
         let state = dir.path().join(STATE_DIR);
@@ -182,12 +182,18 @@ impl SeatDriver for GvisorDriver {
             Arc::clone(egress),
             Arc::new(SystemUpstream),
         )?;
-        let config = build_oci_spec(spec, &control, &egress_dir, home.as_deref())?;
+        let config = build_oci_spec(
+            spec,
+            &self.config.rootfs,
+            &control,
+            &egress_dir,
+            home.as_deref(),
+        )?;
         std::fs::write(dir.path().join(CONFIG_NAME), config.to_string())?;
         let child = Command::new(&self.config.runsc_bin)
             .arg("--root")
             .arg(&state)
-            .args(runsc_flags())
+            .args(flags)
             .arg("run")
             .arg("--bundle")
             .arg(dir.path())
@@ -226,12 +232,38 @@ impl SeatDriver for GvisorDriver {
     }
 }
 
-/// `runsc`'s flags for every Seat: the `systrap` platform, which needs no
-/// KVM; no network, not even one of gVisor's own; and Unix sockets across
-/// the sandbox's edge, which are how the host and the guest meet, and how
-/// the guest reaches its egress proxy.
-fn runsc_flags() -> [&'static str; 3] {
-    ["--platform=systrap", "--network=none", "--host-uds=all"]
+/// `runsc`'s flags for the Seat whose directory is `dir`: the `systrap`
+/// platform, which needs no KVM; no network, not even one of gVisor's own;
+/// Unix sockets across the sandbox's edge, which are how the host and the
+/// guest meet, and how the guest reaches its egress proxy; and an overlay
+/// on the shared root file system that keeps the Seat's writes in a file
+/// in `dir`, never in the shared tree, which may well be root's.
+///
+/// # Errors
+///
+/// [`HostError::Driver`] for a `dir` `runsc` can't take: relative, not
+/// UTF-8, or containing `:` or `,`, which `--overlay2` splits on.
+fn runsc_flags(dir: &Path) -> Result<[String; 4]> {
+    if !dir.is_absolute() {
+        return Err(HostError::Driver(format!(
+            "runsc can't keep a Seat's writes in {}, as its path is not absolute; set TMPDIR to \
+             an absolute directory",
+            dir.display()
+        )));
+    }
+    let dir = utf8(dir)?;
+    if dir.contains([':', ',']) {
+        return Err(HostError::Driver(format!(
+            "runsc can't keep a Seat's writes in {dir}, as its path has ':' or ','; set TMPDIR \
+             to another directory"
+        )));
+    }
+    Ok([
+        "--platform=systrap".to_owned(),
+        "--network=none".to_owned(),
+        "--host-uds=all".to_owned(),
+        format!("--overlay2=root:dir={dir}"),
+    ])
 }
 
 /// Whether `id` is a container id `runsc` takes, and safe as one argument:
@@ -247,12 +279,14 @@ fn is_container_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
-/// A Seat's OCI `config.json`: the guest as root in its own namespaces,
-/// with the host's `control` directory at [`GUEST_CONTROL_DIR`], its
-/// `egress` directory at [`GUEST_EGRESS_DIR`] and, with a profile, its
-/// `home` at `/home/seat`.
+/// A Seat's OCI `config.json`: the guest as root in its own namespaces, on
+/// `rootfs`, the shared root file system, which `runsc` overlays, with the
+/// host's `control` directory at [`GUEST_CONTROL_DIR`], its `egress`
+/// directory at [`GUEST_EGRESS_DIR`] and, with a profile, its `home` at
+/// `/home/seat`.
 fn build_oci_spec(
     spec: &SeatSpec,
+    rootfs: &Path,
     control: &Path,
     egress: &Path,
     home: Option<&Path>,
@@ -309,7 +343,9 @@ fn build_oci_spec(
     Ok(json!({
         "ociVersion": "1.0.2",
         "hostname": "seat",
-        "root": { "path": ROOTFS_NAME, "readonly": false },
+        // Writable in the sandbox, as `runsc` overlays only a writable
+        // root; the shared tree itself is never written.
+        "root": { "path": utf8(rootfs)?, "readonly": false },
         "process": {
             "terminal": false,
             "user": { "uid": 0, "gid": 0 },
@@ -455,6 +491,18 @@ mod tests {
     use super::*;
     use crate::network::EgressRules;
 
+    /// The `config.json` of the Seat `s1`, with `home`.
+    fn seat_config(spec: &SeatSpec, home: Option<&Path>) -> Value {
+        build_oci_spec(
+            spec,
+            Path::new("/images/rootfs"),
+            Path::new("/seats/s1/control"),
+            Path::new("/seats/s1/egress"),
+            home,
+        )
+        .expect("builds")
+    }
+
     fn mount<'a>(config: &'a Value, destination: &str) -> Option<&'a Value> {
         config["mounts"]
             .as_array()
@@ -472,13 +520,7 @@ mod tests {
             },
             ..SeatSpec::default()
         };
-        let config = build_oci_spec(
-            &spec,
-            Path::new("/seats/s1/control"),
-            Path::new("/seats/s1/egress"),
-            None,
-        )
-        .expect("builds");
+        let config = seat_config(&spec, None);
         let namespaces: Vec<&str> = config["linux"]["namespaces"]
             .as_array()
             .expect("namespaces")
@@ -569,13 +611,10 @@ mod tests {
 
     #[test]
     fn a_profile_is_bind_mounted_as_home() {
-        let config = build_oci_spec(
+        let config = seat_config(
             &SeatSpec::default(),
-            Path::new("/seats/s1/control"),
-            Path::new("/seats/s1/egress"),
             Some(Path::new("/data/profiles/work/home")),
-        )
-        .expect("builds");
+        );
         assert_eq!(
             mount(&config, "/home/seat").map(|mount| &mount["source"]),
             Some(&json!("/data/profiles/work/home"))
@@ -590,6 +629,23 @@ mod tests {
         for id in ["", "-rm", ".x", "a b", "a/b", "a;b", "é", &"a".repeat(65)] {
             assert!(!is_container_id(id), "{id:?}");
         }
+    }
+
+    #[test]
+    fn a_seat_directory_runsc_cant_overlay_into_is_refused() {
+        for bad in [
+            Path::new("/tmp/a:b/hotseat-0123456789abcdef"),
+            Path::new("/tmp/a,b/hotseat-0123456789abcdef"),
+        ] {
+            assert!(matches!(
+                runsc_flags(bad),
+                Err(HostError::Driver(message)) if message.contains("':' or ','")
+            ));
+        }
+        assert!(matches!(
+            runsc_flags(Path::new("relative/hotseat-0123456789abcdef")),
+            Err(HostError::Driver(message)) if message.contains("not absolute")
+        ));
     }
 
     /// A stand-in `runsc` that logs its arguments; `run` waits as a
@@ -690,10 +746,17 @@ mod tests {
         let egress = bundle.join("egress");
         assert_eq!(mode(&egress), 0o755, "no one but root adds to it");
         assert_eq!(mode(&egress.join("egress.sock")), 0o666, "all may connect");
-        assert!(bundle.join("rootfs/sbin/hotseat-guest").is_file());
         let config: Value =
             serde_json::from_slice(&std::fs::read(bundle.join("config.json")).expect("reads"))
                 .expect("JSON");
+        // Every Seat boots the shared root file system, writable only
+        // through runsc's overlay; none has a copy.
+        let rootfs = mock.config.rootfs.canonicalize().expect("rootfs");
+        assert_eq!(
+            config["root"],
+            json!({ "path": rootfs.to_str(), "readonly": false })
+        );
+        assert!(!bundle.join("rootfs").exists());
         let home = mock.config.data_dir.join("profiles/work/home");
         assert_eq!(
             mount(&config, "/home/seat").map(|mount| &mount["source"]),
@@ -718,8 +781,10 @@ mod tests {
         assert_eq!(
             run_call,
             format!(
-                "--root {} --platform=systrap --network=none --host-uds=all run --bundle {} {id}",
+                "--root {} --platform=systrap --network=none --host-uds=all \
+                 --overlay2=root:dir={} run --bundle {} {id}",
                 bundle.join("state").display(),
+                bundle.display(),
                 bundle.display()
             )
         );

@@ -43,19 +43,21 @@ pub const GUEST_VSOCK_PORT: u32 = 1024;
 pub const EGRESS_VSOCK_PORT: u32 = 1080;
 
 /// How `cp` copies a root file system or disk, tried in order: cloned file
-/// by file with `clonefile` on APFS, else copied.
+/// by file with `clonefile` on APFS, else copied, keeping a sparse disk's
+/// holes either way.
 #[cfg(target_os = "macos")]
 const COPY_ARGS: &[&[&str]] = &[&["-c", "-a"], &["-a"]];
 /// How `cp` copies a root file system or disk: reflinked where the file
-/// system can (Btrfs, XFS), else copied.
+/// system can (Btrfs, XFS), else copied, keeping a sparse disk's holes
+/// (`std::fs::copy` would fill them in on ext4).
 #[cfg(not(target_os = "macos"))]
 const COPY_ARGS: &[&[&str]] = &[&["-a", "--reflink=auto"]];
 
 /// What the drivers boot Seats from, and where they keep what lasts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverConfig {
-    /// The Seat root file system: a directory for libkrun and gVisor, a
-    /// `rootfs.squashfs` image for Firecracker.
+    /// The Seat root file system: a `rootfs.squashfs` image for
+    /// Firecracker, a directory for gVisor, either for libkrun.
     pub rootfs: PathBuf,
     /// The guest kernel Firecracker boots (`image/kernel/build.sh`).
     pub kernel: PathBuf,
@@ -385,7 +387,7 @@ impl SeatDir {
         let mut id = [0; 8];
         getrandom::fill(&mut id).map_err(|error| HostError::Random(error.to_string()))?;
         let name = format!("hotseat-{}", hex(&id));
-        let path = std::env::temp_dir().join(&name);
+        let path = std::path::absolute(std::env::temp_dir())?.join(&name);
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self { path, name })
     }
@@ -504,6 +506,31 @@ mod tests {
             DriverKind::detect_for("windows", true),
             Err(HostError::UnsupportedPlatform(os)) if os == "windows"
         ));
+    }
+
+    #[tokio::test]
+    async fn a_cloned_disk_is_its_own_and_stays_sparse() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = SeatDir::create().expect("creates");
+        let template = dir.path().join("template.ext4");
+        let size = 64 << 20;
+        let file = std::fs::File::create(&template).expect("creates");
+        file.set_len(size).expect("sizes");
+        drop(file);
+
+        let copy = dir.path().join("copy.ext4");
+        clone_path(&template, &copy).await.expect("clones");
+        let meta = std::fs::metadata(&copy).expect("stat");
+        assert_eq!(meta.len(), size);
+        assert!(
+            meta.blocks() * 512 < 1 << 20,
+            "sparse: {} blocks",
+            meta.blocks()
+        );
+
+        std::fs::write(&copy, b"seat").expect("writes");
+        assert_eq!(std::fs::metadata(&template).expect("stat").len(), size);
     }
 
     #[test]
