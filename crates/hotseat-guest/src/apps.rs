@@ -1988,12 +1988,21 @@ mod tests {
                 PathBuf::from("/usr/share/applications"),
             ]
         );
-        // Without a data disk there are no layers to read.
+        // Without a data disk there are no layers to read, though the host
+        // running the test may have Flatpak or Snap export directories.
         if layers_root().symlink_metadata().is_err() {
-            assert_eq!(
-                default_dirs(home),
-                applications_dirs(home, data_dirs_under(None))
+            let dirs = default_dirs(home);
+            let base = applications_dirs(home, data_dirs_under(None));
+            let positions: Vec<_> = base
+                .iter()
+                .map(|dir| dirs.iter().position(|found| found == dir))
+                .collect();
+            assert!(positions.iter().all(Option::is_some), "{dirs:?}");
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{dirs:?}"
             );
+            assert!(!dirs.iter().any(|dir| dir.starts_with(layers_root())));
         }
     }
 
