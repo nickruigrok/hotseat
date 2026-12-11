@@ -156,16 +156,20 @@
       #drive.secondary:hover {
         background: rgba(255, 255, 255, 0.1);
       }
+      #audio,
       #fullscreen {
         width: 28px;
         padding: 0;
         background: transparent;
         color: #94a3b8;
       }
+      #audio:hover,
       #fullscreen:hover {
         background: rgba(255, 255, 255, 0.06);
         color: #f1f5f9;
       }
+      #audio[data-muted="true"] .sounding,
+      #audio:not([data-muted="true"]) .silent,
       :root:fullscreen .expand,
       :root:not(:fullscreen) .compress {
         display: none;
@@ -252,6 +256,46 @@
       <div class="actions">
         <button id="drive" type="button" hidden>Take seat</button>
         <button id="reconnect" type="button" hidden>Reconnect</button>
+        <button
+          id="audio"
+          type="button"
+          data-muted="true"
+          aria-label="Unmute"
+          title="Unmute"
+        >
+          <svg
+            class="sounding"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M2.75 6.25h2.5l3.25-3v9.5l-3.25-3h-2.5z" />
+            <path
+              d="M10.75 6a2.75 2.75 0 0 1 0 4M12.5 4.25a5.25 5.25 0 0 1 0 7.5"
+            />
+          </svg>
+          <svg
+            class="silent"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M2.75 6.25h2.5l3.25-3v9.5l-3.25-3h-2.5z" />
+            <path d="M10.75 6.25l3.5 3.5M14.25 6.25l-3.5 3.5" />
+          </svg>
+        </button>
         <button
           id="fullscreen"
           type="button"

@@ -970,6 +970,20 @@ async fn pages_from_elsewhere_and_rebound_names_are_refused() {
         "{policy}"
     );
     assert!(page.text().contains("<canvas"));
+    assert!(policy.contains("; script-src 'sha256-"), "{policy}");
+    assert!(policy.contains("' 'self'; style-src"), "{policy}");
+    let worklet = host
+        .request(Method::GET, "/viewer/audio-worklet.js", &[], None)
+        .await;
+    assert_eq!(worklet.status, StatusCode::OK);
+    assert_eq!(
+        worklet
+            .headers
+            .get("content-type")
+            .map(HeaderValue::as_bytes),
+        Some(&b"text/javascript; charset=utf-8"[..])
+    );
+    assert!(worklet.text().contains("registerProcessor("));
     host.stop().await;
 }
 

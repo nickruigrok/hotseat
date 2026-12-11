@@ -565,10 +565,11 @@ pub struct Resources {
 
 impl Default for Resources {
     /// Room for a software-rendered browser beside the desktop and its
-    /// encoder: in 1 GiB, a few tabs page out.
+    /// encoder, which encodes 60 frames a second on threads of its own:
+    /// in 1 GiB, a few tabs page out.
     fn default() -> Self {
         Self {
-            vcpus: 2,
+            vcpus: 4,
             memory_mb: 2048,
         }
     }

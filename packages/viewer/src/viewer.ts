@@ -32,13 +32,16 @@ const TEXT_MIME = "text/plain;charset=utf-8";
 
 /**
  * The largest screen dimensions the Seat's H.264 encoder handles (long × short
- * side, in either orientation), and the highest pixel ratio the compositor
- * accepts. Larger stages scale down proportionally so video encoding and
- * recordings stay active while keeping the stage's aspect ratio.
+ * side, in either orientation, in the pixels the Seat draws), and the highest
+ * pixel ratio the compositor accepts. Larger stages scale down proportionally
+ * so video encoding and recordings stay active while keeping the stage's
+ * aspect ratio.
  */
 const MAX_VIDEO_LONG_SIDE = 3840;
 const MAX_VIDEO_SHORT_SIDE = 2160;
 const MAX_DPR = 4;
+/** The lowest pixel ratio the Seat draws at 2x for, as the compositor does. */
+const HIDPI_DPR = 1.5;
 
 /**
  * The largest canvas side, in pixels, a `config` frame may ask for: what
@@ -93,6 +96,13 @@ export interface ConnectOptions {
    * Defaults to `true` when the viewer token's payload has `mode: "observe"`.
    */
   readOnly?: boolean;
+  /**
+   * Where the page serves the audio worklet's module, for a page whose
+   * Content Security Policy allows no `blob:` scripts, such as the host's
+   * `/viewer/audio-worklet.js`. Without it, the worklet loads from a
+   * `blob:` URL of its code, which ships inside the package.
+   */
+  audioWorkletUrl?: string;
 }
 
 /** Everything one connection holds, released together on close. */
@@ -219,6 +229,7 @@ export class HotseatViewer extends EventTarget {
     canvas,
     readOnly,
     resizeTarget = canvas,
+    audioWorkletUrl,
   }: ConnectOptions): void {
     this.close();
     const canDrive = !(readOnly ?? tokenMode(token) === "observe");
@@ -260,7 +271,7 @@ export class HotseatViewer extends EventTarget {
     const painter = new Painter(canvas);
     const connection: Connection = {
       asked: null,
-      audio: new AudioPlayer(),
+      audio: new AudioPlayer(audioWorkletUrl),
       canDrive,
       canvas,
       files,
@@ -542,15 +553,20 @@ export class HotseatViewer extends EventTarget {
       return;
     }
     // Whole pixels within the stage, scaled down proportionally only when
-    // larger than H.264's 3840x2160 envelope so video and recordings stay on.
+    // the pixels the Seat draws, 2 a CSS pixel on a high-density screen,
+    // would pass H.264's 3840x2160 envelope: video and recordings stay on,
+    // and a large Retina stage stays sharp at 2x rather than fall to 1x.
     const rawW = Math.floor(size.width);
     const rawH = Math.floor(size.height);
     if (rawW <= 0 || rawH <= 0) {
       return;
     }
+    const scale = dpr >= HIDPI_DPR ? 2 : 1;
     const maxW = rawW >= rawH ? MAX_VIDEO_LONG_SIDE : MAX_VIDEO_SHORT_SIDE;
     const maxH = rawW >= rawH ? MAX_VIDEO_SHORT_SIDE : MAX_VIDEO_LONG_SIDE;
-    const shrink = Math.min(1, maxW / rawW, maxH / rawH);
+    const maxLogicalW = Math.floor(maxW / scale);
+    const maxLogicalH = Math.floor(maxH / scale);
+    const shrink = Math.min(1, maxLogicalW / rawW, maxLogicalH / rawH);
     const width = Math.max(1, Math.floor(rawW * shrink));
     const height = Math.max(1, Math.floor(rawH * shrink));
     // The wire carries dpr as an f32, so the Seat's dpr is rounded to one.

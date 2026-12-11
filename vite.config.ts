@@ -5,11 +5,12 @@ import react from "ultracite/oxlint/react";
 import vitest from "ultracite/oxlint/vitest";
 import { defineConfig } from "vite-plus";
 
-/** Rust's build output, the packages' bundles and the host's viewer page script. */
+/** Rust's build output, the packages' bundles and the host's built scripts. */
 const generated = [
   "target/**",
   "**/dist/**",
   "crates/hotseat-host/src/viewer_page.js",
+  "crates/hotseat-host/src/audio_worklet.js",
 ];
 
 export default defineConfig({

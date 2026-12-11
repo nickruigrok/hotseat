@@ -800,15 +800,26 @@ fn a_recorded_seat_streams_a_small_change_as_video_with_no_viewer() {
         surface.damage_buffer(0, 0, 8, 8);
         surface.commit();
         app.roundtrip();
+        // The taskbar's clock may tick meanwhile, as a tile of its own:
+        // only a tile showing the green update is the one sent for it.
+        // Video carries no size: `None`.
         let picture = guest.until(|message| match message {
-            GuestMessage::Stream(
-                frame @ (StreamFrame::Video { .. } | StreamFrame::Tile { .. }),
-            ) => Some(frame),
+            GuestMessage::Stream(StreamFrame::Video { .. }) => Some(None),
+            GuestMessage::Stream(StreamFrame::Tile {
+                width,
+                height,
+                webp,
+                ..
+            }) => {
+                let (_, _, rgba) = decode_webp(&webp);
+                let green = rgba.as_chunks::<4>().0.contains(&[0, 255, 0, 255]);
+                green.then_some(Some((width, height)))
+            }
             _ => None,
         });
         match (record, picture) {
-            (true, StreamFrame::Video { .. }) => {}
-            (false, StreamFrame::Tile { width, height, .. }) => {
+            (true, None) => {}
+            (false, Some((width, height))) => {
                 assert!(width <= 16 && height <= 16, "{width}x{height}");
             }
             (record, picture) => panic!("recorded {record}: {picture:?}"),

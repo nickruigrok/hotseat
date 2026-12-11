@@ -32,7 +32,7 @@ pub(crate) enum PointerEvent {
     Motion(f64, f64),
     Button(u32, bool),
     Axis(f64),
-    /// Where the scroll comes from: a wheel, or fingers on a touchpad.
+    /// Where the scroll comes from: a wheel, or a continuous source.
     Source(wl_pointer::AxisSource),
     Value120(i32),
     AxisStop,

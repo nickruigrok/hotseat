@@ -135,10 +135,11 @@ describe("input from a viewer", () => {
     ]);
   });
 
-  it("sends a touchpad's scroll at once in the Seat's pixels, keeping the page still", () => {
+  it("sends a touchpad's scroll in the Seat's pixels, keeping the page still", () => {
     const { canvas, inputs } = seatOnPage("human");
     const pixels = wheel({ clientX: 330, clientY: 220, deltaY: 53.25 });
     canvas.dispatchEvent(pixels);
+    nextFrame();
     // The canvas is at half size: the Seat's page moves with the fingers.
     expect(inputs()).toStrictEqual([
       { continuous: true, dx: 0, dy: 106, kind: "wheel", x: 640, y: 400 },
@@ -147,6 +148,7 @@ describe("input from a viewer", () => {
     for (const deltaY of [0.125, 0.125]) {
       canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY }));
     }
+    nextFrame();
 
     expect(pixels.defaultPrevented).toBeTruthy();
     expect(inputs().slice(1)).toStrictEqual([
@@ -167,6 +169,7 @@ describe("input from a viewer", () => {
       canvas.dispatchEvent(
         wheel({ clientX: 330, clientY: 220, deltaMode, deltaY })
       );
+      nextFrame();
     }
 
     // The touchpad's leftover half pixel is no part of the wheel's turn.
@@ -360,27 +363,52 @@ describe("input from a viewer", () => {
     expect(inputs()).toStrictEqual([{ kind: "pointer_move", x: 4, y: 4 }]);
   });
 
-  it("sends the latest move once a frame and every scroll at once", () => {
+  it("sends the latest move and a frame's scrolls added up, once a frame and in order", () => {
     const { canvas, inputs } = seatOnPage("human");
     for (const clientX of [12, 14, 16]) {
       pointer(canvas, "pointermove", { clientX, clientY: 20 });
     }
     expect(inputs()).toStrictEqual([]);
     nextFrame();
-    // A scroll sends the move queued before it first.
+    // A scroll sends the move queued before it first; a move, the scroll.
     pointer(canvas, "pointermove", { clientX: 18, clientY: 20 });
-    for (const deltaY of [10, 20]) {
-      canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY }));
-    }
+    canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY: 10 }));
+    canvas.dispatchEvent(wheel({ clientX: 340, clientY: 230, deltaY: 20 }));
     pointer(canvas, "pointermove", { clientX: 20, clientY: 20 });
     nextFrame();
 
     expect(inputs()).toStrictEqual([
       { kind: "pointer_move", x: 12, y: 0 },
       { kind: "pointer_move", x: 16, y: 0 },
-      { continuous: true, dx: 0, dy: 20, kind: "wheel", x: 640, y: 400 },
-      { continuous: true, dx: 0, dy: 40, kind: "wheel", x: 640, y: 400 },
+      // At the latest scroll's point.
+      { continuous: true, dx: 0, dy: 60, kind: "wheel", x: 660, y: 420 },
       { kind: "pointer_move", x: 20, y: 0 },
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("adds up scrolls only of one kind, within the Seat's range, and drops ones that cancel out", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    const at = { clientX: 330, clientY: 220 };
+    canvas.dispatchEvent(wheel({ ...at, deltaX: 5, deltaY: 10 }));
+    canvas.dispatchEvent(wheel({ ...at, deltaX: -5, deltaY: -10 }));
+    expect(vi.getTimerCount()).toBe(0);
+    // A wheel after a touchpad sends the touchpad's scroll first.
+    canvas.dispatchEvent(wheel({ ...at, deltaY: 4 }));
+    const line = WheelEvent.DOM_DELTA_LINE;
+    canvas.dispatchEvent(wheel({ ...at, deltaMode: line, deltaY: 1 }));
+    canvas.dispatchEvent(wheel({ ...at, deltaMode: line, deltaY: 2 }));
+    nextFrame();
+    for (const deltaY of [2e9, 2e9]) {
+      canvas.dispatchEvent(wheel({ ...at, deltaMode: line, deltaY }));
+    }
+    nextFrame();
+
+    const point = { kind: "wheel", x: 640, y: 400 } as const;
+    expect(inputs()).toStrictEqual([
+      { continuous: true, dx: 0, dy: 8, ...point },
+      { continuous: false, dx: 0, dy: 120, ...point },
+      { continuous: false, dx: 0, dy: 0x7f_ff_ff_ff, ...point },
     ]);
   });
 
@@ -420,6 +448,33 @@ describe("input from a viewer", () => {
 
     expect(inputs()).toStrictEqual([]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("flushes a queued scroll when the page loses focus or hides", () => {
+    const { canvas, inputs } = seatOnPage("human");
+    canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY: 10 }));
+    canvas.dispatchEvent(new Event("blur"));
+    expect(vi.getTimerCount()).toBe(0);
+
+    canvas.dispatchEvent(wheel({ clientX: 330, clientY: 220, deltaY: 5 }));
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: true,
+    });
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        value: false,
+      });
+    }
+    expect(vi.getTimerCount()).toBe(0);
+
+    expect(inputs()).toStrictEqual([
+      { continuous: true, dx: 0, dy: 20, kind: "wheel", x: 640, y: 400 },
+      { continuous: true, dx: 0, dy: 10, kind: "wheel", x: 640, y: 400 },
+    ]);
   });
 
   it("stops listening to a canvas once the viewer moves on", () => {

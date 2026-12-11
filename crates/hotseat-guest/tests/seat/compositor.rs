@@ -436,59 +436,6 @@ fn pointer_and_keys_reach_the_app_in_surface_coordinates() {
     );
 }
 
-#[test]
-fn a_touchpad_scrolls_pixel_for_pixel_and_lifts_once_still() {
-    let seat = Seat::start(Viewport::default());
-    let mut client = Client::connect(&seat.socket);
-    open_red_window(&mut client);
-    let window = only_window(&seat);
-    let (x, y) = at(&window, 30, 40);
-    seat.input(InputEvent::PointerMove { x, y });
-    for dy in [3, 7, 1] {
-        seat.input(InputEvent::Wheel {
-            x,
-            y,
-            dx: 0,
-            dy,
-            continuous: true,
-        });
-    }
-    client.roundtrip();
-    let scrolled: Vec<PointerEvent> = client
-        .app
-        .pointer
-        .iter()
-        .filter(|event| !matches!(event, PointerEvent::Enter(..) | PointerEvent::Motion(..)))
-        .cloned()
-        .collect();
-    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
-    assert_eq!(
-        scrolled,
-        [
-            finger.clone(),
-            PointerEvent::Axis(3.0),
-            finger.clone(),
-            PointerEvent::Axis(7.0),
-            finger.clone(),
-            PointerEvent::Axis(1.0),
-        ],
-        "no notches, and the fingers still down"
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !client.app.pointer.contains(&PointerEvent::AxisStop) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-        client.roundtrip();
-    }
-    assert!(
-        client
-            .app
-            .pointer
-            .ends_with(&[finger, PointerEvent::AxisStop]),
-        "lifted once still, down only: {:?}",
-        client.app.pointer
-    );
-}
-
 /// The pointer events an app got, one group per `wl_pointer.frame`.
 fn pointer_frames(client: &Client) -> Vec<Vec<PointerEvent>> {
     let mut start = 0;
@@ -515,34 +462,37 @@ fn touchpad(x: u16, y: u16, dy: i32) -> InputEvent {
 }
 
 #[test]
-fn a_touchpad_scroll_lifts_in_its_own_frame_before_the_pointer_leaves() {
+fn a_touchpad_scrolls_pixel_for_pixel_as_a_continuous_source_with_no_momentum_of_its_own() {
     let seat = Seat::start(Viewport::default());
     let mut client = Client::connect(&seat.socket);
     open_red_window(&mut client);
     let window = only_window(&seat);
     let (x, y) = at(&window, 30, 40);
-    seat.input(touchpad(x, y, 3));
-    // Over the titlebar the shell has the pointer.
-    let (tx, ty) = (
-        u16::try_from(window.x + 40).expect("x"),
-        u16::try_from(window.y + 10).expect("y"),
-    );
-    seat.input(InputEvent::PointerMove { x: tx, y: ty });
+    seat.input(InputEvent::PointerMove { x, y });
+    for dy in [3, 7, 1] {
+        seat.input(touchpad(x, y, dy));
+    }
+    // Long after a touchpad's fingers would have lifted: the viewer's
+    // scroll already carries its momentum, so apps get no stop to fling.
+    thread::sleep(Duration::from_millis(200));
+    seat.with(|_| ());
     client.roundtrip();
-    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
+    let continuous = PointerEvent::Source(wl_pointer::AxisSource::Continuous);
     assert_eq!(
         pointer_frames(&client),
         [
             vec![PointerEvent::Enter(30.0, 40.0)],
-            vec![finger.clone(), PointerEvent::Axis(3.0)],
-            vec![finger, PointerEvent::AxisStop],
-            vec![PointerEvent::Leave],
-        ]
+            vec![PointerEvent::Motion(30.0, 40.0)],
+            vec![continuous.clone(), PointerEvent::Axis(3.0)],
+            vec![continuous.clone(), PointerEvent::Axis(7.0)],
+            vec![continuous, PointerEvent::Axis(1.0)],
+        ],
+        "no notches, and no axis_stop"
     );
 }
 
 #[test]
-fn a_touchpad_scroll_lifts_on_one_surface_before_another_of_the_app_scrolls() {
+fn a_touchpad_scroll_goes_to_the_surface_under_the_pointer() {
     let seat = Seat::start(Viewport::default());
     let mut client = Client::connect(&seat.socket);
     let parent = open_red_window(&mut client);
@@ -560,22 +510,21 @@ fn a_touchpad_scroll_lifts_on_one_surface_before_another_of_the_app_scrolls() {
     let (x, y) = at(&window, 150, 150);
     seat.input(touchpad(x, y, 5));
     client.roundtrip();
-    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
+    let continuous = PointerEvent::Source(wl_pointer::AxisSource::Continuous);
     assert_eq!(
         pointer_frames(&client),
         [
             vec![PointerEvent::Enter(10.0, 10.0)],
-            vec![finger.clone(), PointerEvent::Axis(3.0)],
-            vec![finger.clone(), PointerEvent::AxisStop],
+            vec![continuous.clone(), PointerEvent::Axis(3.0)],
             vec![PointerEvent::Leave],
             vec![PointerEvent::Enter(150.0, 150.0)],
-            vec![finger, PointerEvent::Axis(5.0)],
+            vec![continuous, PointerEvent::Axis(5.0)],
         ]
     );
 }
 
 #[test]
-fn a_wheel_lifts_a_touchpad_scroll_first_and_an_empty_scroll_sends_nothing() {
+fn a_wheel_scrolls_by_notches_and_an_empty_scroll_sends_nothing() {
     let seat = Seat::start(Viewport::default());
     let mut client = Client::connect(&seat.socket);
     open_red_window(&mut client);
@@ -599,45 +548,20 @@ fn a_wheel_lifts_a_touchpad_scroll_first_and_an_empty_scroll_sends_nothing() {
         continuous: false,
     });
     client.roundtrip();
-    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
     assert_eq!(
         pointer_frames(&client),
         [
             vec![PointerEvent::Enter(30.0, 40.0)],
             vec![PointerEvent::Motion(30.0, 40.0)],
-            vec![finger.clone(), PointerEvent::Axis(3.0)],
-            vec![finger, PointerEvent::AxisStop],
+            vec![
+                PointerEvent::Source(wl_pointer::AxisSource::Continuous),
+                PointerEvent::Axis(3.0),
+            ],
             vec![
                 PointerEvent::Source(wl_pointer::AxisSource::Wheel),
                 PointerEvent::Value120(120),
                 PointerEvent::Axis(15.0),
             ],
-        ]
-    );
-    // Nothing is left to lift once a touchpad would have.
-    thread::sleep(Duration::from_millis(200));
-    seat.with(|_| ());
-    client.roundtrip();
-    assert_eq!(pointer_frames(&client).len(), 5, "{:?}", client.app.pointer);
-}
-
-#[test]
-fn a_takeover_lifts_a_touchpad_scroll() {
-    let seat = Seat::start(Viewport::default());
-    let mut client = Client::connect(&seat.socket);
-    open_red_window(&mut client);
-    let window = only_window(&seat);
-    let (x, y) = at(&window, 30, 40);
-    seat.input(touchpad(x, y, 3));
-    seat.with(|compositor| compositor.set_mode(SeatMode::Human));
-    client.roundtrip();
-    let finger = PointerEvent::Source(wl_pointer::AxisSource::Finger);
-    assert_eq!(
-        pointer_frames(&client),
-        [
-            vec![PointerEvent::Enter(30.0, 40.0)],
-            vec![finger.clone(), PointerEvent::Axis(3.0)],
-            vec![finger, PointerEvent::AxisStop],
         ]
     );
 }

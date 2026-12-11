@@ -8,6 +8,8 @@ import {
 } from "vite-plus/test";
 
 import { encodeFrame } from "../src/frames.ts";
+import { FakeAudioContext } from "./fake-audio-context.ts";
+import { resetMedia, stubMedia } from "./fake-media.ts";
 import { FakeResizeObserver } from "./fake-resize-observer.ts";
 import { FakeSocket, lastSocket } from "./fake-socket.ts";
 import { config, sentFrames } from "./seat.ts";
@@ -18,6 +20,7 @@ const PAGE = `
   <span id="mode-pill" data-state="observe"><span id="status">Connecting…</span></span>
   <button id="drive" type="button" hidden>Take seat</button>
   <button id="reconnect" type="button" hidden>Reconnect</button>
+  <button id="audio" type="button"></button>
   <button id="fullscreen" type="button"></button>
   <main id="stage"><canvas id="screen" tabindex="0"></canvas></main>
 `;
@@ -41,6 +44,16 @@ const hidden = (id: string): boolean => element(id).hidden === true;
 
 const click = (id: string): void => {
   element(id).click();
+};
+
+/** What the sound button says: muted, its label and its title. */
+const sound = (): (string | null | undefined)[] => {
+  const button = element("audio");
+  return [
+    button.dataset.muted,
+    button.getAttribute("aria-label"),
+    button.title,
+  ];
 };
 
 /** Opens the page at `fragment`, as `hotseat open` does. */
@@ -141,6 +154,63 @@ describe("the host's viewer page", () => {
     ]);
     lastSocket().close();
     expect(text("status")).toBe("Disconnected");
+  });
+
+  it("plays the Seat's sound from the host's worklet once the person touches the screen", async () => {
+    stubMedia();
+    try {
+      await open(`#token=${token("human")}`);
+      const socket = lastSocket();
+      socket.open();
+      socket.receive(encodeFrame(config("agent")));
+      expect(sound()).toStrictEqual(["true", "Unmute", "Unmute"]);
+
+      element("screen").dispatchEvent(new PointerEvent("pointerdown"));
+      expect(sound()).toStrictEqual(["false", "Mute", "Mute"]);
+      await vi.waitFor(() => {
+        expect(FakeAudioContext.made[0]?.modules).toStrictEqual([
+          "/viewer/audio-worklet.js",
+        ]);
+      });
+    } finally {
+      resetMedia();
+    }
+  });
+
+  it("keeps the sound off once the person mutes it, however they interact", async () => {
+    stubMedia();
+    try {
+      await open(`#token=${token("human")}`);
+      const socket = lastSocket();
+      socket.open();
+      socket.receive(encodeFrame(config("agent")));
+      element("screen").dispatchEvent(new PointerEvent("pointerdown"));
+      click("audio");
+      expect(document.activeElement).toBe(element("screen"));
+      element("screen").dispatchEvent(new PointerEvent("pointerdown"));
+      click("drive");
+      expect(sound()).toStrictEqual(["true", "Unmute", "Unmute"]);
+
+      click("audio");
+      expect(sound()).toStrictEqual(["false", "Mute", "Mute"]);
+    } finally {
+      resetMedia();
+    }
+  });
+
+  it("starts the sound when the person takes the seat", async () => {
+    stubMedia();
+    try {
+      await open(`#token=${token("human")}`);
+      const socket = lastSocket();
+      socket.open();
+      socket.receive(encodeFrame(config("agent")));
+      click("drive");
+
+      expect(element("audio").dataset.muted).toBe("false");
+    } finally {
+      resetMedia();
+    }
   });
 
   it("lays the screen out whole in the stage, and has the Seat follow it", async () => {

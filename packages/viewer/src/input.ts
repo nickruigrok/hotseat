@@ -72,12 +72,37 @@ export interface ForwardedInput {
   forget: () => void;
   /** Whether the person holds Control down on the Seat. */
   controlHeld: () => boolean;
-  /** Sends the move queued for the next frame now, before other input. */
+  /** Sends the move or scroll queued for the next frame now. */
   flush: () => void;
 }
 
-/** A pointer move waiting for the next frame. */
-type Queued = Extract<InputEvent, { kind: "pointer_move" }>;
+type QueuedMove = Extract<InputEvent, { kind: "pointer_move" }>;
+type QueuedWheel = Extract<InputEvent, { kind: "wheel" }>;
+/** A pointer move or a scroll waiting for the next frame. */
+type Queued = QueuedMove | QueuedWheel;
+
+/**
+ * `next` folded into `queued` when it can stand for both: the latest move
+ * in place of an earlier one, or a scroll of the same kind added to an
+ * earlier one, at the latest point. `null` when they can't fold.
+ */
+const fold = (queued: Queued, next: Queued): Queued | null => {
+  if (queued.kind === "pointer_move" && next.kind === "pointer_move") {
+    return next;
+  }
+  if (
+    queued.kind === "wheel" &&
+    next.kind === "wheel" &&
+    queued.continuous === next.continuous
+  ) {
+    return {
+      ...next,
+      dx: clamp(queued.dx + next.dx, -I32_MAX, I32_MAX),
+      dy: clamp(queued.dy + next.dy, -I32_MAX, I32_MAX),
+    };
+  }
+  return null;
+};
 
 /** The buttons the Seat holds down for a pointer, and where it last was. */
 interface Press {
@@ -89,10 +114,10 @@ interface Press {
 /**
  * Forwards the canvas's pointer, wheel and keyboard events to the Seat while
  * a person drives it, and leaves them to the page otherwise. Pointer moves
- * go at most once an animation frame, the latest one, so a fast pointer
- * can't flood the Seat; any other event sends it first, keeping the order.
- * A scroll goes at once, so the Seat's page follows the fingers or wheel
- * without a frame's lag. Forgetting the keys and buttons held
+ * and scrolls go at most once an animation frame, the latest move or the
+ * sum of a frame's scrolls, so a fast pointer or a touchpad's momentum
+ * can't flood the Seat; anything else sends what is queued first, keeping
+ * the order. Forgetting the keys and buttons held
  * is for when the person stops driving: the Seat releases them itself then.
  */
 export const forwardInput = (
@@ -122,7 +147,7 @@ export const forwardInput = (
   const flush = (): void => {
     const event = queued;
     drop();
-    if (event) {
+    if (event && driving()) {
       send(event);
     }
   };
@@ -131,9 +156,21 @@ export const forwardInput = (
     flush();
     send(event);
   };
-  /** Queues a move for the next frame, in place of the one before it. */
+  /**
+   * Queues a move or scroll for the next frame, folded into the one queued
+   * when it can be, else after sending that one.
+   */
   const enqueue = (event: Queued): void => {
-    queued = event;
+    const folded = queued && fold(queued, event);
+    if (!folded) {
+      flush();
+    }
+    queued = folded ?? event;
+    if (queued.kind === "wheel" && queued.dx === 0 && queued.dy === 0) {
+      // Scrolls that cancel out move nothing.
+      drop();
+      return;
+    }
     if (view) {
       frame ??= view.requestAnimationFrame(flush);
     } else {
@@ -172,7 +209,7 @@ export const forwardInput = (
     const dx = whole("x", event.deltaX * scale);
     const dy = whole("y", event.deltaY * scale);
     if (dx !== 0 || dy !== 0) {
-      sendNext({ continuous, dx, dy, kind: "wheel", ...point });
+      enqueue({ continuous, dx, dy, kind: "wheel", ...point });
     }
   };
 
@@ -324,8 +361,10 @@ export const forwardInput = (
     options
   );
   // Keys and buttons released outside the canvas, or in another window,
-  // would otherwise stay down.
+  // would otherwise stay down, and a queued scroll would wait until the
+  // tab resumes animation frames.
   const releaseAll = (): void => {
+    flush();
     for (const code of held.keys()) {
       release(code);
     }

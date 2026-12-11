@@ -2,8 +2,8 @@
  * The viewer page `hotseat up` and `hotseat open` open, built into the
  * host as one inline script: the Seat named by the page's path, streamed
  * with the token in its fragment, laid out whole in the stage, with the
- * mode it is in, a way to take the seat and hand it back, full screen, and
- * reconnecting once the host closes the stream.
+ * mode it is in, a way to take the seat and hand it back, its sound, full
+ * screen, and reconnecting once the host closes the stream.
  */
 import type { SeatMode } from "./types.ts";
 import { HotseatViewer, tokenMode } from "./viewer.ts";
@@ -14,6 +14,9 @@ const MODE_WORDS: Record<SeatMode, string> = {
   human: "You drive",
   observe: "Read-only",
 };
+
+/** Where the host serves the audio worklet, as the page's policy allows. */
+const AUDIO_WORKLET_URL = "/viewer/audio-worklet.js";
 
 /**
  * A viewer token is base64url parts and dots; anything else can't be one,
@@ -72,6 +75,7 @@ const start = (): void => {
   const pill = byId("mode-pill", HTMLElement);
   const drive = byId("drive", HTMLButtonElement);
   const reconnect = byId("reconnect", HTMLButtonElement);
+  const audio = byId("audio", HTMLButtonElement);
   const fullscreen = byId("fullscreen", HTMLButtonElement);
   const stage = byId("stage", HTMLElement);
   const canvas = byId("screen", HTMLCanvasElement);
@@ -138,7 +142,7 @@ const start = (): void => {
   }).observe(stage);
 
   const show = (): void => {
-    const { closeReason, connected, mode } = viewer.state;
+    const { closeReason, connected, mode, muted } = viewer.state;
     pill.dataset.state = connected ? mode : "off";
     if (connected) {
       status.textContent = MODE_WORDS[mode];
@@ -153,12 +157,17 @@ const start = (): void => {
     drive.hidden = !(connected && canDrive);
     drive.textContent = mode === "human" ? "Hand back" : "Take seat";
     drive.classList.toggle("secondary", mode === "human");
+    const sound = muted ? "Unmute" : "Mute";
+    audio.dataset.muted = String(muted);
+    audio.setAttribute("aria-label", sound);
+    audio.title = sound;
     place();
   };
   viewer.addEventListener("change", show);
 
   const connect = (): void => {
     viewer.connect({
+      audioWorkletUrl: AUDIO_WORKLET_URL,
       canvas,
       readOnly: !canDrive,
       resizeTarget: stage,
@@ -171,7 +180,22 @@ const start = (): void => {
     connect();
     canvas.focus();
   });
+  // Browsers play sound only once the person interacts: their first click
+  // on the screen or on Take seat starts it, unless they muted it.
+  let userMuted = false;
+  const unmuteOnInteraction = (): void => {
+    if (viewer.state.muted && !userMuted) {
+      viewer.setMuted(false);
+    }
+  };
+  canvas.addEventListener("pointerdown", unmuteOnInteraction);
+  audio.addEventListener("click", () => {
+    userMuted = !viewer.state.muted;
+    viewer.setMuted(userMuted);
+    canvas.focus();
+  });
   drive.addEventListener("click", () => {
+    unmuteOnInteraction();
     if (viewer.state.mode === "human") {
       viewer.handBack();
     } else {
