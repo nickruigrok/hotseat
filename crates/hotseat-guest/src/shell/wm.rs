@@ -389,6 +389,9 @@ pub struct Window {
     /// maximized, restored or snapped; a pointer moving or resizing it
     /// settles it at once, so the frame follows the pointer exactly.
     bounds: Option<RectTween>,
+    /// Client-declared minimum and maximum content sizes (`0` = unbounded).
+    min_size: (i32, i32),
+    max_size: (i32, i32),
 }
 
 /// Where a window is stacked.
@@ -482,10 +485,37 @@ impl Window {
         }
     }
 
+    /// The narrowest its frame may be.
+    fn min_width(&self) -> i32 {
+        self.min_size.0.max(MIN_WIDTH)
+    }
+
     /// The shortest its frame may be: the titlebar and a usable client
     /// area.
-    const fn min_height(&self) -> i32 {
-        self.titlebar_height() + MIN_CLIENT_HEIGHT
+    fn min_height(&self) -> i32 {
+        self.titlebar_height()
+            .saturating_add(self.min_size.1.max(MIN_CLIENT_HEIGHT))
+    }
+
+    /// The widest its frame may be, when the client bounded it.
+    fn max_width(&self) -> Option<i32> {
+        (self.max_size.0 > 0).then(|| self.max_size.0.max(self.min_width()))
+    }
+
+    /// The tallest its frame may be, when the client bounded it.
+    fn max_height(&self) -> Option<i32> {
+        (self.max_size.1 > 0).then(|| {
+            self.titlebar_height()
+                .saturating_add(self.max_size.1)
+                .max(self.min_height())
+        })
+    }
+
+    /// Whether `width` by `height` stays within the client's declared maximum
+    /// bounds.
+    fn allows_size(&self, width: i32, height: i32) -> bool {
+        self.max_width().is_none_or(|max| width <= max)
+            && self.max_height().is_none_or(|max| height <= max)
     }
 
     /// The app's last committed pixels, premultiplied RGBA at the screen's
@@ -2231,6 +2261,8 @@ impl WindowManager {
             decorated: true,
             layer: Layer::Window,
             bounds: None,
+            min_size: (0, 0),
+            max_size: (0, 0),
         };
         self.stack(window);
         self.taskbar_order.push(id);
@@ -2258,11 +2290,25 @@ impl WindowManager {
         if window.placement != Placement::Normal {
             return;
         }
-        let (rect, titlebar, min_height) =
-            (window.rect, window.titlebar_height(), window.min_height());
+        let (rect, titlebar, min_width, min_height, max_width, max_height) = (
+            window.rect,
+            window.titlebar_height(),
+            window.min_width(),
+            window.min_height(),
+            window.max_width(),
+            window.max_height(),
+        );
         let work = self.work_area();
-        let width = between(width, MIN_WIDTH, work.width());
-        let height = between(height.saturating_add(titlebar), min_height, work.height());
+        let width = between(
+            width,
+            min_width.min(work.width()),
+            max_width.map_or(work.width(), |max| max.min(work.width())),
+        );
+        let height = between(
+            height.saturating_add(titlebar),
+            min_height.min(work.height()),
+            max_height.map_or(work.height(), |max| max.min(work.height())),
+        );
         let rect = Rect::new_clamped(
             between(
                 rect.x(),
@@ -2274,6 +2320,62 @@ impl WindowManager {
             height,
         );
         self.set_rect(index, rect, Placement::Normal);
+    }
+
+    /// Sets a window's client-declared minimum and maximum content sizes
+    /// (`0` on an axis means unbounded). Clamps a floating window to fit,
+    /// centering a newly opened compact dialog in the work area.
+    pub fn set_size_limits(&mut self, id: WindowId, min: (i32, i32), max: (i32, i32)) {
+        let Some(index) = self.index(id) else {
+            return;
+        };
+        let min = (min.0.max(0), min.1.max(0));
+        let max = (max.0.max(0), max.1.max(0));
+        let borderless = self.is_borderless();
+        let work = self.work_area();
+        let window = &mut self.windows[index];
+        if window.min_size == min && window.max_size == max {
+            return;
+        }
+        window.min_size = min;
+        window.max_size = max;
+        if borderless || window.is_panel() || window.placement != Placement::Normal {
+            return;
+        }
+        let old = window.rect;
+        let min_w = window.min_width().min(work.width());
+        let max_w = window
+            .max_width()
+            .map_or(work.width(), |limit| limit.min(work.width()));
+        let min_h = window.min_height().min(work.height());
+        let max_h = window
+            .max_height()
+            .map_or(work.height(), |limit| limit.min(work.height()));
+        let width = between(old.width(), min_w, max_w);
+        let height = between(old.height(), min_h, max_h);
+        if width == old.width() && height == old.height() {
+            return;
+        }
+        let (x, y) = if window.buffer.is_none() {
+            (
+                work.x() + (work.width() - width) / 2,
+                work.y() + (work.height() - height) / 2,
+            )
+        } else {
+            (
+                between(
+                    old.x(),
+                    work.x() - width + KEEP_VISIBLE,
+                    work.right() - KEEP_VISIBLE,
+                ),
+                between(old.y(), work.y(), work.bottom() - TITLEBAR_HEIGHT),
+            )
+        };
+        self.set_rect(
+            index,
+            Rect::new_clamped(x, y, width, height),
+            Placement::Normal,
+        );
     }
 
     /// Shows an overlay at `rect`, above everything but the switcher.
@@ -4174,18 +4276,36 @@ impl WindowManager {
         let Some(index) = self.index(id) else {
             return;
         };
-        let min_height = self.windows[index].min_height();
+        let window = &self.windows[index];
+        let min_width = window.min_width();
+        let min_height = window.min_height();
+        let max_width = window.max_width();
+        let max_height = window.max_height();
         let (mut left, mut top, mut right, mut bottom) =
             (from.x(), from.y(), from.right(), from.bottom());
         match edges.horizontal {
-            Some(Horizontal::Left) => left = (left + delta.0).min(right - MIN_WIDTH),
-            Some(Horizontal::Right) => right = (right + delta.0).max(left + MIN_WIDTH),
+            Some(Horizontal::Left) => {
+                let min_left = max_width.map_or(i32::MIN, |max| right - max);
+                left = between(left + delta.0, min_left, right - min_width);
+            }
+            Some(Horizontal::Right) => {
+                let max_right = max_width.map_or(i32::MAX, |max| left.saturating_add(max));
+                right = between(right + delta.0, left + min_width, max_right);
+            }
             None => {}
         }
         let work = self.work_area();
         match edges.vertical {
-            Some(Vertical::Top) => top = between(top + delta.1, work.y(), bottom - min_height),
-            Some(Vertical::Bottom) => bottom = (bottom + delta.1).max(top + min_height),
+            Some(Vertical::Top) => {
+                let min_top = max_height
+                    .map_or(work.y(), |max| bottom - max)
+                    .max(work.y());
+                top = between(top + delta.1, min_top, bottom - min_height);
+            }
+            Some(Vertical::Bottom) => {
+                let max_bottom = max_height.map_or(i32::MAX, |max| top.saturating_add(max));
+                bottom = between(bottom + delta.1, top + min_height, max_bottom);
+            }
             None => {}
         }
         let rect = Rect::new_clamped(left, top, right - left, bottom - top);
@@ -4345,6 +4465,13 @@ impl WindowManager {
         else {
             return;
         };
+        let rect = self.placement_rect(placement, self.windows[index].normal);
+        if placement != Placement::Normal
+            && !self.is_borderless()
+            && !self.windows[index].allows_size(rect.width(), rect.height())
+        {
+            return;
+        }
         let drawn = self.frame_rect(&self.windows[index]);
         let bounds = self.windows[index].bounds;
         let glides = !self.is_borderless();
@@ -4352,7 +4479,6 @@ impl WindowManager {
         if window.placement == Placement::Normal {
             window.normal = window.rect;
         }
-        let rect = self.placement_rect(placement, self.windows[index].normal);
         self.set_rect(index, rect, placement);
         let window = &mut self.windows[index];
         if glides && !window.minimized && drawn != rect {
@@ -4511,14 +4637,19 @@ impl WindowManager {
                 _ if window.is_panel() => self.panel_rect(),
                 Placement::Normal if !borderless => {
                     let normal = window.normal;
-                    let width = normal
-                        .width()
-                        .min(work.width())
-                        .max(MIN_WIDTH.min(work.width()));
-                    let height = normal
-                        .height()
-                        .min(work.height())
-                        .max(window.min_height().min(work.height()));
+                    let max_w = window
+                        .max_width()
+                        .map_or(work.width(), |limit| limit.min(work.width()));
+                    let max_h = window
+                        .max_height()
+                        .map_or(work.height(), |limit| limit.min(work.height()));
+                    let width =
+                        between(normal.width(), window.min_width().min(work.width()), max_w);
+                    let height = between(
+                        normal.height(),
+                        window.min_height().min(work.height()),
+                        max_h,
+                    );
                     Rect::new_clamped(
                         between(
                             normal.x(),
@@ -9108,5 +9239,37 @@ mod tests {
         assert_eq!(desk.up(first.0 + 60, first.1), None);
         assert_eq!(desk.wm.pinned_apps(), ["editor", "files", "calc"]);
         assert_idle(&mut desk);
+    }
+
+    #[test]
+    fn size_limits_keep_compact_dialogs_centered_and_bounded() {
+        let mut desk = Desk::new(Theme::default());
+        let id = desk.wm.add_window("Install demo-app");
+        desk.wm.set_size_limits(id, (400, 290), (460, 290));
+        let work = desk.wm.work_area();
+        let rect = desk.rect(id);
+        assert_eq!(rect.width(), 460);
+        assert_eq!(rect.height(), 290 + TITLEBAR_HEIGHT);
+        assert_eq!(rect.x(), work.x() + (work.width() - 460) / 2);
+        assert_eq!(
+            rect.y(),
+            work.y() + (work.height() - (290 + TITLEBAR_HEIGHT)) / 2
+        );
+
+        // Interactive resize honors both min and max bounds.
+        let right_edge = (rect.right() - 1, rect.y() + rect.height() / 2);
+        desk.down(right_edge.0, right_edge.1);
+        desk.move_to(right_edge.0 + 300, right_edge.1);
+        assert_eq!(desk.rect(id).width(), 460, "clamped at max width");
+        desk.move_to(right_edge.0 - 300, right_edge.1);
+        assert_eq!(desk.rect(id).width(), 400, "clamped at min width");
+        desk.up(right_edge.0 - 300, right_edge.1);
+
+        // Maximizing does not stretch a bounded dialog past its max size.
+        desk.wm.set_maximized(id, true);
+        assert_eq!(
+            desk.wm.window(id).expect("open").placement(),
+            Placement::Normal
+        );
     }
 }

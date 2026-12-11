@@ -104,6 +104,8 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             let app_id = toplevel.app_id.clone();
             let decorated =
                 toplevel.decoration_mode == zxdg_toplevel_decoration_v1::Mode::ServerSide;
+            let min_size = toplevel.min_size;
+            let max_size = toplevel.max_size;
             let surface = surface.clone();
             if state.window_count() >= super::MAX_WINDOWS {
                 super::protocol::post_no_memory(&state.dh, &surface, "too many windows");
@@ -112,6 +114,9 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             let window = state.wm.add_window(title);
             state.wm.set_app_id(window, &app_id);
             state.wm.set_decorated(window, decorated);
+            if min_size != (0, 0) || max_size != (0, 0) {
+                state.wm.set_size_limits(window, min_size, max_size);
+            }
             state.wm_has_damage = true;
             state.windows.insert(window, id.clone());
             if let Some(Surface {
@@ -466,6 +471,8 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
                     configured: None,
                     decoration: None,
                     decoration_mode: zxdg_toplevel_decoration_v1::Mode::ServerSide,
+                    min_size: (0, 0),
+                    max_size: (0, 0),
                 }));
             }
             xdg_surface::Request::GetPopup {
@@ -649,8 +656,30 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
                     state.wm_has_damage = true;
                 }
             }
-            // Size hints and window menus aren't needed: the shell sizes
-            // windows by their frames.
+            xdg_toplevel::Request::SetMinSize { width, height } => {
+                if width < 0 || height < 0 {
+                    resource.post_error(xdg_toplevel::Error::InvalidSize, "negative min size");
+                    return;
+                }
+                toplevel.min_size = (width, height);
+                let (min_size, max_size) = (toplevel.min_size, toplevel.max_size);
+                if let Some(window) = window {
+                    state.wm.set_size_limits(window, min_size, max_size);
+                    state.wm_has_damage = true;
+                }
+            }
+            xdg_toplevel::Request::SetMaxSize { width, height } => {
+                if width < 0 || height < 0 {
+                    resource.post_error(xdg_toplevel::Error::InvalidSize, "negative max size");
+                    return;
+                }
+                toplevel.max_size = (width, height);
+                let (min_size, max_size) = (toplevel.min_size, toplevel.max_size);
+                if let Some(window) = window {
+                    state.wm.set_size_limits(window, min_size, max_size);
+                    state.wm_has_damage = true;
+                }
+            }
             _ => {}
         }
     }

@@ -426,6 +426,7 @@ fn wrap<'a>(
 
 impl AppView for Installer {
     const MIN_SIZE: (i32, i32) = (400, 290);
+    const MAX_SIZE: Option<(i32, i32)> = Some((460, 290));
 
     fn title(&self) -> &str {
         &self.title

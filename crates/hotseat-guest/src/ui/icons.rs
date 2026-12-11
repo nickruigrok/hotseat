@@ -200,6 +200,11 @@ impl AppIcon {
             Some(Self::TextEditor)
         } else if is(&[crate::monitor_app::APP_ID]) {
             Some(Self::ActivityMonitor)
+        } else if is(&[
+            crate::mime::PACKAGE_INSTALLER,
+            crate::mime::ARCHIVE_EXTRACTOR,
+        ]) {
+            Some(Self::File(Glyph::Archive))
         } else {
             None
         }

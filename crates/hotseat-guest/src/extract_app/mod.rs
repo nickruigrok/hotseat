@@ -295,6 +295,7 @@ impl Extractor {
 
 impl AppView for Extractor {
     const MIN_SIZE: (i32, i32) = (340, 120);
+    const MAX_SIZE: Option<(i32, i32)> = Some((380, 128));
 
     fn title(&self) -> &'static str {
         "Extracting"
