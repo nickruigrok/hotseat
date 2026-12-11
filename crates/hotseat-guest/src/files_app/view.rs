@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use tiny_skia::{Color, ColorU8, Pixmap, Transform};
 
@@ -20,15 +20,18 @@ use super::{
     new_folder, remove, rename, size_label, sort,
 };
 use crate::damage::Rect;
-use crate::shell::{ShellStyle, to_f32};
+use crate::shell::{ShellStyle, to_f32, to_i32};
 use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
 use crate::trash;
 use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, LabelCache, STRONG, with_alpha};
 use crate::ui::icons::{Direction, Glyph};
-use crate::ui::open_with::{self, Choice, OpenWith};
+use crate::ui::motion::{FAST, SmoothScroll, Tween};
+use crate::ui::open_with::{self, Choice, OpenWith, SubmenuAim};
 use crate::ui::pane;
 use crate::ui::text_field::TextField;
-use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS, PILL_RADIUS};
+use crate::ui::tokens::{
+    CARD_RADIUS, CONTROL_RADIUS, DOUBLE_CLICK, DOUBLE_CLICK_SLOP, MENU_RISE, PILL_RADIUS,
+};
 use crate::ui::widgets::{MenuEntry, MenuItem, Ui, menu_heights, menu_row_rect, menu_step};
 use crate::ui::window::{AppView, PointerEvent};
 use crate::wayland::keys::{
@@ -84,8 +87,6 @@ const SEARCH_ROOM: i32 = 440;
 const CRUMB_PADDING: i32 = 6;
 const CRUMB_HEIGHT: i32 = 24;
 const CRUMB_SEPARATOR: i32 = 16;
-/// Two presses on one item within this open it.
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// A selected row's accent tint.
 const SELECTED_ALPHA: u8 = 34;
 /// An empty folder's group: its chip, and its height, lifted a little
@@ -378,7 +379,7 @@ enum Line {
 }
 
 /// An open context menu, or a delete's confirmation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Menu {
     /// Where it was opened, in window coordinates.
     at: (i32, i32),
@@ -616,12 +617,26 @@ pub struct FilesView {
     focused: bool,
     pointer: Option<(i32, i32)>,
     hits: Vec<(Rect, Action)>,
-    scroll: i32,
+    /// The button the pointer went down on, which acts if it comes up
+    /// there.
+    pressed: Option<Action>,
+    scroll: SmoothScroll,
     size: (i32, i32),
-    /// The last plain press on a row, for a double click.
-    last_press: Option<(OsString, Instant)>,
+    /// The last plain press on a row, where and when, for a double click.
+    last_press: Option<(OsString, (i32, i32), Instant)>,
+    /// The menu as last drawn, kept to fade out once it closes, and how
+    /// shown the menu is, from 0 to 1.
+    drawn_menu: Option<Menu>,
+    menu_shown: Tween,
+    /// When the frame being drawn is: [`View::animating`] asks of the
+    /// same moment, so the frame a fade settles on is drawn.
+    now: Instant,
+    /// The pointer on its way to the open `Open with` submenu.
+    aim: SubmenuAim,
     /// The list's offscreen layer, kept between frames.
     layer: Option<Pixmap>,
+    /// The menu's offscreen layer, kept between the frames of its fade.
+    menu_layer: Option<Pixmap>,
     /// Paths copied to the system clipboard, until the window takes them.
     copied: Option<String>,
     /// A press on rows that may drag them.
@@ -665,13 +680,19 @@ impl FilesView {
             focused: true,
             pointer: None,
             hits: Vec::new(),
-            scroll: 0,
+            pressed: None,
+            scroll: SmoothScroll::default(),
             size: (
                 i32::try_from(width).unwrap_or(0),
                 i32::try_from(height).unwrap_or(0),
             ),
             last_press: None,
+            drawn_menu: None,
+            menu_shown: Tween::settled(0.0),
+            now: Instant::now(),
+            aim: SubmenuAim::default(),
             layer: None,
+            menu_layer: None,
             copied: None,
             drag: None,
             undo: Vec::new(),
@@ -794,7 +815,7 @@ impl FilesView {
                 self.focus = Focus::List;
                 self.drag = None;
                 self.clear_selection();
-                self.scroll = 0;
+                self.scroll.jump_to(0.0);
                 self.resort();
                 true
             }
@@ -996,16 +1017,26 @@ impl FilesView {
         }
     }
 
+    /// Glides the list to show the `position`th row, if it doesn't.
     fn reveal_row(&mut self, position: usize) {
         let layout = self.layout();
         let row = layout.row(position, 0);
         let height = layout.list.height();
-        if row.y() - LIST_PADDING < self.scroll {
-            self.scroll = row.y() - LIST_PADDING;
-        } else if row.bottom() + LIST_PADDING > self.scroll + height {
-            self.scroll = row.bottom() + LIST_PADDING - height;
-        }
-        self.clamp_scroll();
+        let scroll = self.scroll_target();
+        let target = if row.y() - LIST_PADDING < scroll {
+            row.y() - LIST_PADDING
+        } else if row.bottom() + LIST_PADDING > scroll + height {
+            row.bottom() + LIST_PADDING - height
+        } else {
+            return;
+        };
+        let target = to_f32(target).clamp(0.0, self.max_scroll());
+        self.scroll.scroll_to(target, Instant::now());
+    }
+
+    /// Where the list is scrolling to, in whole pixels.
+    fn scroll_target(&self) -> i32 {
+        to_i32(self.scroll.target().round())
     }
 
     fn layout(&self) -> Layout {
@@ -1018,9 +1049,14 @@ impl FilesView {
         rows.saturating_mul(ROW).saturating_add(2 * LIST_PADDING)
     }
 
+    /// How far the list scrolls.
+    fn max_scroll(&self) -> f32 {
+        to_f32((self.content_height() - self.layout().list.height()).max(0))
+    }
+
+    /// Keeps the list within its length, at once.
     fn clamp_scroll(&mut self) {
-        let max = (self.content_height() - self.layout().list.height()).max(0);
-        self.scroll = self.scroll.clamp(0, max);
+        self.scroll.clamp(self.max_scroll());
     }
 
     // ---- What the items do ----------------------------------------------------
@@ -1675,6 +1711,32 @@ impl FilesView {
         self.hit_at(x, y)
     }
 
+    /// Lights what the pointer at `at` is on in the open menu, `hovered`,
+    /// as [`Menu::hover`] does, but leaves the `Open with` submenu open
+    /// while the pointer heads for it across the menu's other items.
+    /// Returns whether that changed anything.
+    fn hover_menu(&mut self, at: (i32, i32), hovered: Option<Action>, now: Instant) -> bool {
+        let Some(menu) = &mut self.menu else {
+            return false;
+        };
+        let on = menu.on(at, hovered);
+        let open = |menu: &Menu| menu.open_with.as_ref().is_some_and(OpenWith::is_open);
+        let submenu = menu.submenu.filter(|_| open(menu));
+        match submenu {
+            Some(submenu) if submenu.contains(at.0, at.1) => self.aim.reset(),
+            Some(submenu) if self.aim.heads_for(at, submenu, now) => return false,
+            _ => {}
+        }
+        let lit = menu.hover(on);
+        match (submenu.is_some(), open(menu)) {
+            // A move toward the submenu just opened starts here.
+            (false, true) => self.aim.start(at, now),
+            (_, false) => self.aim.reset(),
+            (true, true) => {}
+        }
+        lit
+    }
+
     /// The name of the row `action` is, if it is one.
     fn row_name(&self, action: Option<Action>) -> Option<OsString> {
         match action {
@@ -1685,6 +1747,7 @@ impl FilesView {
 
     fn press(&mut self, (x, y): (i32, i32), modifiers: u32) {
         self.drag = None;
+        self.pressed = None;
         let hovered = self.hovered();
         if let Some(menu) = &self.menu {
             match menu.on((x, y), hovered) {
@@ -1710,6 +1773,25 @@ impl FilesView {
             self.focus = Focus::List;
         }
         match action {
+            Action::SearchField => {
+                self.focus = Focus::Search;
+                self.search.click_at(x);
+            }
+            Action::Row(_) => {
+                if let Some(name) = row {
+                    self.press_row(name, (x, y), modifiers);
+                }
+            }
+            Action::Background => self.clear_selection(),
+            Action::RenameField | Action::Menu(_) | Action::Submenu(_) => {}
+            // A button acts when the pointer comes up on it.
+            _ => self.pressed = Some(action),
+        }
+    }
+
+    /// Runs the button `action`, let go at `x`, `y`.
+    fn activate(&mut self, action: Action, (x, y): (i32, i32)) {
+        match action {
             Action::Place(place) => self.go_place(place),
             Action::Back => self.go_back(),
             Action::Forward => self.go_forward(),
@@ -1718,10 +1800,6 @@ impl FilesView {
                 if let Some((path, _)) = self.crumbs().into_iter().nth(depth) {
                     self.go(path, History::Push);
                 }
-            }
-            Action::SearchField => {
-                self.focus = Focus::Search;
-                self.search.click_at(x);
             }
             Action::ClearSearch => {
                 self.search.clear();
@@ -1735,14 +1813,13 @@ impl FilesView {
                 self.confirm_empty_trash(at);
             }
             Action::Sort(column) => self.sort_by(column),
-            Action::Row(_) => {
-                if let Some(name) = row {
-                    self.press_row(name, (x, y), modifiers);
-                }
-            }
-            Action::Background => self.clear_selection(),
             Action::DismissNotice => self.notice = None,
-            Action::RenameField | Action::Menu(_) | Action::Submenu(_) => {}
+            Action::SearchField
+            | Action::Row(_)
+            | Action::Background
+            | Action::RenameField
+            | Action::Menu(_)
+            | Action::Submenu(_) => {}
         }
     }
 
@@ -1753,7 +1830,7 @@ impl FilesView {
         let plain = modifiers & (SHIFT | CONTROL) == 0;
         let keep = plain && self.selected.len() > 1 && self.selected.contains(&name);
         if !keep {
-            self.click_row(name.clone(), modifiers);
+            self.click_row(name.clone(), at, modifiers);
         }
         if plain && !self.in_trash() && self.selected.contains(&name) {
             self.drag = Some(Drag {
@@ -1790,9 +1867,16 @@ impl FilesView {
         (dir != self.dir && !any_into_itself(&paths, &dir)).then_some(Target::Folder(dir))
     }
 
-    /// Ends a press on rows at `x`, `y`: a drag drops them there, and a
-    /// press that never moved selects its row alone if it kept several.
+    /// Ends a press at `x`, `y`: a button pressed acts if the pointer is
+    /// still on it, a drag drops its rows there, and a press on rows that
+    /// never moved selects its row alone if it kept several.
     fn release(&mut self, (x, y): (i32, i32)) -> bool {
+        if let Some(pressed) = self.pressed.take() {
+            if self.hit_at(x, y) == Some(pressed) {
+                self.activate(pressed, (x, y));
+            }
+            return true;
+        }
         let Some(drag) = self.drag.take() else {
             return false;
         };
@@ -1815,16 +1899,17 @@ impl FilesView {
             }
             true
         } else if let Some(name) = drag.collapse {
-            self.click_row(name, 0);
+            self.click_row(name, (x, y), 0);
             true
         } else {
             false
         }
     }
 
-    /// A press on the row of `name`: Ctrl toggles it, Shift selects up to
-    /// it from the anchor, and a second plain press soon after opens it.
-    fn click_row(&mut self, name: OsString, modifiers: u32) {
+    /// A press at `at` on the row of `name`: Ctrl toggles it, Shift
+    /// selects up to it from the anchor, and a second plain press soon
+    /// after, close by, opens it.
+    fn click_row(&mut self, name: OsString, at: (i32, i32), modifiers: u32) {
         if modifiers & SHIFT != 0 {
             if let Some(position) = self.position(&name) {
                 self.select_to(position);
@@ -1836,15 +1921,17 @@ impl FilesView {
             self.anchor = Some(name.clone());
             self.cursor = Some(name);
         } else {
-            let double = self
-                .last_press
-                .take()
-                .is_some_and(|(last, at)| last == name && at.elapsed() < DOUBLE_CLICK);
+            let now = Instant::now();
+            let double = self.last_press.take().is_some_and(|(last, (x, y), when)| {
+                last == name
+                    && now.saturating_duration_since(when) < DOUBLE_CLICK
+                    && (at.0 - x).abs().max((at.1 - y).abs()) <= DOUBLE_CLICK_SLOP
+            });
             self.select_only(&name);
             if double {
                 self.open(Some(name));
             } else {
-                self.last_press = Some((name, Instant::now()));
+                self.last_press = Some((name, at, now));
             }
         }
     }
@@ -2062,7 +2149,7 @@ impl FilesView {
         };
         self.reveal_row(position);
         let layout = self.layout();
-        let row = layout.row(position, self.scroll);
+        let row = layout.row(position, self.scroll_target());
         let at = (layout.sheet.x() + 44, layout.list.y() + row.bottom() + 4);
         self.confirm_delete(at);
     }
@@ -2165,8 +2252,10 @@ impl AppView for FilesView {
             i32::try_from(width).unwrap_or(i32::MAX),
             i32::try_from(height).unwrap_or(i32::MAX),
         );
+        self.now = Instant::now();
         self.clamp_scroll();
-        self.draw(pixmap, labels);
+        self.scroll.advance(self.now);
+        self.draw(pixmap, labels, self.now);
     }
 
     fn on_pointer(&mut self, event: PointerEvent) -> bool {
@@ -2175,10 +2264,7 @@ impl AppView for FilesView {
                 let before = self.hovered();
                 self.pointer = Some((x, y));
                 let hovered = self.hovered();
-                let lit = self.menu.as_mut().is_some_and(|menu| {
-                    let on = menu.on((x, y), hovered);
-                    menu.hover(on)
-                });
+                let lit = self.hover_menu((x, y), hovered, Instant::now());
                 let dragging = self.drag.as_mut().is_some_and(|drag| {
                     let far = (x - drag.from.0).abs().max((y - drag.from.1).abs());
                     let start = !drag.moving && far > DRAG_THRESHOLD;
@@ -2188,8 +2274,11 @@ impl AppView for FilesView {
                 lit || dragging || hovered != before
             }
             PointerEvent::Leave => {
+                // Held, the pointer leaves only once the press is over: a
+                // button pressed is let go without acting.
                 let dragged = self.drag.take().is_some();
-                self.pointer.take().is_some() || dragged
+                let pressed = self.pressed.take().is_some();
+                self.pointer.take().is_some() || dragged || pressed
             }
             PointerEvent::Press { x, y, modifiers } => {
                 self.pointer = Some((x, y));
@@ -2204,6 +2293,7 @@ impl AppView for FilesView {
             PointerEvent::Menu { x, y } => {
                 self.pointer = Some((x, y));
                 self.keyboard = false;
+                self.pressed = None;
                 self.context_menu((x, y));
                 true
             }
@@ -2211,29 +2301,33 @@ impl AppView for FilesView {
     }
 
     fn on_scroll(&mut self, x: i32, y: i32, delta: f32) -> bool {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "float to int casts saturate, and a wheel step is small"
-        )]
-        let delta = delta.round() as i32;
         if let Some(menu) = &mut self.menu {
             let Some(submenu) = menu.submenu.filter(|submenu| submenu.contains(x, y)) else {
                 return false;
             };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "float to int casts saturate, and a wheel step is small"
+            )]
+            let delta = delta.round() as i32;
             return menu
                 .open_with
                 .as_mut()
                 .is_some_and(|open_with| open_with.scroll(delta, submenu.height()));
         }
-        let before = self.scroll;
-        self.scroll = self.scroll.saturating_add(delta);
-        self.clamp_scroll();
-        self.scroll != before
+        let before = self.scroll.target();
+        let target = (before + delta).clamp(0.0, self.max_scroll());
+        self.scroll.scroll_to(target, Instant::now());
+        target.to_bits() != before.to_bits()
     }
 
     fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
         if !pressed {
             return false;
+        }
+        // `Escape` lets go of a button held, which then doesn't act.
+        if key == KEY_ESC && self.pressed.take().is_some() {
+            return true;
         }
         if self.menu.is_some() {
             return self.menu_key(key);
@@ -2284,6 +2378,7 @@ impl AppView for FilesView {
         } else {
             self.menu = None;
             self.drag = None;
+            self.pressed = None;
         }
         true
     }
@@ -2294,6 +2389,38 @@ impl AppView for FilesView {
 
     fn take_clipboard(&mut self) -> Option<String> {
         self.copied.take()
+    }
+
+    fn cursor(&self) -> &'static str {
+        if let Some(drag) = &self.drag {
+            return match (drag.moving, self.drop_target(self.hovered(), &drag.names)) {
+                (false, _) => "grab",
+                (true, Some(_)) => "grabbing",
+                (true, None) => "no-drop",
+            };
+        }
+        let hovered = self.hovered();
+        let hovered = match &self.menu {
+            Some(menu) => self.pointer.and_then(|at| menu.on(at, hovered)),
+            None => hovered,
+        };
+        match hovered {
+            None | Some(Action::Row(_) | Action::Background) => "default",
+            Some(Action::SearchField | Action::RenameField) => "text",
+            Some(_) => "pointer",
+        }
+    }
+
+    fn animating(&self) -> bool {
+        self.scroll.is_active() || self.menu_shown.is_active(self.now)
+    }
+
+    fn finish_animations(&mut self) {
+        self.scroll.jump_to(self.scroll.target());
+        self.menu_shown = Tween::settled(if self.menu.is_some() { 1.0 } else { 0.0 });
+        if self.menu.is_none() {
+            self.drawn_menu = None;
+        }
     }
 
     fn on_drop(&mut self, x: i32, y: i32, paths: Vec<PathBuf>) -> bool {
@@ -2314,7 +2441,7 @@ impl AppView for FilesView {
 impl FilesView {
     /// Draws the window, from the back: the sheet, the sidebar, the bars,
     /// the list, the sheet's edge and the menu over all.
-    fn draw(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache) {
+    fn draw(&mut self, pixmap: &mut Pixmap, labels: &mut LabelCache, now: Instant) {
         let palette = self.style.palette;
         let layout = self.layout();
         let pane = pane::begin(pixmap, &palette, (self.size, labels.scale()), true);
@@ -2328,7 +2455,8 @@ impl FilesView {
         };
         let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
         {
-            let mut ui = Ui::new(pixmap, labels, palette, (0, 0), window, pointer, &mut hits);
+            let mut ui = Ui::new(pixmap, labels, palette, (0, 0), window, pointer, &mut hits)
+                .with_pressed(self.pressed);
             self.sidebar(&mut ui, pane.sidebar.map_or(0, Rect::width));
         }
         {
@@ -2340,7 +2468,8 @@ impl FilesView {
                 pane.sheet,
                 pointer,
                 &mut hits,
-            );
+            )
+            .with_pressed(self.pressed);
             self.toolbar(&mut ui, &layout);
             if let Some(notice) = &self.notice {
                 let sheet = layout.sheet;
@@ -2394,24 +2523,78 @@ impl FilesView {
                 pointer,
                 &mut hits,
             );
-            pane.end_in(&mut ui, layout.list, self.scroll, self.content_height());
+            pane.end_in(
+                &mut ui,
+                layout.list,
+                self.scroll.offset(),
+                self.content_height(),
+            );
             ui.transform()
         };
         self.drop_ring(pixmap, &hits, transform);
-        if let Some(menu) = &mut self.menu {
-            let mut ui = Ui::new(
-                pixmap,
-                labels,
-                palette,
-                (0, 0),
-                window,
-                self.pointer,
-                &mut hits,
-            );
-            let (card, submenu) = draw_menu(&mut ui, menu, self.show_hidden);
-            (menu.card, menu.submenu) = (Some(card), submenu);
-        }
+        self.draw_menu_faded(pixmap, labels, &mut hits, now);
         self.hits = hits;
+    }
+
+    /// Draws the menu, fading in and rising [`MENU_RISE`] pixels into
+    /// place as it opens and fading out where it was once it closes; only
+    /// the open menu takes clicks.
+    fn draw_menu_faded(
+        &mut self,
+        pixmap: &mut Pixmap,
+        labels: &mut LabelCache,
+        hits: &mut Vec<(Rect, Action)>,
+        now: Instant,
+    ) {
+        let target = if self.menu.is_some() { 1.0 } else { 0.0 };
+        self.menu_shown.retarget(target, now, FAST);
+        let shown = self.menu_shown.value(now);
+        if let Some(menu) = &self.menu {
+            self.drawn_menu = Some(menu.clone());
+        } else if shown <= 0.0 {
+            self.drawn_menu = None;
+        }
+        let Some(mut menu) = self.drawn_menu.take() else {
+            self.menu_layer = None;
+            return;
+        };
+        let palette = self.style.palette;
+        let window = Rect::new_clamped(0, 0, self.size.0, self.size.1);
+        let mut faded = Vec::new();
+        let hits = if self.menu.is_some() {
+            hits
+        } else {
+            &mut faded
+        };
+        // Fading, it is drawn on its own layer, reused frame to frame and
+        // let go once it settles.
+        let size = (pixmap.width(), pixmap.height());
+        let mut layer = self
+            .menu_layer
+            .take()
+            .filter(|layer| shown < 1.0 && (layer.width(), layer.height()) == size)
+            .or_else(|| (shown < 1.0).then(|| Pixmap::new(size.0, size.1)).flatten());
+        if let Some(layer) = &mut layer {
+            layer.fill(Color::TRANSPARENT);
+        }
+        let target = layer.as_mut().unwrap_or(pixmap);
+        let mut ui = Ui::new(target, labels, palette, (0, 0), window, self.pointer, hits);
+        let (card, submenu) = draw_menu(&mut ui, &menu, self.show_hidden);
+        let scale = ui.scale();
+        if let Some(layer) = &layer {
+            let rise = if self.menu.is_some() {
+                to_i32(((1.0 - shown) * to_f32(MENU_RISE)).round())
+            } else {
+                0
+            };
+            draw::blit_faded(pixmap, layer, (0, rise * scale), shown);
+        }
+        self.menu_layer = layer;
+        (menu.card, menu.submenu) = (Some(card), submenu);
+        if let Some(open) = &mut self.menu {
+            (open.card, open.submenu) = (menu.card, menu.submenu);
+        }
+        self.drawn_menu = Some(menu);
     }
 
     /// The places, the Trash after a divider under the rest.
@@ -2722,7 +2905,7 @@ impl FilesView {
             empty_state(ui, (width, height), glyph, (title, subtitle));
             return;
         }
-        let first = usize::try_from((self.scroll - LIST_PADDING) / ROW).unwrap_or(0);
+        let first = usize::try_from((self.scroll.offset() - LIST_PADDING) / ROW).unwrap_or(0);
         let count = usize::try_from(height / ROW + 2).unwrap_or(0);
         let now = SystemTime::now();
         for position in first..(first + count).min(self.shown.len()) {
@@ -2738,7 +2921,7 @@ impl FilesView {
         else {
             return;
         };
-        let row = layout.row(position, self.scroll);
+        let row = layout.row(position, self.scroll.offset());
         let content_x = layout.content.0 - layout.list.x();
         let field = Rect::new_clamped(
             content_x + ICON + ICON_GAP - 6,
@@ -2758,7 +2941,7 @@ impl FilesView {
         let Some(entry) = self.shown_at(position) else {
             return;
         };
-        let rect = layout.row(position, self.scroll);
+        let rect = layout.row(position, self.scroll.offset());
         let hovered = ui.hit(rect, Action::Row(position));
         let selected = |position: Option<usize>| {
             position

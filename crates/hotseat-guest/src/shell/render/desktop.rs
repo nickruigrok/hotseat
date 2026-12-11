@@ -4,21 +4,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tiny_skia::{Pixmap, PremultipliedColorU8};
+use tiny_skia::{Pixmap, PremultipliedColorU8, Transform};
 
 use super::{CachedWallpaper, Canvas};
 use crate::damage::Rect;
 use crate::shell::desktop::DesktopKind;
 use crate::shell::text::TextStyle;
 use crate::shell::wm::{
-    DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL_TOP, DESKTOP_LINE, Hover, SHADOW_EXTENT,
-    WindowManager,
+    ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL_TOP, DESKTOP_LINE, Hover,
+    SHADOW_EXTENT, WindowManager,
 };
-use crate::shell::{to_f32, to_u8};
+use crate::shell::{to_f32, to_i32, to_u8};
 use crate::ui::draw::{Label, LabelCache, WHITE, pixmap_height, rgb, with_alpha};
 use crate::ui::icons::AppIcon;
 use crate::ui::text_field::TextField;
-use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS};
+use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS, MENU_RISE};
 use crate::ui::widgets::{MENU_SHADOW_EXTENT, Ui};
 
 /// A label's room in its tile, and its style: semibold so white text stays
@@ -355,18 +355,35 @@ fn draw_rename(canvas: &mut Canvas<'_>, field: Rect, text: &TextField, labels: &
 
 /// The open context menu and its `Open with` submenu, drawn over
 /// everything by the same widget as Files' menus, with the items under the
-/// pointer or the arrow keys lit.
+/// pointer or the arrow keys lit: rising into place as it fades in, and
+/// fading out where it was.
 pub(super) fn draw_context_menu(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     labels: &mut LabelCache,
 ) {
-    let Some(menu) = wm.context_menu() else {
+    let Some((menu, shown)) = wm.drawn_context_menu() else {
         return;
     };
-    if !canvas.visible(menu.area().outset(MENU_SHADOW_EXTENT)) {
+    if !canvas.visible(context_menu_area(wm).unwrap_or(menu.area())) {
         return;
     }
+    if shown >= 1.0 {
+        return draw_menu_cards(canvas, menu, labels);
+    }
+    let rise = if wm.context_menu().is_some() {
+        to_i32(((1.0 - shown) * to_f32(MENU_RISE)).round())
+    } else {
+        0
+    };
+    if let Some(mut layer) = canvas.layer(canvas.area.translate(0, -rise)) {
+        draw_menu_cards(&mut layer, menu, labels);
+        canvas.composite(&layer, shown, Transform::from_translate(0.0, to_f32(rise)));
+    }
+}
+
+/// A context menu's card and its open submenu's.
+fn draw_menu_cards(canvas: &mut Canvas<'_>, menu: &ContextMenu, labels: &mut LabelCache) {
     let (area, palette) = (canvas.area, canvas.palette);
     let mut hits = Vec::new();
     let mut ui = Ui::new(
@@ -391,10 +408,13 @@ pub(super) fn draw_context_menu(
     }
 }
 
-/// Where the open context menu draws, its submenu and shadows included.
+/// Where the context menu draws, open or fading out, its submenu and
+/// shadows included, and the room it rises from.
 pub(super) fn context_menu_area(wm: &WindowManager) -> Option<Rect> {
-    wm.context_menu()
-        .map(|menu| menu.area().outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT)))
+    wm.drawn_context_menu().map(|(menu, _)| {
+        let area = menu.area().outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT));
+        Rect::new_clamped(area.x(), area.y(), area.width(), area.height() + MENU_RISE)
+    })
 }
 
 #[cfg(test)]

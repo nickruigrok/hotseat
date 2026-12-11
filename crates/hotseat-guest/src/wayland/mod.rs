@@ -16,6 +16,7 @@
 //! frames, one wake-up a minute for the taskbar clock and, with desktop
 //! icons, one a second to look whether their folder changed.
 
+pub(crate) mod cursor_shape;
 mod data;
 pub(crate) mod keys;
 mod mapping;
@@ -1477,6 +1478,16 @@ impl Surface {
     }
 }
 
+/// The cursor an app set over its surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AppCursor {
+    /// Its own image: a surface, or none to hide the cursor, and the
+    /// hotspot.
+    Surface(Option<ObjectId>, i32, i32),
+    /// A standard cursor, by its CSS name.
+    Shape(&'static str),
+}
+
 #[derive(Debug, Default)]
 struct PointerState {
     position: (i32, i32),
@@ -1485,8 +1496,8 @@ struct PointerState {
     grab: Option<WlSurface>,
     buttons: Vec<u32>,
     enter_serial: u32,
-    /// The cursor the focused app set: its surface and hotspot.
-    cursor: Option<(Option<ObjectId>, i32, i32)>,
+    /// The cursor the focused app set.
+    cursor: Option<AppCursor>,
     /// A touchpad scroll still going: where it went, when its fingers
     /// count as lifted, and whether it scrolled across and down.
     scrolling: Option<(WlSurface, Instant, (bool, bool))>,
@@ -2262,6 +2273,18 @@ impl State {
         self.pointer.focus = Some(surface.clone());
     }
 
+    /// Whether `client` may set the cursor with `serial`: only the app
+    /// under the pointer, naming its latest enter, sets its look.
+    fn may_set_cursor(&self, client: &Client, serial: u32) -> bool {
+        serial == self.pointer.enter_serial
+            && self
+                .pointer
+                .focus
+                .as_ref()
+                .and_then(Resource::client)
+                .is_some_and(|focus| focus == *client)
+    }
+
     fn pointer_leave(&mut self) {
         if self.pointer.grab.is_some() {
             return;
@@ -2429,8 +2452,10 @@ impl State {
             hot_y: 0,
             image: CursorImage::Css(name.to_owned()),
         };
-        let Some((surface, hot_x, hot_y)) = &self.pointer.cursor else {
-            return css(self.wm.cursor());
+        let (surface, hot_x, hot_y) = match &self.pointer.cursor {
+            None => return css(self.wm.cursor()),
+            Some(AppCursor::Shape(name)) => return css(name),
+            Some(AppCursor::Surface(surface, hot_x, hot_y)) => (surface, hot_x, hot_y),
         };
         let Some((surface, pixels)) = surface
             .as_ref()

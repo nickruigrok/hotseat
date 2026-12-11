@@ -498,10 +498,10 @@ export class HotseatViewer extends EventTarget {
       connection.size = null;
     }
     // Sizing a canvas blanks it, even to the size it has: a reconnect to the
-    // same screen keeps showing it meanwhile.
+    // same screen keeps showing it meanwhile, and a new size shows the old
+    // picture stretched until the new one paints.
     if (resized) {
-      canvas.width = width;
-      canvas.height = height;
+      connection.painter.resize(width, height);
     }
     // What was decoded for the screen before is for another size.
     connection.painter.clear();

@@ -2,6 +2,7 @@
 //! chosen section's cards on a content sheet that scrolls, drawn in the
 //! desktop's own theme.
 
+use std::mem::{Discriminant, discriminant};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,16 +15,16 @@ use tiny_skia::{ColorU8, Pixmap, Transform};
 use crate::damage::Rect;
 use crate::shell::{Palette, ShellStyle, to_f32};
 use crate::shell_ipc::{ShellClient, ShellInfo, ShellRequest, personalize, theme_config};
-use crate::ui::draw::{self, BADGE, BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache};
+use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, HERO, LabelCache};
 use crate::ui::icons::Glyph;
-use crate::ui::motion::ColorFade;
+use crate::ui::motion::{ColorFade, FAST, SmoothScroll, Tween};
 use crate::ui::tokens::{
     CARD_INSET, CONTROL_HEIGHT, CONTROL_RADIUS, PAGE_PADDING, ROW_HEIGHT, TALL_ROW_HEIGHT,
 };
 use crate::ui::widgets::{PAGE_TITLE_GAP, TOGGLE_SIZE, Ui};
 use crate::ui::window::{AppView, PointerEvent};
 use crate::ui::{pane, wallpaper};
-use crate::wayland::keys::{KEY_DOWN, KEY_ENTER, KEY_SPACE, KEY_TAB, KEY_UP, SHIFT};
+use crate::wayland::keys::{KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_SPACE, KEY_TAB, KEY_UP, SHIFT};
 
 /// The gap between wallpaper tiles, and between a tile and its name.
 const TILE_GAP: i32 = 16;
@@ -44,9 +45,12 @@ const ROW_ICON_GAP: i32 = 12;
 const HERO_LINE: i32 = 22;
 const CAPTION_LINE: i32 = 16;
 const HEADER_HEIGHT: i32 = 2 * CARD_INSET + HERO_LINE + 4 + CAPTION_LINE;
-/// How long a toggle's knob slides, and a new accent eases in.
-const SLIDE: Duration = Duration::from_millis(120);
+/// How long a new accent eases in.
 const ACCENT_FADE: Duration = Duration::from_millis(180);
+/// The badge on the custom image's row while it is the wallpaper, and the
+/// gap between it and the row's button.
+const IN_USE: &str = "In use";
+const IN_USE_GAP: i32 = 10;
 /// The focus ring's width, and how far out of its control it draws.
 const FOCUS_RING: i32 = 2;
 
@@ -54,6 +58,13 @@ const FOCUS_RING: i32 = 2;
 /// and slate.
 const ACCENTS: [u32; 7] = [
     0x25_63EB, 0x4F_46E5, 0x7C_3AED, 0x05_9669, 0xD9_7706, 0xE1_1D48, 0x47_5569,
+];
+
+/// The taskbar's positions, in its segmented control's order.
+const TASKBAR_POSITIONS: [TaskbarPosition; 3] = [
+    TaskbarPosition::Bottom,
+    TaskbarPosition::Top,
+    TaskbarPosition::Hidden,
 ];
 
 /// A part of Settings, in the sidebar's order.
@@ -121,17 +132,23 @@ pub struct SettingsView {
     pointer: Option<(i32, i32)>,
     /// The control the keyboard moved to, until the pointer presses.
     focus: Option<Action>,
+    /// The control the button went down on, which acts if it is let go
+    /// there.
+    pressed: Option<Action>,
     hits: Vec<(Rect, Action)>,
-    scroll: i32,
+    scroll: SmoothScroll,
     /// The pane's content height and the window's, from the last frame.
     content_height: i32,
     height: i32,
     /// The presets drawn small, for a scheme and size.
     thumbnails: Option<(ColorScheme, (u32, u32), Vec<Pixmap>)>,
-    /// The toggle last clicked, and when, while its knob slides.
-    slide: Option<(Action, Instant)>,
+    /// The toggle or segmented control last changed, by its kind of
+    /// action, and its knob or thumb sliding to the new position.
+    slide: Option<(Discriminant<Action>, Tween)>,
     /// The accent drawn, easing to each new one.
     accent: ColorFade,
+    /// When the frame being drawn is drawn.
+    now: Instant,
 }
 
 impl SettingsView {
@@ -153,12 +170,14 @@ impl SettingsView {
             notice: None,
             pointer: None,
             focus: None,
+            pressed: None,
             hits: Vec::new(),
-            scroll: 0,
+            scroll: SmoothScroll::default(),
             content_height: 0,
             height: 0,
             thumbnails: None,
             slide: None,
+            now: Instant::now(),
         }
     }
 
@@ -172,8 +191,9 @@ impl SettingsView {
     /// Shows `section`, as the desktop is now.
     pub fn show(&mut self, section: Section) {
         self.section = section;
-        self.scroll = 0;
+        self.scroll.jump_to(0.0);
         self.focus = None;
+        self.pressed = None;
         self.refresh();
     }
 
@@ -199,6 +219,7 @@ impl SettingsView {
     }
 
     fn act(&mut self, action: Action) {
+        let from = self.position(action);
         // Only what the click changes goes to the desktop, so what the
         // person never touched stays the host's to decide.
         let mut config = ThemeConfig::default();
@@ -255,9 +276,41 @@ impl SettingsView {
         self.set_theme(Theme::Config(Box::new(config)));
         if self.notice.is_none() {
             self.picked = picked;
-            if matches!(action, Action::Clock | Action::ModeIndicator) {
-                self.slide = Some((action, Instant::now()));
+            if let (Some(from), Some(to)) = (from, self.position(action)) {
+                let mut slide = Tween::settled(from);
+                slide.retarget(to, Instant::now(), FAST);
+                self.slide = Some((discriminant(&action), slide));
             }
+        }
+    }
+
+    /// Where the toggle or segmented control `action` belongs to stands:
+    /// 0 or 1 for a toggle, the chosen option's index for the other.
+    fn position(&self, action: Action) -> Option<f32> {
+        let style = &self.style;
+        let index = match action {
+            Action::Mode(_) => usize::from(style.scheme == ColorScheme::Dark),
+            Action::Taskbar(_) => TASKBAR_POSITIONS
+                .iter()
+                .position(|&position| position == style.taskbar)
+                .unwrap_or(0),
+            Action::Controls(_) => {
+                usize::from(style.window_controls == WindowControlsPosition::Left)
+            }
+            Action::Clock => usize::from(style.clock),
+            Action::ModeIndicator => usize::from(style.mode_indicator),
+            _ => return None,
+        };
+        Some(to_f32(i32::try_from(index).unwrap_or(0)))
+    }
+
+    /// Where `action`'s toggle or segmented control is drawn: where it
+    /// stands, or on its way there after a change.
+    fn drawn_position(&self, action: Action) -> f32 {
+        let target = self.position(action).unwrap_or(0.0);
+        match self.slide {
+            Some((kind, slide)) if kind == discriminant(&action) => slide.toward(target, self.now),
+            _ => target,
         }
     }
 
@@ -270,7 +323,7 @@ impl SettingsView {
             self.images = super::wallpaper_images(&self.info.files_dir);
         } else {
             self.content_height -= open - self.picker_height();
-            self.scroll_by(0);
+            self.clamp_scroll();
         }
     }
 
@@ -339,12 +392,23 @@ impl SettingsView {
         changed
     }
 
-    fn scroll_by(&mut self, delta: i32) -> bool {
-        let max = (self.content_height - self.height).max(0);
-        let scroll = (self.scroll + delta).clamp(0, max);
-        let changed = scroll != self.scroll;
-        self.scroll = scroll;
+    /// How far the page scrolls.
+    fn max_scroll(&self) -> f32 {
+        to_f32((self.content_height - self.height).max(0))
+    }
+
+    /// Glides the page `delta` pixels further, within its length; returns
+    /// whether that moved it.
+    fn scroll_by(&mut self, delta: f32) -> bool {
+        let target = (self.scroll.target() + delta).clamp(0.0, self.max_scroll());
+        let changed = target.to_bits() != self.scroll.target().to_bits();
+        self.scroll.scroll_to(target, Instant::now());
         changed
+    }
+
+    /// Keeps the page within its length, at once.
+    fn clamp_scroll(&mut self) {
+        self.scroll.clamp(self.max_scroll());
     }
 
     /// The offered accent in use: the one the theme sets for the current
@@ -364,25 +428,6 @@ impl SettingsView {
         ACCENTS
             .iter()
             .position(|rgb| accent.as_str().eq_ignore_ascii_case(&format!("#{rgb:06X}")))
-    }
-
-    /// Where the toggle for `action` draws its knob: at `on`, or on its
-    /// way there for [`SLIDE`] after a click, easing out.
-    fn toggle_position(&self, action: Action, on: bool) -> f32 {
-        let target = if on { 1.0 } else { 0.0 };
-        match self.slide {
-            Some((slid, at)) if slid == action => {
-                let elapsed = at.elapsed();
-                if elapsed < SLIDE {
-                    let progress = elapsed.as_secs_f32() / SLIDE.as_secs_f32();
-                    let eased = crate::ui::motion::ease_out_cubic(progress);
-                    (1.0 - target) + (2.0 * target - 1.0) * eased
-                } else {
-                    target
-                }
-            }
-            _ => target,
-        }
     }
 
     /// The colors to draw with at `now`: the theme's, its accent easing in
@@ -446,46 +491,59 @@ impl AppView for SettingsView {
             i32::try_from(height).unwrap_or(i32::MAX),
         );
         self.height = height;
-        let palette = self.palette(Instant::now());
+        self.now = Instant::now();
+        let palette = self.palette(self.now);
+        self.scroll.advance(self.now);
         self.draw_frame(pixmap, labels, palette, width, height);
-        let max = (self.content_height - height).max(0);
-        if self.scroll > max {
-            self.scroll = max;
+        let offset = self.scroll.offset();
+        self.clamp_scroll();
+        if self.scroll.offset() != offset {
             self.draw_frame(pixmap, labels, palette, width, height);
         }
     }
 
     fn on_pointer(&mut self, event: PointerEvent) -> bool {
         let before = self.hovered();
-        let mut unfocused = false;
+        let mut changed = false;
         match event {
             PointerEvent::Motion { x, y } => self.pointer = Some((x, y)),
-            PointerEvent::Leave => self.pointer = None,
+            // Held, the pointer leaves only once the press is over: a
+            // control pressed is let go without acting.
+            PointerEvent::Leave => {
+                self.pointer = None;
+                changed = self.pressed.take().is_some();
+            }
             PointerEvent::Press { x, y, .. } => {
                 self.pointer = Some((x, y));
-                unfocused = self.focus.take().is_some();
-                if let Some(action) = self.hovered() {
-                    self.act(action);
-                    return true;
+                changed = self.focus.take().is_some();
+                self.pressed = self.hovered();
+                changed |= self.pressed.is_some();
+            }
+            // A control acts when the button comes up on the one it went
+            // down on, so sliding off lets it go.
+            PointerEvent::Release { x, y } => {
+                self.pointer = Some((x, y));
+                if let Some(pressed) = self.pressed.take() {
+                    if self.hovered() == Some(pressed) {
+                        self.act(pressed);
+                    }
+                    changed = true;
                 }
             }
-            PointerEvent::Release { .. } | PointerEvent::Menu { .. } => {}
+            PointerEvent::Menu { .. } => {}
         }
-        unfocused || self.hovered() != before
+        changed || self.hovered() != before
     }
 
     fn on_scroll(&mut self, _x: i32, _y: i32, delta: f32) -> bool {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "float to int casts saturate, and a wheel step is small"
-        )]
-        let delta = delta.round() as i32;
         self.scroll_by(delta)
     }
 
     fn on_key(&mut self, key: u32, pressed: bool, modifiers: u32) -> bool {
         let step: isize = match key {
             _ if !pressed => return false,
+            // `Escape` lets go of a control held, which then doesn't act.
+            KEY_ESC => return self.pressed.take().is_some(),
             KEY_UP => -1,
             KEY_DOWN => 1,
             KEY_TAB => return self.move_focus(modifiers & SHIFT != 0),
@@ -516,20 +574,41 @@ impl AppView for SettingsView {
 
     fn on_resize(&mut self, _width: u32, height: u32) {
         self.height = i32::try_from(height).unwrap_or(i32::MAX);
-        self.scroll_by(0);
+        self.clamp_scroll();
     }
 
     fn on_focus(&mut self, focused: bool) -> bool {
-        focused && self.refresh()
+        if !focused {
+            return self.pressed.take().is_some();
+        }
+        self.refresh()
     }
 
     fn on_configure(&mut self) -> bool {
         self.refresh()
     }
 
+    fn cursor(&self) -> &'static str {
+        if self.hovered().is_some() {
+            "pointer"
+        } else {
+            "default"
+        }
+    }
+
+    fn finish_animations(&mut self) {
+        self.scroll.jump_to(self.scroll.target());
+        self.slide = None;
+        self.accent.finish();
+    }
+
+    /// Asked of the frame just drawn, so the one a fade settles on is
+    /// drawn too.
     fn animating(&self) -> bool {
-        self.slide.is_some_and(|(_, at)| at.elapsed() < SLIDE)
-            || self.accent.is_active(Instant::now())
+        self.slide
+            .is_some_and(|(_, slide)| slide.is_active(self.now))
+            || self.accent.is_active(self.now)
+            || self.scroll.is_active()
     }
 }
 
@@ -560,7 +639,8 @@ impl SettingsView {
                 window,
                 self.pointer,
                 &mut hits,
-            );
+            )
+            .with_pressed(self.pressed);
             let items = Section::ALL
                 .map(|section| (section.glyph(), section.title(), Action::Section(section)));
             let selected = Section::ALL
@@ -578,16 +658,13 @@ impl SettingsView {
             pane.sheet,
             self.pointer,
             &mut hits,
-        );
+        )
+        .with_pressed(self.pressed);
         let column = pane.column;
-        let bottom = self.page(
-            &mut ui,
-            column.x(),
-            column.y() - self.scroll,
-            column.width(),
-        );
-        self.content_height = bottom + self.scroll + PAGE_PADDING;
-        pane.end(&mut ui, self.scroll, self.content_height);
+        let scroll = self.scroll.offset();
+        let bottom = self.page(&mut ui, column.x(), column.y() - scroll, column.width());
+        self.content_height = bottom + scroll + PAGE_PADDING;
+        pane.end(&mut ui, scroll, self.content_height);
         let focused = self
             .focus
             .and_then(|focus| hits.iter().find(|&&(_, action)| action == focus));
@@ -637,7 +714,7 @@ impl SettingsView {
         let size = (ui.segmented_width(&options, &glyphs), CONTROL_HEIGHT);
         let description = Some("Light or dark, across the seat");
         let control = ui.row((left, y), width, "Mode", description, size);
-        let selected = usize::from(self.style.scheme == ColorScheme::Dark);
+        let selected = self.drawn_position(Action::Mode(self.style.scheme));
         ui.segmented(control, &options, &glyphs, selected, |index| {
             Action::Mode(if index == 0 {
                 ColorScheme::Light
@@ -699,23 +776,32 @@ impl SettingsView {
         } else {
             "Choose..."
         };
-        let size = (ui.button_width(toggle), CONTROL_HEIGHT);
+        // The badge's room is kept out of the title's, so even the
+        // narrowest window cuts the title short rather than draw over it.
+        let button = ui.button_width(toggle);
+        let badge = if custom {
+            ui.pill_width(IN_USE) + IN_USE_GAP
+        } else {
+            0
+        };
         let control = ui.row(
             (left + lead, y),
             width - lead,
             "Custom image",
             Some("A PNG or WebP image from your Files folder"),
-            size,
+            (badge + button, CONTROL_HEIGHT),
         );
         if custom {
-            let badge = ui.text_width("In use", BADGE) + 16;
-            ui.pill(
-                "In use",
-                (control.x() - badge - 10, control.y() + CONTROL_HEIGHT / 2),
-                palette.accent,
-            );
+            let center_y = control.y() + CONTROL_HEIGHT / 2;
+            ui.pill(IN_USE, (control.x(), center_y), palette.accent);
         }
-        ui.button(control, toggle, Action::TogglePicker);
+        let button = Rect::new_clamped(
+            control.right() - button,
+            control.y(),
+            button,
+            CONTROL_HEIGHT,
+        );
+        ui.button(button, toggle, Action::TogglePicker);
         if self.picker_open {
             self.image_picker(ui, left, y + TALL_ROW_HEIGHT, width, custom);
         }
@@ -774,25 +860,17 @@ impl SettingsView {
             width,
             2 * ROW_HEIGHT + TALL_ROW_HEIGHT,
         ));
-        let positions = [
-            TaskbarPosition::Bottom,
-            TaskbarPosition::Top,
-            TaskbarPosition::Hidden,
-        ];
         let options = ["Bottom", "Top", "Hidden"];
         let size = (ui.segmented_width(&options, &[]), CONTROL_HEIGHT);
         let control = ui.row((left, y), width, "Position", None, size);
-        let selected = positions
-            .iter()
-            .position(|&position| position == style.taskbar)
-            .unwrap_or(0);
+        let selected = self.drawn_position(Action::Taskbar(style.taskbar));
         ui.segmented(control, &options, &[], selected, |index| {
-            Action::Taskbar(positions.get(index).copied().unwrap_or_default())
+            Action::Taskbar(TASKBAR_POSITIONS.get(index).copied().unwrap_or_default())
         });
         let y = y + ROW_HEIGHT;
         ui.divider(left + CARD_INSET, y, width - 2 * CARD_INSET);
         let control = ui.row((left, y), width, "Show clock", None, TOGGLE_SIZE);
-        let position = self.toggle_position(Action::Clock, style.clock);
+        let position = self.drawn_position(Action::Clock);
         ui.toggle((control.x(), control.y()), position, Action::Clock);
         let y = y + ROW_HEIGHT;
         ui.divider(left + CARD_INSET, y, width - 2 * CARD_INSET);
@@ -803,7 +881,7 @@ impl SettingsView {
             Some("Whether the agent or a person is driving"),
             TOGGLE_SIZE,
         );
-        let position = self.toggle_position(Action::ModeIndicator, style.mode_indicator);
+        let position = self.drawn_position(Action::ModeIndicator);
         ui.toggle((control.x(), control.y()), position, Action::ModeIndicator);
         let y = y + TALL_ROW_HEIGHT;
 
@@ -813,7 +891,7 @@ impl SettingsView {
         let options = ["Right", "Left"];
         let size = (ui.segmented_width(&options, &[]), CONTROL_HEIGHT);
         let control = ui.row((left, y), width, "Window buttons", None, size);
-        let selected = usize::from(style.window_controls == WindowControlsPosition::Left);
+        let selected = self.drawn_position(Action::Controls(style.window_controls));
         ui.segmented(control, &options, &[], selected, |index| {
             Action::Controls(sides.get(index).copied().unwrap_or_default())
         });
@@ -1021,16 +1099,28 @@ mod tests {
         draw::assert_2x_shows_1x(&twice, &once);
     }
 
+    /// Turns the wheel by `delta` and lets the page glide all the way.
+    fn wheel(view: &mut SettingsView, delta: f32) -> bool {
+        let moved = view.on_scroll(0, 0, delta);
+        view.scroll.advance(Instant::now() + Duration::from_secs(1));
+        moved
+    }
+
+    /// Where the page has scrolled to.
+    fn scrolled(view: &SettingsView) -> i32 {
+        view.scroll.offset()
+    }
+
     /// Clicks the first target for `action`, scrolling down to it from
     /// the top as a person would.
     fn click(view: &mut SettingsView, action: Action) {
-        view.scroll = 0;
+        view.scroll.jump_to(0.0);
         let rect = loop {
             draw(view);
             if let Some(&(rect, _)) = view.hits.iter().find(|(_, hit)| *hit == action) {
                 break rect;
             }
-            assert!(view.on_scroll(0, 0, 120.0), "{action:?} is never on screen");
+            assert!(wheel(view, 120.0), "{action:?} is never on screen");
         };
         let (x, y) = (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2);
         view.on_pointer(PointerEvent::Motion { x, y });
@@ -1106,7 +1196,7 @@ mod tests {
         assert_eq!(view.style.wallpaper, Wallpaper::default());
 
         draw_at(&mut view, (780, 360));
-        assert!(view.on_scroll(0, 0, 10_000.0), "scrolled to the end");
+        assert!(wheel(&mut view, 10_000.0), "scrolled to the end");
         draw_at(&mut view, (780, 360));
         let (x, y) = view
             .hits
@@ -1115,8 +1205,9 @@ mod tests {
             .map(|(rect, _)| (rect.x() + 1, rect.y() + 1))
             .expect("the picker's button is on screen");
         view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+        view.on_pointer(PointerEvent::Release { x, y });
         assert!(!view.picker_open);
-        let scroll = view.scroll;
+        let scroll = scrolled(&view);
         draw_at(&mut view, (780, 360));
         assert_eq!(
             scroll,
@@ -1237,13 +1328,88 @@ mod tests {
         for section in Section::ALL {
             view.show(section);
             draw(&mut view);
-            assert!(!view.on_scroll(0, 0, 120.0), "{section:?} fits the window");
+            assert!(!wheel(&mut view, 120.0), "{section:?} fits the window");
         }
         view.show(Section::Appearance);
         draw_at(&mut view, (780, 360));
-        assert!(view.on_scroll(0, 0, 10_000.0), "a short window scrolls");
-        assert_eq!(view.scroll, view.content_height - 360);
-        assert!(!view.on_scroll(0, 0, 10.0), "at the end");
+        assert!(wheel(&mut view, 10_000.0), "a short window scrolls");
+        assert_eq!(scrolled(&view), view.content_height - 360);
+        assert!(!wheel(&mut view, 10.0), "at the end");
+    }
+
+    /// The wheel glides the page rather than jump it, and the page comes
+    /// to rest exactly where the wheel sent it.
+    #[test]
+    fn the_wheel_glides_the_page_to_rest() {
+        let mut view = SettingsView::new(info(), "seat".to_owned());
+        draw_at(&mut view, (780, 360));
+        assert!(view.on_scroll(0, 0, 40.0));
+        assert!(view.animating(), "it glides");
+        assert_eq!(scrolled(&view), 0, "from where it was");
+        view.scroll.advance(Instant::now() + Duration::from_secs(1));
+        assert_eq!(scrolled(&view), 40);
+        assert!(!view.animating(), "and rests");
+        // A new section starts at its top at once.
+        view.show(Section::Desktop);
+        assert_eq!(scrolled(&view), 0);
+        assert!(!view.animating());
+    }
+
+    /// A control acts when the button is let go on it, looks pressed while
+    /// it is held there, and is let go when the pointer slides off first.
+    #[test]
+    fn a_control_acts_on_release_over_it_and_slid_off_is_let_go() {
+        let mut view = SettingsView::new(info(), "seat".to_owned());
+        draw(&mut view);
+        let dark = Action::Mode(ColorScheme::Dark);
+        let rect = view
+            .hits
+            .iter()
+            .find(|(_, hit)| *hit == dark)
+            .map(|&(rect, _)| rect)
+            .expect("Dark");
+        let (x, y) = (rect.x() + rect.width() / 2, rect.y() + rect.height() / 2);
+        view.on_pointer(PointerEvent::Motion { x, y });
+        assert!(view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 }));
+        assert_eq!(view.style.scheme, ColorScheme::Light, "not yet");
+        assert_eq!(view.cursor(), "pointer");
+        view.on_pointer(PointerEvent::Motion { x: 1, y: 300 });
+        assert!(view.on_pointer(PointerEvent::Release { x: 1, y: 300 }));
+        assert_eq!(view.style.scheme, ColorScheme::Light, "slid off, let go");
+
+        // Let go when the pointer leaves, by Escape, the window losing
+        // focus or the section shown again, it doesn't act when released
+        // on it after all.
+        for cancel in 0..4 {
+            view.on_pointer(PointerEvent::Motion { x, y });
+            view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+            let section = view.section;
+            let let_go = match cancel {
+                0 => view.on_pointer(PointerEvent::Leave),
+                1 => view.on_key(KEY_ESC, true, 0),
+                2 => view.on_focus(false),
+                _ => {
+                    view.show(section);
+                    view.pressed.is_none()
+                }
+            };
+            assert!(let_go, "let go ({cancel})");
+            view.on_pointer(PointerEvent::Motion { x, y });
+            view.on_pointer(PointerEvent::Release { x, y });
+            assert_eq!(view.style.scheme, ColorScheme::Light, "({cancel})");
+        }
+
+        view.on_pointer(PointerEvent::Motion { x, y });
+        view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+        view.on_pointer(PointerEvent::Release { x, y });
+        assert_eq!(view.style.scheme, ColorScheme::Dark);
+        assert!(view.animating(), "the thumb slides to Dark");
+        let (_, slide) = view.slide.expect("a slide");
+        assert_eq!(
+            slide.toward(1.0, Instant::now() + FAST),
+            1.0,
+            "and rests on it"
+        );
     }
 
     #[test]
@@ -1261,8 +1427,8 @@ mod tests {
         );
         click(&mut view, Action::TogglePicker);
         draw_at(&mut view, (780, 360));
-        assert!(view.on_scroll(0, 0, 10_000.0), "scrolled to the end");
-        let wide_scroll = view.scroll;
+        assert!(wheel(&mut view, 10_000.0), "scrolled to the end");
+        let wide_scroll = scrolled(&view);
 
         // Narrowing shrinks the 16:9 wallpaper tiles, reducing content height.
         let mut first = Pixmap::new(500, 360).expect("pixmap");
@@ -1270,8 +1436,11 @@ mod tests {
         view.on_resize(500, 360);
         view.render(&mut first, &mut labels, 500, 360);
         let first_hits = view.hits.clone();
-        assert!(view.scroll < wide_scroll, "scroll clamped for shorter page");
-        assert_eq!(view.scroll, (view.content_height - 360).max(0));
+        assert!(
+            scrolled(&view) < wide_scroll,
+            "scroll clamped for shorter page"
+        );
+        assert_eq!(scrolled(&view), (view.content_height - 360).max(0));
 
         // A second render at the same size must match the first frame pixel-for-pixel
         // and hit-for-hit, proving the first frame already drew at the clamped offset.

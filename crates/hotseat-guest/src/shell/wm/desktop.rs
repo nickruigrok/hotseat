@@ -15,10 +15,13 @@ use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::mime::{self, FileHandler, MimeApps};
 use crate::shell::desktop::{DesktopItem, DesktopKind};
+use crate::shell::text::TextRenderer;
+use crate::ui::draw::FOCUS_HALO;
 use crate::ui::icons::AppIcon;
-use crate::ui::open_with::{self, Choice, OpenWith};
+use crate::ui::motion::{FAST, Tween};
+use crate::ui::open_with::{self, Choice, OpenWith, SubmenuAim};
 use crate::ui::text_field::TextField;
-use crate::ui::tokens::CARD_INSET;
+use crate::ui::tokens::{CARD_INSET, MENU_RISE};
 use crate::ui::widgets::{
     MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind,
     menu_card_rect, menu_heights, menu_row_rect, menu_row_rect_scrolled, menu_step, menu_width_by,
@@ -43,16 +46,16 @@ pub const DESKTOP_ICON_TOP: i32 = 8;
 /// selection plate, and each line's height.
 pub const DESKTOP_LABEL_TOP: i32 = 57;
 pub const DESKTOP_LINE: i32 = 16;
-/// The box a name is edited in, centered on the label's first line.
+/// The box a name is edited in, centered on the label's first line, inset
+/// from its tile's sides so its focus halo stays inside the tile.
 const RENAME_HEIGHT: i32 = 24;
-const RENAME_INSET: i32 = 2;
-/// A generous width per character of a menu's text: the window manager
-/// measures no text, so it sizes a menu from this, and the renderer draws
-/// into the card.
-const TEXT_ADVANCE: i32 = 7;
+const RENAME_INSET: i32 = FOCUS_HALO;
+/// How far the name box sits below the label's line, clear of the icon's
+/// selection plate.
+const RENAME_DROP: i32 = 2;
 
 /// The desktop's own state in the window manager.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Desktop {
     /// The folder shown, once the compositor has one.
     dir: Option<PathBuf>,
@@ -62,6 +65,14 @@ pub(super) struct Desktop {
     selected: Option<String>,
     rename: Option<Rename>,
     menu: Option<ContextMenu>,
+    /// The menu just closed, kept only while it fades out, and how shown
+    /// the menu is, from 0 to 1.
+    closing_menu: Option<ContextMenu>,
+    menu_shown: Tween,
+    /// The pointer on its way to the open `Open with` submenu.
+    aim: SubmenuAim,
+    /// What menus' text is measured with, to size their cards.
+    text: MenuText,
     /// The first column of icons currently shown on screen.
     scroll_column: usize,
     /// The last press on an icon, for a double click.
@@ -80,10 +91,36 @@ pub(super) struct Desktop {
     handler_icons: Vec<Option<AppIcon>>,
 }
 
+impl Default for Desktop {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            items: Vec::new(),
+            selected: None,
+            rename: None,
+            menu: None,
+            closing_menu: None,
+            menu_shown: Tween::settled(0.0),
+            aim: SubmenuAim::default(),
+            text: MenuText::Unloaded,
+            scroll_column: 0,
+            last_click: None,
+            focused: false,
+            deferred: VecDeque::new(),
+            handlers: Vec::new(),
+            mime_apps: MimeApps::default(),
+            handler_icons: Vec::new(),
+        }
+    }
+}
+
 impl Desktop {
     /// Forgets the context menu, as the screen it was on changed.
     pub(super) fn menu_closed(&mut self) {
         self.menu = None;
+        self.closing_menu = None;
+        self.menu_shown = Tween::settled(0.0);
+        self.aim.reset();
     }
 }
 
@@ -212,14 +249,30 @@ impl MenuLine {
     }
 }
 
-/// A menu card's width for `entries`, from an estimate of its text.
-fn estimated_width(entries: &[MenuEntry<'_, usize>]) -> i32 {
-    menu_width_by(entries, |text, _| {
-        i32::try_from(text.chars().count())
-            .unwrap_or(i32::MAX)
-            .saturating_mul(TEXT_ADVANCE)
-            .min(MENU_WIDTH.1)
-    })
+/// What sizes menu cards to their text: the theme's font, as the shell
+/// renderer draws it, loaded when a menu first opens and again when the
+/// theme's font changes; or a font the caller chose, as it chose the
+/// renderer's.
+#[derive(Debug)]
+enum MenuText {
+    Unloaded,
+    Themed(Option<String>, TextRenderer),
+    Fixed(TextRenderer),
+}
+
+impl MenuText {
+    /// A menu card's width for `entries`, measured in `font` unless fixed.
+    fn width(&mut self, font: Option<&String>, entries: &[MenuEntry<'_, usize>]) -> i32 {
+        if !matches!(self, Self::Fixed(_))
+            && !matches!(self, Self::Themed(loaded, _) if loaded.as_ref() == font)
+        {
+            *self = Self::Themed(font.cloned(), TextRenderer::new(font.map(String::as_str)));
+        }
+        let (Self::Themed(_, text) | Self::Fixed(text)) = self else {
+            return MENU_WIDTH.0;
+        };
+        menu_width_by(entries, |label, style| text.label_width(label, style))
+    }
 }
 
 /// What a context menu was opened on.
@@ -241,8 +294,10 @@ pub struct ContextMenu {
     pub lines: Vec<MenuLine>,
     /// The item the pointer or the arrow keys are on, by its line.
     pub hovered: Option<usize>,
-    /// The submenu of the apps that open the file it is on, if any.
+    /// The submenu of the apps that open the file it is on, if any, and
+    /// its card's width.
     pub open_with: Option<OpenWith>,
+    submenu_width: i32,
     /// Where it was opened, and the work area it is kept in.
     at: (i32, i32),
     bounds: Rect,
@@ -290,12 +345,11 @@ impl ContextMenu {
             .as_ref()
             .filter(|open_with| open_with.is_open())?;
         let line = self.open_with_line()?;
-        let width = estimated_width(&open_with.entries(|index| index)).min(self.bounds.width());
         Some(submenu_card_rect(
             self.rect,
             self.row(line)?,
             self.bounds,
-            width,
+            self.submenu_width,
             &open_with.heights(),
         ))
     }
@@ -1110,7 +1164,12 @@ impl WindowManager {
             .zip(&lines)
             .map(|(index, line)| line.entry(index))
             .collect();
-        let width = estimated_width(&entries).min(work.width());
+        let font = self.style.font.as_ref();
+        let width = self.desktop.text.width(font, &entries).min(work.width());
+        let submenu_width = open_with.as_ref().map_or(0, |open_with| {
+            let entries = open_with.entries(|index| index);
+            self.desktop.text.width(font, &entries).min(work.width())
+        });
         let rect = menu_card_rect(at, work, width, &line_heights(&lines));
         let hovered = if highlight_first {
             lines.iter().position(MenuLine::is_item)
@@ -1122,10 +1181,16 @@ impl WindowManager {
             lines,
             hovered,
             open_with,
+            submenu_width,
             at,
             bounds: work,
             target,
         });
+        // Each menu fades in and rises from the next tick, as the Start
+        // menu does.
+        self.desktop.closing_menu = None;
+        self.desktop.menu_shown = Tween::settled(0.0);
+        self.desktop.aim.reset();
         self.damage_context_menu(rect);
     }
 
@@ -1168,13 +1233,78 @@ impl WindowManager {
     }
 
     pub(super) fn close_context_menu(&mut self) {
-        if let Some(menu) = self.desktop.menu.take() {
-            self.damage_context_menu(menu.area());
+        self.take_context_menu();
+    }
+
+    /// Sizes menus to their text in `text`'s font, whatever the theme's,
+    /// as [`crate::shell::render::ShellRenderer::with_text`] draws them.
+    pub fn measure_menus_with(&mut self, text: TextRenderer) {
+        self.desktop.text = MenuText::Fixed(text);
+    }
+
+    /// Closes the context menu, which fades out from the next tick, and
+    /// returns it.
+    fn take_context_menu(&mut self) -> Option<ContextMenu> {
+        let menu = self.desktop.menu.take()?;
+        self.desktop.aim.reset();
+        self.damage_context_menu(menu.area());
+        self.desktop.closing_menu = Some(menu.clone());
+        Some(menu)
+    }
+
+    /// The context menu to draw, open or fading out, and how shown it is,
+    /// from 0 to 1: it rises [`MENU_RISE`] pixels into place as it
+    /// fades in.
+    #[must_use]
+    pub fn drawn_context_menu(&self) -> Option<(&ContextMenu, f32)> {
+        let (menu, target) = match (&self.desktop.menu, &self.desktop.closing_menu) {
+            (Some(menu), _) => (menu, 1.0),
+            (None, Some(menu)) => (menu, 0.0),
+            (None, None) => return None,
+        };
+        let shown = self.desktop.menu_shown.toward(target, self.now);
+        (shown > 0.0).then_some((menu, shown))
+    }
+
+    /// Moves the context menu's fade on to `now` from the tick `before`,
+    /// redrawing it while it runs and on the frame it ends; whether it
+    /// still runs.
+    pub(super) fn tick_desktop(&mut self, now: Instant, before: Instant) -> bool {
+        let before = self.desktop.menu_shown.is_active(before);
+        let target = if self.desktop.menu.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        self.desktop.menu_shown.retarget(target, now, FAST);
+        let active = self.desktop.menu_shown.is_active(now);
+        let drawn = self
+            .desktop
+            .menu
+            .as_ref()
+            .or(self.desktop.closing_menu.as_ref());
+        if let Some(area) = drawn.map(ContextMenu::area)
+            && (active || before)
+        {
+            self.damage_context_menu(area);
+        }
+        if self.desktop.menu.is_none() && !active {
+            self.desktop.closing_menu = None;
+        }
+        active
+    }
+
+    /// Ends the context menu's fade where it is heading.
+    pub(super) fn finish_desktop_animations(&mut self) {
+        self.desktop.menu_shown.finish();
+        if self.desktop.menu.is_none() {
+            self.desktop.closing_menu = None;
         }
     }
 
     fn damage_context_menu(&mut self, rect: Rect) {
         let area = rect.outset(SHADOW_EXTENT.max(MENU_SHADOW_EXTENT));
+        let area = Rect::new_clamped(area.x(), area.y(), area.width(), area.height() + MENU_RISE);
         self.damage.add(area);
         if let Some(bar) = self.taskbar_bar()
             && area.intersect(bar).is_some()
@@ -1273,8 +1403,7 @@ impl WindowManager {
     /// pick.
     fn choose_open_with(&mut self, index: usize) -> Option<ShellAction> {
         let choice = self.update_open_with(|open_with| open_with.choose(index))??;
-        let menu = self.desktop.menu.take()?;
-        self.damage_context_menu(menu.area());
+        let menu = self.take_context_menu()?;
         let MenuTarget::Item(name) = menu.target else {
             return None;
         };
@@ -1290,7 +1419,12 @@ impl WindowManager {
     fn update_open_with<R>(&mut self, change: impl FnOnce(&mut OpenWith) -> R) -> Option<R> {
         let menu = self.desktop.menu.as_mut()?;
         let before = (menu.open_with.clone(), menu.submenu());
-        let result = change(menu.open_with.as_mut()?);
+        let open_with = menu.open_with.as_mut()?;
+        let result = change(open_with);
+        // Picking a default shows other lines, sized again.
+        let entries = open_with.entries(|index| index);
+        let width = self.desktop.text.width(self.style.font.as_ref(), &entries);
+        menu.submenu_width = width.min(menu.bounds.width());
         let after = menu.submenu();
         if before != (menu.open_with.clone(), after) {
             for card in [before.1, after].into_iter().flatten() {
@@ -1300,20 +1434,50 @@ impl WindowManager {
         Some(result)
     }
 
-    /// Lights the context menu's item under the pointer; off its items,
-    /// the lit one stays, as in Files. `Open with` opens its submenu,
-    /// which stays open while the pointer is on either, and any other
-    /// item shuts it.
-    pub(super) fn hover_context_menu(&mut self, x: i32, y: i32) {
+    /// Whether `x`, `y` is on an item of the open context menu or its
+    /// submenu.
+    pub(super) fn context_menu_item_at(&self, x: i32, y: i32) -> bool {
+        self.desktop.menu.as_ref().is_some_and(|menu| {
+            menu.item_at(x, y).is_some() || menu.submenu_item_at(x, y).is_some()
+        })
+    }
+
+    /// Lights the context menu's item under the pointer, moved there at
+    /// `now`; off its items, the lit one stays, as in Files. `Open with`
+    /// opens its submenu, which stays open while the pointer is on either
+    /// or on its way from one to the other, and any other item shuts it.
+    pub(super) fn hover_context_menu(&mut self, x: i32, y: i32, now: Instant) {
         let Some(menu) = &self.desktop.menu else {
             return;
         };
-        if menu.submenu().is_some_and(|submenu| submenu.contains(x, y)) {
-            if let Some(index) = menu.submenu_item_at(x, y) {
-                self.update_open_with(|open_with| open_with.hover(index));
+        let submenu = menu.submenu();
+        match submenu {
+            Some(submenu) if submenu.contains(x, y) => {
+                self.desktop.aim.reset();
+                if let Some(index) = menu.submenu_item_at(x, y) {
+                    self.update_open_with(|open_with| open_with.hover(index));
+                }
+                return;
             }
-            return;
+            Some(submenu) if self.desktop.aim.heads_for((x, y), submenu, now) => return,
+            _ => {}
         }
+        self.hover_menu_item(x, y);
+        let opened = self.desktop.menu.as_ref().and_then(ContextMenu::submenu);
+        match (submenu, opened) {
+            // A move toward the submenu just opened starts here.
+            (None, Some(_)) => self.desktop.aim.start((x, y), now),
+            (_, None) => self.desktop.aim.reset(),
+            (Some(_), Some(_)) => {}
+        }
+    }
+
+    /// Lights the context menu's item at `x`, `y`, opening or shutting the
+    /// `Open with` submenu.
+    fn hover_menu_item(&mut self, x: i32, y: i32) {
+        let Some(menu) = &self.desktop.menu else {
+            return;
+        };
         let Some(hovered) = menu.item_at(x, y) else {
             return;
         };
@@ -1431,7 +1595,7 @@ impl WindowManager {
         let tile = self.desktop_tile(index)?;
         Some(Rect::new_clamped(
             tile.x() + RENAME_INSET,
-            tile.y() + DESKTOP_LABEL_TOP + DESKTOP_LINE / 2 - RENAME_HEIGHT / 2,
+            tile.y() + DESKTOP_LABEL_TOP + DESKTOP_LINE / 2 - RENAME_HEIGHT / 2 + RENAME_DROP,
             tile.width() - 2 * RENAME_INSET,
             RENAME_HEIGHT,
         ))

@@ -5,6 +5,15 @@ use std::time::{Duration, Instant};
 use tiny_skia::ColorU8;
 
 use super::draw::mix;
+use crate::damage::Rect;
+use crate::shell::{to_f32, to_i32};
+
+/// A small answer: a hover, a press, a popup fading in or out.
+pub const FAST: Duration = Duration::from_millis(110);
+/// A part moving into place: a window resizing, a thumb sliding.
+pub const NORMAL: Duration = Duration::from_millis(160);
+/// Something larger settling: a window opening or a scheme changing.
+pub const SETTLE: Duration = Duration::from_millis(220);
 
 /// Eases `t` in `0..=1` out: fast, then settling.
 #[must_use]
@@ -167,6 +176,173 @@ impl ColorFade {
     }
 }
 
+/// A rectangle easing from one place and size to another, as a window
+/// does when it is maximized, restored or snapped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectTween {
+    from: Rect,
+    to: Rect,
+    progress: Tween,
+}
+
+impl RectTween {
+    /// A tween resting at `rect`.
+    #[must_use]
+    pub fn settled(rect: Rect) -> Self {
+        Self {
+            from: rect,
+            to: rect,
+            progress: Tween::settled(1.0),
+        }
+    }
+
+    /// Eases to `to` over `duration` from `now`, from where it is at `now`.
+    pub fn retarget(&mut self, to: Rect, now: Instant, duration: Duration) {
+        self.from = self.current(now);
+        self.to = to;
+        self.progress = Tween::settled(0.0);
+        self.progress.animate_to(1.0, now, duration);
+    }
+
+    /// Ends it where it is heading.
+    pub fn finish(&mut self) {
+        *self = Self::settled(self.to);
+    }
+
+    /// Where it is at `now`.
+    #[must_use]
+    pub fn current(&self, now: Instant) -> Rect {
+        if !self.progress.is_active(now) {
+            return self.to;
+        }
+        let t = self.progress.value(now);
+        let lerp = |from: i32, to: i32| to_i32((to_f32(from) + to_f32(to - from) * t).round());
+        Rect::new_clamped(
+            lerp(self.from.x(), self.to.x()),
+            lerp(self.from.y(), self.to.y()),
+            lerp(self.from.width(), self.to.width()),
+            lerp(self.from.height(), self.to.height()),
+        )
+    }
+
+    /// Where it is heading.
+    #[must_use]
+    pub const fn target(&self) -> Rect {
+        self.to
+    }
+
+    /// Everything it covers on its way: where it started and where it ends.
+    #[must_use]
+    pub fn extent(&self) -> Rect {
+        self.from.union(self.to)
+    }
+
+    /// Whether it is still on its way at `now`.
+    #[must_use]
+    pub fn is_active(&self, now: Instant) -> bool {
+        self.progress.is_active(now)
+    }
+}
+
+/// How quickly a smooth scroll closes on its target: the time it takes to
+/// close all but `1/e` of the way, in seconds.
+const SCROLL_TIME_CONSTANT: f32 = 0.045;
+/// How close to its target a smooth scroll snaps onto it, in pixels.
+const SCROLL_SNAP: f32 = 0.5;
+
+/// A scroll offset that glides to each new target, closing on it
+/// exponentially, the same fraction of the way in each moment, and snaps
+/// onto it once it is within half a pixel, so it comes to rest exactly and
+/// stops asking for frames.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmoothScroll {
+    current: f32,
+    target: f32,
+    /// When `current` was last moved on.
+    at: Instant,
+}
+
+impl Default for SmoothScroll {
+    fn default() -> Self {
+        Self {
+            current: 0.0,
+            target: 0.0,
+            at: Instant::now(),
+        }
+    }
+}
+
+impl SmoothScroll {
+    /// Glides to `target` from `now`, from wherever it is. A target that
+    /// isn't a number is ignored.
+    pub fn scroll_to(&mut self, target: f32, now: Instant) {
+        if !target.is_finite() {
+            return;
+        }
+        if !self.is_active() {
+            self.at = now;
+        }
+        self.target = target;
+    }
+
+    /// Moves to `offset` at once, as dragging a scrollbar or `Home` does.
+    /// An offset that isn't a number is ignored.
+    pub fn jump_to(&mut self, offset: f32) {
+        if !offset.is_finite() {
+            return;
+        }
+        self.current = offset;
+        self.target = offset;
+    }
+
+    /// Keeps it and its target within `0..=max`, at once. A `max` that
+    /// isn't a number is ignored.
+    pub fn clamp(&mut self, max: f32) {
+        if !max.is_finite() {
+            return;
+        }
+        let max = max.max(0.0);
+        self.current = self.current.clamp(0.0, max);
+        self.target = self.target.clamp(0.0, max);
+    }
+
+    /// Moves it on to `now`, and returns where it is.
+    pub fn advance(&mut self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f32();
+        self.at = now;
+        if self.is_active() {
+            let before = self.current;
+            let step = 1.0 - (-elapsed / SCROLL_TIME_CONSTANT).exp();
+            self.current += (self.target - self.current) * step;
+            // Far out, a step can be finer than the float's own: one that
+            // moves it nowhere lands it, rather than stall short.
+            let stalled = elapsed > 0.0 && self.current.to_bits() == before.to_bits();
+            if stalled || (self.target - self.current).abs() < SCROLL_SNAP {
+                self.current = self.target;
+            }
+        }
+        self.current
+    }
+
+    /// Where it is heading.
+    #[must_use]
+    pub const fn target(&self) -> f32 {
+        self.target
+    }
+
+    /// Where it was when last moved on, in whole pixels.
+    #[must_use]
+    pub fn offset(&self) -> i32 {
+        to_i32(self.current.round())
+    }
+
+    /// Whether it is still on its way.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.current.to_bits() != self.target.to_bits()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +388,87 @@ mod tests {
         let done = start + Duration::from_millis(100);
         assert!(!fade.is_active(done));
         assert_eq!(fade.value(done), red);
+    }
+
+    #[test]
+    fn a_rect_tween_glides_between_frames_and_retargets_without_a_jump() {
+        let start = Instant::now();
+        let small = Rect::new_clamped(100, 100, 400, 300);
+        let full = Rect::new_clamped(0, 0, 1000, 800);
+        let mut tween = RectTween::settled(small);
+        assert_eq!(tween.current(start), small);
+        tween.retarget(full, start, NORMAL);
+        let half = start + NORMAL / 2;
+        let midway = tween.current(half);
+        assert!(tween.is_active(half));
+        assert!(midway.x() < 100 && midway.x() > 0, "{midway:?}");
+        assert!(midway.width() > 400 && midway.width() < 1000, "{midway:?}");
+        assert_eq!(tween.extent(), full);
+        tween.retarget(small, half, NORMAL);
+        assert_eq!(tween.current(half), midway, "no jump");
+        assert_eq!(tween.current(half + NORMAL), small);
+        assert!(!tween.is_active(half + NORMAL));
+        tween.retarget(full, half + NORMAL, NORMAL);
+        tween.finish();
+        assert_eq!(tween.current(half + NORMAL), full);
+    }
+
+    #[test]
+    fn a_smooth_scroll_closes_in_and_comes_to_rest_exactly() {
+        let start = Instant::now();
+        let mut scroll = SmoothScroll::default();
+        scroll.jump_to(0.0);
+        scroll.advance(start);
+        assert!(!scroll.is_active());
+        scroll.scroll_to(100.0, start);
+        assert!(scroll.is_active());
+        let first = scroll.advance(start + Duration::from_millis(16));
+        assert!(
+            (20.0..40.0).contains(&first),
+            "a frame closes a share: {first}"
+        );
+        let second = scroll.advance(start + Duration::from_millis(32));
+        assert!(second > first && second < 100.0);
+        let mut now = start + Duration::from_millis(32);
+        while scroll.is_active() {
+            now += Duration::from_millis(16);
+            scroll.advance(now);
+            assert!(now < start + Duration::from_secs(1), "it settles");
+        }
+        assert_eq!(scroll.offset(), 100);
+        assert_eq!(scroll.target().to_bits(), 100.0_f32.to_bits());
+        // The same steps over the same times land in the same place.
+        let mut again = SmoothScroll::default();
+        again.jump_to(0.0);
+        again.scroll_to(100.0, start);
+        assert!((again.advance(start + Duration::from_millis(16)) - first).abs() < f32::EPSILON);
+        again.jump_to(40.0);
+        assert!(!again.is_active());
+        assert_eq!(again.offset(), 40);
+        again.scroll_to(500.0, now);
+        again.clamp(200.0);
+        assert_eq!(again.target().to_bits(), 200.0_f32.to_bits());
+    }
+
+    #[test]
+    fn a_smooth_scroll_far_out_still_comes_to_rest_and_ignores_non_numbers() {
+        let start = Instant::now();
+        let mut scroll = SmoothScroll::default();
+        // Floats 8 apart: a frame's share of the way is finer than that.
+        let far = 100_000_000.0_f32;
+        let next = f32::from_bits(far.to_bits() + 1);
+        scroll.jump_to(far);
+        scroll.scroll_to(next, start);
+        scroll.advance(start + Duration::from_millis(16));
+        assert!(!scroll.is_active());
+        assert_eq!(scroll.target().to_bits(), next.to_bits());
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            scroll.scroll_to(bad, start);
+            scroll.jump_to(bad);
+            scroll.clamp(bad);
+            assert_eq!(scroll.target().to_bits(), next.to_bits());
+            assert!(!scroll.is_active());
+        }
     }
 }

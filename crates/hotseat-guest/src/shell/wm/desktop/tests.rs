@@ -12,7 +12,10 @@ use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::mime::MimeApps;
 use crate::shell::desktop::{DesktopItem, DesktopKind};
+use crate::shell::text::TextRenderer;
+use crate::ui::draw::{BODY, CAPTION};
 use crate::ui::icons::{AppIcon, Glyph};
+use crate::ui::motion::FAST;
 use crate::ui::open_with::OpenWith;
 use crate::ui::widgets::{MENU_MARGIN, MENU_PADDING, MENU_WIDTH, MenuEntry};
 
@@ -62,6 +65,7 @@ struct Desk {
 impl Desk {
     fn new(theme: Theme, items: Vec<DesktopItem>) -> Self {
         let mut wm = WindowManager::new(1280, 800, theme, SeatMode::Human);
+        wm.measure_menus_with(TextRenderer::bitmap());
         wm.set_desktop(PathBuf::from(DIR), items);
         wm.take_damage();
         Self {
@@ -873,24 +877,29 @@ fn a_context_menu_flips_to_end_at_the_pointer_near_the_work_areas_edges() {
 fn menus_are_as_wide_as_their_text_within_the_menus_widths() {
     let mut desk = Desk::new(Theme::default(), items());
     let width = |desk: &Desk| desk.wm.context_menu().expect("open").rect.width();
+    let mut text = TextRenderer::bitmap();
+    let mut set = |label: &str, style| text.label_width(label, style);
     desk.right_click(desk.icon(3));
-    assert_eq!(width(&desk), MENU_WIDTH.0, "Open, Rename and Move to Trash");
+    let icon = width(&desk);
+    let widest = set("Move to Trash", BODY) + set("Del", CAPTION);
+    assert!(
+        icon > widest && icon < MENU_WIDTH.1,
+        "Open, Rename and Move to Trash, in the font measured: {icon}"
+    );
     desk.right_click(EMPTY);
     let desktop = width(&desk);
+    let widest = set("New folder", BODY) + set("Ctrl+Shift+N", CAPTION);
     assert!(
-        desktop > MENU_WIDTH.0 && desktop < 240,
+        desktop > widest && desktop > icon,
         "New folder and its shortcut: {desktop}"
     );
     desk.key("Escape");
-    // A confirmation grows with the name it asks about, up to the widest.
+    // A confirmation is as wide as its question, up to the widest.
     let named = |name: &str| vec![item(name, DesktopKind::File(Glyph::Text))];
     let mut short = Desk::new(Theme::default(), named("a.md"));
     short.click(short.icon(0));
     short.chord(&["ShiftLeft"], "Delete");
-    let mut long = Desk::new(Theme::default(), named("dashboard.png"));
-    long.click(long.icon(0));
-    long.chord(&["ShiftLeft"], "Delete");
-    assert!(width(&long) > width(&short));
+    assert!(width(&short) > icon, "as wide as its question");
     let mut huge = Desk::new(Theme::default(), named(&"x".repeat(120)));
     huge.click(huge.icon(0));
     huge.chord(&["ShiftLeft"], "Delete");
@@ -1010,10 +1019,10 @@ fn a_start_menu_apps_context_menu_adds_it_to_the_desktop() {
     let at = (tile.x() + 10, tile.y() + 10);
     assert_eq!(desk.right_click(at), None, "nothing starts");
     assert_eq!(desk.lines(), [MenuLine::Item(MenuCommand::AddToDesktop)]);
-    assert_eq!(
-        desk.wm.context_menu().expect("open").rect.width(),
-        MENU_WIDTH.0
-    );
+    let label = MenuCommand::AddToDesktop.label();
+    let set = TextRenderer::bitmap().label_width(label, BODY);
+    let width = desk.wm.context_menu().expect("open").rect.width();
+    assert!(width > set && width < MENU_WIDTH.1, "{width}");
     assert!(desk.wm.launcher_menu().is_some(), "over the Start menu");
     assert_eq!(
         desk.pick(MenuCommand::AddToDesktop),
@@ -1300,4 +1309,76 @@ fn a_full_trash_empties_once_asked() {
     desk.right_click(desk.icon(0));
     desk.pick(MenuCommand::EmptyTrash);
     assert_eq!(desk.key("Enter"), Some(ShellAction::EmptyTrash));
+}
+
+/// Moves the pointer to `x`, `y` a frame after the last move.
+fn glide(desk: &mut Desk, now: &mut Instant, (x, y): (i32, i32)) {
+    *now += Duration::from_millis(16);
+    let (x, y) = (u16::try_from(x).expect("x"), u16::try_from(y).expect("y"));
+    desk.wm
+        .handle_input(&InputEvent::PointerMove { x, y }, *now);
+}
+
+/// On its way from `Open with` to a lower app, diagonally across the
+/// items under it, the pointer keeps the submenu open; once it pauses,
+/// the item it is on takes over.
+#[test]
+fn heading_diagonally_for_the_submenu_keeps_it_open_across_other_items() {
+    let mut desk = handler_desk();
+    desk.right_click(desk.icon(2));
+    let trigger = desk.row(MenuCommand::OpenWith);
+    let rename = desk.row(MenuCommand::Rename);
+    let right = desk.wm.context_menu().expect("a menu").rect.right();
+    let mut now = desk.now;
+    glide(
+        &mut desk,
+        &mut now,
+        (right - 24, trigger.y() + trigger.height() / 2),
+    );
+    assert!(desk.open_with().is_open());
+    glide(
+        &mut desk,
+        &mut now,
+        (right - 12, rename.y() + rename.height() / 2),
+    );
+    assert!(
+        desk.open_with().is_open(),
+        "on its way, Rename doesn't shut it"
+    );
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::OpenWith)));
+    now += Duration::from_millis(400);
+    glide(
+        &mut desk,
+        &mut now,
+        (right - 13, rename.y() + rename.height() / 2),
+    );
+    assert!(!desk.open_with().is_open());
+    assert_eq!(desk.lit(), Some(MenuLine::Item(MenuCommand::Rename)));
+}
+
+/// A context menu fades in rising into place, and fades out where it was
+/// once closed.
+#[test]
+fn a_context_menu_fades_in_and_out() {
+    let mut desk = Desk::new(Theme::default(), items());
+    desk.right_click(EMPTY);
+    let start = desk.now;
+    desk.wm.tick(start);
+    desk.wm.tick(start + FAST / 2);
+    let (_, shown) = desk.wm.drawn_context_menu().expect("fading in");
+    assert!(shown > 0.0 && shown < 1.0, "{shown}");
+    desk.wm.tick(start + FAST);
+    assert_eq!(
+        desk.wm.drawn_context_menu().map(|(_, shown)| shown),
+        Some(1.0)
+    );
+    desk.key("Escape");
+    assert!(desk.wm.context_menu().is_none());
+    let later = desk.now;
+    desk.wm.tick(later);
+    desk.wm.tick(later + FAST / 2);
+    let (_, fading) = desk.wm.drawn_context_menu().expect("fading out");
+    assert!(fading > 0.0 && fading < 1.0, "{fading}");
+    assert!(!desk.wm.tick(later + FAST));
+    assert!(desk.wm.drawn_context_menu().is_none());
 }

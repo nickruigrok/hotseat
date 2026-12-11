@@ -7,6 +7,16 @@
 //! [`CONTROL_RADIUS`] plus that inset is the [`WINDOW_RADIUS`]; a
 //! segmented control's thumb sits [`SEGMENT_INSET`] inside its track.
 
+use std::time::Duration;
+
+/// How soon a second click must follow the first to make a double click,
+/// and how far from it, in pixels either way, on the desktop and in Files
+/// alike.
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+pub const DOUBLE_CLICK_SLOP: i32 = 4;
+/// How far a context menu rises into place as it fades in.
+pub const MENU_RISE: i32 = 4;
+
 /// A floating window's corners, when the theme sets none.
 pub const WINDOW_RADIUS: i32 = 12;
 /// Popups: the Start menu and the switcher.

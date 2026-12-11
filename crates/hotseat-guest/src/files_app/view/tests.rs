@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use hotseat_proto::{ColorScheme, Theme, Viewport};
 
@@ -1144,4 +1145,148 @@ fn a_2x_window_is_the_1x_window_in_twice_the_pixels() {
     let (twice, twice_hits) = render(2);
     assert_eq!(twice_hits, once_hits);
     draw::assert_2x_shows_1x(&twice, &once);
+}
+
+#[test]
+fn a_button_acts_on_release_over_it_and_slid_off_is_let_go() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt"]);
+    let (x, y) = center(&view, Action::ToggleHidden);
+    view.on_pointer(PointerEvent::Motion { x, y });
+    assert_eq!(view.cursor(), "pointer");
+    view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    assert!(!view.show_hidden, "not on the press");
+    let (away, _) = center(&view, row(&view, "a.txt"));
+    view.on_pointer(PointerEvent::Motion { x: away, y });
+    view.on_pointer(PointerEvent::Release { x: away, y });
+    assert!(!view.show_hidden, "slid off, let go");
+    click(&mut view, Action::ToggleHidden);
+    assert!(view.show_hidden, "let go on it, it acts");
+
+    // Let go when the pointer leaves, by Escape, a right click or the
+    // window losing focus, it doesn't act when released on it after all.
+    let (x, y) = center(&view, Action::ToggleHidden);
+    for cancel in 0..4 {
+        view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+        assert!(match cancel {
+            0 => view.on_pointer(PointerEvent::Leave),
+            1 => view.on_key(KEY_ESC, true, 0),
+            2 => view.on_pointer(PointerEvent::Menu { x, y }),
+            _ => view.on_focus(false),
+        });
+        view.on_focus(true);
+        view.menu = None;
+        view.on_pointer(PointerEvent::Motion { x, y });
+        view.on_pointer(PointerEvent::Release { x, y });
+        assert!(view.show_hidden, "let go ({cancel}), it doesn't act");
+    }
+
+    let (x, y) = center(&view, Action::SearchField);
+    view.on_pointer(PointerEvent::Motion { x, y });
+    assert_eq!(view.cursor(), "text");
+    let (x, y) = center(&view, row(&view, "a.txt"));
+    view.on_pointer(PointerEvent::Motion { x, y });
+    assert_eq!(view.cursor(), "default");
+}
+
+#[test]
+fn a_second_press_opens_a_folder_only_close_to_the_first() {
+    let home = Home::new();
+    let mut view = home.view(&["Inbox/"]);
+    let (x, y) = center(&view, row(&view, "Inbox"));
+    for at in [x, x + DOUBLE_CLICK_SLOP + 1] {
+        view.on_pointer(PointerEvent::Press {
+            x: at,
+            y,
+            modifiers: 0,
+        });
+        view.on_pointer(PointerEvent::Release { x: at, y });
+    }
+    assert_eq!(view.dir, home.files(), "too far apart");
+    let (x, y) = center(&view, row(&view, "Inbox"));
+    for at in [x, x + DOUBLE_CLICK_SLOP] {
+        view.on_pointer(PointerEvent::Press {
+            x: at,
+            y,
+            modifiers: 0,
+        });
+        view.on_pointer(PointerEvent::Release { x: at, y });
+    }
+    assert_eq!(view.dir, home.files().join("Inbox"));
+}
+
+#[test]
+fn the_wheel_glides_the_list_to_rest() {
+    let home = Home::new();
+    let names: Vec<String> = (0..40).map(|index| format!("{index:02}.txt")).collect();
+    let made: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut view = home.view(&made);
+    assert!(view.on_scroll(0, 200, 120.0));
+    assert!(view.animating(), "it glides");
+    assert_eq!(view.scroll.offset(), 0, "from where it was");
+    view.scroll.advance(Instant::now() + Duration::from_secs(1));
+    assert_eq!(view.scroll.offset(), 120);
+    assert!(!view.animating(), "and rests");
+    assert!(view.on_scroll(0, 200, -10_000.0));
+    view.scroll.advance(Instant::now() + Duration::from_secs(2));
+    assert_eq!(view.scroll.offset(), 0, "no further than the top");
+}
+
+#[test]
+fn a_menu_fades_in_and_fades_out_where_it_was() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt"]);
+    let at = center(&view, row(&view, "a.txt"));
+    right_click(&mut view, at);
+    assert!(view.animating(), "it fades in");
+    assert!(
+        view.hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Action::Menu(_)))
+    );
+    key(&mut view, KEY_ESC, 0);
+    assert!(view.menu.is_none());
+    assert!(view.drawn_menu.is_some(), "still fading out");
+    assert!(view.animating());
+    assert!(
+        !view
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Action::Menu(_))),
+        "a fading menu takes no clicks"
+    );
+    let (width, height) = super::super::WINDOW_SIZE;
+    let mut pixmap = Pixmap::new(width, height).expect("pixmap");
+    let mut labels = LabelCache::new(TextRenderer::bitmap());
+    view.draw(&mut pixmap, &mut labels, Instant::now() + FAST);
+    assert!(view.drawn_menu.is_none(), "then gone");
+
+    // A still picture shows a menu just opened in full.
+    right_click(&mut view, at);
+    view.finish_animations();
+    assert!(!view.animating());
+    draw(&mut view);
+    assert!(
+        view.drawn_menu.is_some() && !view.animating(),
+        "drawn at rest"
+    );
+}
+
+#[test]
+fn the_cursor_shows_a_drag_and_where_it_would_drop() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "b.txt", "Inbox/"]);
+    let (x, y) = center(&view, row(&view, "a.txt"));
+    view.on_pointer(PointerEvent::Motion { x, y });
+    view.on_pointer(PointerEvent::Press { x, y, modifiers: 0 });
+    assert_eq!(view.cursor(), "grab", "held, not yet dragged");
+    view.on_pointer(PointerEvent::Release { x, y });
+    let inbox = row(&view, "Inbox");
+    start_drag(&mut view, "a.txt", inbox);
+    assert_eq!(view.cursor(), "grabbing", "over a folder it drops into");
+    let (x, y) = center(&view, row(&view, "b.txt"));
+    view.on_pointer(PointerEvent::Motion { x, y });
+    assert_eq!(view.cursor(), "no-drop", "a file takes nothing");
+    view.on_pointer(PointerEvent::Release { x, y });
+    assert_eq!(view.cursor(), "default");
 }
