@@ -1254,11 +1254,18 @@ async fn stream_session(
             match received {
                 Ok(frame) if !reaches_viewer(&frame, claims.mode) => {}
                 Ok(frame) => {
-                    let burst = send_burst(&mut outgoing, &mut frames, frame, claims.mode);
-                    match tokio::time::timeout(VIEWER_SEND_TIMEOUT, burst).await {
-                        Ok(Ok(next)) => held = next,
-                        _ => return,
-                    }
+                    let Ok(next) = send_burst(
+                        &mut outgoing,
+                        &mut frames,
+                        frame,
+                        claims.mode,
+                        VIEWER_SEND_TIMEOUT,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    held = next;
                 }
                 // Behind: the frames it missed are gone, so it gets the
                 // whole screen again.
@@ -1376,21 +1383,41 @@ impl Activity {
     }
 }
 
-/// Sends `frame`, and the frames already waiting after it, up to a
-/// buffer's worth, in one write; what the stream said instead of a frame,
+/// Soft byte cap per WebSocket write burst so small frames coalesce into one
+/// write while large frames flush promptly and stay within a single
+/// [`VIEWER_SEND_TIMEOUT`] even on slow links.
+const BURST_BYTES: usize = 64 * 1024;
+
+/// Sends `frame`, and the frames already waiting after it up to
+/// [`FRAME_BUFFER`] frames or [`BURST_BYTES`] bytes, in one write, applying
+/// `timeout` per sink step; returns what the stream said instead of a frame,
 /// if it did, for the caller to take next.
 async fn send_burst<S: Sink<Message> + Unpin>(
     outgoing: &mut S,
     frames: &mut broadcast::Receiver<Bytes>,
     frame: Bytes,
     scope: ViewerScope,
-) -> Result<Option<RecvError>, S::Error> {
-    outgoing.feed(Message::Binary(frame)).await?;
+    timeout: Duration,
+) -> Result<Option<RecvError>, ()> {
+    let mut bytes = frame.len();
+    tokio::time::timeout(timeout, outgoing.feed(Message::Binary(frame)))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
     let mut held = None;
     for _ in 1..FRAME_BUFFER {
+        if bytes >= BURST_BYTES {
+            break;
+        }
         match frames.try_recv() {
             Ok(frame) if !reaches_viewer(&frame, scope) => {}
-            Ok(frame) => outgoing.feed(Message::Binary(frame)).await?,
+            Ok(frame) => {
+                bytes = bytes.saturating_add(frame.len());
+                tokio::time::timeout(timeout, outgoing.feed(Message::Binary(frame)))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+            }
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Lagged(missed)) => {
                 held = Some(RecvError::Lagged(missed));
@@ -1402,7 +1429,10 @@ async fn send_burst<S: Sink<Message> + Unpin>(
             }
         }
     }
-    outgoing.flush().await?;
+    tokio::time::timeout(timeout, outgoing.flush())
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
     Ok(held)
 }
 
