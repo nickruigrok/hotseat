@@ -213,6 +213,19 @@ fn an_svg_is_drawn_sharp_and_reads_nothing_it_names() {
         (2048, 1024)
     );
     assert!(picture.opaque);
+
+    // An SVG larger than 2048px keeps its intrinsic size & aspect ratio while
+    // bounding its rasterized pixmap to 2048px on the long side.
+    let large = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="2000">
+        <rect width="4000" height="2000" fill="#10b981"/>
+    </svg>"##;
+    let large = decode_svg(large).expect("draws large svg");
+    assert_eq!(large.size(), (4000, 2000));
+    assert_eq!(
+        (large.pixmap().width(), large.pixmap().height()),
+        (2048, 1024)
+    );
+
     assert_eq!(decode_svg(b"<svg"), Err(ImageError::Corrupt));
     assert_eq!(decode_svg(b"not xml"), Err(ImageError::Corrupt));
 }

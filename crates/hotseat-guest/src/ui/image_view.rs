@@ -222,13 +222,12 @@ pub fn decode_svg(bytes: &[u8]) -> Result<Picture, ImageError> {
         return Err(ImageError::Corrupt);
     }
     let max_side = u32::try_from(to_i32(SVG_SIDE)).unwrap_or(2048);
-    let pixels = |length: f32| {
-        u32::try_from(to_i32(length.ceil()).max(1))
-            .unwrap_or(1)
-            .min(max_side)
-    };
-    let mut pixmap = Pixmap::new(pixels(size.width() * scale), pixels(size.height() * scale))
-        .ok_or(ImageError::TooLarge)?;
+    let pixels = |length: f32| u32::try_from(to_i32(length.ceil()).max(1)).unwrap_or(1);
+    let mut pixmap = Pixmap::new(
+        pixels(size.width() * scale).min(max_side),
+        pixels(size.height() * scale).min(max_side),
+    )
+    .ok_or(ImageError::TooLarge)?;
     resvg::render(
         &tree,
         Transform::from_scale(scale, scale),

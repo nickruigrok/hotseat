@@ -303,12 +303,8 @@ impl AppView for ImageViewer {
         let lit = match event {
             PointerEvent::Motion { x, y } => self.targets.motion(x, y),
             PointerEvent::Leave => self.targets.leave(),
-            PointerEvent::Press { x, y, .. } => {
-                if self.targets.press(x, y).is_some() {
-                    return true;
-                }
-                false
-            }
+            PointerEvent::Press { x, y, .. } if self.targets.press(x, y).is_some() => return true,
+            PointerEvent::Press { .. } | PointerEvent::Menu { .. } => false,
             // A press let go elsewhere is drawn unpressed.
             PointerEvent::Release { x, y } => {
                 let held = self.targets.pressed().is_some();
@@ -318,7 +314,6 @@ impl AppView for ImageViewer {
                 }
                 held
             }
-            PointerEvent::Menu { .. } => false,
         };
         self.image.on_pointer(event) || lit
     }

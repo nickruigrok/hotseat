@@ -286,12 +286,8 @@ impl AppView for QuickLook {
         let lit = match event {
             PointerEvent::Motion { x, y } => self.targets.motion(x, y),
             PointerEvent::Leave => self.targets.leave(),
-            PointerEvent::Press { x, y, .. } => {
-                if self.targets.press(x, y).is_some() {
-                    return true;
-                }
-                false
-            }
+            PointerEvent::Press { x, y, .. } if self.targets.press(x, y).is_some() => return true,
+            PointerEvent::Press { .. } | PointerEvent::Menu { .. } => false,
             // A press let go elsewhere is drawn unpressed.
             PointerEvent::Release { x, y } => {
                 let held = self.targets.pressed().is_some();
@@ -301,7 +297,6 @@ impl AppView for QuickLook {
                 }
                 held
             }
-            PointerEvent::Menu { .. } => false,
         };
         let moved = match &mut self.body {
             Body::Image(image) => image.on_pointer(event),
