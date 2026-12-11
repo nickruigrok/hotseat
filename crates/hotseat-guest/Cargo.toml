@@ -47,10 +47,12 @@ zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-# `thread` for the app container's namespaces and capabilities.
+# `thread` for the app container's namespaces and capabilities, `param`
+# for the page size of the swap area PID 1 makes.
 rustix = { workspace = true, features = [
   "mount",
   "net",
+  "param",
   "process",
   "system",
   "thread",

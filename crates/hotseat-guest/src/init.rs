@@ -323,6 +323,9 @@ impl AppLauncher {
             ("ACCESSIBILITY_ENABLED", OsString::from("1")),
             ("QT_ACCESSIBILITY", OsString::from("1")),
             ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", OsString::from("1")),
+            // Two glibc malloc arenas, not eight per processor: a
+            // threaded app's idle arenas would hold a small VM's memory.
+            ("MALLOC_ARENA_MAX", OsString::from("2")),
         ];
         if let Some(server) = pulse_server {
             env.push(("PULSE_SERVER", OsString::from(server)));
@@ -479,8 +482,32 @@ impl AppLauncher {
         if self.user.is_some() {
             crate::contain::confine_unprivileged(&mut command);
         }
-        command.spawn().map(drop)
+        spawn_app(&mut command).map(drop)
     }
+}
+
+/// An app's `oom_score_adj`: when the VM runs out of memory, the kernel
+/// kills an app before the desktop, whose processes keep the `-1000` the
+/// guest takes at boot and so are never killed.
+const APP_OOM_SCORE_ADJ: &str = "200";
+
+/// Starts an app's `command`, then marks it [`APP_OOM_SCORE_ADJ`].
+///
+/// This process marks it, as soon as it runs: an app started as another
+/// user can't mark itself before its program runs, as its `/proc` entry
+/// is root's until then. Where it can't be marked, as outside a VM, the
+/// app keeps this process's score.
+///
+/// # Errors
+///
+/// When the app can't be started.
+pub(crate) fn spawn_app(command: &mut Command) -> io::Result<Child> {
+    let child = command.spawn()?;
+    let _ = std::fs::write(
+        format!("/proc/{}/oom_score_adj", child.id()),
+        APP_OOM_SCORE_ADJ,
+    );
+    Ok(child)
 }
 
 /// The apps' session bus, running until it is dropped.
@@ -690,8 +717,8 @@ fn reap_exited() -> bool {
 
 #[cfg(target_os = "linux")]
 pub use pid1::{
-    bring_up_loopback, is_pid1, mount_data_disk, mount_pseudo_filesystems, power_off,
-    stop_all_processes,
+    bring_up_loopback, enable_zram_swap, is_pid1, mount_data_disk, mount_pseudo_filesystems,
+    power_off, protect_from_oom_killer, stop_all_processes,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use pid1::{is_mounted, mount_system_layers};
@@ -737,6 +764,70 @@ const DISK_HEADER_LEN: usize = 4096;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_blank_header(header: &[u8]) -> bool {
     !header.is_empty() && header.iter().all(|&byte| byte == 0)
+}
+
+/// The zram device the kernel makes at boot, a block device that keeps
+/// what is written to it compressed in memory: the Seat's swap.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ZRAM: &str = "/sys/block/zram0";
+/// The smallest and largest swap on [`ZRAM`], in bytes, before
+/// compression.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ZRAM_SIZES: (u64, u64) = (256 << 20, 8 << 30);
+/// The compressors [`ZRAM`] is set to, best first: `zstd` compresses
+/// most, `lz4` fastest.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ZRAM_COMPRESSORS: &[&str] = &["zstd", "lz4"];
+/// Where a Linux swap area's header keeps its version, last page and
+/// count of bad pages, past room for a boot sector.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const SWAP_INFO_OFFSET: usize = 1024;
+/// The signature that ends a version 1 swap area's first page.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const SWAP_MAGIC: &[u8] = b"SWAPSPACE2";
+
+/// How large [`ZRAM`]'s swap is for a VM of `memory` bytes: as large as
+/// its memory, within [`ZRAM_SIZES`], in whole pages of `page_size`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn zram_size(memory: u64, page_size: usize) -> u64 {
+    let size = memory.clamp(ZRAM_SIZES.0, ZRAM_SIZES.1);
+    let page_size = u64::try_from(page_size).unwrap_or(1);
+    size.checked_rem(page_size).map_or(size, |rest| size - rest)
+}
+
+/// The compressor to set [`ZRAM`] to, by its `comp_algorithm`, which lists
+/// those it has and brackets the one it uses, as `lzo [lzo-rle] lz4 zstd`:
+/// the first of [`ZRAM_COMPRESSORS`] it has, if any.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn zram_compressor(listed: &str) -> Option<&'static str> {
+    ZRAM_COMPRESSORS.iter().copied().find(|wanted| {
+        listed
+            .split_ascii_whitespace()
+            .any(|name| name.trim_matches(['[', ']']) == *wanted)
+    })
+}
+
+/// The first page of a Linux swap area of `size` bytes in pages of
+/// `page_size`, as `mkswap` writes it: version 1, its last page and no bad
+/// pages, then [`SWAP_MAGIC`] at the page's end, in the kernel's byte
+/// order. `None` when the area has no page past the header or more than
+/// the header counts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn swap_header(size: u64, page_size: usize) -> Option<Vec<u8>> {
+    let pages = size.checked_div(u64::try_from(page_size).ok()?)?;
+    let last_page = u32::try_from(pages.checked_sub(1)?)
+        .ok()
+        .filter(|&last| last > 0)?;
+    let info = [1, last_page, 0].map(u32::to_ne_bytes).concat();
+    let info_end = SWAP_INFO_OFFSET.checked_add(info.len())?;
+    let magic_start = page_size.checked_sub(SWAP_MAGIC.len())?;
+    if magic_start < info_end {
+        return None;
+    }
+    let mut header = vec![0; page_size];
+    header[SWAP_INFO_OFFSET..info_end].copy_from_slice(&info);
+    header[magic_start..].copy_from_slice(SWAP_MAGIC);
+    Some(header)
 }
 
 /// The flags every directory on a no-follow walk is opened with.
@@ -895,9 +986,9 @@ fn overlay_options(lower: &Path, upper: &Path, work: &Path) -> String {
 
 #[cfg(target_os = "linux")]
 mod pid1 {
-    use std::ffi::{CStr, CString};
+    use std::ffi::{CStr, CString, OsStr};
     use std::fs::{self, Permissions};
-    use std::io::{self, Read as _};
+    use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, fchown};
@@ -913,11 +1004,13 @@ mod pid1 {
     use rustix::system::{RebootCommand, reboot};
 
     use super::{
-        DATA_DIR, DATA_LAYERS, DISK_HEADER_LEN, SEAT_HOME, ensure_dir_nofollow,
+        DATA_DIR, DATA_LAYERS, DISK_HEADER_LEN, SEAT_HOME, ZRAM, ensure_dir_nofollow,
         ensure_dir_nofollow_in, find_data_disk_from, is_blank_header, open_child_nofollow,
-        open_dir_nofollow, open_nofollow_from_root, overlay_options, reap_exited,
+        open_dir_nofollow, open_nofollow_from_root, overlay_options, reap_exited, swap_header,
+        zram_compressor, zram_size,
     };
     use crate::contain::PRIVATE_DIR;
+    use crate::monitor_app::system::parse_meminfo;
 
     /// What PID 1 mounts: target, filesystem, flags and options.
     const MOUNTS: &[(&str, &str, MountFlags, &CStr)] = &[
@@ -986,6 +1079,72 @@ mod pid1 {
                 tracing::error!(%error, target, "mounting a pseudo-filesystem failed");
             }
         }
+    }
+
+    /// Keeps the kernel's OOM killer off the guest, its compositor
+    /// included, and off what it starts but apps (`spawn_app`), such as
+    /// the app container's init, which inherit it: when the VM runs out of
+    /// memory, an app goes, never the desktop. A failure is logged.
+    pub fn protect_from_oom_killer() {
+        if let Err(error) = fs::write("/proc/self/oom_score_adj", "-1000") {
+            tracing::warn!(%error, "the desktop isn't kept from the OOM killer");
+        }
+    }
+
+    /// [`ZRAM`]'s block device.
+    const ZRAM_DEVICE: &CStr = c"/dev/zram0";
+    /// Swap on [`ZRAM`] is used before any other.
+    const ZRAM_PRIORITY: u16 = 100;
+    /// What the kernel is tuned to for swap in memory: swapping as readily
+    /// as dropping files' pages, and a page at a time, as reading ahead
+    /// gains nothing there.
+    const ZRAM_TUNING: &[(&str, &str)] = &[
+        ("/proc/sys/vm/swappiness", "100"),
+        ("/proc/sys/vm/page-cluster", "0"),
+    ];
+
+    /// Swaps to compressed memory, [`ZRAM`], when the kernel has it and no
+    /// swap is on yet, so the VM holds more before running out. A failure
+    /// is logged; the Seat runs without swap.
+    pub fn enable_zram_swap() {
+        // A header line, then one line per swap area.
+        let swapping =
+            fs::read_to_string("/proc/swaps").is_ok_and(|swaps| swaps.lines().nth(1).is_some());
+        if swapping || !Path::new(ZRAM).exists() {
+            return;
+        }
+        if let Err(error) = swap_on_zram() {
+            tracing::warn!(%error, "swapping to compressed memory failed");
+        }
+    }
+
+    /// Sizes [`ZRAM`] by the VM's memory, formats it as swap and turns it
+    /// on.
+    fn swap_on_zram() -> io::Result<()> {
+        let page_size = rustix::param::page_size();
+        let memory = parse_meminfo(&fs::read_to_string("/proc/meminfo")?)
+            .ok_or_else(|| io::Error::other("/proc/meminfo has no memory total"))?
+            .total;
+        let size = zram_size(memory, page_size);
+        let header = swap_header(size, page_size)
+            .ok_or_else(|| io::Error::other(format!("{size} bytes can't be swap")))?;
+        let _ = fs::write(format!("{ZRAM}/reset"), "1");
+        let algorithm = format!("{ZRAM}/comp_algorithm");
+        if let Some(compressor) = zram_compressor(&fs::read_to_string(&algorithm)?) {
+            fs::write(&algorithm, compressor)?;
+        }
+        fs::write(format!("{ZRAM}/disksize"), size.to_string())?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(OsStr::from_bytes(ZRAM_DEVICE.to_bytes()))?
+            .write_all(&header)?;
+        crate::swap::swap_on(ZRAM_DEVICE, ZRAM_PRIORITY)?;
+        for &(path, value) in ZRAM_TUNING {
+            if let Err(error) = fs::write(path, value) {
+                tracing::warn!(%error, path, "tuning compressed swap failed");
+            }
+        }
+        Ok(())
     }
 
     /// The data disk's home, bound to [`SEAT_HOME`].
@@ -1329,7 +1488,7 @@ mod pid1 {
             if !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown) {
                 continue;
             }
-            let name = std::ffi::OsStr::from_bytes(name.to_bytes());
+            let name = OsStr::from_bytes(name.to_bytes());
             if let Some(file) =
                 open_child_nofollow(fd.as_fd(), name, OFlags::RDONLY | OFlags::NONBLOCK)?
             {
@@ -1482,6 +1641,7 @@ mod tests {
                 "GTK_USE_PORTAL",
                 "HOME",
                 "LANG",
+                "MALLOC_ARENA_MAX",
                 "PATH",
                 "PULSE_SERVER",
                 "QT_ACCESSIBILITY",
@@ -1495,6 +1655,7 @@ mod tests {
         assert!(env.contains("AT_SPI_BUS_ADDRESS=unix:path=/run/hotseat/bus\n"));
         assert!(env.contains("GTK_USE_PORTAL=1\n"));
         assert!(env.contains("LANG=C.UTF-8\n"));
+        assert!(env.contains("MALLOC_ARENA_MAX=2\n"));
         let home = seat_home(None).canonicalize().expect("a home");
         assert!(
             env.contains(&format!("CWD={}\n", home.display())),
@@ -1546,6 +1707,57 @@ mod tests {
             ),
             Some("/dev/vda")
         );
+    }
+
+    #[test]
+    fn zram_swaps_as_much_as_the_vms_memory_within_bounds_in_whole_pages() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(zram_size(2048 * MIB, 4096), 2048 * MIB);
+        assert_eq!(zram_size(2048 * MIB + 5000, 16384), 2048 * MIB);
+        assert_eq!(zram_size(128 * MIB, 4096), 256 * MIB);
+        assert_eq!(zram_size(64 * 1024 * MIB, 4096), 8 * 1024 * MIB);
+    }
+
+    #[test]
+    fn zram_compresses_with_zstd_else_lz4_else_its_own() {
+        assert_eq!(
+            zram_compressor("lzo [lzo-rle] lz4 lz4hc zstd"),
+            Some("zstd")
+        );
+        assert_eq!(zram_compressor("lzo-rle [lz4] deflate"), Some("lz4"));
+        assert_eq!(zram_compressor("lzo [zstd]"), Some("zstd"));
+        assert_eq!(zram_compressor("[lzo-rle] lz4hc zstdx"), None);
+        assert_eq!(zram_compressor(""), None);
+    }
+
+    /// The `u32` at `offset` in `header`.
+    fn word(header: &[u8], offset: usize) -> u32 {
+        u32::from_ne_bytes(header[offset..offset + 4].try_into().expect("four bytes"))
+    }
+
+    #[test]
+    fn a_swap_header_is_linux_version_1_on_one_page() {
+        for (page_size, size, last_page) in [(4096, 1 << 30, 262_143), (16384, 1 << 30, 65_535)] {
+            let header = swap_header(size, page_size).expect("a header");
+            assert_eq!(header.len(), page_size);
+            assert!(header[..1024].iter().all(|&byte| byte == 0), "no boot code");
+            assert_eq!(word(&header, 1024), 1, "version");
+            assert_eq!(word(&header, 1028), last_page, "last page");
+            assert_eq!(word(&header, 1032), 0, "bad pages");
+            assert_eq!(&header[page_size - 10..], b"SWAPSPACE2");
+            assert!(
+                header[1036..page_size - 10].iter().all(|&byte| byte == 0),
+                "no UUID, label or bad pages"
+            );
+        }
+    }
+
+    #[test]
+    fn a_swap_header_needs_a_page_past_itself_and_a_countable_size() {
+        assert!(swap_header(4096, 4096).is_none());
+        assert!(swap_header(8192, 4096).is_some());
+        assert!(swap_header(4096 << 33, 4096).is_none());
+        assert!(swap_header(1 << 30, 0).is_none());
     }
 
     #[test]

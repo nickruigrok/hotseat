@@ -501,7 +501,7 @@ mod sys {
         SockFilter, SpawnRequest, decode, encode, filter,
     };
     use crate::init::{
-        DATA_DIR, OwnedChild, SEAT_HOME, is_mounted, mount_system_layers, reap_zombies,
+        DATA_DIR, OwnedChild, SEAT_HOME, is_mounted, mount_system_layers, reap_zombies, spawn_app,
         stop_all_processes,
     };
 
@@ -1007,7 +1007,12 @@ mod sys {
     }
 
     /// Drops every capability but [`KEPT_CAPABILITIES`] from the bounding
-    /// set, and from this process's own sets.
+    /// set, and from this process's own sets, except `CAP_SYS_RESOURCE`,
+    /// which this init keeps only in its own effective and permitted sets
+    /// (never the bounding or inheritable sets, so no `execve`'d app or
+    /// `sudo` process ever gains it) so writing `+200` to a newly spawned
+    /// app's `/proc/<pid>/oom_score_adj` raises its `oom_score_adj_min`
+    /// floor too.
     fn drop_capabilities() -> io::Result<()> {
         let mut kept = CapabilitySet::empty();
         for capability in 0..=LAST_CAPABILITY {
@@ -1023,7 +1028,7 @@ mod sys {
             }
         }
         let current = step("reading capabilities", capabilities(None))?;
-        let held = kept & current.permitted;
+        let held = (kept | CapabilitySet::SYS_RESOURCE) & current.permitted;
         step(
             "dropping capabilities",
             set_capabilities(
@@ -1052,7 +1057,7 @@ mod sys {
                 return Ok(());
             };
             let answer = match decode::<SpawnRequest>(&message)
-                .and_then(|request| request.command().spawn())
+                .and_then(|request| spawn_app(&mut request.command()))
             {
                 // The init reaps it when it exits.
                 Ok(_child) => Reply::Started,

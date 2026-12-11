@@ -16,12 +16,19 @@ set -euo pipefail
 VERSION=6.12.121
 SHA256=7b2d2012e6ec4014dd5c4762100e110bc48ee03852ca687afde8a21e85d62608
 URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$VERSION.tar.xz"
-# What a Seat can't boot without; the build fails if one is lost.
+# What a Seat needs; the build fails if one is lost.
 REQUIRED=(
   VIRTIO_MMIO
   VIRTIO_BLK
   VIRTIO_VSOCKETS
   VMGENID
+  SWAP
+  ZRAM
+  ZRAM_BACKEND_ZSTD
+  ZRAM_DEF_COMP_ZSTD
+  VIRTIO_BALLOON
+  PAGE_REPORTING
+  PSI
   SQUASHFS
   SQUASHFS_ZSTD
   EXT4_FS

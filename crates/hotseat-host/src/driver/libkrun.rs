@@ -569,6 +569,7 @@ mod ffi {
 
     type CreateCtx = unsafe extern "C" fn() -> i32;
     type SetVmConfig = unsafe extern "C" fn(u32, u8, u32) -> i32;
+    type SetFreePageReportingMode = unsafe extern "C" fn(u32, u32) -> i32;
     type SetRoot = unsafe extern "C" fn(u32, *const c_char) -> i32;
     type AddDisk = unsafe extern "C" fn(u32, *const c_char, *const c_char, bool) -> i32;
     type DisableImplicitVsock = unsafe extern "C" fn(u32) -> i32;
@@ -583,6 +584,13 @@ mod ffi {
     const NO_TSI_FEATURES: u32 = 0;
     /// The data disk's id in the VM.
     const DATA_DISK_ID: &CStr = c"data";
+    /// Sets how the guest's freed memory goes back to the host; older
+    /// `libkrun`s lack it.
+    const SET_FREE_PAGE_REPORTING_MODE: &str = "krun_set_balloon_free_page_reporting_mode";
+    /// `KRUN_FREE_PAGE_REPORTING_MODE_REPLACE`: libkrun replaces the pages
+    /// the guest reports free with fresh memory, which, unlike the default
+    /// `madvise`, releases on macOS the pages the guest wrote to.
+    const FREE_PAGE_REPORTING_MODE_REPLACE: u32 = 1;
 
     /// What [`Krun::enter`] boots.
     pub(super) struct VmConfig<'a> {
@@ -619,9 +627,14 @@ mod ffi {
         /// Whether this `libkrun` attaches disks: built with `blk`, it has
         /// `krun_add_disk`.
         pub(super) fn has_disk(&self) -> bool {
+            self.has::<AddDisk>("krun_add_disk")
+        }
+
+        /// Whether this `libkrun` has `name`, a function of type `F`.
+        fn has<F>(&self, name: &str) -> bool {
             // SAFETY: only looks the symbol up, by the exact C signature
             // `libkrun.h` declares for it; nothing is called.
-            unsafe { self.library.get::<AddDisk>("krun_add_disk") }.is_ok()
+            unsafe { self.library.get::<F>(name) }.is_ok()
         }
 
         /// Calls `name`, a `libkrun` function of type `F`, through `call`,
@@ -654,6 +667,18 @@ mod ffi {
                 // SAFETY: a context id and two integers.
                 unsafe { f(ctx, vm.vcpus, vm.memory_mb) }
             })?;
+            // Memory the guest frees goes back to the host, through its
+            // virtio-balloon's free page reporting. A `libkrun` without the
+            // call, or one built for a TEE, which refuses it, boots as is.
+            if self.has::<SetFreePageReportingMode>(SET_FREE_PAGE_REPORTING_MODE)
+                && let Err(error) = self.call::<SetFreePageReportingMode>(
+                    SET_FREE_PAGE_REPORTING_MODE,
+                    // SAFETY: a context id and a mode integer.
+                    |f| unsafe { f(ctx, FREE_PAGE_REPORTING_MODE_REPLACE) },
+                )
+            {
+                tracing::warn!(%error, "freed guest memory stays with the VM");
+            }
             self.call::<SetRoot>("krun_set_root", |f| {
                 // SAFETY: `vm.root` is a NUL-terminated string that outlives
                 // the call.

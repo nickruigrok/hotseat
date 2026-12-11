@@ -97,6 +97,8 @@ pub mod settings;
 pub mod shell;
 #[cfg(unix)]
 pub mod shell_ipc;
+#[cfg(target_os = "linux")]
+mod swap;
 #[cfg(unix)]
 pub mod trash;
 pub mod ui;
