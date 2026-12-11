@@ -12,8 +12,8 @@ use crate::shell::wm::{
     ContextMenu, DESKTOP_ICON, DESKTOP_ICON_TOP, DESKTOP_LABEL, DESKTOP_LABEL_TOP, DESKTOP_LINE,
     DropMark, Hover, RENAME_PADDING, SHADOW_EXTENT, WindowManager,
 };
-use crate::shell::{TextStyle, to_f32, to_i32, to_u8};
-use crate::ui::draw::{Label, LabelCache, WHITE, pixmap_height, rgb, with_alpha};
+use crate::shell::{to_f32, to_i32, to_u8};
+use crate::ui::draw::{Label, LabelCache, WHITE, pixmap_height, rgb, with_alpha, wrap_lines};
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_RADIUS, CONTROL_RADIUS, MENU_RISE};
 use crate::ui::widgets::{MENU_SHADOW_EXTENT, Ui};
@@ -304,43 +304,6 @@ fn box_blur_2d(values: &mut [f32], width: usize, height: usize, radius: usize, l
             let sum: f32 = line[from..to].iter().sum();
             values[row * width + col] = sum / divisor;
         }
-    }
-}
-
-/// `text` in `style` in at most two lines of `room` pixels: the first
-/// broken after the last space that fits, or else between characters; the
-/// second is the rest, which drawing cuts with an ellipsis. Desktop icons
-/// and the Start menu's tiles name their apps and files so.
-pub(super) fn wrap_lines<'a>(
-    labels: &mut LabelCache,
-    text: &'a str,
-    style: TextStyle,
-    room: i32,
-) -> (&'a str, Option<&'a str>) {
-    let width = |labels: &mut LabelCache, bytes: usize| labels.cursor_x(text, bytes, style);
-    if width(labels, text.len()) <= room {
-        return (text, None);
-    }
-    // The longest start that fits, by halving: the pen only moves on.
-    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
-    let (mut low, mut high) = (0, ends.len());
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        if width(labels, ends[middle - 1]) <= room {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-    let Some(&fits) = low.checked_sub(1).and_then(|index| ends.get(index)) else {
-        return (text, None);
-    };
-    if text[fits..].starts_with(' ') {
-        return (&text[..fits], Some(text[fits..].trim_start()));
-    }
-    match text[..fits].rfind(' ').filter(|&space| space > 0) {
-        Some(space) => (&text[..space], Some(text[space + 1..].trim_start())),
-        None => (&text[..fits], Some(&text[fits..])),
     }
 }
 

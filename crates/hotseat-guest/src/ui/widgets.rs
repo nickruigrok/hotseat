@@ -1209,6 +1209,25 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         self.label_in(text, rect, STRONG, palette.text, true);
     }
 
+    /// The button that does what a window is for, filling `rect`: raised
+    /// in the accent, a little lighter when hovered and darker while
+    /// pressed, its label in the accent's text color.
+    pub fn primary_button(&mut self, rect: Rect, text: &str, action: A) {
+        let (hovered, pressed) = self.press(rect, action);
+        let palette = self.palette;
+        let radius = to_f32(CONTROL_RADIUS);
+        let fill = if pressed {
+            mix(palette.accent, rgb(0, 0, 0), 0.16)
+        } else if hovered {
+            mix(palette.accent, WHITE, 0.1)
+        } else {
+            palette.accent
+        };
+        self.fill(rect.translate(0, 1), radius, RAISED_EDGE);
+        self.fill(rect, radius, fill);
+        self.label_in(text, rect, STRONG, palette.on_accent, true);
+    }
+
     /// The width a [`Ui::pill`] of `text` takes.
     pub fn pill_width(&mut self, text: &str) -> i32 {
         self.text_width(text, BADGE) + 16

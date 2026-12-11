@@ -165,6 +165,8 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("bz2", "application/x-bzip2"),
     ("7z", "application/x-7z-compressed"),
     ("rar", "application/vnd.rar"),
+    // Packages.
+    ("deb", "application/vnd.debian.binary-package"),
     // Fonts.
     ("ttf", "font/ttf"),
     ("otf", "font/otf"),
@@ -190,10 +192,12 @@ const TEXTUAL: &[&str] = &[
     "message/rfc822",
 ];
 
-/// The desktop file ids of the built-in Image Viewer and Text Editor,
-/// which their windows take as app ids too, and of the archive extractor.
+/// The desktop file ids of the built-in Image Viewer, Text Editor and
+/// Package Installer, which their windows take as app ids too, and of the
+/// archive extractor.
 pub const IMAGE_VIEWER: &str = "hotseat-image";
 pub const TEXT_EDITOR: &str = "hotseat-editor";
+pub const PACKAGE_INSTALLER: &str = "hotseat-deb";
 pub const ARCHIVE_EXTRACTOR: &str = "hotseat-archive";
 
 /// The MIME type of the file at `path`, by its extension in the everyday
@@ -1048,6 +1052,12 @@ mod tests {
         for page in ["index.html", "q4.pdf"] {
             assert_eq!(first(page).as_deref(), Some("chromium"), "{page}");
         }
+        // The Package Installer, out of the menu, opens what its entry
+        // declares.
+        assert_eq!(
+            mime_type_for(Path::new("ripgrep_14.1.1-1_arm64.deb")).as_deref(),
+            Some("application/vnd.debian.binary-package")
+        );
     }
 
     #[test]

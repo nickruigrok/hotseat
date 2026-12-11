@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -230,6 +230,18 @@ pub trait AppView {
     fn on_deadline(&mut self, _now: Instant) -> bool {
         false
     }
+    /// Something else the window waits on besides the compositor, such as
+    /// folders watched ([`crate::watch::DirWatch`]) or a worker's pipe:
+    /// once it is readable, the window wakes for [`AppView::on_watch`],
+    /// which reads it until it no longer is.
+    fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+    /// [`AppView::watch_fd`] is readable. Returns whether the window must
+    /// be drawn again.
+    fn on_watch(&mut self) -> bool {
+        false
+    }
     /// What the view asks of the window, asked for after every key and
     /// pointer event until there is nothing more.
     fn take_request(&mut self) -> Option<Request> {
@@ -375,11 +387,9 @@ pub fn run_on<V: AppView + 'static>(
     };
     state.view.on_resize(size.0, size.1);
     while !state.closed {
-        match state.view.deadline() {
-            Some(deadline) => dispatch_until(&mut queue, &mut state, deadline)?,
-            None => {
-                queue.blocking_dispatch(&mut state)?;
-            }
+        let deadline = state.view.deadline();
+        if dispatch_until(&mut queue, &mut state, deadline)? && state.view.on_watch() {
+            state.dirty = true;
         }
         let now = Instant::now();
         if state.view.deadline().is_some_and(|due| due <= now) && state.view.on_deadline(now) {
@@ -392,28 +402,39 @@ pub fn run_on<V: AppView + 'static>(
     Ok(())
 }
 
-/// Dispatches what the compositor sent, waiting for it no later than
-/// `deadline`, as [`EventQueue::blocking_dispatch`] waits for ever.
+/// Dispatches what the compositor sent, waiting for it, or for the view's
+/// [`AppView::watch_fd`], no later than `deadline`, or for ever without
+/// one. Returns whether the view's watch is readable.
 fn dispatch_until<V: AppView + 'static>(
     queue: &mut EventQueue<State<V>>,
     state: &mut State<V>,
-    deadline: Instant,
-) -> Result<(), WindowError> {
+    deadline: Option<Instant>,
+) -> Result<bool, WindowError> {
     if queue.dispatch_pending(state)? > 0 {
-        return Ok(());
+        return Ok(false);
     }
     queue.flush().map_err(DispatchError::from)?;
+    let mut watched = false;
     if let Some(guard) = queue.prepare_read() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let timeout = Timespec {
-            tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: i64::from(left.subsec_nanos()),
-        };
+        let timeout = deadline.map(|deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            Timespec {
+                tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(left.subsec_nanos()),
+            }
+        });
         let readable = {
             let fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(ready) => ready > 0,
+            let watch = state.view.watch_fd();
+            let mut fds = vec![PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
+            if let Some(watch) = &watch {
+                fds.push(PollFd::new(watch, PollFlags::IN));
+            }
+            match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) => {
+                    watched = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
+                    fds.first().is_some_and(|fd| !fd.revents().is_empty())
+                }
                 Err(rustix::io::Errno::INTR) => false,
                 Err(error) => return Err(io::Error::from(error).into()),
             }
@@ -428,7 +449,7 @@ fn dispatch_until<V: AppView + 'static>(
         }
     }
     queue.dispatch_pending(state)?;
-    Ok(())
+    Ok(watched)
 }
 
 /// A drag of files over the window: its offer, where it is, and the
@@ -867,7 +888,7 @@ fn receive(
 
 /// Reads `reader` to its end: refused whole past `limit` bytes, or once
 /// that takes longer than `timeout`.
-fn read_within(
+pub(crate) fn read_within(
     mut reader: impl Read + AsFd,
     limit: usize,
     timeout: Duration,

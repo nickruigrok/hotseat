@@ -2036,3 +2036,30 @@ fn space_shows_the_one_file_selected_in_quick_look() {
     assert_eq!(view.search.text(), " ", "Space types in the search");
     assert!(asked.try_recv().is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linked_folder_refreshes_when_its_target_changes() {
+    let home = Home::new();
+    let real = home.0.join("real");
+    std::fs::create_dir_all(&real).expect("real");
+    let link = home.files().join("linked");
+    std::os::unix::fs::symlink(&real, &link).expect("link");
+    let mut view = home.view(&[]);
+    assert!(view.show(link));
+
+    std::fs::write(real.join("added.txt"), "hi").expect("write");
+    assert!(crate::watch::tests::readable(
+        &view.watch,
+        Duration::from_secs(2)
+    ));
+    view.on_watch();
+    let due = view.deadline().expect("due");
+    assert!(view.on_deadline(due));
+    assert!(
+        view.entries
+            .iter()
+            .any(|entry| entry.name == OsStr::new("added.txt")),
+        "linked folder refreshed"
+    );
+}

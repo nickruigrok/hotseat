@@ -850,13 +850,6 @@ impl WindowManager {
         }
     }
 
-    /// All scanned desktop items, even when hidden in borderless mode, so
-    /// desktop change detection compares against the exact last scan.
-    #[must_use]
-    pub fn stored_desktop_items(&self) -> &[DesktopItem] {
-        &self.desktop.items
-    }
-
     /// The icon the `index`th icon's page shows: its file's default app's,
     /// when that isn't the browser ([`mime::document_app_for`]).
     #[must_use]

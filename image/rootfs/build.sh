@@ -229,6 +229,17 @@ NoDisplay=true
 MimeType=application/zip;application/x-tar;application/gzip;application/x-compressed-tar;application/zstd;application/x-zstd-compressed-tar;
 EOF
 chmod 0644 "$root/usr/local/share/applications/hotseat-archive.desktop"
+# Double-clicking a Debian package shows it, to install; out of the menu.
+cat <<'EOF' >"$root/usr/local/share/applications/hotseat-deb.desktop"
+[Desktop Entry]
+Type=Application
+Name=Package Installer
+Comment=Install Debian packages
+Exec=/sbin/hotseat-guest install %f
+NoDisplay=true
+MimeType=application/vnd.debian.binary-package;
+EOF
+chmod 0644 "$root/usr/local/share/applications/hotseat-deb.desktop"
 for hidden in foot-server footclient; do
   cat <<'EOF' >"$root/usr/local/share/applications/${hidden}.desktop"
 [Desktop Entry]
@@ -243,8 +254,10 @@ done
 install -d -m 0755 "$root/etc/xdg/foot"
 cat <<'EOF' >"$root/etc/xdg/foot/foot.ini"
 [main]
+title=Terminal
 font=Noto Sans Mono:size=11
 pad=10x8 center
+resize-by-cells=no
 
 [key-bindings]
 clipboard-copy=Control+Shift+c Super+c XF86Copy
