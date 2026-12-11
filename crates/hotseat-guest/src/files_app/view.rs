@@ -1751,6 +1751,7 @@ impl FilesView {
         self.pressed = None;
         let hovered = self.hovered();
         if let Some(menu) = &self.menu {
+            self.aim.reset();
             match menu.on((x, y), hovered) {
                 Some(Action::Submenu(index)) => self.choose_open_with(index),
                 Some(Action::Menu(index)) => self.run_menu(index, false),
@@ -1962,6 +1963,10 @@ impl FilesView {
     /// arrow or `Enter` opens its submenu, where the keys go until the
     /// left arrow shuts it.
     fn menu_key(&mut self, key: u32) -> bool {
+        if self.menu.is_none() {
+            return false;
+        }
+        self.aim.reset();
         let Some(menu) = &mut self.menu else {
             return false;
         };
@@ -2284,6 +2289,7 @@ impl AppView for FilesView {
             PointerEvent::Leave => {
                 // Held, the pointer leaves only once the press is over: a
                 // button pressed is let go without acting.
+                self.aim.reset();
                 let dragged = self.drag.take().is_some();
                 let pressed = self.pressed.take().is_some();
                 self.pointer.take().is_some() || dragged || pressed

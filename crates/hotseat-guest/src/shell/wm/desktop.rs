@@ -1536,6 +1536,8 @@ impl WindowManager {
     /// `Escape` closes it. On `Open with`, the right arrow or `Enter`
     /// opens its submenu, where the keys go until the left arrow shuts it.
     pub(super) fn context_menu_key(&mut self, code: &str) -> Option<ShellAction> {
+        self.desktop.menu.as_ref()?;
+        self.desktop.aim.reset();
         let menu = self.desktop.menu.as_ref()?;
         let enter = matches!(code, "Enter" | "NumpadEnter");
         let down = code == "ArrowDown";
