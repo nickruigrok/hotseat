@@ -511,10 +511,13 @@ impl Window {
         })
     }
 
-    /// Whether `width` by `height` stays within the client's declared maximum
-    /// bounds.
-    fn allows_size(&self, width: i32, height: i32) -> bool {
-        self.max_width().is_none_or(|max| width <= max)
+    /// Whether `width` by `height` stays within the client's declared minimum
+    /// and maximum bounds (with minimums capped to `work` so a window can
+    /// still maximize on a smaller screen).
+    fn allows_size(&self, width: i32, height: i32, work: Rect) -> bool {
+        self.min_width().min(work.width()) <= width
+            && self.min_height().min(work.height()) <= height
+            && self.max_width().is_none_or(|max| width <= max)
             && self.max_height().is_none_or(|max| height <= max)
     }
 
@@ -532,7 +535,7 @@ impl Window {
     /// maximum size.
     #[must_use]
     pub fn is_maximizable(&self, work: Rect) -> bool {
-        self.allows_size(work.width(), work.height())
+        self.allows_size(work.width(), work.height(), work)
     }
 
     /// Clamps `normal` to this window's size limits within `work`.
@@ -2445,7 +2448,7 @@ impl WindowManager {
             }
         } else {
             window.normal = clamped_normal;
-            if window.allows_size(window.rect.width(), window.rect.height()) {
+            if window.allows_size(window.rect.width(), window.rect.height(), work) {
                 let old = window.rect;
                 self.damage_frame(old);
             } else {
@@ -4347,7 +4350,7 @@ impl WindowManager {
         } else {
             None
         }
-        .filter(|target| self.windows[index].allows_size(target.width(), target.height()));
+        .filter(|target| self.windows[index].allows_size(target.width(), target.height(), work));
         self.set_snap_preview(preview);
     }
 
@@ -4571,9 +4574,10 @@ impl WindowManager {
             return;
         };
         let rect = self.placement_rect(placement, self.windows[index].normal);
+        let work = self.work_area();
         if placement != Placement::Normal
             && !self.is_borderless()
-            && !self.windows[index].allows_size(rect.width(), rect.height())
+            && !self.windows[index].allows_size(rect.width(), rect.height(), work)
         {
             return;
         }
@@ -4746,7 +4750,7 @@ impl WindowManager {
                 ),
                 placement => {
                     let target = self.placement_rect(placement, window.normal);
-                    if !borderless && !window.allows_size(target.width(), target.height()) {
+                    if !borderless && !window.allows_size(target.width(), target.height(), work) {
                         (
                             Placement::Normal,
                             window.clamp_normal(window.normal, work, false),
@@ -9415,5 +9419,22 @@ mod tests {
         desk.move_to(edge.0 + 10, edge.1);
         desk.up(edge.0 + 10, edge.1);
         assert!(desk.rect(huge).width() <= work.width().max(hr.width()) + 10);
+
+        // Snapping refuses to squeeze a window narrower than its min_width.
+        let wide = desk.wm.add_window("Wide");
+        let half = work.width() / 2;
+        desk.wm.set_size_limits(wide, (half + 80, 200), (0, 0));
+        desk.wm.place(wide, Placement::SnappedLeft);
+        assert_eq!(
+            desk.wm.window(wide).expect("open").placement(),
+            Placement::Normal,
+            "half-screen snap narrower than min_width is refused"
+        );
+        desk.wm.set_maximized(wide, true);
+        assert_eq!(
+            desk.wm.window(wide).expect("open").placement(),
+            Placement::Maximized,
+            "full-screen maximize still fits"
+        );
     }
 }
