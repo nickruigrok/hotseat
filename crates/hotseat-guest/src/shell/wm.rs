@@ -1334,13 +1334,27 @@ impl WindowManager {
     }
 
     /// The windows on screen, bottom to top: all but the minimized ones,
-    /// or only the focused one in borderless chrome.
+    /// or only the focused one (and the topmost app under any Quick Look
+    /// panel, plus the panel itself) in borderless chrome.
     pub fn visible_windows(&self) -> impl Iterator<Item = &Window> {
         let focused = self.focused();
         let borderless = self.is_borderless();
-        self.windows
-            .iter()
-            .filter(move |window| !window.minimized && (!borderless || Some(window.id) == focused))
+        let behind = borderless
+            .then(|| {
+                self.windows
+                    .iter()
+                    .rev()
+                    .find(|window| !window.minimized && !window.is_panel())
+                    .map(Window::id)
+            })
+            .flatten();
+        self.windows.iter().filter(move |window| {
+            !window.minimized
+                && (!borderless
+                    || Some(window.id) == focused
+                    || Some(window.id) == behind
+                    || window.is_panel())
+        })
     }
 
     /// The windows to draw, bottom to top: the visible ones, then over
@@ -9262,6 +9276,33 @@ mod tests {
         desk.key("AltLeft", false);
         assert_eq!(desk.wm.focused(), Some(doc));
         assert_eq!(desk.wm.windows().last().map(Window::id), Some(look));
+    }
+
+    #[test]
+    fn quick_look_stays_visible_over_focused_window_in_borderless_chrome() {
+        let theme = Theme::Config(Box::new(ThemeConfig {
+            chrome: Some(WindowChrome::Borderless),
+            ..ThemeConfig::default()
+        }));
+        let mut desk = Desk::new(theme);
+        let doc = desk.wm.add_window("Doc");
+        let look = quick_look(&mut desk, "a.png");
+        assert_eq!(desk.wm.focused(), Some(look));
+        let visible: Vec<WindowId> = desk.wm.visible_windows().map(Window::id).collect();
+        assert_eq!(visible, vec![doc, look]);
+
+        // Clicking outside Quick Look focuses the borderless window behind it
+        // while keeping Quick Look visible and clickable on top.
+        desk.down(5, 5);
+        desk.up(5, 5);
+        assert_eq!(desk.wm.focused(), Some(doc));
+        let visible: Vec<WindowId> = desk.wm.visible_windows().map(Window::id).collect();
+        assert_eq!(visible, vec![doc, look]);
+
+        let rect = desk.wm.window(look).expect("quick look").rect();
+        desk.down(rect.x() + 10, rect.y() + 10);
+        desk.up(rect.x() + 10, rect.y() + 10);
+        assert_eq!(desk.wm.focused(), Some(look));
     }
 
     #[test]
