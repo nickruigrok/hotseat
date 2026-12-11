@@ -24,7 +24,7 @@ use crate::apps::AppEntry;
 use crate::damage::Rect;
 use crate::files_app::Properties;
 use crate::mime::{self, FileHandler, MimeApps};
-use crate::shell::desktop::{DesktopItem, DesktopKind};
+use crate::shell::desktop::{DesktopItem, DesktopKind, MAX_PINNED_APPS};
 use crate::shell::text::{TextRenderer, TextStyle};
 use crate::ui::draw::FOCUS_HALO;
 use crate::ui::icons::AppIcon;
@@ -33,9 +33,9 @@ use crate::ui::open_with::{self, Choice, OpenWith, SubmenuAim};
 use crate::ui::text_field::TextField;
 use crate::ui::tokens::{CARD_INSET, MENU_RISE};
 use crate::ui::widgets::{
-    MENU_PADDING, MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind,
-    PropertiesLayout, caret_at, menu_card_rect, menu_heights, menu_row_rect,
-    menu_row_rect_scrolled, menu_step, menu_width_by, properties_layout, submenu_card_rect,
+    MENU_SHADOW_EXTENT, MENU_WIDTH, MenuEntry, MenuItem, MenuLineKind, PropertiesLayout, caret_at,
+    menu_card_rect, menu_heights, menu_row_rect, menu_row_rect_scrolled, menu_step, menu_width_by,
+    properties_layout, submenu_card_rect,
 };
 use crate::wayland::keys::{
     CONTROL, KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, SHIFT,
@@ -215,8 +215,6 @@ pub enum MenuCommand {
     Paste,
     /// Puts a shortcut to a Start menu app on the desktop.
     AddToDesktop,
-    /// Deletes what the icon is for good, once asked.
-    ConfirmDelete,
     /// Asks to delete everything in the Trash for good.
     EmptyTrash,
     /// Deletes everything in the Trash for good, once asked.
@@ -245,6 +243,10 @@ pub enum MenuCommand {
     ShowDesktop,
     /// Opens Settings.
     Settings,
+    /// Mutes the Seat's sound.
+    Mute,
+    /// Turns the Seat's sound back on.
+    Unmute,
 }
 
 impl MenuCommand {
@@ -268,7 +270,6 @@ impl MenuCommand {
             Self::Cut => "Cut",
             Self::Copy => "Copy",
             Self::Paste => "Paste",
-            Self::ConfirmDelete => "Delete",
             Self::EmptyTrash | Self::ConfirmEmptyTrash => "Empty Trash",
             Self::AddToDesktop => "Add to Desktop",
             Self::Cancel => "Cancel",
@@ -282,6 +283,8 @@ impl MenuCommand {
             Self::TaskbarPosition => "Taskbar position",
             Self::ShowDesktop => "Show desktop",
             Self::Settings => "Settings",
+            Self::Mute => "Mute",
+            Self::Unmute => "Unmute",
         }
     }
 
@@ -291,7 +294,7 @@ impl MenuCommand {
         match self {
             Self::NewFolder => Some("Ctrl+Shift+N"),
             Self::Refresh => Some("F5"),
-            Self::Open | Self::ConfirmDelete | Self::ConfirmEmptyTrash => Some("Enter"),
+            Self::Open | Self::ConfirmEmptyTrash => Some("Enter"),
             Self::Rename => Some("F2"),
             Self::MoveToTrash => Some("Del"),
             Self::Cut => Some("Ctrl+X"),
@@ -318,17 +321,16 @@ impl MenuCommand {
             | Self::Close
             | Self::OpenApp
             | Self::TaskbarPosition
-            | Self::Settings => None,
+            | Self::Settings
+            | Self::Mute
+            | Self::Unmute => None,
         }
     }
 
     /// Whether it destroys something.
     #[must_use]
     pub const fn danger(self) -> bool {
-        matches!(
-            self,
-            Self::ConfirmDelete | Self::EmptyTrash | Self::ConfirmEmptyTrash
-        )
+        matches!(self, Self::EmptyTrash | Self::ConfirmEmptyTrash)
     }
 
     /// Whether it opens a submenu rather than doing something.
@@ -431,6 +433,7 @@ pub(super) enum MenuTarget {
     Window(WindowId),
     Pinned(String),
     Taskbar,
+    Audio,
 }
 
 /// The edges the taskbar's `Taskbar position` offers, in its order.
@@ -1084,13 +1087,14 @@ impl WindowManager {
         Some(self.desktop.items[index].name.as_str())
     }
 
-    /// A rename a press elsewhere committed, to carry out besides what the
-    /// press did.
+    /// What a press set off besides what it did, to carry out as it
+    /// settles: a rename a press elsewhere committed, or closing the Quick
+    /// Look panel a press off it dismissed.
     pub fn take_deferred_action(&mut self) -> Option<ShellAction> {
         self.desktop.deferred.pop_front()
     }
 
-    fn defer_action(&mut self, action: Option<ShellAction>) {
+    pub(super) fn defer_action(&mut self, action: Option<ShellAction>) {
         if let Some(action) = action {
             self.desktop.deferred.push_back(action);
         }
@@ -1468,15 +1472,11 @@ impl WindowManager {
                 if names.is_empty() {
                     return None;
                 }
-                if !shift {
-                    return Some(ShellAction::DesktopTrash(names));
-                }
-                let index = self.desktop_index(&names[0])?;
-                self.reveal_desktop_item(index);
-                // Beside the tile, clear of its icon and label.
-                let tile = self.desktop_tile(index)?;
-                self.confirm_desktop_delete((tile.right() + MENU_PADDING, tile.y()), &name);
-                None
+                Some(if shift {
+                    ShellAction::DesktopDelete(names)
+                } else {
+                    ShellAction::DesktopTrash(names)
+                })
             }
             "Escape" => {
                 self.select_desktop(None);
@@ -1720,6 +1720,7 @@ impl WindowManager {
     ) {
         self.close_context_menu();
         self.close_control_center();
+        self.close_volume_popover();
         let lines = grouped(groups);
         let work = self.work_area();
         let entries: Vec<MenuEntry<'_, usize>> = (0..)
@@ -1756,45 +1757,21 @@ impl WindowManager {
         self.damage_context_menu(rect);
     }
 
-    /// Asks before deleting what a command on the icon called `name` acts
-    /// on for good, in a menu at `at` whose `Delete` is lit, as Files asks.
-    fn confirm_desktop_delete(&mut self, at: (i32, i32), name: &str) {
-        let targets = self.desktop_targets(name);
-        let question = match targets.as_slice() {
-            [one] => {
-                let label = self
-                    .desktop_index(one)
-                    .map_or(one.as_str(), |index| self.desktop.items[index].label());
-                format!("Permanently delete \"{label}\"?")
-            }
-            many => format!("Permanently delete {} items?", many.len()),
-        };
-        self.open_context_menu(
-            at,
-            vec![
-                vec![MenuLine::Caption(question)],
-                vec![
-                    MenuLine::Item(MenuCommand::ConfirmDelete),
-                    MenuLine::Item(MenuCommand::Cancel),
-                ],
-            ],
-            MenuTarget::Item(name.to_owned()),
-            None,
-            true,
-        );
-    }
-
-    /// Opens the Start menu app's context menu at `x`, `y`.
+    /// Opens the Start menu app's context menu at `x`, `y`: open it, pin
+    /// it to the taskbar or unpin it, and put a shortcut to it on the
+    /// desktop, when there is one.
     pub(super) fn open_app_menu(&mut self, (x, y): (i32, i32), app: AppEntry) {
-        if self.desktop.dir.is_some() {
-            self.open_context_menu(
-                (x, y),
-                vec![vec![MenuLine::Item(MenuCommand::AddToDesktop)]],
-                MenuTarget::App(app),
-                None,
-                false,
-            );
+        let mut first = vec![MenuLine::Item(MenuCommand::Open)];
+        if self.pinned_apps().contains(&app.id) {
+            first.push(MenuLine::Item(MenuCommand::UnpinFromTaskbar));
+        } else if self.pinned_apps().len() < MAX_PINNED_APPS {
+            first.push(MenuLine::Item(MenuCommand::PinToTaskbar));
         }
+        let mut groups = vec![first];
+        if self.desktop.dir.is_some() {
+            groups.push(vec![MenuLine::Item(MenuCommand::AddToDesktop)]);
+        }
+        self.open_context_menu((x, y), groups, MenuTarget::App(app), None, false);
     }
 
     pub(super) fn close_context_menu(&mut self) {
@@ -1922,7 +1899,12 @@ impl WindowManager {
             return None;
         }
         self.close_context_menu();
-        if let MenuTarget::Window(_) | MenuTarget::Pinned(_) | MenuTarget::Taskbar = menu.target {
+        if let MenuTarget::Window(_)
+        | MenuTarget::Pinned(_)
+        | MenuTarget::Taskbar
+        | MenuTarget::Audio
+        | MenuTarget::App(_) = menu.target
+        {
             return self.run_taskbar_command(command, menu.target, now);
         }
         let item = |name: &str| self.desktop_index(name);
@@ -1964,10 +1946,6 @@ impl WindowManager {
                 (!names.is_empty()).then_some(ShellAction::DesktopCopy { names, cut })
             }
             (MenuCommand::Paste, _) => Some(ShellAction::DesktopPaste),
-            (MenuCommand::ConfirmDelete, MenuTarget::Item(name)) => {
-                let names = self.desktop_targets(&name);
-                (!names.is_empty()).then_some(ShellAction::DesktopDelete(names))
-            }
             (MenuCommand::EmptyTrash, target) => {
                 self.open_context_menu(
                     menu.at,
@@ -1987,9 +1965,6 @@ impl WindowManager {
                 None
             }
             (MenuCommand::ConfirmEmptyTrash, _) => Some(ShellAction::EmptyTrash),
-            (MenuCommand::AddToDesktop, MenuTarget::App(app)) => {
-                Some(ShellAction::AddToDesktop { app, at: None })
-            }
             _ => None,
         }
     }

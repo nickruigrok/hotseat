@@ -1,9 +1,11 @@
 //! The taskbar's pinned apps, its context menus and `Show desktop`. A Start
-//! menu app dropped on the taskbar, or a window's app pinned from its
-//! button's menu, shows as an icon before the window buttons while none of
-//! its windows is open, whose button stands for it then. A right press on
-//! a window button, a pinned app or the bar opens its menu, one of the
-//! shell's context menus ([`super::desktop`]), just off the bar.
+//! menu app or a desktop shortcut dropped on the taskbar, or an app pinned
+//! from its menu, shows as an icon before the window buttons while none of
+//! its windows is open, whose button stands for it then; dragging a pinned
+//! icon along the bar moves it. A right press on a window button, a pinned
+//! app, the audio button or the bar opens its menu, one of the shell's
+//! context menus ([`super::desktop`]), just off the bar; the Start menu's
+//! apps have theirs too.
 
 use std::time::Instant;
 
@@ -87,7 +89,7 @@ impl WindowManager {
     }
 
     /// Unpins the app `id`.
-    fn unpin_app(&mut self, id: &str) {
+    pub(super) fn unpin_app(&mut self, id: &str) {
         let before = self.pinned_apps.len();
         self.pinned_apps.retain(|other| other != id);
         if self.pinned_apps.len() != before {
@@ -130,13 +132,12 @@ impl WindowManager {
     /// the mark showing it, in the gap there. `None` elsewhere, or when no
     /// more apps can be pinned.
     pub(super) fn pin_drop_at(&self, x: i32, y: i32) -> Option<(usize, Rect)> {
-        let Some(Drag::LauncherApp { app }) = &self.drag else {
-            return None;
-        };
+        let app = self.pinnable_app()?;
         let layout = self.taskbar_layout()?;
         let full = self.pinned_apps.len() >= MAX_PINNED_APPS && !self.pinned_apps.contains(&app.id);
         let tray = layout
             .mode
+            .or(layout.audio)
             .or(layout.clock)
             .map_or(layout.bar.right(), Rect::x);
         if full || !layout.bar.contains(x, y) || x < layout.launcher.right() || x >= tray {
@@ -186,6 +187,16 @@ impl WindowManager {
         self.pin_drop.map(|(_, mark)| mark)
     }
 
+    /// Whether the `index`th pinned app's icon is carried along the
+    /// taskbar: it draws faded where it was.
+    #[must_use]
+    pub fn pinned_dragged(&self, index: usize) -> bool {
+        matches!(
+            self.drag,
+            Some(Drag::PinnedApp { index: dragged, dragging: true, .. }) if dragged == index
+        )
+    }
+
     // ---- Menus -------------------------------------------------------------
 
     /// A secondary press on the taskbar's `hit`, at `x` along it: the menu
@@ -208,6 +219,14 @@ impl WindowManager {
                     MenuLine::Item(MenuCommand::UnpinFromTaskbar),
                 ]];
                 (groups, MenuTarget::Pinned(id), None)
+            }
+            Hit::Audio => {
+                let command = if self.is_silent() {
+                    MenuCommand::Unmute
+                } else {
+                    MenuCommand::Mute
+                };
+                (vec![vec![MenuLine::Item(command)]], MenuTarget::Audio, None)
             }
             Hit::Taskbar => {
                 let groups = vec![
@@ -292,6 +311,20 @@ impl WindowManager {
                 return Some(ShellAction::LaunchApp(app.clone()));
             }
             (MenuCommand::UnpinFromTaskbar, MenuTarget::Pinned(id)) => self.unpin_app(&id),
+            (MenuCommand::Open, MenuTarget::App(app)) => {
+                self.close_launcher_menu();
+                return Some(ShellAction::LaunchApp(app));
+            }
+            (MenuCommand::PinToTaskbar, MenuTarget::App(app)) => {
+                self.pin_app(&app, self.pinned_apps.len(), now);
+            }
+            (MenuCommand::UnpinFromTaskbar, MenuTarget::App(app)) => self.unpin_app(&app.id),
+            (MenuCommand::AddToDesktop, MenuTarget::App(app)) => {
+                return Some(ShellAction::AddToDesktop { app, at: None });
+            }
+            (MenuCommand::Mute | MenuCommand::Unmute, MenuTarget::Audio) => {
+                return self.toggle_mute();
+            }
             (MenuCommand::ShowDesktop, _) => self.toggle_show_desktop(),
             (MenuCommand::Settings, _) => return Some(ShellAction::OpenSettings),
             _ => {}
@@ -307,10 +340,12 @@ impl WindowManager {
     /// had the focus on top. Restoring, opening or focusing another window
     /// forgets them.
     pub(super) fn toggle_show_desktop(&mut self) {
+        // Quick Look, which can't be minimized, closes.
+        self.dismiss_panel();
         let shown: Vec<WindowId> = self
             .windows
             .iter()
-            .filter(|window| !window.is_minimized())
+            .filter(|window| !window.is_minimized() && !window.is_panel())
             .map(Window::id)
             .collect();
         if shown.is_empty() {

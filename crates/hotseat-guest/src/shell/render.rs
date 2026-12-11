@@ -34,6 +34,7 @@
 mod control_center;
 mod desktop;
 mod screenshot;
+mod volume;
 
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -49,9 +50,10 @@ use hotseat_proto::{ColorScheme, SeatMode, Wallpaper, WindowControlsPosition};
 use super::text::{TextRenderer, TextStyle};
 use super::theme::{Palette, ShellStyle};
 use super::wm::{
-    BAR, GHOST_EXTENT, Hover, LauncherMenu, LauncherMenuLayout, MENU_HEADER_Y, MENU_RISE, MODE_DOT,
+    BAR, GHOST_EXTENT, Hover, LauncherMenu, LauncherMenuLayout, MENU_HEADER_Y, MODE_DOT,
     MODE_DOT_GAP, MODE_HEIGHT, PILL_ICON, PILL_ICON_GAP, PILL_PADDING, Placement, SHADOW_EXTENT,
     Switcher, TitleButton, Window, WindowId, WindowManager, WindowMotion, pill_label_room,
+    rise_area, rise_offset,
 };
 use super::{to_f32, to_i32, to_u8};
 use crate::apps::AppEntry;
@@ -105,6 +107,8 @@ const MICA_SATURATION: f32 = 1.35;
 const POPUP_SATURATION: f32 = 1.25;
 /// The mode pill's dot.
 const MODE_DOT_RADIUS: f32 = 3.25;
+/// The Quick Look panel's corner radius.
+const PANEL_RADIUS: f32 = 12.0;
 /// How strongly an app icon shows on a window without the focus and on a
 /// minimized window's taskbar button, which step back.
 const INACTIVE_ICON: f32 = 0.6;
@@ -591,7 +595,8 @@ impl ShellRenderer {
             .map(|(_, layout)| layout.card)
             .into_iter()
             .chain(wm.switcher_layout().map(|(card, _)| card))
-            .chain(wm.control_center_layout().map(|layout| layout.card))
+            .chain(wm.drawn_control_center().map(|(_, layout, _)| layout.card))
+            .chain(wm.drawn_volume().map(|(_, layout, _)| layout.card))
             .collect();
         self.glass.keep(&open);
         rects
@@ -690,19 +695,26 @@ fn wallpaper_key(width: u32, height: u32, style: &ShellStyle, scale: i32) -> Wal
     )
 }
 
-/// Where the open popups draw, their shadows and the Start menu's rise
+/// Where the open popups draw, their shadows and the popovers' rise
 /// included.
 fn popup_areas(wm: &WindowManager) -> impl Iterator<Item = Rect> {
+    let from_above = wm.popovers_from_above();
     let menu = wm
         .drawn_launcher_menu()
-        .map(|(_, layout)| menu_area(layout.card));
+        .map(|(_, layout)| menu_area(wm, layout.card));
     let switcher = wm
         .switcher_layout()
         .map(|(card, _)| card.outset(SHADOW_EXTENT));
-    let control_center = wm.control_center_layout().map(|layout| layout.area());
+    let control_center = wm
+        .drawn_control_center()
+        .map(|(_, layout, _)| layout.area(from_above));
+    let volume = wm
+        .drawn_volume()
+        .map(|(_, layout, _)| layout.area(from_above));
     menu.into_iter()
         .chain(switcher)
         .chain(control_center)
+        .chain(volume)
         .chain(desktop::context_menu_area(wm))
 }
 
@@ -976,6 +988,18 @@ impl<'a> Canvas<'a> {
             x * self.scale,
             center_y * self.scale - pixmap_height(label.pixmap()) / 2,
         )
+    }
+
+    /// Where the middle of `label`'s ink is, drawn from `x` with its
+    /// capital letters centered on `center_y`, in screen points.
+    fn label_ink_center(&self, label: &Label, x: i32, center_y: i32) -> Option<(f32, f32)> {
+        let (left, top) = self.label_origin(label, x, center_y);
+        let (ink_x, ink_y) = label.ink_center()?;
+        let scale = to_f32(self.scale);
+        Some((
+            (to_f32(left) + ink_x) / scale,
+            (to_f32(top) + ink_y) / scale,
+        ))
     }
 
     /// Draws a label with its capital letters centered on `center_y`.
@@ -1457,7 +1481,9 @@ fn draw_scene(
             canvas.fill_round(inner, radii, faded(56.0));
             canvas.outline(inner, radii, 1.0, faded(160.0));
         }
-        let shadow = if window.placement() != Placement::Normal {
+        let shadow = if window.is_panel() {
+            shadows.popup()
+        } else if window.placement() != Placement::Normal {
             None
         } else if focused {
             shadows.focused()
@@ -1480,6 +1506,7 @@ fn draw_scene(
         draw_switcher(canvas, wm, shadows.popup(), glass, labels);
     }
     control_center::draw_control_center(canvas, wm, shadows.popup(), glass, labels);
+    volume::draw_volume(canvas, wm, shadows.popup(), glass, labels);
     desktop::draw_context_menu(canvas, wm, labels);
     draw_drag_ghost(canvas, wm, labels);
     draw_properties(canvas, wm, labels);
@@ -1607,10 +1634,14 @@ fn covers(canvas: &Canvas<'_>, wm: &WindowManager, window: &Window) -> bool {
         return false;
     };
     let scale = canvas.scale;
-    let corner = if wm.is_borderless() || window.placement() != Placement::Normal {
+    let corner = if wm.is_borderless() {
         0
-    } else {
+    } else if window.is_panel() {
+        to_i32(PANEL_RADIUS.ceil())
+    } else if window.placement() == Placement::Normal {
         i32::from(wm.style().radius)
+    } else {
+        0
     };
     let shown = Rect::new(
         client.x(),
@@ -1727,6 +1758,14 @@ fn draw_window(
     };
     if floating {
         canvas.shadow(shadow, rect);
+    }
+    // Quick Look floats frameless, its own header at its top, its corners
+    // rounded under a hairline.
+    if window.is_panel() {
+        let radii = [PANEL_RADIUS; 4];
+        draw_client(canvas, wm, window, PANEL_RADIUS, PANEL_RADIUS);
+        canvas.outline(rect, radii, 1.0, palette.border);
+        return;
     }
     // An app that draws its own frame fills it, its corners rounded as
     // the shell's frames are.
@@ -1983,6 +2022,9 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
     if let Some(mode) = layout.mode {
         draw_mode(canvas, wm, mode, labels);
     }
+    if let Some(audio) = layout.audio {
+        draw_audio_button(canvas, wm, audio);
+    }
     if let Some(clock) = layout.clock {
         // Lit in the accent while its Control Center is open, as the
         // launcher is while the Start menu is.
@@ -2003,6 +2045,31 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
             canvas.label_centered(label, x, clock.y() + clock.height() / 2);
         }
     }
+}
+
+/// The audio button: its glyph shows the volume, muted in tint while
+/// nothing is heard; lit in the accent while its volume popover is open.
+fn draw_audio_button(canvas: &mut Canvas<'_>, wm: &WindowManager, audio: Rect) {
+    let palette = canvas.palette;
+    let item = [to_f32(BAR.item_radius); 4];
+    let open = wm.volume_popover().is_some();
+    if open {
+        canvas.fill_round(audio, item, with_alpha(palette.accent, ACCENT_SOFT));
+    } else if wm.hover() == Some(Hover::Audio) {
+        canvas.fill_round(audio, item, palette.hover);
+    }
+    let color = if open {
+        palette.accent
+    } else if wm.is_silent() {
+        palette.text_muted
+    } else {
+        with_alpha(palette.text, 230)
+    };
+    let middle = (
+        audio.x() + audio.width() / 2,
+        audio.y() + audio.height() / 2,
+    );
+    canvas.glyph(wm.audio_glyph(), middle, color);
 }
 
 /// The mode pill: softly tinted in the mode's color under a hairline of
@@ -2148,7 +2215,13 @@ fn draw_pinned(
         PILL_ICON,
         PILL_ICON,
     );
-    canvas.icon(&AppIcon::for_app(app), icon, palette.dark, labels);
+    // Carried along the bar, it fades where it was.
+    let opacity = if wm.pinned_dragged(index) {
+        desktop::DRAGGED_OPACITY
+    } else {
+        1.0
+    };
+    canvas.icon_faded(&AppIcon::for_app(app), icon, palette.dark, labels, opacity);
 }
 
 /// A popup card of frosted glass: the Start menu and the switcher, over
@@ -2198,33 +2271,45 @@ fn draw_launcher_menu(
     let Some((menu, layout)) = wm.drawn_launcher_menu() else {
         return;
     };
-    // Rising into place, it fades in; closing, it sinks as it fades out.
-    let rise = wm.menu_rise();
-    if rise <= 0.0 {
-        return;
-    }
-    let offset = to_i32(((1.0 - rise) * to_f32(MENU_RISE)).round());
-    if !canvas.visible(menu_area(layout.card)) {
+    if !canvas.visible(menu_area(wm, layout.card)) {
         return;
     }
     // Blurred from where the card rests on the screen, before it is
     // drawn, once while it is open there: the few pixels lower it is while
     // it rises don't show through the blur.
     let behind = glass.get(canvas, layout.card);
-    if rise >= 1.0 {
-        return draw_menu_card(canvas, wm, menu, &layout, shadow, behind, labels);
+    draw_risen(canvas, wm, wm.menu_rise(), |canvas| {
+        draw_menu_card(canvas, wm, menu, &layout, shadow, behind, labels);
+    });
+}
+
+/// Draws a popover off the taskbar with `draw`, risen `rise` of the way
+/// into place: at rest, as it is; on its way, on a layer faded to `rise`
+/// and moved toward the taskbar by what it has still to rise, so it fades
+/// in rising and sinks fading out. Nothing at all once faded out.
+fn draw_risen(
+    canvas: &mut Canvas<'_>,
+    wm: &WindowManager,
+    rise: f32,
+    draw: impl FnOnce(&mut Canvas<'_>),
+) {
+    if rise <= 0.0 {
+        return;
     }
+    if rise >= 1.0 {
+        return draw(canvas);
+    }
+    let offset = rise_offset(rise, wm.popovers_from_above());
     if let Some(mut layer) = canvas.layer(canvas.area.translate(0, -offset)) {
-        draw_menu_card(&mut layer, wm, menu, &layout, shadow, behind, labels);
+        draw(&mut layer);
         canvas.composite(&layer, rise, Transform::from_translate(0.0, to_f32(offset)));
     }
 }
 
 /// Where the Start menu with `card` draws: its shadow, and the room it
-/// rises from.
-fn menu_area(card: Rect) -> Rect {
-    let area = card.outset(SHADOW_EXTENT);
-    Rect::new_clamped(area.x(), area.y(), area.width(), area.height() + MENU_RISE)
+/// rises through.
+fn menu_area(wm: &WindowManager, card: Rect) -> Rect {
+    rise_area(card, SHADOW_EXTENT, wm.popovers_from_above())
 }
 
 /// The Start menu's card and everything on it.
@@ -3239,6 +3324,46 @@ mod tests {
         assert_matches_full_redraw(&wm, &incremental);
     }
 
+    /// Damage at an opaque Quick Look's rounded corner shows what is under
+    /// it there, its corners rounded as the panel's are, whatever the
+    /// theme's windows are.
+    #[test]
+    fn damage_at_quick_looks_corner_shows_what_is_under_it() {
+        use hotseat_proto::{CornerRadius, ThemeConfig};
+        let theme = Theme::Config(Box::new(ThemeConfig {
+            radius: Some(CornerRadius::try_from(0).expect("valid radius")),
+            ..ThemeConfig::default()
+        }));
+        let mut wm = WindowManager::new(1280, 800, theme, SeatMode::Agent);
+        assert_eq!(wm.style().radius, 0);
+        let under = wm.add_window("Under");
+        wm.set_maximized(under, true);
+        let look = wm.add_window("photo.png");
+        wm.set_app_id(look, crate::preview_app::APP_ID);
+        let red = ColorU8::from_rgba(220, 20, 20, 255);
+        let blue = ColorU8::from_rgba(30, 60, 200, 255);
+        wm.commit_client_buffer(under, solid_buffer(2000, 2000, red), &[]);
+        wm.commit_client_buffer(look, solid_buffer(2000, 2000, blue), &[]);
+        wm.finish_animations();
+        let mut incremental = renderer(&wm);
+        let (width, height) = wm.size();
+        incremental.render(&wm, &[Rect::new_clamped(0, 0, width, height)]);
+
+        // What is under the corner changes; only the corner is redrawn.
+        let green = ColorU8::from_rgba(20, 180, 40, 255);
+        wm.commit_client_buffer(under, solid_buffer(2000, 2000, green), &[]);
+        wm.take_damage();
+        let client = wm.client_rect(wm.window(look).expect("panel"));
+        let corner = Rect::new_clamped(client.x(), client.bottom() - 12, 6, 12);
+        incremental.render(&wm, &[corner]);
+        let mut full = renderer(&wm);
+        full.render(&wm, &[Rect::new_clamped(0, 0, width, height)]);
+        let (x, y) = (client.x(), client.bottom() - 1);
+        let shown = pixel(full.frame(), x, y).demultiply();
+        assert!(near(shown, green, 24), "under the corner: {shown:?}");
+        assert_eq!(pixel(incremental.frame(), x, y), pixel(full.frame(), x, y));
+    }
+
     /// A frame the encoder still holds is never drawn over: the next one
     /// is drawn in another, which matches a full redraw all the same.
     #[test]
@@ -3332,6 +3457,83 @@ mod tests {
         assert!(near(dot(&renderer), rose, 16));
         assert_matches_full_redraw(&wm, &renderer);
         assert_eq!(renderer.tick(&wm, start + ACCENT_FADE), None, "idle");
+    }
+
+    /// Today's number sits in the middle of its accent ring, by the ink
+    /// the eye sees, at 1x and 2x.
+    #[test]
+    fn todays_number_is_centered_in_its_ring_at_every_scale() {
+        const TODAY: i64 = 20_798;
+        for scale in [1, 2] {
+            let mut wm = WindowManager::new(1280, 800, Theme::default(), SeatMode::Agent);
+            wm.set_clock("09:41", "Friday, 11 December 2026", TODAY);
+            let clock = wm.taskbar_layout().and_then(|layout| layout.clock);
+            let clock = clock.expect("clock");
+            let (x, y) = (
+                u16::try_from(clock.x() + clock.width() / 2).expect("x"),
+                u16::try_from(clock.y() + clock.height() / 2).expect("y"),
+            );
+            let button = MouseButton::Left;
+            press(&mut wm, &InputEvent::PointerDown { x, y, button });
+            press(&mut wm, &InputEvent::PointerUp { x, y, button });
+            wm.finish_animations();
+            let layout = wm.control_center_layout().expect("open");
+            let calendar = layout.calendar.expect("calendar");
+            let cell = crate::calendar::Month::of(TODAY)
+                .grid()
+                .iter()
+                .position(|&day| day == TODAY)
+                .expect("today in its month");
+            let cell = calendar.day(cell);
+
+            let mut renderer = renderer(&wm);
+            renderer.set_scale(scale);
+            let (width, height) = wm.size();
+            renderer.render(&wm, &[Rect::new_clamped(0, 0, width, height)]);
+            let palette = wm.style().palette;
+            // The box of the pixels `of` picks within `within` buffer
+            // pixels of `around`: twice its middle, and its width.
+            let middle = |of: &dyn Fn(ColorU8) -> bool, around: (i32, i32), within: i32| {
+                let (mut low, mut high) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+                for y in cell.y() * scale..cell.bottom() * scale {
+                    for x in cell.x() * scale..cell.right() * scale {
+                        let (dx, dy) = (2 * x + 1 - around.0, 2 * y + 1 - around.1);
+                        if dx * dx + dy * dy < 4 * within * within
+                            && of(pixel(renderer.frame(), x, y).demultiply())
+                        {
+                            low = (low.0.min(x), low.1.min(y));
+                            high = (high.0.max(x), high.1.max(y));
+                        }
+                    }
+                }
+                ((low.0 + high.0 + 1, low.1 + high.1 + 1), high.0 - low.0 + 1)
+            };
+            // Ink is at least half the way from the accent to the text on it.
+            let toward = |color: ColorU8| {
+                let channels = |c: ColorU8| [c.red(), c.green(), c.blue()];
+                let from = channels(palette.accent);
+                let (to, at) = (channels(palette.on_accent), channels(color));
+                let way: u32 = (0..3).map(|i| u32::from(at[i].abs_diff(from[i]))).sum();
+                let whole: u32 = (0..3).map(|i| u32::from(to[i].abs_diff(from[i]))).sum();
+                way * 2 >= whole
+            };
+            let cell_middle = (
+                (2 * cell.x() + cell.width()) * scale,
+                (2 * cell.y() + cell.height()) * scale,
+            );
+            let (ring, side) = middle(
+                &|color| near(color, palette.accent, 8),
+                cell_middle,
+                cell.width() * scale,
+            );
+            // Inside the ring, clear of its soft edge.
+            let (ink, _) = middle(&toward, ring, side / 2 - 1);
+            // In half buffer pixels: within one either way.
+            assert!(
+                (ring.0 - ink.0).abs() <= 1 && (ring.1 - ink.1).abs() <= 1,
+                "at {scale}x: ring {ring:?}, ink {ink:?}"
+            );
+        }
     }
 
     /// The mode pill and the clock stand apart, the pill tinted in the

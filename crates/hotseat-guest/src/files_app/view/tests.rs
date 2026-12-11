@@ -464,22 +464,14 @@ fn a_files_folder_not_made_yet_is_made_on_opening() {
 }
 
 #[test]
-fn shift_delete_asks_first() {
+fn shift_delete_deletes_for_good_at_once() {
     let home = Home::new();
     let mut view = home.view(&["old.log"]);
     click_row(&mut view, "old.log", 0);
     key(&mut view, KEY_DELETE, SHIFT);
-    let menu = view.menu.as_ref().expect("asks");
-    assert_eq!(
-        menu.lines.first(),
-        Some(&Line::Caption("Permanently delete \"old.log\"?".to_owned()))
-    );
-    key(&mut view, KEY_ESC, 0);
-    assert!(home.files().join("old.log").exists(), "Esc keeps it");
-
-    key(&mut view, KEY_DELETE, SHIFT);
-    key(&mut view, KEY_ENTER, 0);
-    assert!(!home.files().join("old.log").exists(), "Enter deletes it");
+    assert!(view.menu.is_none(), "no question");
+    assert!(!home.files().join("old.log").exists());
+    assert!(trash::is_empty(&home.0), "gone for good");
     assert_eq!(
         view.empty_state().map(|(_, title, _)| title),
         Some("This folder is empty")
@@ -676,16 +668,19 @@ fn files_dropped_as_a_copy_are_copied_and_the_originals_stay() {
 fn select_all_then_delete_and_external_delete_during_rename_behave_cleanly() {
     let home = Home::new();
     let mut view = home.view(&["one.txt", "two.txt"]);
-    // Without moving the cursor first, Ctrl+A followed by Shift+Delete must
-    // still ask.
+    // Without moving the cursor first, Ctrl+A followed by Shift+Delete
+    // deletes them all.
     assert_eq!(view.cursor, None);
     key(&mut view, KEY_A, CONTROL);
     key(&mut view, KEY_DELETE, SHIFT);
-    assert!(view.menu.is_some(), "confirmation opens after Ctrl+A");
-    key(&mut view, KEY_ESC, 0);
+    assert!(view.menu.is_none());
+    assert!(!home.files().join("one.txt").exists());
+    assert!(!home.files().join("two.txt").exists());
 
     // If the file being renamed disappears externally before focus returns,
     // rename mode clears instead of trapping keyboard input.
+    let home = Home::new();
+    let mut view = home.view(&["one.txt"]);
     click_row(&mut view, "one.txt", 0);
     key(&mut view, KEY_F2, 0);
     assert!(view.rename.is_some());
@@ -967,6 +962,31 @@ fn delete_moves_to_the_trash_at_once_and_ctrl_z_restores() {
 }
 
 #[test]
+fn the_sidebars_trash_opens_and_empties_from_its_menu() {
+    let home = Home::new();
+    let mut view = home.view(&["a.txt", "b.md"]);
+    let trash = center(&view, Action::Place(Place::Trash));
+    right_click(&mut view, trash);
+    assert_eq!(menu_items(&view), [Item::OpenTrash], "nothing to empty");
+    let open = menu_line(&view, Item::OpenTrash);
+    click(&mut view, open);
+    assert!(view.in_trash());
+
+    click(&mut view, Action::Place(Place::Files));
+    click_row(&mut view, "a.txt", 0);
+    key(&mut view, KEY_DELETE, 0);
+    right_click(&mut view, trash);
+    assert_eq!(menu_items(&view), [Item::OpenTrash, Item::EmptyTrash]);
+    let empty = menu_line(&view, Item::EmptyTrash);
+    click(&mut view, empty);
+    assert_eq!(menu_items(&view), [Item::ConfirmEmptyTrash, Item::Cancel]);
+    key(&mut view, KEY_ENTER, 0);
+    assert!(trash::is_empty(&home.0));
+    assert!(!view.in_trash(), "the folder shown stays");
+    assert_eq!(shown(&view), ["b.md"]);
+}
+
+#[test]
 fn the_trash_lists_restores_deletes_and_empties() {
     let home = Home::new();
     let mut view = home.view(&["a.txt", "Reports/q1.pdf", "b.md"]);
@@ -997,14 +1017,9 @@ fn the_trash_lists_restores_deletes_and_empties() {
     key(&mut view, KEY_ENTER, 0);
     key(&mut view, KEY_F2, 0);
     assert!(view.in_trash() && view.rename.is_none());
-    // Delete asks there, and deletes for good.
+    // Delete there deletes for good, at once.
     key(&mut view, KEY_DELETE, 0);
-    let menu = view.menu.as_ref().expect("asks");
-    assert_eq!(
-        menu.lines.first(),
-        Some(&Line::Caption("Permanently delete \"Reports\"?".to_owned()))
-    );
-    key(&mut view, KEY_ENTER, 0);
+    assert!(view.menu.is_none(), "no question");
     assert_eq!(shown(&view), ["b.md"]);
     assert!(!home.trashed().join("Reports").exists());
 

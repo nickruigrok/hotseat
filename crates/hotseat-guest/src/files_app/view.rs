@@ -377,7 +377,7 @@ enum Item {
     Properties,
     ToggleHidden,
     Refresh,
-    ConfirmDelete,
+    OpenTrash,
     ConfirmEmptyTrash,
     Cancel,
 }
@@ -385,7 +385,7 @@ enum Item {
 impl Item {
     const fn label(self) -> &'static str {
         match self {
-            Self::Open => "Open",
+            Self::Open | Self::OpenTrash => "Open",
             Self::OpenWith => open_with::OPEN_WITH,
             Self::Download => "Download to computer",
             Self::Cut => "Cut",
@@ -397,7 +397,6 @@ impl Item {
             Self::Restore => "Restore",
             Self::DeletePermanently => "Delete Permanently",
             Self::EmptyTrash | Self::ConfirmEmptyTrash => "Empty Trash",
-            Self::ConfirmDelete => "Delete",
             Self::NewFolder => "New folder",
             Self::NewTextFile => "New text file",
             Self::OpenInTerminal => "Open in Terminal",
@@ -410,8 +409,9 @@ impl Item {
 
     const fn shortcut(self) -> Option<&'static str> {
         match self {
-            Self::Open | Self::ConfirmDelete | Self::ConfirmEmptyTrash => Some("Enter"),
+            Self::Open | Self::ConfirmEmptyTrash => Some("Enter"),
             Self::Download
+            | Self::OpenTrash
             | Self::OpenWith
             | Self::Restore
             | Self::EmptyTrash
@@ -434,10 +434,7 @@ impl Item {
     const fn danger(self) -> bool {
         matches!(
             self,
-            Self::DeletePermanently
-                | Self::EmptyTrash
-                | Self::ConfirmDelete
-                | Self::ConfirmEmptyTrash
+            Self::DeletePermanently | Self::EmptyTrash | Self::ConfirmEmptyTrash
         )
     }
 }
@@ -450,7 +447,7 @@ enum Line {
     Divider,
 }
 
-/// An open context menu, or a delete's confirmation.
+/// An open context menu, or emptying the Trash's confirmation.
 #[derive(Debug, Clone)]
 struct Menu {
     /// Where it was opened, in window coordinates.
@@ -461,8 +458,6 @@ struct Menu {
     target: Option<OsString>,
     /// The submenu of the apps that open the file it is on, if any.
     open_with: Option<OpenWith>,
-    /// What a confirmation deletes.
-    delete: Vec<OsString>,
     /// Its card and its submenu's, once drawn.
     card: Option<Rect>,
     submenu: Option<Rect>,
@@ -484,7 +479,6 @@ impl Menu {
             highlight: None,
             target,
             open_with: None,
-            delete: Vec::new(),
             card: None,
             submenu: None,
         }
@@ -1847,23 +1841,22 @@ impl FilesView {
         open_home_folder(&self.home, path, |_| Ok(())).is_ok()
     }
 
-    /// Asks before deleting the selection for good, in a menu at `at`.
-    fn confirm_delete(&mut self, at: (i32, i32)) {
-        let delete = self.targets();
-        let question = match delete.as_slice() {
-            [] => return,
-            [name] => format!("Permanently delete \"{}\"?", self.shown_label(name)),
-            _ => format!("Permanently delete {} items?", delete.len()),
+    /// The menu for a right click on the sidebar's Trash: open it, and
+    /// empty it while anything is in it.
+    fn trash_menu(&self, at: (i32, i32)) -> Menu {
+        let open = vec![Line::Item(Item::OpenTrash)];
+        let empty = if trash::is_empty(&self.home) {
+            Vec::new()
+        } else {
+            vec![Line::Item(Item::EmptyTrash)]
         };
-        self.confirm(at, question, Item::ConfirmDelete);
-        if let Some(menu) = &mut self.menu {
-            menu.delete = delete;
-        }
+        Menu::new(at, vec![open, empty], None)
     }
 
-    /// Asks before emptying the Trash, in a menu at `at`.
+    /// Asks before emptying the Trash, in a menu at `at`, unless nothing
+    /// is in it.
     fn confirm_empty_trash(&mut self, at: (i32, i32)) {
-        if !self.entries.is_empty() {
+        if !trash::is_empty(&self.home) {
             let question = "Permanently delete everything in the Trash?".to_owned();
             self.confirm(at, question, Item::ConfirmEmptyTrash);
         }
@@ -1918,7 +1911,7 @@ impl FilesView {
                 self.move_to_trash(&self.target_paths());
             }
             Item::Restore => self.restore(&self.targets()),
-            Item::DeletePermanently => self.confirm_delete(menu.at),
+            Item::DeletePermanently => self.delete(&self.targets()),
             Item::EmptyTrash => self.confirm_empty_trash(menu.at),
             Item::NewFolder => self.create_folder(),
             Item::NewTextFile => self.create_text_file(),
@@ -1926,7 +1919,7 @@ impl FilesView {
             Item::Properties => self.show_properties(menu.target),
             Item::ToggleHidden => self.toggle_hidden(),
             Item::Refresh => self.refresh(),
-            Item::ConfirmDelete => self.delete(&menu.delete),
+            Item::OpenTrash => self.go_place(Place::Trash),
             Item::ConfirmEmptyTrash => self.empty_trash(),
             Item::Cancel => {}
         }
@@ -2358,6 +2351,8 @@ impl FilesView {
         } else if matches!(hovered, Some(Action::Background | Action::RenameField)) {
             self.clear_selection();
             self.menu = Some(self.background_menu(at));
+        } else if hovered == Some(Action::Place(Place::Trash)) {
+            self.menu = Some(self.trash_menu(at));
         }
     }
 
@@ -2544,7 +2539,7 @@ impl FilesView {
                     self.start_rename(&name.clone());
                 }
             }
-            KEY_DELETE if shift || trash => self.delete_key(),
+            KEY_DELETE if shift || trash => self.delete(&self.targets()),
             KEY_DELETE => {
                 self.move_to_trash(&self.target_paths());
             }
@@ -2605,28 +2600,6 @@ impl FilesView {
         }
         self.keyboard = true;
         self.reveal_row(target);
-    }
-
-    /// The Delete key in the Trash, or with Shift: asks under the cursor's
-    /// row (or first selected row), scrolled into view.
-    fn delete_key(&mut self) {
-        let position = self
-            .cursor
-            .as_deref()
-            .and_then(|name| self.position(name))
-            .or_else(|| {
-                self.shown
-                    .iter()
-                    .position(|&index| self.selected.contains(&self.entries[index].name))
-            });
-        let Some(position) = position else {
-            return;
-        };
-        self.reveal_row(position);
-        let layout = self.layout();
-        let row = layout.row(position, self.scroll_target());
-        let at = (layout.sheet.x() + 44, layout.list.y() + row.bottom() + 4);
-        self.confirm_delete(at);
     }
 }
 

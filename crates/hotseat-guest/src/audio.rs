@@ -3,12 +3,13 @@
 //!
 //! [`AudioPump`] reads raw `s16le` PCM from any [`Read`]: the virtual
 //! speaker's monitor on Linux ([`Speaker`]), a FIFO, or a test's bytes.
-//! Muted, it still reads every chunk, so the stream never backs up, but
-//! encodes none.
+//! It plays each chunk at the [`AudioControl`]'s volume, read afresh for
+//! every chunk. Muted or at zero, it still reads every chunk, so the
+//! stream never backs up, but encodes none.
 
 use std::io::{self, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::encoder::{AUDIO_FRAME_SAMPLES, EncoderPipeline};
@@ -18,22 +19,120 @@ pub const CHUNK_BYTES: usize = AUDIO_FRAME_SAMPLES * 2;
 
 const CHUNK_DURATION: Duration = Duration::from_millis(20);
 
+/// The loudest volume, at which samples pass as they are.
+pub const MAX_VOLUME: u8 = 100;
+
+/// The Seat's sound as the shell sets it, shared with the pump without a
+/// lock: whether it is muted, and its volume from 0 to [`MAX_VOLUME`].
+/// Both live in one byte, so a chunk never reads one changed and the
+/// other not.
+#[derive(Debug)]
+pub struct AudioControl {
+    /// [`MUTED`] or not, with the volume in the bits below it.
+    state: AtomicU8,
+}
+
+/// The bit of [`AudioControl`]'s byte that mutes it, above every volume.
+const MUTED: u8 = 1 << 7;
+const _: () = assert!(MAX_VOLUME < MUTED);
+
+impl Default for AudioControl {
+    fn default() -> Self {
+        Self {
+            state: AtomicU8::new(MAX_VOLUME),
+        }
+    }
+}
+
+impl AudioControl {
+    /// Mutes the sound, or turns it back on, at `volume`, from the next
+    /// chunk on.
+    pub fn set(&self, muted: bool, volume: u8) {
+        let muted = if muted { MUTED } else { 0 };
+        self.state
+            .store(muted | volume.min(MAX_VOLUME), Ordering::Release);
+    }
+
+    /// Whether the sound is muted, and its volume.
+    fn get(&self) -> (bool, u8) {
+        let state = self.state.load(Ordering::Acquire);
+        (state & MUTED != 0, state & !MUTED)
+    }
+
+    /// Whether the sound is muted.
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.get().0
+    }
+
+    /// The volume, from 0 to [`MAX_VOLUME`].
+    #[must_use]
+    pub fn volume(&self) -> u8 {
+        self.get().1
+    }
+
+    /// The gain a chunk is played at now.
+    fn level(&self) -> Level {
+        match self.get() {
+            (true, _) | (false, 0) => Level::Silent,
+            (false, MAX_VOLUME..) => Level::Full,
+            // Perceptual: the square of its share of the loudest.
+            (false, volume) => Level::Scaled(u32::from(volume) * u32::from(volume)),
+        }
+    }
+}
+
+/// The gain a chunk is played at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// Not played: nothing is encoded.
+    Silent,
+    /// As captured.
+    Full,
+    /// Scaled by this many ten-thousandths, fewer than ten thousand.
+    Scaled(u32),
+}
+
+/// `bytes`, `s16le` samples, as samples at `level`; `None` when silent.
+fn samples(bytes: &[u8], level: Level) -> Option<Vec<i16>> {
+    let samples = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|sample| i16::from_le_bytes(*sample));
+    match level {
+        Level::Silent => None,
+        Level::Full => Some(samples.collect()),
+        Level::Scaled(gain) => Some(
+            samples
+                .map(|sample| {
+                    // Rounded to the nearest, halves away from zero; never
+                    // louder than the sample, so it always fits.
+                    let scaled = i64::from(sample) * i64::from(gain);
+                    let rounded = (2 * scaled + scaled.signum() * 10_000) / 20_000;
+                    i16::try_from(rounded).unwrap_or(sample)
+                })
+                .collect(),
+        ),
+    }
+}
+
 /// Moves PCM from a capture stream into the encoder, chunk by chunk.
 #[derive(Debug)]
 pub struct AudioPump {
     encoder: Arc<EncoderPipeline>,
     stop: Arc<AtomicBool>,
-    muted: Arc<AtomicBool>,
+    control: Arc<AudioControl>,
 }
 
 impl AudioPump {
-    /// A pump into `encoder`, silent while `muted` is set.
+    /// A pump into `encoder`, at `control`'s volume.
     #[must_use]
-    pub fn new(encoder: Arc<EncoderPipeline>, muted: Arc<AtomicBool>) -> Self {
+    pub fn new(encoder: Arc<EncoderPipeline>, control: Arc<AudioControl>) -> Self {
         Self {
             encoder,
             stop: Arc::new(AtomicBool::new(false)),
-            muted,
+            control,
         }
     }
 
@@ -44,9 +143,10 @@ impl AudioPump {
     }
 
     /// Reads chunks from `source` until it ends or the pump is stopped,
-    /// submitting each with the time its first sample was captured, unless
-    /// muted. A chunk the encoder has no room for is dropped, leaving a gap
-    /// rather than lag. Returns how many whole chunks were read.
+    /// submitting each at the volume set then, with the time its first
+    /// sample was captured, unless muted or at zero. A chunk the encoder
+    /// has no room for is dropped, leaving a gap rather than lag. Returns
+    /// how many whole chunks were read.
     ///
     /// # Errors
     ///
@@ -59,17 +159,11 @@ impl AudioPump {
                 break;
             }
             chunks += 1;
-            if self.muted.load(Ordering::Acquire) {
+            let Some(pcm) = samples(&bytes, self.control.level()) else {
                 continue;
-            }
+            };
             let now = Instant::now();
             let at = now.checked_sub(CHUNK_DURATION).unwrap_or(now);
-            let pcm = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|sample| i16::from_le_bytes(*sample))
-                .collect();
             // A full queue drops the chunk: the encoder is behind.
             let _ = self.encoder.try_submit_audio_at(pcm, at);
         }
@@ -104,7 +198,7 @@ mod speaker {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use super::AudioPump;
+    use super::{AudioControl, AudioPump};
     use crate::encoder::EncoderPipeline;
     use crate::init::{OwnedChild, SeatUser};
 
@@ -120,8 +214,8 @@ mod speaker {
     type Children = Mutex<Vec<OwnedChild>>;
 
     /// A virtual speaker: a `PulseAudio` server with one null sink, whose
-    /// monitor `parec` captures into an [`AudioPump`], silent while its
-    /// mute flag is set. Dropping it stops both.
+    /// monitor `parec` captures into an [`AudioPump`], at its
+    /// [`AudioControl`]'s volume. Dropping it stops both.
     #[derive(Debug)]
     pub struct Speaker {
         stop: Arc<AtomicBool>,
@@ -137,18 +231,18 @@ mod speaker {
             format!("unix:{}", socket(runtime_dir).display())
         }
 
-        /// Starts the speaker on its own thread, silent while `muted` is
-        /// set. When `pulseaudio` or `parec` is missing, it logs that and
+        /// Starts the speaker on its own thread, at `control`'s volume.
+        /// When `pulseaudio` or `parec` is missing, it logs that and
         /// the Seat stays silent.
         #[must_use]
         pub fn start(
             encoder: Arc<EncoderPipeline>,
-            muted: Arc<AtomicBool>,
+            control: Arc<AudioControl>,
             runtime_dir: &Path,
             home: &Path,
             user: Option<SeatUser>,
         ) -> Self {
-            let pump = AudioPump::new(encoder, muted);
+            let pump = AudioPump::new(encoder, control);
             let stop = pump.stop_flag();
             let children = Arc::new(Mutex::new(Vec::new()));
             let spawned = Arc::clone(&children);
@@ -361,7 +455,7 @@ mod tests {
 
     fn pump() -> (AudioPump, Receiver<StreamFrame>) {
         let (pipeline, output) = EncoderPipeline::spawn(Instant::now()).expect("encoder");
-        let pump = AudioPump::new(Arc::new(pipeline), Arc::new(AtomicBool::new(false)));
+        let pump = AudioPump::new(Arc::new(pipeline), Arc::default());
         (pump, output)
     }
 
@@ -401,21 +495,49 @@ mod tests {
     }
 
     #[test]
-    fn a_muted_pump_reads_every_chunk_but_encodes_none_until_unmuted() {
+    fn a_muted_or_silent_pump_reads_every_chunk_but_encodes_none_until_heard() {
         let (pipeline, output) = EncoderPipeline::spawn(Instant::now()).expect("encoder");
-        let muted = Arc::new(AtomicBool::new(true));
-        let pump = AudioPump::new(Arc::new(pipeline), Arc::clone(&muted));
-        let chunks = (0..4).map(tone_chunk).collect();
-        assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 4, "drained");
-        assert!(
-            output.recv_timeout(Duration::from_millis(200)).is_err(),
-            "nothing encoded"
-        );
+        let control = Arc::new(AudioControl::default());
+        let pump = AudioPump::new(Arc::new(pipeline), Arc::clone(&control));
+        for (muted, volume) in [(true, MAX_VOLUME), (false, 0)] {
+            control.set(muted, volume);
+            let chunks = (0..4).map(tone_chunk).collect();
+            assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 4, "drained");
+            assert!(
+                output.recv_timeout(Duration::from_millis(200)).is_err(),
+                "nothing encoded muted {muted} at {volume}"
+            );
+        }
 
-        muted.store(false, Ordering::Release);
+        control.set(false, 40);
         let chunks = (0..3).map(tone_chunk).collect();
         assert_eq!(pump.run(Paced { chunks }).expect("pumps"), 3);
         assert_eq!(audio_frames(&output, 3).len(), 3);
+    }
+
+    #[test]
+    fn the_volume_scales_samples_by_its_square_and_full_passes_them_as_they_are() {
+        let bytes: Vec<u8> = [10_000_i16, -10_000, i16::MAX, i16::MIN, 1, 0]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let at = |volume: u8| {
+            let control = AudioControl::default();
+            control.set(false, volume);
+            samples(&bytes, control.level())
+        };
+        assert_eq!(
+            at(MAX_VOLUME),
+            Some(vec![10_000, -10_000, i16::MAX, i16::MIN, 1, 0])
+        );
+        // Half the volume is a quarter of the amplitude, rounded.
+        assert_eq!(at(50), Some(vec![2_500, -2_500, 8_192, -8_192, 0, 0]));
+        assert_eq!(at(10), Some(vec![100, -100, 328, -328, 0, 0]));
+        assert_eq!(at(0), None);
+        let control = AudioControl::default();
+        control.set(true, 80);
+        assert_eq!(samples(&bytes, control.level()), None);
+        assert_eq!(control.volume(), 80, "muting keeps the volume");
     }
 
     #[test]

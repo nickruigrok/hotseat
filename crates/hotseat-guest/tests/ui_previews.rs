@@ -771,6 +771,96 @@ fn desktop_properties(scheme: ColorScheme) -> Pixmap {
     render_all(&wm)
 }
 
+/// The taskbar with Hotseat's own apps pinned, and the Start menu open on
+/// them, each on its own icon.
+fn start_menu_icons(scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    wm.set_apps(vec![
+        app("hotseat-files", "Files", "Your files folder"),
+        app("hotseat-image", "Image Viewer", "View pictures"),
+        app("hotseat-editor", "Text Editor", "Edit text and code"),
+        app(
+            "hotseat-monitor",
+            "Activity Monitor",
+            "CPU, memory and apps",
+        ),
+        app("hotseat-settings", "Settings", "Appearance and system"),
+        app("foot", "Terminal", "A command line"),
+        app("chromium", "Chromium", "Browse the web"),
+    ]);
+    wm.set_desktop_layout(DesktopLayout {
+        slots: std::collections::BTreeMap::new(),
+        pinned_apps: [
+            "hotseat-image",
+            "hotseat-editor",
+            "hotseat-monitor",
+            "hotseat-settings",
+            "foot",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    });
+    let launcher = wm.taskbar_layout().expect("taskbar").launcher;
+    click(&mut wm, launcher, MouseButton::Left, Instant::now());
+    assert!(wm.launcher_menu().is_some(), "the Start menu is open");
+    wm.finish_animations();
+    render_all(&wm)
+}
+
+/// The audio button clicked: its volume popover open over the taskbar at
+/// two thirds, the pointer on the slider's thumb.
+fn volume_popover(scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    let now = Instant::now();
+    let audio = wm
+        .taskbar_layout()
+        .and_then(|layout| layout.audio)
+        .expect("the audio button");
+    click(&mut wm, audio, MouseButton::Left, now);
+    let layout = wm.volume_layout().expect("the volume popover is open");
+    let track = layout.track;
+    let at = Rect::new_clamped(
+        track.x() + track.width() * 2 / 3,
+        track.y(),
+        1,
+        track.height(),
+    );
+    click(&mut wm, at, MouseButton::Left, now);
+    assert!((60..=70).contains(&wm.volume()), "about two thirds");
+    wm.finish_animations();
+    render_all(&wm)
+}
+
+/// Quick Look on the landscape, floating over the windows in the middle
+/// of the work area, with no button of its own on the taskbar.
+fn quick_look_floating(samples: &Samples, scheme: ColorScheme) -> Pixmap {
+    let mut wm = taskbar_desk(scheme);
+    let id = wm.add_window("Lakeside.png");
+    wm.set_app_id(id, preview_app::APP_ID);
+    let window = wm.window(id).expect("Quick Look");
+    assert!(window.is_panel(), "floating");
+    let client = wm.client_rect(window);
+    let side = |pixels: i32| u32::try_from(pixels).expect("on screen");
+    let (width, height) = (side(client.width()), side(client.height()));
+    let mut look = QuickLook::new(
+        ShellLink::offline(info(scheme)),
+        samples.path("Lakeside.png"),
+    );
+    let mut pixmap = Pixmap::new(width, height).expect("pixmap");
+    let mut labels = LabelCache::new(text());
+    look.on_resize(width, height);
+    look.on_focus(true);
+    look.render(&mut pixmap, &mut labels, width, height);
+    wm.commit_client_buffer(id, pixmap, &[]);
+    let pills = wm.taskbar_layout().expect("taskbar").pills;
+    assert!(
+        pills.iter().all(|&(pill, _)| pill != id),
+        "no taskbar button"
+    );
+    wm.finish_animations();
+    render_all(&wm)
+}
+
 /// The clock clicked: the Control Center open on this month, the pointer
 /// on its Screenshot button.
 fn control_center(scheme: ColorScheme) -> Pixmap {
@@ -1164,6 +1254,15 @@ fn render_ui_previews() {
         previews.push((
             format!("screenshot-region-{name}.png"),
             screenshot_region(scheme),
+        ));
+        previews.push((
+            format!("start-menu-icons-{name}.png"),
+            start_menu_icons(scheme),
+        ));
+        previews.push((format!("volume-popover-{name}.png"), volume_popover(scheme)));
+        previews.push((
+            format!("quicklook-floating-{name}.png"),
+            quick_look_floating(&Samples::new(), scheme),
         ));
         previews.extend(app_previews(scheme, name));
         for (file, pixmap) in previews {

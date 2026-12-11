@@ -35,7 +35,6 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -70,6 +69,7 @@ pub(crate) use self::x11::MAX_X11_WINDOWS;
 pub(crate) use self::x11::{X11Properties, X11Request};
 use crate::a11y::A11yWindow;
 use crate::apps::{AppEntry, AppSources, SourcesStamp};
+use crate::audio::AudioControl;
 use crate::calendar;
 use crate::damage::Rect;
 use crate::encoder::{EncodeError, EncoderPipeline, VideoFrame, encode_webp};
@@ -386,8 +386,8 @@ pub struct Compositor {
     /// The cut being pasted on the desktop, until it is: pasting it again
     /// meanwhile would find its files gone.
     pasting_cut: Option<Vec<PathBuf>>,
-    /// Whether the Seat's sound is muted, as the speaker reads it.
-    muted: Arc<AtomicBool>,
+    /// The Seat's sound as the shell sets it, which the speaker reads.
+    audio: Arc<AudioControl>,
 }
 
 impl fmt::Debug for Compositor {
@@ -453,7 +453,7 @@ impl Compositor {
             theme_choice: None,
             desktop_jobs: None,
             pasting_cut: None,
-            muted: Arc::new(AtomicBool::new(false)),
+            audio: Arc::default(),
         };
         compositor.tick_clock();
         Ok(compositor)
@@ -758,11 +758,11 @@ impl Compositor {
             .map(|(properties, _)| properties)
     }
 
-    /// Whether the Seat's sound is muted, which the Control Center
-    /// switches: for the speaker to read.
+    /// The Seat's sound, which the taskbar's volume sets: for the speaker
+    /// to read.
     #[must_use]
-    pub fn mute_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.muted)
+    pub fn audio_control(&self) -> Arc<AudioControl> {
+        Arc::clone(&self.audio)
     }
 
     /// What a person last chose of the desktop's look on the desktop
@@ -976,12 +976,10 @@ impl Compositor {
                 })));
             }
             ShellAction::SetColorScheme(scheme) => self.theme_choice = Some(Theme::Mode(scheme)),
-            ShellAction::SetMuted(muted) => self.muted.store(muted, Ordering::Release),
+            ShellAction::SetAudio { muted, volume } => self.audio.set(muted, volume),
             ShellAction::Screenshot(area) => self.take_screenshot(area),
-            ShellAction::Pointer { .. }
-            | ShellAction::Key { .. }
-            | ShellAction::Close(_)
-            | ShellAction::LaunchApp(_) => {}
+            ShellAction::Close(window) => self.state.close_window(window),
+            ShellAction::Pointer { .. } | ShellAction::Key { .. } | ShellAction::LaunchApp(_) => {}
         }
     }
 
@@ -1443,7 +1441,7 @@ impl Compositor {
         if self.app_sources.is_some() {
             self.watch_apps(Instant::now());
         }
-        // A rename a press elsewhere committed, as the press settles.
+        // What a press set off besides what it did, as the press settles.
         while let Some(action) = self.state.wm.take_deferred_action() {
             self.desktop_action(action);
         }

@@ -30,7 +30,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -61,6 +60,7 @@ use crate::a11y::{
 };
 use crate::apps::AppSources;
 use crate::arbiter::{Arbiter, ArbiterError, ModeTransition};
+use crate::audio::AudioControl;
 use crate::cdp::{self, Browser, DefaultTarget};
 use crate::damage::Rect;
 use crate::egress::{Bridge, Upstream};
@@ -2413,7 +2413,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         ));
     }
 
-    let audio = audio_switch(&encoder, &compositor.mute_flag(), config);
+    let audio = audio_switch(&encoder, &compositor.audio_control(), config);
     let portal = desktop_portal(config, bus.as_ref(), compositor.color_scheme());
     let mut session = Session::new(Arc::new(Arbiter::default()), audio)
         .with_jobs(jobs_out)
@@ -2746,16 +2746,16 @@ fn bind_x11(xwayland: &XWaylandConfig, user: Option<SeatUser>) -> Option<(X11Soc
     }
 }
 
-/// Turns the virtual speaker on and off, silent while `muted` is set: a
-/// no-op where there is none.
+/// Turns the virtual speaker on and off, at `audio`'s volume: a no-op
+/// where there is none.
 #[cfg(target_os = "linux")]
 fn audio_switch(
     encoder: &Arc<EncoderPipeline>,
-    muted: &Arc<AtomicBool>,
+    audio: &Arc<AudioControl>,
     config: &GuestConfig,
 ) -> Box<dyn FnMut(bool)> {
     let encoder = Arc::clone(encoder);
-    let muted = Arc::clone(muted);
+    let audio = Arc::clone(audio);
     let runtime_dir = config.runtime_dir.clone();
     let home = config.home.clone();
     let user = config.user;
@@ -2766,7 +2766,7 @@ fn audio_switch(
         } else if speaker.is_none() {
             speaker = Some(crate::audio::Speaker::start(
                 Arc::clone(&encoder),
-                Arc::clone(&muted),
+                Arc::clone(&audio),
                 &runtime_dir,
                 &home,
                 user,
@@ -2778,7 +2778,7 @@ fn audio_switch(
 #[cfg(not(target_os = "linux"))]
 fn audio_switch(
     _encoder: &Arc<EncoderPipeline>,
-    _muted: &Arc<AtomicBool>,
+    _audio: &Arc<AudioControl>,
     _config: &GuestConfig,
 ) -> Box<dyn FnMut(bool)> {
     Box::new(|on| {
