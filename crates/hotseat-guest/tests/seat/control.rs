@@ -2498,6 +2498,118 @@ fn the_hosts_live_update_holds_over_the_choices_it_overlaps() {
     std::fs::remove_dir_all(&home).expect("cleans up");
 }
 
+/// Locked host settings cannot be overridden over the shell socket or saved
+/// to `settings.json`, while unset fields stay editable; live host updates
+/// can change locked values, flip the mode while keeping locks, and unlock.
+#[test]
+fn locked_host_settings_reject_shell_overrides_and_follow_live_updates() {
+    let host = Theme::Config(Box::new(ThemeConfig {
+        locked: Some(true),
+        mode: Some(ColorScheme::Dark),
+        reduced_motion: Some(true),
+        accent: Some(color("#635BFF")),
+        ..ThemeConfig::default()
+    }));
+    let (mut guest, mut app, home) = personalized(host);
+
+    let initial = app.request(&ShellRequest::GetInfo).expect("info");
+    assert!(initial.locked.mode);
+    assert!(initial.locked.reduced_motion);
+    assert!(initial.locked.accent);
+    assert!(!initial.locked.clock);
+    assert!(!initial.locked.taskbar);
+
+    // Attempt to override locked fields alongside an unlocked `clock: false`.
+    let after = app
+        .request(&ShellRequest::SetTheme {
+            theme: Theme::Config(Box::new(ThemeConfig {
+                locked: Some(false),
+                mode: Some(ColorScheme::Light),
+                reduced_motion: Some(false),
+                accent: Some(color("#E11D48")),
+                clock: Some(false),
+                ..ThemeConfig::default()
+            })),
+        })
+        .expect("answers");
+    let config = shell_ipc::theme_config(&after.theme);
+    assert_eq!(config.mode, Some(ColorScheme::Dark), "mode stays locked");
+    assert_eq!(config.reduced_motion, Some(true), "motion stays locked");
+    assert_eq!(config.accent, Some(color("#635BFF")), "accent stays locked");
+    assert_eq!(config.clock, Some(false), "unlocked clock applies");
+    assert!(after.locked.mode && after.locked.reduced_motion && after.locked.accent);
+    saved_choices(&home, |saved| {
+        saved.contains("clock")
+            && !saved.contains("mode")
+            && !saved.contains("reducedMotion")
+            && !saved.contains("accent")
+            && !saved.contains("locked")
+    });
+
+    // Live `Theme::Mode(Light)` flips mode while preserving existing locks.
+    guest.send(&HostMessage::UpdateSeat {
+        update: UpdateSeatSpec {
+            theme: Some(Theme::Mode(ColorScheme::Light)),
+            ..UpdateSeatSpec::default()
+        },
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let info = app.request(&ShellRequest::GetInfo).expect("info");
+        if info.scheme == ColorScheme::Light {
+            assert!(info.locked.mode, "mode remains locked after live mode flip");
+            assert!(info.locked.reduced_motion);
+            assert!(info.locked.accent);
+            break;
+        }
+        assert!(Instant::now() < deadline, "live mode update never arrived");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Live unlock clears the lock mask and lets the user edit reducedMotion.
+    guest.send(&HostMessage::UpdateSeat {
+        update: UpdateSeatSpec {
+            theme: Some(Theme::Config(Box::new(ThemeConfig {
+                locked: Some(false),
+                mode: Some(ColorScheme::Light),
+                reduced_motion: Some(false),
+                ..ThemeConfig::default()
+            }))),
+            ..UpdateSeatSpec::default()
+        },
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let info = app.request(&ShellRequest::GetInfo).expect("info");
+        if !info.locked.mode && !info.locked.reduced_motion {
+            assert_eq!(
+                shell_ipc::theme_config(&info.theme).reduced_motion,
+                Some(false)
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "live unlock never arrived");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let edited = app
+        .request(&ShellRequest::SetTheme {
+            theme: Theme::Config(Box::new(ThemeConfig {
+                reduced_motion: Some(true),
+                ..ThemeConfig::default()
+            })),
+        })
+        .expect("sets after unlock");
+    assert_eq!(
+        shell_ipc::theme_config(&edited.theme).reduced_motion,
+        Some(true)
+    );
+
+    drop(app);
+    assert!(guest.shut_down().is_ok());
+    std::fs::remove_dir_all(&home).expect("cleans up");
+}
+
 /// Switching to dark in the clock's Control Center is a choice as
 /// Settings makes it: shown at once, and saved for the next boot.
 #[test]

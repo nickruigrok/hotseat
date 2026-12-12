@@ -115,6 +115,12 @@ impl ControlCenter {
     pub const fn hovered(&self) -> Option<ControlPart> {
         self.hovered
     }
+
+    pub(super) fn clear_hovered(&mut self, part: ControlPart) {
+        if self.hovered == Some(part) {
+            self.hovered = None;
+        }
+    }
 }
 
 /// The calendar section of the Control Center, omitted on very short
@@ -390,11 +396,19 @@ impl WindowManager {
         }
     }
 
+    /// The interactive part of the open Control Center under `x`, `y`,
+    /// omitting controls locked by the host.
+    pub(super) fn control_center_part_at(&self, x: i32, y: i32) -> Option<ControlPart> {
+        let part = self.control_center_layout()?.part_at(x, y)?;
+        if part == ControlPart::Appearance && self.locked.mode {
+            return None;
+        }
+        Some(part)
+    }
+
     /// Lights the part under `x`, `y`.
     pub(super) fn hover_control_center(&mut self, x: i32, y: i32) {
-        let hovered = self
-            .control_center_layout()
-            .and_then(|layout| layout.part_at(x, y));
+        let hovered = self.control_center_part_at(x, y);
         if let Some(center) = self.control_center.get_mut()
             && center.hovered != hovered
         {
@@ -415,15 +429,15 @@ impl WindowManager {
         (x, y): (i32, i32),
         button: MouseButton,
     ) -> ControlFlow<Option<ShellAction>> {
-        let Some(layout) = self.control_center_layout() else {
+        if self.control_center_layout().is_none() {
             return ControlFlow::Continue(());
-        };
+        }
         match hit {
             Hit::ControlCenter => {
                 if button != MouseButton::Left {
                     return ControlFlow::Break(None);
                 }
-                ControlFlow::Break(match layout.part_at(x, y) {
+                ControlFlow::Break(match self.control_center_part_at(x, y) {
                     Some(ControlPart::Mute) => self.toggle_mute(),
                     Some(ControlPart::Volume) => {
                         self.drag = Some(Drag::VolumeSlider);
@@ -473,8 +487,7 @@ impl WindowManager {
     ) -> Option<ShellAction> {
         self.damage_control_center();
         self.hover_control_center(x, y);
-        let layout = self.control_center_layout()?;
-        if layout.part_at(x, y) != Some(part) {
+        if self.control_center_part_at(x, y) != Some(part) {
             return None;
         }
         match part {

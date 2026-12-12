@@ -58,6 +58,7 @@ fn info(scheme: ColorScheme) -> ShellInfo {
     ShellInfo {
         theme: Theme::Mode(scheme),
         scheme,
+        locked: hotseat_guest::shell::LockedTheme::default(),
         viewport: Viewport::default(),
         xwayland_active: false,
         files_dir: PathBuf::from("/home/seat"),

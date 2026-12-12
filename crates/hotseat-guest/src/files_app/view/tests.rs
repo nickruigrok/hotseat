@@ -58,6 +58,7 @@ impl Home {
         let info = ShellInfo {
             theme: Theme::Mode(ColorScheme::Light),
             scheme: ColorScheme::Light,
+            locked: crate::shell::LockedTheme::default(),
             viewport: Viewport::default(),
             xwayland_active: false,
             files_dir: self.0.clone(),
@@ -750,6 +751,7 @@ fn desktop(
     let info = ShellInfo {
         theme: Theme::Mode(ColorScheme::Light),
         scheme: ColorScheme::Light,
+        locked: crate::shell::LockedTheme::default(),
         viewport: Viewport::default(),
         xwayland_active: false,
         files_dir: home.files(),
@@ -1584,6 +1586,30 @@ fn a_menu_fades_in_and_fades_out_where_it_was() {
         view.drawn_menu.is_some() && !view.animating(),
         "drawn at rest"
     );
+}
+
+#[test]
+fn reduced_motion_settles_files_scroll_and_menu_without_animating() {
+    let home = Home::new();
+    let names: Vec<String> = (0..40).map(|index| format!("{index:02}.txt")).collect();
+    let made: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut view = home.view(&made);
+    view.style = ShellStyle::resolve(&Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+        reduced_motion: Some(true),
+        ..hotseat_proto::ThemeConfig::default()
+    })));
+
+    assert!(view.on_scroll(0, 200, (0.0, 120.0), true));
+    assert!(!view.animating());
+    assert_eq!(view.scroll.offset(), 120);
+
+    let at = center(&view, row(&view, "00.txt"));
+    right_click(&mut view, at);
+    assert!(!view.animating(), "menu opens without fading");
+    assert!(view.drawn_menu.is_some());
+    key(&mut view, KEY_ESC, 0);
+    assert!(!view.animating(), "menu closes without fading");
+    assert!(view.drawn_menu.is_none());
 }
 
 #[test]

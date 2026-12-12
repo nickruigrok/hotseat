@@ -36,11 +36,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use hotseat_proto::{
-    ActionData, ActionOutcome, BudgetedSender, ByteBudget, ClickAction, ClickTarget, ColorScheme,
-    ControlAction, FileOutcome, GuestMessage, HostMessage, InputEvent, Launch,
-    MAX_CDP_QUEUED_BYTES, MAX_CDP_SESSIONS, MouseButton, Point, RpcError, SeatEvent, SeatMode,
-    StreamFrame, Theme, Viewport, WaitMs, budgeted_queue, charge_evicting, decode_host_message,
-    encode_guest_message, largest_queue,
+    ActionData, ActionOutcome, BudgetedSender, ByteBudget, ClickAction, ClickTarget, ControlAction,
+    FileOutcome, GuestMessage, HostMessage, InputEvent, Launch, MAX_CDP_QUEUED_BYTES,
+    MAX_CDP_SESSIONS, MouseButton, Point, RpcError, SeatEvent, SeatMode, StreamFrame, Theme,
+    Viewport, WaitMs, budgeted_queue, charge_evicting, decode_host_message, encode_guest_message,
+    largest_queue,
 };
 use thiserror::Error;
 #[cfg(target_os = "linux")]
@@ -70,8 +70,8 @@ use crate::init::{self, AppLauncher, AppTimeZone, SeatUser};
 use crate::mime;
 use crate::portal::PortalHandle;
 use crate::profile;
-use crate::shell::DesktopDir;
 use crate::shell::wm::ToastKind;
+use crate::shell::{DesktopDir, LockedTheme};
 use crate::shell_ipc::{self, FileHandler, ShellInfo, ShellRequest, ShellResponse};
 use crate::time_zone::TimeZone;
 use crate::wayland::{
@@ -1315,7 +1315,8 @@ pub struct Session {
     saves: Option<watch::Sender<Option<Theme>>>,
     /// A viewer's move or scroll waiting for the commands queued after it.
     held: HeldInput,
-    /// The desktop portal, which tells apps the desktop's color scheme.
+    /// The desktop portal, which tells apps the desktop's color scheme and
+    /// reduced-motion preference.
     portal: Option<PortalHandle>,
     /// Where the Start menu's apps are read from, for the built-in apps
     /// that start one, and the apps' home.
@@ -1387,36 +1388,39 @@ impl Session {
         self
     }
 
-    /// Tells apps the desktop's color scheme through `portal`, as it
-    /// changes.
+    /// Tells apps the desktop's appearance settings through `portal`, as they
+    /// change.
     #[must_use]
     pub fn with_portal(mut self, portal: Option<PortalHandle>) -> Self {
         self.portal = portal;
         self
     }
 
-    /// Shows the host's theme with the person's choices on top, and tells
-    /// apps its color scheme.
+    /// Shows the host's theme with the person's choices on top, updates which
+    /// controls the host locked, and tells apps its color scheme and motion
+    /// preference.
     fn show_theme(&self, compositor: &mut Compositor) {
-        compositor.set_theme(shell_ipc::personalize(
-            self.host_theme.clone(),
-            self.chosen_theme.as_ref(),
-        ));
+        let effective = shell_ipc::personalize(self.host_theme.clone(), self.chosen_theme.as_ref());
+        let locked = LockedTheme::from_host(&self.host_theme, effective.mode());
+        compositor.set_theme_with_locks(effective, locked);
         if let Some(portal) = &self.portal {
             portal.set_scheme(compositor.color_scheme());
+            portal.set_reduced_motion(compositor.reduced_motion());
         }
     }
 
     /// Adds what a person chose of the desktop's look, `theme`, to their
-    /// earlier choices, keeps and saves them, and shows them.
+    /// earlier choices (dropping any fields locked by the host), keeps and
+    /// saves them, and shows them.
     fn choose_theme(&mut self, compositor: &mut Compositor, theme: &Theme) {
+        let allowed = shell_ipc::allow_choices(&self.host_theme, theme);
         let earlier = self
             .chosen_theme
             .take()
             .unwrap_or_else(|| Theme::Config(Box::default()));
         self.keep_chosen(shell_ipc::chosen(&shell_ipc::personalize(
             earlier,
-            Some(theme),
+            Some(&allowed),
         )));
         self.show_theme(compositor);
     }
@@ -1434,6 +1438,7 @@ impl Session {
         let theme = compositor.theme().clone();
         ShellInfo {
             scheme: theme.mode(),
+            locked: compositor.locked(),
             theme,
             viewport: compositor.viewport(),
             xwayland_active: compositor.xwayland_active(),
@@ -2536,7 +2541,7 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
     }
 
     let audio = audio_switch(&encoder, &compositor.audio_control(), config);
-    let portal = desktop_portal(config, bus.as_ref(), compositor.color_scheme());
+    let portal = desktop_portal(config, bus.as_ref(), &compositor);
     let mut session = Session::new(Arc::new(Arbiter::default()), audio)
         .with_jobs(jobs_out)
         .with_a11y(config.a11y_backend())
@@ -2661,17 +2666,21 @@ fn bind_shell(config: &GuestConfig) -> io::Result<(watch::Sender<Option<Theme>>,
     ))
 }
 
-/// The desktop portal, which apps read the color scheme from, on the
-/// apps' session `bus` when there is one.
+/// The desktop portal, which apps read the color scheme and reduced-motion
+/// preference from, on the apps' session `bus` when there is one.
 fn desktop_portal(
     config: &GuestConfig,
     bus: Option<&init::SessionBus>,
-    scheme: ColorScheme,
+    compositor: &Compositor,
 ) -> Option<PortalHandle> {
     bus?;
-    PortalHandle::start(config.runtime_dir.join(init::SESSION_BUS), scheme)
-        .inspect_err(|error| tracing::warn!(%error, "the desktop portal didn't start"))
-        .ok()
+    PortalHandle::start(
+        config.runtime_dir.join(init::SESSION_BUS),
+        compositor.color_scheme(),
+        compositor.reduced_motion(),
+    )
+    .inspect_err(|error| tracing::warn!(%error, "the desktop portal didn't start"))
+    .ok()
 }
 
 /// The apps' session bus, if the Seat has a `dbus-daemon` and it starts.

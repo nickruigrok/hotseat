@@ -1828,6 +1828,19 @@ impl Compositor {
         self.state.wm.style().scheme
     }
 
+    /// Whether the desktop's theme reduces motion.
+    #[must_use]
+    pub fn reduced_motion(&self) -> bool {
+        self.state.wm.style().reduced_motion
+    }
+
+    /// Which desktop and appearance settings the host locked for the active
+    /// color scheme.
+    #[must_use]
+    pub const fn locked(&self) -> crate::shell::LockedTheme {
+        self.state.wm.locked()
+    }
+
     /// Whether an X server runs for X11 apps right now.
     #[must_use]
     pub const fn xwayland_active(&self) -> bool {
@@ -1998,15 +2011,28 @@ impl Compositor {
     /// built-in ones restyle, unless only the wallpaper changed, which no
     /// app draws.
     pub fn set_theme(&mut self, theme: Theme) {
+        let mut updated = self.state.wm.theme().clone();
+        updated.apply_update(theme);
+        let locked = crate::shell::LockedTheme::from_host(&updated, updated.mode());
+        self.set_theme_with_locks(updated, locked);
+    }
+
+    /// Switches the shell's theme and host lock mask live. Apps are configured
+    /// again so built-in ones restyle or update disabled controls whenever
+    /// anything beyond wallpaper changed.
+    pub fn set_theme_with_locks(&mut self, theme: Theme, locked: crate::shell::LockedTheme) {
         let before = self.state.wm.style().clone();
+        let before_locked = self.state.wm.locked();
         self.state.wm.set_theme(theme);
+        self.state.wm.set_locked(locked);
         self.state.wm_has_damage = true;
         let after = self.state.wm.style();
-        let restyled = *after
-            != ShellStyle {
-                wallpaper: after.wallpaper.clone(),
-                ..before
-            };
+        let restyled = locked != before_locked
+            || *after
+                != ShellStyle {
+                    wallpaper: after.wallpaper.clone(),
+                    ..before
+                };
         self.state.sync_windows_inner(restyled);
     }
 

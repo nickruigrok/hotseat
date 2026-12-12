@@ -71,6 +71,7 @@ use crate::apps::Removal;
 use crate::init::SeatUser;
 pub use crate::mime::FileHandler;
 use crate::open::WebUrl;
+use crate::shell::LockedTheme;
 use crate::shell::text::MAX_LABEL_BYTES;
 
 /// The socket's name in the runtime directory.
@@ -229,6 +230,9 @@ pub struct ShellInfo {
     pub theme: Theme,
     /// Light or dark, as the theme resolves.
     pub scheme: ColorScheme,
+    /// Which controls the host locked for the active color scheme.
+    #[serde(default)]
+    pub locked: LockedTheme,
     /// The screen.
     pub viewport: Viewport,
     /// Whether an X server runs for X11 apps right now.
@@ -264,21 +268,36 @@ pub fn theme_config(theme: &Theme) -> ThemeConfig {
 }
 
 /// `host`'s theme with the appearance a person chose in Settings, saved
-/// as `saved`, on top (see the module's precedence). From an empty `host`,
-/// it is what of `saved` a person may choose.
+/// as `saved`, on top (see the module's precedence). When `host` sets
+/// `locked: true`, any field explicitly configured in `host` is kept and
+/// cannot be overridden by `saved`. From an empty `host`, it is what of
+/// `saved` a person may choose.
 #[must_use]
 pub fn personalize(host: Theme, saved: Option<&Theme>) -> Theme {
+    fn take<T>(host_slot: &mut Option<T>, saved_slot: Option<T>, locked: bool) {
+        if !(locked && host_slot.is_some()) {
+            *host_slot = saved_slot.or(host_slot.take());
+        }
+    }
     let Some(saved) = saved else {
         return host;
     };
     let saved = theme_config(saved);
     let mut config = theme_config(&host);
-    config.mode = saved.mode.or(config.mode);
-    config.taskbar = saved.taskbar.or(config.taskbar);
-    config.window_controls = saved.window_controls.or(config.window_controls);
-    config.clock = saved.clock.or(config.clock);
-    config.radius = saved.radius.or(config.radius);
-    config.accent = saved.accent.or(config.accent);
+    let locked = config.locked == Some(true);
+    take(&mut config.mode, saved.mode, locked);
+    take(&mut config.taskbar, saved.taskbar, locked);
+    take(&mut config.window_controls, saved.window_controls, locked);
+    take(&mut config.clock, saved.clock, locked);
+    take(&mut config.reduced_motion, saved.reduced_motion, locked);
+    take(&mut config.radius, saved.radius, locked);
+    let host_shared_accent = locked && config.accent.is_some();
+    let both_accents_locked = locked
+        && config.light.as_ref().is_some_and(|p| p.accent.is_some())
+        && config.dark.as_ref().is_some_and(|p| p.accent.is_some());
+    if !(host_shared_accent || both_accents_locked) {
+        config.accent = saved.accent.or(config.accent);
+    }
     for (palette, chosen) in [
         (&mut config.light, saved.light),
         (&mut config.dark, saved.dark),
@@ -287,10 +306,66 @@ pub fn personalize(host: Theme, saved: Option<&Theme>) -> Theme {
             continue;
         };
         let palette = palette.get_or_insert_with(ThemePalette::default);
-        palette.accent = chosen.accent.or(palette.accent.take());
-        palette.wallpaper = chosen.wallpaper.or(palette.wallpaper.take());
+        if !(host_shared_accent || locked && palette.accent.is_some()) {
+            palette.accent = chosen.accent.or(palette.accent.take());
+        }
+        if !(locked && palette.wallpaper.is_some()) {
+            palette.wallpaper = chosen.wallpaper.or(palette.wallpaper.take());
+        }
     }
     Theme::Config(Box::new(config))
+}
+
+/// Drops fields from `choices` that `host` explicitly locked, keeping only
+/// what a person is allowed to set so locked edits are never saved.
+#[must_use]
+pub fn allow_choices(host: &Theme, choices: &Theme) -> Theme {
+    let mut choices = theme_config(&chosen(choices));
+    let Theme::Config(host) = host else {
+        return Theme::Config(Box::new(choices));
+    };
+    if host.locked != Some(true) {
+        return Theme::Config(Box::new(choices));
+    }
+    if host.mode.is_some() {
+        choices.mode = None;
+    }
+    if host.taskbar.is_some() {
+        choices.taskbar = None;
+    }
+    if host.window_controls.is_some() {
+        choices.window_controls = None;
+    }
+    if host.clock.is_some() {
+        choices.clock = None;
+    }
+    if host.reduced_motion.is_some() {
+        choices.reduced_motion = None;
+    }
+    if host.radius.is_some() {
+        choices.radius = None;
+    }
+    let host_shared_accent = host.accent.is_some();
+    let both_accents_locked = host.light.as_ref().is_some_and(|p| p.accent.is_some())
+        && host.dark.as_ref().is_some_and(|p| p.accent.is_some());
+    if host_shared_accent || both_accents_locked {
+        choices.accent = None;
+    }
+    for (palette, host_palette) in [
+        (&mut choices.light, host.light.as_ref()),
+        (&mut choices.dark, host.dark.as_ref()),
+    ] {
+        let Some(palette) = palette else {
+            continue;
+        };
+        if host_shared_accent || host_palette.is_some_and(|p| p.accent.is_some()) {
+            palette.accent = None;
+        }
+        if host_palette.is_some_and(|p| p.wallpaper.is_some()) {
+            palette.wallpaper = None;
+        }
+    }
+    Theme::Config(Box::new(choices))
 }
 
 /// What a person may choose of `theme`, without the host's own fields.
@@ -314,6 +389,7 @@ pub fn yield_to_host(chosen: &Theme, update: &Theme) -> Theme {
     yield_to(&mut chosen.taskbar, update.taskbar.as_ref());
     yield_to(&mut chosen.window_controls, update.window_controls.as_ref());
     yield_to(&mut chosen.clock, update.clock.as_ref());
+    yield_to(&mut chosen.reduced_motion, update.reduced_motion.as_ref());
     yield_to(&mut chosen.radius, update.radius.as_ref());
     yield_to(&mut chosen.accent, update.accent.as_ref());
     for (palette, host) in [
@@ -882,6 +958,7 @@ mod tests {
             mode: Some(ColorScheme::Dark),
             chrome: Some(WindowChrome::Windowed),
             taskbar: Some(TaskbarPosition::Bottom),
+            reduced_motion: Some(true),
             dark: Some(ThemePalette {
                 wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Arcs)),
                 ..ThemePalette::default()
@@ -895,11 +972,164 @@ mod tests {
         let merged = theme_config(&personalize(host, Some(&saved)));
         assert_eq!(merged.mode, Some(ColorScheme::Dark));
         assert_eq!(merged.taskbar, Some(TaskbarPosition::Bottom));
+        assert_eq!(merged.reduced_motion, Some(true));
         assert_eq!(merged.chrome, Some(WindowChrome::Borderless));
         assert_eq!(merged.font.as_deref(), Some("Inter"));
         assert_eq!(
             merged.dark.and_then(|palette| palette.wallpaper),
             Some(Wallpaper::Preset(WallpaperPreset::Arcs))
+        );
+    }
+
+    #[test]
+    fn locked_host_fields_cannot_be_overridden_while_unset_fields_stay_editable() {
+        let host = Theme::Config(Box::new(ThemeConfig {
+            locked: Some(true),
+            mode: Some(ColorScheme::Dark),
+            reduced_motion: Some(true),
+            accent: Some("#635BFF".parse().expect("hex")),
+            dark: Some(ThemePalette {
+                wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Dunes)),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+        let attempt = Theme::Config(Box::new(ThemeConfig {
+            locked: Some(false),
+            mode: Some(ColorScheme::Light),
+            reduced_motion: Some(false),
+            clock: Some(false),
+            taskbar: Some(TaskbarPosition::Top),
+            accent: Some("#E11D48".parse().expect("hex")),
+            dark: Some(ThemePalette {
+                accent: Some("#E11D48".parse().expect("hex")),
+                wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Arcs)),
+                ..ThemePalette::default()
+            }),
+            light: Some(ThemePalette {
+                wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Mesh)),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+
+        // Guests can never clear or set `locked` through chosen/settings.json.
+        assert_eq!(theme_config(&chosen(&attempt)).locked, None);
+
+        // `allow_choices` drops locked fields and keeps only editable ones.
+        let allowed = theme_config(&allow_choices(&host, &attempt));
+        assert_eq!(allowed.mode, None);
+        assert_eq!(allowed.reduced_motion, None);
+        assert_eq!(allowed.accent, None);
+        assert_eq!(allowed.clock, Some(false));
+        assert_eq!(allowed.taskbar, Some(TaskbarPosition::Top));
+        assert_eq!(allowed.dark.as_ref().and_then(|p| p.accent.as_ref()), None);
+        assert_eq!(
+            allowed.dark.as_ref().and_then(|p| p.wallpaper.as_ref()),
+            None
+        );
+        assert_eq!(
+            allowed.light.as_ref().and_then(|p| p.wallpaper.as_ref()),
+            Some(&Wallpaper::Preset(WallpaperPreset::Mesh))
+        );
+
+        // Even an unvalidated `saved` theme cannot override locked host fields.
+        let merged = theme_config(&personalize(host, Some(&attempt)));
+        assert_eq!(merged.locked, Some(true));
+        assert_eq!(merged.mode, Some(ColorScheme::Dark));
+        assert_eq!(merged.reduced_motion, Some(true));
+        assert_eq!(
+            merged.accent.as_ref().map(hotseat_proto::HexColor::as_str),
+            Some("#635BFF")
+        );
+        assert_eq!(merged.clock, Some(false));
+        assert_eq!(merged.taskbar, Some(TaskbarPosition::Top));
+        assert_eq!(
+            merged.dark.as_ref().and_then(|p| p.wallpaper.as_ref()),
+            Some(&Wallpaper::Preset(WallpaperPreset::Dunes))
+        );
+        assert_eq!(merged.dark.as_ref().and_then(|p| p.accent.as_ref()), None);
+    }
+
+    #[test]
+    fn single_scheme_accent_lock_leaves_other_scheme_editable() {
+        // Single-scheme accent lock (only `dark.accent` set): drops
+        // `dark.accent`, keeps `light.accent` and shared `accent` so light
+        // mode stays customizable while `dark.accent` remains protected.
+        let dark_only_host = Theme::Config(Box::new(ThemeConfig {
+            locked: Some(true),
+            dark: Some(ThemePalette {
+                accent: Some("#818CF8".parse().expect("hex")),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+        let accent_edit = Theme::Config(Box::new(ThemeConfig {
+            accent: Some("#E11D48".parse().expect("hex")),
+            light: Some(ThemePalette {
+                accent: Some("#E11D48".parse().expect("hex")),
+                ..ThemePalette::default()
+            }),
+            dark: Some(ThemePalette {
+                accent: Some("#E11D48".parse().expect("hex")),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+        let allowed_single = theme_config(&allow_choices(&dark_only_host, &accent_edit));
+        assert_eq!(
+            allowed_single
+                .accent
+                .as_ref()
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#E11D48")
+        );
+        assert_eq!(
+            allowed_single.dark.as_ref().and_then(|p| p.accent.as_ref()),
+            None
+        );
+        assert_eq!(
+            allowed_single
+                .light
+                .as_ref()
+                .and_then(|p| p.accent.as_ref())
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#E11D48")
+        );
+        let shared_only = Theme::Config(Box::new(ThemeConfig {
+            accent: Some("#E11D48".parse().expect("hex")),
+            ..ThemeConfig::default()
+        }));
+        let merged = personalize(dark_only_host, Some(&shared_only));
+        let merged_cfg = theme_config(&merged);
+        assert_eq!(
+            merged_cfg
+                .accent
+                .as_ref()
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#E11D48")
+        );
+        assert_eq!(
+            merged_cfg
+                .dark
+                .as_ref()
+                .and_then(|p| p.accent.as_ref())
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#818CF8")
+        );
+        // Resolved styles use the user's accent in light mode and the host's
+        // locked accent in dark mode.
+        let mut dark_resolved = merged.clone();
+        dark_resolved.apply_update(Theme::Mode(ColorScheme::Dark));
+        assert_eq!(
+            crate::shell::ShellStyle::resolve(&merged).palette.accent,
+            crate::ui::draw::rgb(0xE1, 0x1D, 0x48)
+        );
+        assert_eq!(
+            crate::shell::ShellStyle::resolve(&dark_resolved)
+                .palette
+                .accent,
+            crate::ui::draw::rgb(0x81, 0x8C, 0xF8)
         );
     }
 
@@ -919,6 +1149,7 @@ mod tests {
         let person = Theme::Config(Box::new(ThemeConfig {
             mode: Some(ColorScheme::Dark),
             clock: Some(false),
+            reduced_motion: Some(true),
             accent: rose.clone(),
             light: Some(palette.clone()),
             dark: Some(palette),
@@ -927,9 +1158,11 @@ mod tests {
         let flipped = theme_config(&yield_to_host(&person, &Theme::Mode(ColorScheme::Light)));
         assert_eq!(flipped.mode, None);
         assert_eq!(flipped.clock, Some(false));
+        assert_eq!(flipped.reduced_motion, Some(true));
 
         let update = Theme::Config(Box::new(ThemeConfig {
             accent: Some("#445566".parse().expect("a color")),
+            reduced_motion: Some(false),
             dark: Some(ThemePalette {
                 wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Dunes)),
                 ..ThemePalette::default()
@@ -939,6 +1172,7 @@ mod tests {
         let kept = theme_config(&yield_to_host(&person, &update));
         assert_eq!(kept.mode, Some(ColorScheme::Dark));
         assert_eq!(kept.accent, None);
+        assert_eq!(kept.reduced_motion, None);
         let (light, dark) = (kept.light.expect("light"), kept.dark.expect("dark"));
         assert_eq!(
             (light.accent, dark.accent),
@@ -1097,6 +1331,7 @@ mod tests {
         ShellInfo {
             theme: Theme::default(),
             scheme: ColorScheme::Light,
+            locked: LockedTheme::default(),
             viewport: Viewport::default(),
             xwayland_active: false,
             files_dir: PathBuf::from("/home/seat"),

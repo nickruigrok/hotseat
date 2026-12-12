@@ -1510,7 +1510,8 @@ impl FilesView {
             return;
         };
         let target = to_f32(target).clamp(0.0, self.max_scroll());
-        self.scroll.scroll_to(target, Instant::now());
+        self.scroll
+            .scroll(target, Instant::now(), !self.style.reduced_motion);
     }
 
     /// Where the list is scrolling to, in whole pixels.
@@ -1703,6 +1704,9 @@ impl FilesView {
         };
         let changed = info != self.info;
         self.style = ShellStyle::resolve(&info.theme);
+        if self.style.reduced_motion {
+            self.finish_animations();
+        }
         self.info = info;
         changed
     }
@@ -3464,7 +3468,8 @@ impl AppView for FilesView {
             return true;
         }
         let target = (self.scroll.target() + delta).clamp(0.0, self.max_scroll());
-        self.scroll.scroll(target, Instant::now(), smooth)
+        self.scroll
+            .scroll(target, Instant::now(), smooth && !self.style.reduced_motion)
     }
 
     fn on_paste(&mut self, text: &str) -> bool {
@@ -3785,7 +3790,11 @@ impl FilesView {
         now: Instant,
     ) {
         let target = if self.menu.is_some() { 1.0 } else { 0.0 };
-        self.menu_shown.retarget(target, now, FAST);
+        if self.style.reduced_motion {
+            self.menu_shown = Tween::settled(target);
+        } else {
+            self.menu_shown.retarget(target, now, FAST);
+        }
         let shown = self.menu_shown.value(now);
         if let Some(menu) = &self.menu {
             self.drawn_menu = Some(menu.clone());

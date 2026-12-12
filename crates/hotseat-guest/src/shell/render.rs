@@ -448,6 +448,28 @@ impl ShellRenderer {
         let same_size = |cached: &CachedWallpaper| {
             cached.key.0 == key.0 && cached.key.1 == key.1 && cached.key.6 == key.6
         };
+        if wm.style().reduced_motion {
+            let mut changed = self.prev_wallpaper.take().is_some();
+            if self
+                .wallpaper
+                .as_ref()
+                .is_some_and(|cached| same_size(cached) && cached.key != key)
+            {
+                self.wallpaper = None;
+                changed = true;
+            }
+            if self.accent.value(now) != wm.style().palette.accent || self.accent.is_active(now) {
+                self.accent = ColorFade::settled(wm.style().palette.accent);
+                changed = true;
+            }
+            let redraw = changed || self.animating;
+            self.animating = false;
+            if redraw {
+                self.glass = PopupGlass::default();
+            }
+            let (width, height) = wm.size();
+            return redraw.then(|| Rect::new_clamped(0, 0, width, height));
+        }
         self.prev_wallpaper = self
             .prev_wallpaper
             .take()
@@ -4284,5 +4306,74 @@ mod tests {
             pixel(frame, look_rect.x() + 10, look_rect.y() + 10).demultiply(),
             panel_color
         );
+    }
+
+    #[test]
+    fn reduced_motion_switches_wallpaper_and_accent_in_one_frame() {
+        let reduced = |mode: ColorScheme, accent: &str| {
+            Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+                mode: Some(mode),
+                accent: Some(accent.parse().expect("hex")),
+                reduced_motion: Some(true),
+                ..hotseat_proto::ThemeConfig::default()
+            }))
+        };
+        let mut wm = WindowManager::new(
+            320,
+            240,
+            reduced(ColorScheme::Light, "#2563EB"),
+            SeatMode::Human,
+        );
+        let mut renderer = ShellRenderer::with_text(&wm, TextRenderer::bitmap()).expect("renderer");
+        let start = Instant::now();
+        renderer.tick(&wm, start);
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, 320, 240)]);
+        assert!(!renderer.has_active_animations());
+
+        wm.set_theme(reduced(ColorScheme::Dark, "#E11D48"));
+        assert!(
+            renderer
+                .tick(&wm, start + Duration::from_millis(16))
+                .is_some(),
+            "redraws once for the new wallpaper and accent"
+        );
+        assert!(!renderer.has_active_animations());
+        assert!(renderer.prev_wallpaper.is_none());
+        assert_eq!(
+            renderer.tick(&wm, start + Duration::from_millis(32)),
+            None,
+            "idle on the next tick"
+        );
+
+        // Turning reduced motion off resumes crossfades, and turning it back on
+        // mid-fade immediately drops the crossfade and settles in one redraw.
+        wm.set_theme(Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+            mode: Some(ColorScheme::Light),
+            accent: Some("#2563EB".parse().expect("hex")),
+            reduced_motion: Some(false),
+            ..hotseat_proto::ThemeConfig::default()
+        })));
+        let t_fade = start + Duration::from_millis(48);
+        assert!(renderer.tick(&wm, t_fade).is_some());
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, 320, 240)]);
+        wm.set_theme(Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+            mode: Some(ColorScheme::Dark),
+            accent: Some("#E11D48".parse().expect("hex")),
+            reduced_motion: Some(false),
+            ..hotseat_proto::ThemeConfig::default()
+        })));
+        let t_mid = t_fade + Duration::from_millis(16);
+        assert!(renderer.tick(&wm, t_mid).is_some());
+        assert!(renderer.has_active_animations(), "crossfade running");
+
+        wm.set_theme(reduced(ColorScheme::Dark, "#E11D48"));
+        assert!(
+            renderer
+                .tick(&wm, t_mid + Duration::from_millis(16))
+                .is_some()
+        );
+        assert!(!renderer.has_active_animations());
+        assert!(renderer.prev_wallpaper.is_none());
+        assert_eq!(renderer.tick(&wm, t_mid + Duration::from_millis(32)), None);
     }
 }

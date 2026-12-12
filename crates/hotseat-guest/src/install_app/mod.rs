@@ -418,9 +418,12 @@ impl Installer {
         if matches!(self.stage, Stage::Working(_)) {
             let track_y = buttons_y + (CONTROL_HEIGHT - PROGRESS_HEIGHT) / 2;
             let track = Rect::new_clamped(left, track_y, room, PROGRESS_HEIGHT);
-            let phase = self
-                .working_since
-                .map_or(0.28, |since| progress_phase(since.elapsed()));
+            let phase = if self.link.reduced_motion() {
+                0.5
+            } else {
+                self.working_since
+                    .map_or(0.28, |since| progress_phase(since.elapsed()))
+            };
             ui.progress_bar(track, None, phase);
         } else {
             let mut right = width - PAGE_PADDING;
@@ -633,7 +636,7 @@ impl AppView for Installer {
     }
 
     fn animating(&self) -> bool {
-        matches!(self.stage, Stage::Working(_))
+        !self.link.reduced_motion() && matches!(self.stage, Stage::Working(_))
     }
 
     fn watch_fds(&self) -> Vec<BorrowedFd<'_>> {

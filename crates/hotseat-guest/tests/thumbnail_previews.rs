@@ -358,6 +358,7 @@ impl SampleHome {
         ShellInfo {
             theme: Theme::Mode(scheme),
             scheme,
+            locked: hotseat_guest::shell::LockedTheme::default(),
             viewport: Viewport::default(),
             xwayland_active: false,
             files_dir: self.0.clone(),

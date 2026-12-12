@@ -16,7 +16,7 @@ pub mod wm;
 pub use desktop::{DesktopDir, DesktopItem, DesktopKind};
 pub use render::ShellRenderer;
 pub use text::{TextRenderer, TextStyle};
-pub use theme::{Palette, ShellStyle};
+pub use theme::{LockedTheme, Palette, ShellStyle};
 pub use wm::{
     Horizontal, Hover, Overlay, Placement, ResizeEdges, ShellAction, Switcher, TaskbarLayout,
     TitleButton, Vertical, Window, WindowId, WindowManager,

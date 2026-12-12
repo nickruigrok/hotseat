@@ -1,19 +1,19 @@
 //! The desktop portal's settings on the apps' session bus: the desktop's
-//! light or dark color scheme, and a signal whenever it changes, so the
-//! browser's own look and its pages' `prefers-color-scheme` follow the
-//! desktop's.
+//! light or dark color scheme and reduced-motion preference, with a signal
+//! whenever either changes, so the browser's own look and its pages'
+//! `prefers-color-scheme` and `prefers-reduced-motion` follow the desktop's.
 //!
-//! It serves the scheme twice: as the portal's own
-//! `org.freedesktop.appearance` `color-scheme`, and as GNOME's
-//! `org.gnome.desktop.interface` `color-scheme` and `gtk-theme`, which GTK 3
-//! (and so Chromium) reads through the portal instead when
-//! `GTK_USE_PORTAL=1`. Beside it, GNOME's font and cursor settings, which
-//! never change: GTK 3 reads them through the portal too. A call to any
-//! other interface, such as the file chooser's, is an unknown interface,
-//! so an app falls back to its own.
+//! It serves each preference twice: as the portal's own
+//! `org.freedesktop.appearance` `color-scheme` and `reduced-motion`, and as
+//! GNOME's `org.gnome.desktop.interface` `color-scheme`, `gtk-theme`, and
+//! `enable-animations`, which GTK 3 (and so Chromium) reads through the portal
+//! instead when `GTK_USE_PORTAL=1`. Beside them, GNOME's font and cursor
+//! settings, which never change: GTK 3 reads them through the portal too. A
+//! call to any other interface, such as the file chooser's, is an unknown
+//! interface, so an app falls back to its own.
 //!
 //! It serves on a thread of its own, asleep in `poll` until a call comes
-//! from the bus or the compositor sets another scheme.
+//! from the bus or the compositor changes a setting.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -38,7 +38,9 @@ const PEER: &str = "org.freedesktop.DBus.Peer";
 const APPEARANCE: &str = "org.freedesktop.appearance";
 const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
 const COLOR_SCHEME: &str = "color-scheme";
+const REDUCED_MOTION: &str = "reduced-motion";
 const GTK_THEME: &str = "gtk-theme";
+const ENABLE_ANIMATIONS: &str = "enable-animations";
 const FONT_ANTIALIASING: &str = "font-antialiasing";
 const FONT_HINTING: &str = "font-hinting";
 const FONT_RGBA_ORDER: &str = "font-rgba-order";
@@ -66,6 +68,7 @@ const WRITE_TIME: Duration = Duration::from_secs(2);
 /// A setting's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Value {
+    Bool(bool),
     U32(u32),
     I32(i32),
     Str(&'static str),
@@ -75,6 +78,7 @@ impl Value {
     /// Writes it as a `v`.
     fn write(self, out: &mut Writer) {
         match self {
+            Self::Bool(value) => out.variant("b", |out| out.u32(u32::from(value))),
             Self::U32(value) => out.variant("u", |out| out.u32(value)),
             Self::I32(value) => out.variant("i", |out| out.i32(value)),
             Self::Str(value) => out.variant_string("s", value),
@@ -107,6 +111,23 @@ const fn scheme_settings(dark: bool) -> [Setting; 3] {
     ]
 }
 
+/// The settings that follow whether motion is reduced.
+const fn motion_settings(reduced_motion: bool) -> [Setting; 2] {
+    [
+        // 0 no preference, 1 reduced motion.
+        (
+            APPEARANCE,
+            REDUCED_MOTION,
+            Value::U32(if reduced_motion { 1 } else { 0 }),
+        ),
+        (
+            GNOME_INTERFACE,
+            ENABLE_ANIMATIONS,
+            Value::Bool(!reduced_motion),
+        ),
+    ]
+}
+
 /// How text is drawn and the pointer looks, whatever the scheme:
 /// grayscale antialiasing and slight hinting, as the system's fontconfig
 /// sets, and the image's cursor theme. GTK 3 on Wayland takes these from
@@ -121,14 +142,17 @@ const FIXED_SETTINGS: [Setting; 5] = [
     (GNOME_INTERFACE, CURSOR_SIZE, Value::I32(CURSOR_SIZE_PIXELS)),
 ];
 
-/// Every setting served while the scheme is `dark`, grouped by namespace.
-const fn settings(dark: bool) -> [Setting; 8] {
+/// Every setting served for `dark` and `reduced_motion`, grouped by namespace.
+const fn settings(dark: bool, reduced_motion: bool) -> [Setting; 10] {
     let [appearance, gnome_scheme, gtk_theme] = scheme_settings(dark);
+    let [reduced, enable_animations] = motion_settings(reduced_motion);
     let [antialiasing, hinting, rgba_order, cursor_theme, cursor_size] = FIXED_SETTINGS;
     [
         appearance,
+        reduced,
         gnome_scheme,
         gtk_theme,
+        enable_animations,
         antialiasing,
         hinting,
         rgba_order,
@@ -137,44 +161,55 @@ const fn settings(dark: bool) -> [Setting; 8] {
     ]
 }
 
-/// The value of `namespace`'s `key` while the scheme is `dark`.
-fn setting(dark: bool, namespace: &str, key: &str) -> Option<Value> {
-    settings(dark)
+/// The value of `namespace`'s `key` while `dark` and `reduced_motion` hold.
+fn setting(dark: bool, reduced_motion: bool, namespace: &str, key: &str) -> Option<Value> {
+    settings(dark, reduced_motion)
         .into_iter()
         .find(|(served, name, _)| *served == namespace && *name == key)
         .map(|(_, _, value)| value)
 }
 
+/// The portal's live settings, shared between the compositor and the portal thread.
+#[derive(Debug)]
+struct State {
+    dark: AtomicBool,
+    reduced_motion: AtomicBool,
+}
+
 /// The portal, serving while this is held; dropping it stops the thread.
 #[derive(Debug)]
 pub struct PortalHandle {
-    dark: Arc<AtomicBool>,
-    /// Wakes the thread to tell apps of a new scheme, and closes to stop it.
+    state: Arc<State>,
+    /// Wakes the thread to tell apps of a new setting, and closes to stop it.
     wake: UnixStream,
 }
 
 impl PortalHandle {
     /// Serves the portal's settings on the session bus whose socket is at
-    /// `bus`, from `scheme`, on a thread of its own. A bus that can't be
-    /// reached leaves apps with their own color scheme.
+    /// `bus`, from `scheme` and `reduced_motion`, on a thread of its own. A
+    /// bus that can't be reached leaves apps with their own defaults.
     ///
     /// # Errors
     ///
     /// When the thread can't start.
-    pub fn start(bus: PathBuf, scheme: ColorScheme) -> io::Result<Self> {
-        Self::spawn(scheme, move |woken| connect(&bus, woken))
+    pub fn start(bus: PathBuf, scheme: ColorScheme, reduced_motion: bool) -> io::Result<Self> {
+        Self::spawn(scheme, reduced_motion, move |woken| connect(&bus, woken))
     }
 
     /// Serves on the bus `connect` joins, which gives `None` when the
     /// handle was dropped first.
     fn spawn(
         scheme: ColorScheme,
+        reduced_motion: bool,
         connect: impl FnOnce(&UnixStream) -> Result<Option<Bus>, DbusError> + Send + 'static,
     ) -> io::Result<Self> {
         let (wake, woken) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
-        let dark = Arc::new(AtomicBool::new(scheme == ColorScheme::Dark));
-        let shared = Arc::clone(&dark);
+        let state = Arc::new(State {
+            dark: AtomicBool::new(scheme == ColorScheme::Dark),
+            reduced_motion: AtomicBool::new(reduced_motion),
+        });
+        let shared = Arc::clone(&state);
         thread::Builder::new()
             .name("hotseat-portal".to_owned())
             .spawn(move || {
@@ -183,18 +218,30 @@ impl PortalHandle {
                     None => Ok(()),
                 });
                 if let Err(error) = served {
-                    tracing::warn!(%error, "the desktop portal stopped; apps keep their own color scheme");
+                    tracing::warn!(%error, "the desktop portal stopped; apps keep their own defaults");
                 }
             })?;
-        Ok(Self { dark, wake })
+        Ok(Self { state, wake })
     }
 
     /// Serves `scheme` from now on, and tells apps when it changed.
     pub fn set_scheme(&self, scheme: ColorScheme) {
         let dark = scheme == ColorScheme::Dark;
-        if self.dark.swap(dark, Ordering::Relaxed) != dark {
+        if self.state.dark.swap(dark, Ordering::Relaxed) != dark {
             // A full socket already holds a wake-up; a thread that stopped
             // needs none.
+            let _ = (&self.wake).write(&[1]);
+        }
+    }
+
+    /// Serves `reduced_motion` from now on, and tells apps when it changed.
+    pub fn set_reduced_motion(&self, reduced_motion: bool) {
+        if self
+            .state
+            .reduced_motion
+            .swap(reduced_motion, Ordering::Relaxed)
+            != reduced_motion
+        {
             let _ = (&self.wake).write(&[1]);
         }
     }
@@ -267,14 +314,19 @@ fn connect(path: &std::path::Path, woken: &UnixStream) -> Result<Option<Bus>, Db
     }))
 }
 
-/// Answers calls on `bus` and signals each new scheme, until the handle
+/// Answers calls on `bus` and signals each changed setting, until the handle
 /// is dropped (`woken` closes) or the bus hangs up.
-fn serve(mut bus: Bus, woken: &UnixStream, dark: &AtomicBool) -> Result<(), DbusError> {
-    let mut told = dark.load(Ordering::Relaxed);
+fn serve(mut bus: Bus, woken: &UnixStream, state: &State) -> Result<(), DbusError> {
+    let mut told_dark = state.dark.load(Ordering::Relaxed);
+    let mut told_reduced = state.reduced_motion.load(Ordering::Relaxed);
     loop {
         while let Some((message, used)) = Message::decode(&bus.received)? {
             bus.received.drain(..used);
-            if let Some(answer) = answer(&message, dark.load(Ordering::Relaxed)) {
+            if let Some(answer) = answer(
+                &message,
+                state.dark.load(Ordering::Relaxed),
+                state.reduced_motion.load(Ordering::Relaxed),
+            ) {
                 bus.send(answer)?;
             }
         }
@@ -292,12 +344,19 @@ fn serve(mut bus: Bus, woken: &UnixStream, dark: &AtomicBool) -> Result<(), Dbus
             if dropped(woken, Duration::ZERO)? {
                 return Ok(());
             }
-            let now = dark.load(Ordering::Relaxed);
-            if now != told {
-                for signal in changed(now) {
+            let now_dark = state.dark.load(Ordering::Relaxed);
+            if now_dark != told_dark {
+                for signal in scheme_changed(now_dark) {
                     bus.send(signal)?;
                 }
-                told = now;
+                told_dark = now_dark;
+            }
+            let now_reduced = state.reduced_motion.load(Ordering::Relaxed);
+            if now_reduced != told_reduced {
+                for signal in motion_changed(now_reduced) {
+                    bus.send(signal)?;
+                }
+                told_reduced = now_reduced;
             }
         }
         if from_bus {
@@ -319,6 +378,21 @@ fn body(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
     out.buf
 }
 
+/// Builds a `SettingChanged` signal for one setting.
+fn setting_signal((namespace, key, value): Setting) -> Message {
+    Message::signal(
+        PORTAL_PATH,
+        SETTINGS,
+        "SettingChanged",
+        "ssv",
+        body(|out| {
+            out.string(namespace);
+            out.string(key);
+            value.write(out);
+        }),
+    )
+}
+
 /// A `SettingChanged` for each setting that follows the scheme; the font
 /// and cursor settings never change, so they are never signalled.
 ///
@@ -327,21 +401,14 @@ fn body(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
 /// context in its `notify::gtk-theme-name` handler still sees the old
 /// theme. The second notification comes once the first's reload is done,
 /// and the app reads the new theme on the first change, with no timer.
-fn changed(dark: bool) -> [Message; 4] {
+fn scheme_changed(dark: bool) -> [Message; 4] {
     let [appearance, gnome_scheme, gtk_theme] = scheme_settings(dark);
-    [appearance, gnome_scheme, gtk_theme, gtk_theme].map(|(namespace, key, value)| {
-        Message::signal(
-            PORTAL_PATH,
-            SETTINGS,
-            "SettingChanged",
-            "ssv",
-            body(|out| {
-                out.string(namespace);
-                out.string(key);
-                value.write(out);
-            }),
-        )
-    })
+    [appearance, gnome_scheme, gtk_theme, gtk_theme].map(setting_signal)
+}
+
+/// A `SettingChanged` for each setting that follows whether motion is reduced.
+fn motion_changed(reduced_motion: bool) -> [Message; 2] {
+    motion_settings(reduced_motion).map(setting_signal)
 }
 
 /// The strings of a call whose body is exactly `count` of them.
@@ -380,9 +447,9 @@ fn reads(namespaces: &[String], namespace: &str) -> bool {
             })
 }
 
-/// What answers `message` while the scheme is `dark`: `None` for anything
-/// but a method call, and for a call that wants no reply.
-fn answer(message: &Message, dark: bool) -> Option<Message> {
+/// What answers `message` while `dark` and `reduced_motion` hold: `None`
+/// for anything but a method call, and for a call that wants no reply.
+fn answer(message: &Message, dark: bool, reduced_motion: bool) -> Option<Message> {
     if message.kind != Kind::Call || message.no_reply_expected {
         return None;
     }
@@ -393,7 +460,7 @@ fn answer(message: &Message, dark: bool) -> Option<Message> {
     // `None` for arguments that aren't two strings, `Some(None)` for a
     // setting not served.
     let read = || match strings(message, 2).as_deref() {
-        Some([namespace, key]) => Some(setting(dark, namespace, key)),
+        Some([namespace, key]) => Some(setting(dark, reduced_motion, namespace, key)),
         _ => None,
     };
     Some(match (ours, message.interface.as_deref(), member) {
@@ -415,7 +482,7 @@ fn answer(message: &Message, dark: bool) -> Option<Message> {
         },
         (true, Some(SETTINGS), "ReadAll") => match namespaces(message) {
             Some(namespaces) => {
-                let served = settings(dark);
+                let served = settings(dark, reduced_motion);
                 Message::method_return(
                     message,
                     "a{sa{sv}}",
@@ -520,9 +587,10 @@ mod tests {
         assert_eq!(reader.signature().expect("g"), signature);
     }
 
-    /// A `v` of a `u`, an `i` or an `s`, as `u 1` or `s default`.
+    /// A `v` of a `b`, `u`, `i` or `s`, as `b true`, `u 1` or `s default`.
     fn value(reader: &mut Reader<'_>) -> String {
         match reader.signature().expect("g").as_str() {
+            "b" => format!("b {}", reader.bool().expect("b")),
             "u" => format!("u {}", reader.u32().expect("u")),
             "i" => format!("i {}", reader.i32().expect("i")),
             "s" => format!("s {}", reader.string().expect("s")),
@@ -531,8 +599,8 @@ mod tests {
     }
 
     /// The answer, as it would cross the wire.
-    fn answered(call: &Message, dark: bool) -> Message {
-        let mut answer = answer(call, dark).expect("answers");
+    fn answered(call: &Message, dark: bool, reduced_motion: bool) -> Message {
+        let mut answer = answer(call, dark, reduced_motion).expect("answers");
         answer.serial = 8;
         let (decoded, _) = Message::decode(&answer.encode())
             .expect("valid")
@@ -584,9 +652,26 @@ mod tests {
         .to_vec()
     }
 
-    /// Every setting while the scheme is `dark`: those that follow it,
-    /// then the fonts' and the cursor's, the same in either.
-    fn every(dark: bool) -> Vec<(String, String, String)> {
+    /// The settings that follow whether motion is reduced, as `read_settings`
+    /// says them.
+    fn motion(reduced_motion: bool) -> Vec<(String, String, String)> {
+        let (reduced, enable) = if reduced_motion {
+            ("u 1", "b false")
+        } else {
+            ("u 0", "b true")
+        };
+        [
+            (APPEARANCE, REDUCED_MOTION, reduced),
+            (GNOME_INTERFACE, ENABLE_ANIMATIONS, enable),
+        ]
+        .map(|(namespace, key, value)| (namespace.to_owned(), key.to_owned(), value.to_owned()))
+        .to_vec()
+    }
+
+    /// Every setting while `dark` and `reduced_motion` hold, grouped by namespace.
+    fn every(dark: bool, reduced_motion: bool) -> Vec<(String, String, String)> {
+        let scheme = scheme(dark);
+        let motion = motion(reduced_motion);
         let fonts = [
             (FONT_ANTIALIASING, "s grayscale"),
             (FONT_HINTING, "s slight"),
@@ -595,7 +680,13 @@ mod tests {
             (CURSOR_SIZE, "i 24"),
         ]
         .map(|(key, value)| (GNOME_INTERFACE.to_owned(), key.to_owned(), value.to_owned()));
-        let mut every = scheme(dark);
+        let mut every = vec![
+            scheme[0].clone(),
+            motion[0].clone(),
+            scheme[1].clone(),
+            scheme[2].clone(),
+            motion[1].clone(),
+        ];
         every.extend(fonts);
         every
     }
@@ -603,16 +694,18 @@ mod tests {
     #[test]
     fn read_answers_each_setting_in_two_variants_and_read_one_in_one() {
         for dark in [true, false] {
-            for (namespace, key, expected) in every(dark) {
-                let twice = answered(&read("Read", &namespace, &key), dark);
-                assert_eq!((twice.kind, twice.signature.as_str()), (Kind::Return, "v"));
-                let mut reader = twice.reader();
-                variant(&mut reader, "v");
-                assert_eq!(value(&mut reader), expected, "{namespace} {key}");
+            for reduced_motion in [false, true] {
+                for (namespace, key, expected) in every(dark, reduced_motion) {
+                    let twice = answered(&read("Read", &namespace, &key), dark, reduced_motion);
+                    assert_eq!((twice.kind, twice.signature.as_str()), (Kind::Return, "v"));
+                    let mut reader = twice.reader();
+                    variant(&mut reader, "v");
+                    assert_eq!(value(&mut reader), expected, "{namespace} {key}");
 
-                let once = answered(&read("ReadOne", &namespace, &key), dark);
-                assert_eq!((once.kind, once.signature.as_str()), (Kind::Return, "v"));
-                assert_eq!(value(&mut once.reader()), expected, "{namespace} {key}");
+                    let once = answered(&read("ReadOne", &namespace, &key), dark, reduced_motion);
+                    assert_eq!((once.kind, once.signature.as_str()), (Kind::Return, "v"));
+                    assert_eq!(value(&mut once.reader()), expected, "{namespace} {key}");
+                }
             }
         }
     }
@@ -625,22 +718,22 @@ mod tests {
             ("org.gnome.desktop.wm.preferences", COLOR_SCHEME),
         ] {
             for member in ["Read", "ReadOne"] {
-                let answer = answered(&read(member, namespace, key), true);
+                let answer = answered(&read(member, namespace, key), true, false);
                 assert_eq!(answer.kind, Kind::Error);
                 assert_eq!(answer.error_name.as_deref(), Some(NOT_FOUND));
             }
         }
         let wrong = call(SETTINGS, "Read", "s", |out| out.string(APPEARANCE));
         assert_eq!(
-            answered(&wrong, true).error_name.as_deref(),
+            answered(&wrong, true, false).error_name.as_deref(),
             Some(INVALID_ARGS)
         );
     }
 
     #[test]
     fn read_all_gives_each_namespace_named_exactly_or_by_a_glob() {
-        let all = every(true);
-        let (appearance, gnome) = all.split_at(1);
+        let all = every(true, true);
+        let (appearance, gnome) = all.split_at(2);
         for (namespaces, expected) in [
             (&[][..], &all[..]),
             (&[""], &all),
@@ -656,14 +749,14 @@ mod tests {
             (&["org.kde.*"], &[]),
         ] {
             assert_eq!(
-                read_settings(&answered(&read_all(namespaces), true)),
+                read_settings(&answered(&read_all(namespaces), true, true)),
                 expected,
                 "{namespaces:?}"
             );
         }
         assert_eq!(
-            read_settings(&answered(&read_all(&["org.gnome.*"]), false)),
-            every(false)[1..]
+            read_settings(&answered(&read_all(&["org.gnome.*"]), false, false)),
+            every(false, false)[2..]
         );
     }
 
@@ -673,7 +766,7 @@ mod tests {
             out.string(SETTINGS);
             out.string("version");
         });
-        let answer = answered(&get, false);
+        let answer = answered(&get, false, false);
         let mut reader = answer.reader();
         variant(&mut reader, "u");
         assert_eq!(reader.u32().expect("u"), 2);
@@ -681,6 +774,7 @@ mod tests {
         for interface in [SETTINGS, ""] {
             let all = answered(
                 &call(PROPERTIES, "GetAll", "s", |out| out.string(interface)),
+                false,
                 false,
             );
             assert_eq!(all.signature, "a{sv}");
@@ -699,12 +793,12 @@ mod tests {
         let elsewhere = call(PROPERTIES, "GetAll", "s", |out| out.string(PEER));
         for invalid in [other, elsewhere] {
             assert_eq!(
-                answered(&invalid, false).error_name.as_deref(),
+                answered(&invalid, false, false).error_name.as_deref(),
                 Some(INVALID_ARGS)
             );
         }
 
-        let ping = answered(&call(PEER, "Ping", "", |_| {}), false);
+        let ping = answered(&call(PEER, "Ping", "", |_| {}), false, false);
         assert_eq!((ping.kind, ping.body.len()), (Kind::Return, 0));
     }
 
@@ -715,7 +809,7 @@ mod tests {
             "org.freedesktop.DBus.Introspectable",
         ] {
             assert_eq!(
-                answered(&call(interface, "OpenFile", "", |_| {}), true)
+                answered(&call(interface, "OpenFile", "", |_| {}), true, false)
                     .error_name
                     .as_deref(),
                 Some(UNKNOWN_INTERFACE),
@@ -730,12 +824,12 @@ mod tests {
             },
         ] {
             assert_eq!(
-                answered(&unknown, true).error_name.as_deref(),
+                answered(&unknown, true, false).error_name.as_deref(),
                 Some(UNKNOWN_METHOD)
             );
         }
         let signal = Message::signal(PORTAL_PATH, SETTINGS, "Read", "", Vec::new());
-        assert!(answer(&signal, true).is_none());
+        assert!(answer(&signal, true, false).is_none());
     }
 
     #[test]
@@ -753,7 +847,11 @@ mod tests {
             let (decoded, _) = Message::decode(&quiet.encode())
                 .expect("valid")
                 .expect("whole");
-            assert!(answer(&decoded, true).is_none(), "{:?}", decoded.member);
+            assert!(
+                answer(&decoded, true, false).is_none(),
+                "{:?}",
+                decoded.member
+            );
         }
     }
 
@@ -791,7 +889,7 @@ mod tests {
             .expect("timeout");
         // A call the portal had read before it served, and one after.
         let early = read("ReadOne", APPEARANCE, COLOR_SCHEME).encode();
-        let handle = PortalHandle::spawn(ColorScheme::Light, move |_| {
+        let handle = PortalHandle::spawn(ColorScheme::Light, false, move |_| {
             Ok(Some(Bus {
                 stream: portal,
                 received: early,
@@ -821,9 +919,19 @@ mod tests {
             assert_eq!(signals, expected);
         }
 
-        // The same scheme again says nothing: the next message is the
-        // answer to the read after it.
+        // Reduced motion signals its two keys independently of color scheme.
+        for reduced in [true, false] {
+            handle.set_reduced_motion(reduced);
+            let signals: Vec<_> = (0..2)
+                .map(|_| setting_changed(&next(&mut bus, &mut received)))
+                .collect();
+            assert_eq!(signals, motion(reduced));
+        }
+
+        // Unchanged scheme and motion say nothing: the next message is the
+        // answer to the read after them.
         handle.set_scheme(ColorScheme::Light);
+        handle.set_reduced_motion(false);
         bus.write_all(&read("Read", GNOME_INTERFACE, GTK_THEME).encode())
             .expect("writes");
         let answer = next(&mut bus, &mut received);

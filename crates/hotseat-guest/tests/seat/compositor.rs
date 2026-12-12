@@ -1462,6 +1462,7 @@ fn shell_info(files_dir: PathBuf) -> ShellInfo {
     ShellInfo {
         theme: Theme::Mode(ColorScheme::Light),
         scheme: ColorScheme::Light,
+        locked: hotseat_guest::shell::LockedTheme::default(),
         viewport: Viewport::default(),
         xwayland_active: false,
         files_dir,
@@ -3748,6 +3749,7 @@ fn a_built_in_app_draws_redraws_on_a_click_and_exits_on_close() {
             let info = ShellInfo {
                 theme: Theme::Mode(ColorScheme::Light),
                 scheme: ColorScheme::Light,
+                locked: hotseat_guest::shell::LockedTheme::default(),
                 viewport: Viewport::default(),
                 xwayland_active: false,
                 files_dir: PathBuf::from("/home/seat"),

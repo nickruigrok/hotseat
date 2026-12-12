@@ -81,6 +81,12 @@ impl ShellLink {
         self.style.font.as_deref()
     }
 
+    /// Whether the desktop's theme reduces motion.
+    #[must_use]
+    pub const fn reduced_motion(&self) -> bool {
+        self.style.reduced_motion
+    }
+
     /// Reads the desktop's theme again; returns whether it changed.
     pub fn refresh(&mut self) -> bool {
         let Some(client) = &mut self.client else {
@@ -118,6 +124,7 @@ pub(crate) fn test_info(scheme: hotseat_proto::ColorScheme) -> ShellInfo {
     ShellInfo {
         theme: hotseat_proto::Theme::Mode(scheme),
         scheme,
+        locked: crate::shell::LockedTheme::default(),
         viewport: hotseat_proto::Viewport::default(),
         xwayland_active: false,
         files_dir: std::path::PathBuf::from("/home/seat"),

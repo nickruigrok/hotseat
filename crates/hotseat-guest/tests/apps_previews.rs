@@ -225,6 +225,7 @@ impl SampleHome {
         ShellInfo {
             theme: Theme::Mode(scheme),
             scheme,
+            locked: hotseat_guest::shell::LockedTheme::default(),
             viewport: Viewport::default(),
             xwayland_active: false,
             files_dir: self.0.clone(),
@@ -463,6 +464,7 @@ fn monitor(scheme: ColorScheme) -> ActivityMonitor<Steady> {
     let link = ShellLink::offline(ShellInfo {
         theme: Theme::Mode(scheme),
         scheme,
+        locked: hotseat_guest::shell::LockedTheme::default(),
         viewport: Viewport::default(),
         xwayland_active: false,
         files_dir: PathBuf::from("/home/seat"),
@@ -513,6 +515,7 @@ fn image_viewer_empty(scheme: ColorScheme) -> Pixmap {
     let link = ShellLink::offline(ShellInfo {
         theme: Theme::Mode(scheme),
         scheme,
+        locked: hotseat_guest::shell::LockedTheme::default(),
         viewport: Viewport::default(),
         xwayland_active: false,
         files_dir: PathBuf::from("/home/seat"),
