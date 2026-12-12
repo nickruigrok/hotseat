@@ -9,6 +9,13 @@ import type { StreamFrame } from "./types.ts";
 /** A Seat's audio is stereo Opus, in 20 ms packets. */
 const CHANNELS = 2;
 
+/**
+ * How long the context plays on after the last packet before it sleeps: a
+ * Seat sends nothing while it is silent, and a sleeping context costs no
+ * work. The next packet wakes it.
+ */
+const QUIET_MS = 1000;
+
 const isAvailable = (): boolean =>
   typeof AudioDecoder !== "undefined" &&
   typeof AudioContext !== "undefined" &&
@@ -94,6 +101,10 @@ export class AudioPlayer {
   /** The worklet, made once and kept across mutes. */
   #node: AudioWorkletNode | null = null;
   #decoder: AudioDecoder | null = null;
+  /** Puts the context to sleep once no packet came for a while. */
+  #quiet: ReturnType<typeof setTimeout> | undefined;
+  /** Whether the context sleeps for the quiet rather than a mute. */
+  #asleep = false;
 
   /**
    * Loads the worklet's module from `workletUrl`, such as the host's
@@ -106,6 +117,8 @@ export class AudioPlayer {
 
   setMuted(muted: boolean): void {
     this.#muted = muted;
+    clearTimeout(this.#quiet);
+    this.#asleep = false;
     if (muted) {
       // Nothing stale plays on unmute, and the decoder's state goes with it.
       this.#closeDecoder();
@@ -123,6 +136,7 @@ export class AudioPlayer {
     if (this.#muted || !this.#node) {
       return;
     }
+    this.#heard();
     const decoder = this.#decoderOrNew();
     if (!decoder) {
       return;
@@ -142,6 +156,7 @@ export class AudioPlayer {
 
   close(): void {
     this.#off = true;
+    clearTimeout(this.#quiet);
     this.#closeDecoder();
     this.#node?.disconnect();
     this.#node = null;
@@ -166,6 +181,7 @@ export class AudioPlayer {
     this.#graph = graph;
     // Called before any await, so it still counts as the person's gesture.
     settle(graph.context.resume());
+    this.#heard();
     try {
       await graph.ready;
       if (this.#graph !== graph || this.#node) {
@@ -184,6 +200,25 @@ export class AudioPlayer {
         this.close();
       }
     }
+  }
+
+  /** Wakes a context asleep for the quiet, and starts the quiet over. */
+  #heard(): void {
+    const graph = this.#graph;
+    if (!graph) {
+      return;
+    }
+    if (this.#asleep) {
+      this.#asleep = false;
+      settle(graph.context.resume());
+    }
+    clearTimeout(this.#quiet);
+    this.#quiet = setTimeout(() => {
+      if (this.#graph === graph && !this.#muted) {
+        this.#asleep = true;
+        settle(graph.context.suspend());
+      }
+    }, QUIET_MS);
   }
 
   #decoderOrNew(): AudioDecoder | null {

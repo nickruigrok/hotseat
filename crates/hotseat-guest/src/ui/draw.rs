@@ -414,6 +414,32 @@ pub fn copy_rect(from: &Pixmap, to: &mut Pixmap, rect: Rect) {
     }
 }
 
+/// Copies into `rect` of `to` the pixels of `from` there, `from` having
+/// its top-left corner at `origin` on `to`; what of `rect` either lacks is
+/// left as it is.
+pub fn copy_from(from: &Pixmap, origin: (i32, i32), to: &mut Pixmap, rect: Rect) {
+    let Some(rect) = Rect::new(origin.0, origin.1, pixmap_width(from), pixmap_height(from))
+        .and_then(|drawn| drawn.intersect(rect))
+        .and_then(|drawn| drawn.intersect(Rect::new(0, 0, pixmap_width(to), pixmap_height(to))?))
+    else {
+        return;
+    };
+    let index = |value: i32| usize::try_from(value).unwrap_or(0);
+    let (from_stride, to_stride) = (index(pixmap_width(from)), index(pixmap_width(to)));
+    let (width, x) = (index(rect.width()), index(rect.x()));
+    let left = index(rect.x() - origin.0);
+    for row in rect.y()..rect.bottom() {
+        let source = (index(row - origin.1) * from_stride + left) * 4;
+        let target = (index(row) * to_stride + x) * 4;
+        if let (Some(source), Some(target)) = (
+            from.data().get(source..source + width * 4),
+            to.data_mut().get_mut(target..target + width * 4),
+        ) {
+            target.copy_from_slice(source);
+        }
+    }
+}
+
 /// Makes `rect` of `pixmap` transparent; what of it the pixmap lacks is
 /// left out.
 pub fn clear_rect(pixmap: &mut Pixmap, rect: Rect) {

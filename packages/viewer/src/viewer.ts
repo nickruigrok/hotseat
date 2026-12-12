@@ -295,6 +295,7 @@ export class HotseatViewer extends EventTarget {
       token,
     });
     const painter = new Painter(canvas);
+    const page = canvas.ownerDocument;
     const connection: Connection = {
       asked: null,
       audio: new AudioPlayer(audioWorkletUrl),
@@ -325,6 +326,7 @@ export class HotseatViewer extends EventTarget {
       () => {
         this.#update({ closeReason: null, connected: true });
         this.#send(localTimeZone());
+        this.#send({ active: !page.hidden, type: "watch" });
       },
       { signal }
     );
@@ -346,17 +348,18 @@ export class HotseatViewer extends EventTarget {
       { signal }
     );
     // A hidden page shows nothing: its pictures go, and the decoder that
-    // makes them, until it shows again and asks for the whole screen.
-    const page = canvas.ownerDocument;
+    // makes them, until it shows again. Watching again brings the whole screen.
     page.addEventListener(
       "visibilitychange",
       () => {
         if (page.hidden) {
           connection.video.reset();
           connection.painter.clear();
-        } else if (current()) {
+        } else {
           connection.video.noteKeyframeRequest();
-          this.#send({ type: "request_keyframe" });
+        }
+        if (current()) {
+          this.#send({ active: !page.hidden, type: "watch" });
         }
       },
       { signal }
@@ -530,7 +533,8 @@ export class HotseatViewer extends EventTarget {
       case "resize":
       case "file_drop":
       case "request_keyframe":
-      case "time_zone": {
+      case "time_zone":
+      case "watch": {
         // Only viewers send these.
         break;
       }

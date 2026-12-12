@@ -129,6 +129,11 @@ pub(super) struct BufferSpec {
 }
 
 impl BufferSpec {
+    /// Whether every pixel of the buffer is opaque, as its format says.
+    pub(super) fn is_opaque(&self) -> bool {
+        self.format == PixelFormat::Xrgb8888
+    }
+
     /// A buffer of `width` by `height` pixels, `stride` bytes per row, at
     /// `offset` in `pool`.
     pub(super) fn new(

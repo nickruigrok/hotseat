@@ -199,6 +199,7 @@ impl Dispatch<WlCompositor, ()> for State {
                         resource: surface,
                         pending: Pending::default(),
                         pixels: None,
+                        opaque: false,
                         mapping: Mapping::default(),
                         input_region: None,
                         role: Role::None,
@@ -478,11 +479,11 @@ impl State {
             self.cursor_dirty = true;
         }
         let time = self.time();
-        let minimized = self.minimized_window_of(&id);
+        let hidden = self.hidden_window_of(&id);
         for callback in std::mem::take(&mut pending.frame) {
             if self.frame_callbacks.len() + self.held_callbacks.len() >= MAX_FRAME_CALLBACKS {
                 callback.done(time);
-            } else if let Some(window) = minimized {
+            } else if let Some(window) = hidden {
                 self.held_callbacks.push((window, callback));
             } else {
                 self.frame_callbacks.push(callback);
@@ -568,13 +569,13 @@ impl State {
                 .collect()
         };
         if full || !window_damage.is_empty() {
-            self.present(window, &window_damage);
+            self.present_later(window, window_damage);
         }
     }
 
     /// Copies a committed buffer's damaged rows, `damage` being in buffer
     /// pixels, into the surface's pixels. Returns whether the buffer changed
-    /// size; `Err` when the app was disconnected for a bad buffer.
+    /// size or opacity; `Err` when the app was disconnected for a bad buffer.
     fn copy_buffer(
         &mut self,
         id: &wayland_server::backend::ObjectId,
@@ -618,11 +619,16 @@ impl State {
         if resized {
             surface.pixels = Pixmap::new(width, height);
         }
+        // Opaque or not holds for all of its pixels, so a buffer that
+        // changes opacity is read and presented whole.
+        let opaque = spec.is_opaque();
+        let turned = surface.opaque != opaque;
         let Some(pixels) = surface.pixels.as_mut() else {
             return Err(());
         };
-        // Only the damaged rows change; a new size or no damage reads all.
-        let rows = if resized || damage.is_empty() {
+        // Only the damaged rows change; a new size, no damage or another
+        // format reads all.
+        let rows = if resized || damage.is_empty() || turned {
             0..height
         } else {
             let top = damage.iter().map(|rect| rect.y()).min().unwrap_or(0).max(0);
@@ -641,7 +647,8 @@ impl State {
             );
             return Err(());
         }
-        Ok(resized)
+        surface.opaque = opaque;
+        Ok(resized || turned)
     }
 
     fn destroy_surface(&mut self, resource: &WlSurface) {

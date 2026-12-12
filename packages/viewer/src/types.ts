@@ -76,4 +76,9 @@ export type StreamFrame =
    * offset from UTC now in minutes east, at most 840 either way.
    */
   | { type: "time_zone"; name: string; offsetMinutes: number }
+  /**
+   * Whether the viewer shows the stream, as its page is shown or hidden: a
+   * Seat nobody watches encodes no picture or sound.
+   */
+  | { type: "watch"; active: boolean }
   | { type: "mode"; mode: SeatMode; actorId: string; reason?: string };

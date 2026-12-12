@@ -134,6 +134,43 @@ describe(HotseatViewer, () => {
     }
   });
 
+  it("makes each RGBA cursor image a PNG once, whatever its hotspot", () => {
+    const canvas2d = stub2dContext();
+    const toPng = vi
+      .spyOn(HTMLCanvasElement.prototype, "toDataURL")
+      .mockReturnValueOnce("data:image/png;base64,QQ==")
+      .mockReturnValueOnce("data:image/png;base64,Qg==");
+    try {
+      const { canvas, socket } = connected();
+      const cursor = (pixel: number, hotX: number): string => {
+        socket.receive(
+          encodeFrame({
+            hotX,
+            hotY: 0,
+            image: {
+              height: 1,
+              kind: "rgba",
+              pixels: new Uint8Array([pixel, 1, 2, 255, 3, 4, 5, 255]),
+              width: 2,
+            },
+            type: "cursor",
+          })
+        );
+        return canvas.style.cursor;
+      };
+
+      expect([cursor(10, 0), cursor(20, 0), cursor(10, 1)]).toStrictEqual([
+        "url(data:image/png;base64,QQ==) 0 0, auto",
+        "url(data:image/png;base64,Qg==) 0 0, auto",
+        "url(data:image/png;base64,QQ==) 1 0, auto",
+      ]);
+      expect(toPng).toHaveBeenCalledTimes(2);
+      expect(canvas2d.putImageData).toHaveBeenCalledTimes(2);
+    } finally {
+      canvas2d.restore();
+    }
+  });
+
   it("shows the default cursor for an RGBA image larger than 128 pixels", () => {
     const canvas2d = stub2dContext();
     try {
@@ -415,7 +452,7 @@ describe(HotseatViewer, () => {
     expect(viewer.state.mode).toBe(INITIAL_VIEWER_STATE.mode);
   });
 
-  it("says the person's time zone as it connects", () => {
+  it("says the person's time zone, and that it watches, as it connects", () => {
     const { socket } = connected();
     const { timeZone } = new Intl.DateTimeFormat().resolvedOptions();
     expect(socket.sent.map((frame) => decodeFrame(frame).frame)).toStrictEqual([
@@ -424,7 +461,16 @@ describe(HotseatViewer, () => {
         offsetMinutes: -new Date().getTimezoneOffset() || 0,
         type: "time_zone",
       },
+      { active: true, type: "watch" },
     ]);
+  });
+
+  it("says it doesn't watch when it connects from a hidden page", () => {
+    vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    const { socket } = connected();
+    expect(
+      socket.sent.map((frame) => decodeFrame(frame).frame).at(-1)
+    ).toStrictEqual({ active: false, type: "watch" });
   });
 
   it("sends nothing before the socket opens", () => {

@@ -43,7 +43,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -83,7 +83,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 
-use crate::guest_conn::{CdpEvent, CdpSession, FRAME_BUFFER, GuestConn};
+use crate::guest_conn::{CdpEvent, CdpSession, FRAME_BUFFER, GuestConn, Watching};
 use crate::manager::SeatManager;
 use crate::tokens::{DEFAULT_TTL_SECONDS, ViewerClaims, ViewerScope};
 use crate::{HostError, viewer_page};
@@ -1223,7 +1223,8 @@ fn may_refresh(last: &mut Option<Instant>) -> bool {
 /// drives: watching an agent at work is not idling, while a still desktop
 /// (even a recorded Seat ticking its taskbar clock) is. Frames go out and
 /// the viewer's come in at the same time: a frame slow to send never holds
-/// up the person's input.
+/// up the person's input. The viewer counts as watching until it says its
+/// page is hidden, and gets no picture until it is shown again.
 async fn stream_session(
     viewer: &mut Viewer,
     conn: &GuestConn,
@@ -1238,11 +1239,13 @@ async fn stream_session(
             return false;
         }
     }
+    let watching = conn.watching();
     if !to_guest(viewer, conn, &HostMessage::Refresh).await {
         return false;
     }
     let actor = format!("viewer_{}", claims.jti);
     let activity = Activity::new();
+    let shown = AtomicBool::new(true);
     let Viewer { socket, expiry } = viewer;
     let (mut outgoing, incoming) = socket.split();
     let send = async {
@@ -1266,13 +1269,13 @@ async fn stream_session(
                 }
             };
             match received {
-                Ok(frame) if !reaches_viewer(&frame, claims.mode) => {}
+                Ok(frame) if !reaches(&frame, claims.mode, &shown) => {}
                 Ok(frame) => {
                     let Ok(next) = send_burst(
                         &mut outgoing,
                         &mut frames,
                         frame,
-                        claims.mode,
+                        (claims.mode, &shown),
                         VIEWER_SEND_TIMEOUT,
                     )
                     .await
@@ -1293,7 +1296,17 @@ async fn stream_session(
             }
         }
     };
-    let receive = receive_viewer_frames(incoming, conn, claims.mode, &actor, &activity);
+    let receive = receive_viewer_frames(
+        incoming,
+        conn,
+        ViewerSide {
+            scope: claims.mode,
+            actor: &actor,
+            activity: &activity,
+            watching,
+            shown: &shown,
+        },
+    );
     let agent = async {
         while agent_activity.changed().await.is_ok() {
             if conn.mode() == SeatMode::Agent {
@@ -1311,20 +1324,30 @@ async fn stream_session(
     }
 }
 
+/// What a stream session knows of its viewer while reading what it sends.
+struct ViewerSide<'a> {
+    scope: ViewerScope,
+    actor: &'a str,
+    activity: &'a Activity,
+    /// Counts the viewer as watching while its page is shown.
+    watching: Watching,
+    /// Whether its page is shown, for frames going out.
+    shown: &'a AtomicBool,
+}
+
 /// Reads incoming viewer WebSocket messages and forwards allowed frames to
 /// the guest, coalescing rate-limited keyframe requests so one still fires
-/// when the cooldown elapses.
+/// when the cooldown elapses. A viewer shown again asks for one too, as it
+/// got no picture while hidden.
 async fn receive_viewer_frames(
     mut incoming: futures_util::stream::SplitStream<&mut Socket>,
     conn: &GuestConn,
-    mode: ViewerScope,
-    actor: &str,
-    activity: &Activity,
+    mut viewer: ViewerSide<'_>,
 ) {
     let mut refreshed: Option<Instant> = None;
     let mut owed = false;
     loop {
-        let due = refreshed.map_or(activity.started, |at| at + KEYFRAME_REQUEST_INTERVAL);
+        let due = refreshed.map_or(viewer.activity.started, |at| at + KEYFRAME_REQUEST_INTERVAL);
         let next = tokio::select! {
             message = incoming.next() => message,
             () = tokio::time::sleep_until(due), if owed => {
@@ -1343,7 +1366,23 @@ async fn receive_viewer_frames(
             Message::Close(_) => return,
             _ => continue,
         };
-        let message = match viewer_frame(&data, mode, actor) {
+        let message = match viewer_frame(&data, viewer.scope, viewer.actor) {
+            Some(StreamFrame::Watch { active }) => {
+                viewer.shown.store(active, Ordering::Relaxed);
+                let changed = viewer.watching.set_active(active);
+                if !active {
+                    owed = false;
+                    continue;
+                }
+                if !changed {
+                    continue;
+                }
+                owed = !may_refresh(&mut refreshed);
+                if owed {
+                    continue;
+                }
+                HostMessage::Refresh
+            }
             Some(StreamFrame::RequestKeyframe) => {
                 owed = !may_refresh(&mut refreshed);
                 if owed {
@@ -1359,7 +1398,7 @@ async fn receive_viewer_frames(
                 offset_minutes: Some(offset_minutes),
             },
             Some(frame) => {
-                activity.note();
+                viewer.activity.note();
                 HostMessage::Stream(frame)
             }
             None => continue,
@@ -1417,7 +1456,7 @@ async fn send_burst<S: Sink<Message> + Unpin>(
     outgoing: &mut S,
     frames: &mut broadcast::Receiver<Bytes>,
     frame: Bytes,
-    scope: ViewerScope,
+    (scope, shown): (ViewerScope, &AtomicBool),
     timeout: Duration,
 ) -> Result<Option<RecvError>, ()> {
     let mut bytes = frame.len();
@@ -1431,7 +1470,7 @@ async fn send_burst<S: Sink<Message> + Unpin>(
             break;
         }
         match frames.try_recv() {
-            Ok(frame) if !reaches_viewer(&frame, scope) => {}
+            Ok(frame) if !reaches(&frame, scope, shown) => {}
             Ok(frame) => {
                 bytes = bytes.saturating_add(frame.len());
                 tokio::time::timeout(timeout, outgoing.feed(Message::Binary(frame)))
@@ -1457,6 +1496,17 @@ async fn send_burst<S: Sink<Message> + Unpin>(
     Ok(held)
 }
 
+/// Whether a frame from the guest goes to a viewer of `scope` ([`reaches_viewer`])
+/// whose page is `shown`: a hidden page gets no picture, but still the sound
+/// someone else watching keeps coming.
+fn reaches(frame: &[u8], scope: ViewerScope, shown: &AtomicBool) -> bool {
+    let picture = matches!(
+        frame.first().copied().map(FrameTag::try_from),
+        Some(Ok(FrameTag::Tile | FrameTag::Video))
+    );
+    (!picture || shown.load(Ordering::Relaxed)) && reaches_viewer(frame, scope)
+}
+
 /// Whether a frame from the guest goes to a viewer of `scope`: a download
 /// goes only to the person driving, never to someone watching, and only for
 /// a valid relative file path.
@@ -1475,7 +1525,8 @@ fn reaches_viewer(frame: &[u8], scope: ViewerScope) -> bool {
 }
 
 /// The frame a viewer sent, if its token lets it reach the guest. Any
-/// viewer may ask for a keyframe, as any viewer's decoder can fail. An
+/// viewer may ask for a keyframe, as any viewer's decoder can fail, and say
+/// whether it shows the stream, as any viewer watches it. An
 /// `observe` viewer only watches: its input, resizes, clipboard, drops,
 /// time zone and mode requests are dropped, so it can never take over or
 /// change the Seat. A `human`
@@ -1485,7 +1536,10 @@ fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamF
     if used != data.len() {
         return None;
     }
-    if frame == StreamFrame::RequestKeyframe {
+    if matches!(
+        frame,
+        StreamFrame::RequestKeyframe | StreamFrame::Watch { .. }
+    ) {
         return Some(frame);
     }
     if scope != ViewerScope::Human {
@@ -1508,7 +1562,8 @@ fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamF
         | StreamFrame::Cursor { .. }
         | StreamFrame::Audio { .. }
         | StreamFrame::FileDownload { .. }
-        | StreamFrame::RequestKeyframe => None,
+        | StreamFrame::RequestKeyframe
+        | StreamFrame::Watch { .. } => None,
     }
 }
 
@@ -1852,14 +1907,55 @@ mod tests {
             assert_eq!(viewer_frame(&data, ViewerScope::Observe, "viewer_x"), None);
             assert!(viewer_frame(&data, ViewerScope::Human, "viewer_x").is_some());
         }
-        // But any viewer may ask for the whole screen again.
-        let request = Bytes::from(StreamFrame::RequestKeyframe.encode().expect("encodes"));
-        for scope in [ViewerScope::Observe, ViewerScope::Human] {
-            assert_eq!(
-                viewer_frame(&request, scope, "viewer_x"),
-                Some(StreamFrame::RequestKeyframe)
-            );
+        // But any viewer may ask for the whole screen again, and say
+        // whether it shows the stream.
+        for frame in [
+            StreamFrame::RequestKeyframe,
+            StreamFrame::Watch { active: false },
+            StreamFrame::Watch { active: true },
+        ] {
+            let request = Bytes::from(frame.encode().expect("encodes"));
+            for scope in [ViewerScope::Observe, ViewerScope::Human] {
+                assert_eq!(
+                    viewer_frame(&request, scope, "viewer_x"),
+                    Some(frame.clone())
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_hidden_viewer_gets_no_picture_but_still_the_sound() {
+        let tile = StreamFrame::Tile {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            webp: vec![1],
+        };
+        let video = StreamFrame::Video {
+            ts_us: 1,
+            keyframe: true,
+            h264: vec![1],
+        };
+        let audio = StreamFrame::Audio {
+            ts_us: 1,
+            opus: vec![1],
+        };
+        let cursor = StreamFrame::Cursor {
+            hot_x: 0,
+            hot_y: 0,
+            image: hotseat_proto::CursorImage::Css("text".to_owned()),
+        };
+        let reached = |shown: bool| {
+            let shown = AtomicBool::new(shown);
+            [&tile, &video, &audio, &cursor].map(|frame| {
+                let bytes = frame.encode().expect("encodes");
+                reaches(&bytes, ViewerScope::Observe, &shown)
+            })
+        };
+        assert_eq!(reached(true), [true; 4]);
+        assert_eq!(reached(false), [false, false, true, true]);
     }
 
     #[test]

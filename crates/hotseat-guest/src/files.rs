@@ -35,6 +35,19 @@ use rustix::io::Errno;
 use crate::file_uri;
 use crate::init::{SeatUser, seat_home};
 
+/// Lets go of what of `file` the kernel keeps cached once it was read or
+/// written through, start to end, so moving a large file doesn't hold the
+/// Seat's memory: written pages it starts writing out, and drops once
+/// clean. Nothing is lost; a failure is no matter.
+pub(crate) fn drop_cache(file: impl AsFd) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(file);
+}
+
 /// The hidden folder, from the home, that files staged for a drop wait
 /// in: on the home's own file system, so a drop moves them out whole.
 /// The files directory under the apps' home for staged host drops.
@@ -332,6 +345,7 @@ impl FilesRoot {
         };
         let written = file
             .write_all(data)
+            .inspect(|()| drop_cache(&file))
             .map_err(Failure::from)
             .and_then(|()| self.chown(&file))
             .and_then(|()| {
@@ -380,9 +394,11 @@ impl FilesRoot {
     }
 
     fn try_get(&self, path: &str) -> Result<Vec<u8>, Failure> {
-        let fd = self.open_file(path)?;
+        let file = File::from(self.open_file(path)?);
         let mut data = Vec::new();
-        File::from(fd).take(MAX_BYTES + 1).read_to_end(&mut data)?;
+        let read = (&file).take(MAX_BYTES + 1).read_to_end(&mut data);
+        drop_cache(&file);
+        read?;
         if data.len() > MAX_FILE_BYTES {
             return Err(Failure::too_large());
         }

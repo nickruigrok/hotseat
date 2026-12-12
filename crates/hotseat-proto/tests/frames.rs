@@ -93,7 +93,7 @@ fn server_frames() -> [(&'static str, StreamFrame); 8] {
 }
 
 /// Frames the viewer sends (mode goes both ways).
-fn client_frames() -> [(&'static str, StreamFrame); 13] {
+fn client_frames() -> [(&'static str, StreamFrame); 15] {
     [
         (
             "input_pointer_move",
@@ -126,6 +126,8 @@ fn client_frames() -> [(&'static str, StreamFrame); 13] {
             }),
         ),
         ("request_keyframe", StreamFrame::RequestKeyframe),
+        ("watch_active", StreamFrame::Watch { active: true }),
+        ("watch_inactive", StreamFrame::Watch { active: false }),
         (
             "time_zone",
             StreamFrame::TimeZone {

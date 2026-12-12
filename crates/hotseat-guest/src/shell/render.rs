@@ -1273,6 +1273,7 @@ impl<'a> Canvas<'a> {
         scale: f32,
         clip: Rect,
         radii: [f32; 4],
+        opaque: bool,
     ) {
         let scaled = |pixels: u32| to_i32(image_side(pixels) * scale);
         let Some(drawn) = Rect::new(
@@ -1299,7 +1300,7 @@ impl<'a> Canvas<'a> {
         ];
         let square = radii.iter().all(|&radius| radius <= 0.0);
         let one_to_one = (scale * to_f32(self.scale) - 1.0).abs() < f32::EPSILON;
-        if square && one_to_one && self.copy_opaque(image, origin, drawn) {
+        if square && one_to_one && self.copy_opaque(image, origin, drawn, opaque) {
             return;
         }
         let quality = if one_to_one {
@@ -1331,9 +1332,16 @@ impl<'a> Canvas<'a> {
 
     /// Copies `drawn` of `image`, in buffer pixels at the scale with its
     /// top-left corner at `origin` on the screen, row by row: what drawing
-    /// it over does when all of it is opaque. `false`, copying nothing,
-    /// when some of it isn't.
-    fn copy_opaque(&mut self, image: &Pixmap, origin: (i32, i32), drawn: Rect) -> bool {
+    /// it over does when all of it is opaque, as it is when `opaque` and
+    /// otherwise when its pixels say so. `false`, copying nothing, when
+    /// some of it isn't.
+    fn copy_opaque(
+        &mut self,
+        image: &Pixmap,
+        origin: (i32, i32),
+        drawn: Rect,
+        opaque: bool,
+    ) -> bool {
         let Some(target) = drawn.intersect(self.area) else {
             return true;
         };
@@ -1355,14 +1363,15 @@ impl<'a> Canvas<'a> {
                 image.data().get(start..start + width * 4)
             })
         };
-        let opaque = rows().all(|row| {
-            row.is_some_and(|row| {
-                row.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|pixel| pixel[3] == u8::MAX)
-            })
-        });
+        let opaque = opaque
+            || rows().all(|row| {
+                row.is_some_and(|row| {
+                    row.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| pixel[3] == u8::MAX)
+                })
+            });
         if !opaque {
             return false;
         }
@@ -1730,6 +1739,9 @@ fn covers(canvas: &Canvas<'_>, wm: &WindowManager, window: &Window) -> bool {
     if !shown.is_some_and(|shown| canvas.within(shown)) {
         return false;
     }
+    if window.is_opaque() {
+        return true;
+    }
     let area = canvas.area;
     let (Ok(x), Ok(y), Ok(width), Ok(stride)) = (
         usize::try_from((area.x() - client.x()) * scale),
@@ -1804,7 +1816,7 @@ fn draw_overlays(canvas: &mut Canvas<'_>, wm: &WindowManager) {
         let rect = overlay.rect();
         if let Some(buffer) = overlay.buffer() {
             let pixel = canvas.pixel();
-            canvas.image_in(buffer, (rect.x(), rect.y()), pixel, rect, [0.0; 4]);
+            canvas.image_in(buffer, (rect.x(), rect.y()), pixel, rect, [0.0; 4], false);
         }
     }
 }
@@ -2004,11 +2016,12 @@ fn draw_client(
     };
     // The app's pixels are at the screen's scale: one to one.
     let pixel = canvas.pixel();
+    let opaque = window.is_opaque();
     let origin = (client.x(), client.y());
     let head = to_i32(top.ceil()).min(client.height());
     let foot = to_i32(bottom.ceil()).min(client.height() - head);
     if let Some(head) = Rect::new(client.x(), client.y(), client.width(), head) {
-        canvas.image_in(buffer, origin, pixel, head, [top, top, 0.0, 0.0]);
+        canvas.image_in(buffer, origin, pixel, head, [top, top, 0.0, 0.0], opaque);
     }
     if let Some(body) = Rect::new(
         client.x(),
@@ -2016,10 +2029,17 @@ fn draw_client(
         client.width(),
         client.height() - head - foot,
     ) {
-        canvas.image_in(buffer, origin, pixel, body, [0.0; 4]);
+        canvas.image_in(buffer, origin, pixel, body, [0.0; 4], opaque);
     }
     if let Some(foot) = Rect::new(client.x(), client.bottom() - foot, client.width(), foot) {
-        canvas.image_in(buffer, origin, pixel, foot, [0.0, 0.0, bottom, bottom]);
+        canvas.image_in(
+            buffer,
+            origin,
+            pixel,
+            foot,
+            [0.0, 0.0, bottom, bottom],
+            opaque,
+        );
     }
 }
 
@@ -2768,7 +2788,7 @@ fn draw_window_tile(
     );
     let shown = drawn.translate(at.0, at.1);
     canvas.fill_round(shown, radii, palette.window);
-    canvas.image_in(buffer, at, scale, shown, radii);
+    canvas.image_in(buffer, at, scale, shown, radii, false);
 }
 
 fn image_side(pixels: u32) -> f32 {

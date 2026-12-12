@@ -1753,6 +1753,7 @@ fn recorded_frames() -> Vec<StreamFrame> {
                     damage: vec![Rect::new(0, 0, 320, 240).expect("a rect")],
                     at,
                     restart: step == 0,
+                    scale: 1,
                 })
                 .expect("encodes"),
         );
@@ -1975,6 +1976,7 @@ fn recorded_typing(keys: u8) -> Vec<StreamFrame> {
                     damage: vec![damage.expect("a rect")],
                     at: epoch + Duration::from_secs(u64::from(key)),
                     restart: key == 0,
+                    scale: 1,
                 })
                 .expect("encodes"),
         );

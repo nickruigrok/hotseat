@@ -12,6 +12,10 @@
 //! - A recorded Seat sends every change as H.264, small ones too, since its
 //!   replay keeps the video alone; the crisp tile still follows for
 //!   viewers.
+//! - A screen drawn at 2x moves as H.264 at 1x, each pixel the mean of the
+//!   four drawn for it: a quarter of the pixels to encode, send and decode
+//!   while it moves. The crisp tiles after it are at 2x.
+//! - Once the crisp refresh is out, the encoder lets go of the frame.
 //! - `OpenH264`, and the reference frames it holds, is let go once no
 //!   video was sent for [`VIDEO_RELEASE`], and started again, from a
 //!   keyframe, by the next motion.
@@ -57,8 +61,9 @@ pub const MOTION_RATE: usize = 4;
 /// How recent the updates [`MOTION_RATE`] counts are.
 pub const MOTION_WINDOW: Duration = Duration::from_millis(500);
 /// An update counts toward [`MOTION_RATE`] only when it damages this many
-/// pixels or [`SIZEABLE_SHARE`] of the screen, whichever is fewer: a
-/// caret or a spinner never turns the screen into 4:2:0 video.
+/// of the screen's pixels (each the square of its scale in buffer pixels)
+/// or [`SIZEABLE_SHARE`] of the screen, whichever is fewer: a caret or a
+/// spinner never turns the screen into 4:2:0 video.
 pub const SIZEABLE_PIXELS: f64 = 10_000.0;
 /// See [`SIZEABLE_PIXELS`].
 pub const SIZEABLE_SHARE: f64 = 0.01;
@@ -71,7 +76,7 @@ const AUDIO_BITRATE: i32 = 64_000;
 /// Samples at or below this magnitude are silence (about -72 dBFS).
 const SILENCE_PEAK: u16 = 8;
 /// Chunks still sent after sound stops, 100 ms, so the decoder fades out.
-const AUDIO_HANGOVER: u8 = 5;
+pub const AUDIO_HANGOVER: u8 = 5;
 /// The largest Opus packet.
 const MAX_OPUS_PACKET: usize = 4000;
 /// High enough that text stays legible while it scrolls.
@@ -83,8 +88,9 @@ const VIDEO_QP: QpRange = QpRange::new(12, 26);
 /// A keyframe every 2 s at 60 fps, so a viewer that lost one recovers
 /// without asking.
 const VIDEO_INTRA_PERIOD: u32 = 120;
-/// `OpenH264`'s threads, at most: one per core the Seat has, up to four.
-const VIDEO_MAX_THREADS: usize = 4;
+/// `OpenH264`'s threads, at most: one per core the Seat has, up to two, so
+/// video never takes every core from the apps and the compositor.
+const VIDEO_MAX_THREADS: usize = 2;
 /// Upper bound per H.264 slice, enabling `OpenH264`'s multi-threaded
 /// `SM_SIZELIMITED_SLICE` path instead of forcing a single slice.
 const VIDEO_MAX_SLICE_LEN: u32 = 60_000;
@@ -146,6 +152,9 @@ pub struct VideoFrame {
     /// A new viewer starts here: the frame must stand on its own, an H.264
     /// keyframe or tiles, never a delta on frames the viewer never saw.
     pub restart: bool,
+    /// The buffer pixels drawn to each of the screen's pixels, 1 or 2: at
+    /// 2, video goes at the screen's own size.
+    pub scale: i32,
 }
 
 /// Encodes frames as WebP tiles or H.264, whichever suits the change.
@@ -161,6 +170,7 @@ pub struct VideoEncoder {
     last_motion: Option<Instant>,
     /// The first row the pending crisp refresh has yet to send.
     refresh_row: i32,
+    /// The latest frame, kept only while a crisp refresh is pending.
     last_frame: Option<Arc<Pixmap>>,
     last_ts: Option<u64>,
     /// Every change goes out as H.264, for the Seat's replay.
@@ -223,7 +233,8 @@ impl VideoEncoder {
         }
         let share = area_ratio(&damage, frame.pixmap.width(), frame.pixmap.height());
         let pixels = f64::from(frame.pixmap.width()) * f64::from(frame.pixmap.height());
-        if share >= SIZEABLE_SHARE || share * pixels >= SIZEABLE_PIXELS {
+        let sizeable = SIZEABLE_PIXELS * f64::from(frame.scale * frame.scale);
+        if share >= SIZEABLE_SHARE || share * pixels >= sizeable {
             // Updates at the same instant would otherwise pile up unbounded.
             if self.recent.len() >= MOTION_RATE {
                 self.recent.pop_front();
@@ -232,13 +243,16 @@ impl VideoEncoder {
         }
 
         let motion = share >= MOTION_AREA || self.recent.len() >= MOTION_RATE;
-        let result = if (motion || self.recording) && fits_h264(&frame.pixmap) {
+        let scale = video_scale(&frame.pixmap, frame.scale);
+        let result = if (motion || self.recording)
+            && let Some(scale) = scale
+        {
             self.last_motion = Some(at);
             self.last_video = Some(at);
             self.refresh_row = 0;
             let ts_us = self.timestamp(at);
             self.video()
-                .and_then(|h264| h264.encode(&frame.pixmap, &damage, ts_us))
+                .and_then(|h264| h264.encode(&frame.pixmap, &damage, ts_us, scale))
                 .map(Vec::from_iter)
         } else {
             // The picture moves on without the H.264 copy: the next video
@@ -248,10 +262,12 @@ impl VideoEncoder {
             }
             tiles(&frame.pixmap, &damage)
         };
-        self.last_frame = Some(frame.pixmap);
         if result.is_err() {
             self.resync(at);
         }
+        // Only a pending refresh reads the frame again; otherwise it is the
+        // renderer's alone, which then draws the next in place.
+        self.last_frame = self.last_motion.is_some().then_some(frame.pixmap);
         result
     }
 
@@ -288,6 +304,7 @@ impl VideoEncoder {
         if self.refresh_row >= height {
             self.last_motion = None;
             self.refresh_row = 0;
+            self.last_frame = None;
         }
         match Rect::new(0, top, width, rows) {
             Some(band) => tiles(&frame, &[band]),
@@ -354,10 +371,15 @@ impl VideoEncoder {
     }
 }
 
-/// `OpenH264` with its conversion buffer.
+/// `OpenH264` with its conversion buffers.
 struct H264 {
     encoder: H264Encoder,
     yuv: I420,
+    /// A screen drawn at 2x halved, in RGBA, kept up to date where damaged
+    /// while `yuv` holds it.
+    halved: Vec<u8>,
+    /// The share of the screen's size `yuv` holds it at.
+    scale: usize,
 }
 
 impl fmt::Debug for H264 {
@@ -394,6 +416,8 @@ impl H264 {
         Ok(Self {
             encoder: H264Encoder::with_api_config(openh264::OpenH264API::from_source(), config)?,
             yuv: I420::default(),
+            halved: Vec::new(),
+            scale: 1,
         })
     }
 
@@ -402,19 +426,45 @@ impl H264 {
         self.yuv.valid = false;
     }
 
-    /// Encodes `pixmap`, converting only `damage` when the previous frame
-    /// was H.264 too.
+    /// Encodes `pixmap` at `1 / scale` of its size, converting only
+    /// `damage` when the previous frame was H.264 too.
     fn encode(
         &mut self,
         pixmap: &Pixmap,
         damage: &[Rect],
         ts_us: u64,
+        scale: usize,
     ) -> Result<Option<StreamFrame>, EncodeError> {
         let width = usize::try_from(pixmap.width()).map_err(|_| EncodeError::ScreenTooLarge)?;
         let height = usize::try_from(pixmap.height()).map_err(|_| EncodeError::ScreenTooLarge)?;
         // The desktop is opaque, so premultiplied RGBA is the picture.
-        self.yuv
-            .read_rgba_damage(pixmap.data(), width, height, damage);
+        if scale != self.scale {
+            self.scale = scale;
+            self.invalidate();
+        }
+        if scale == 2 {
+            let (half_width, half_height) = (width / 2, height / 2);
+            let whole = !self.yuv.valid
+                || (self.yuv.source_width, self.yuv.source_height) != (half_width, half_height);
+            if whole {
+                self.halved.resize(half_width * half_height * 4, 0);
+            }
+            let halved: Vec<Rect> = if whole {
+                Rect::new(0, 0, side_of(half_width)?, side_of(half_height)?)
+                    .into_iter()
+                    .collect()
+            } else {
+                damage.iter().filter_map(|rect| halve(*rect)).collect()
+            };
+            for rect in &halved {
+                box_halve(pixmap.data(), width, &mut self.halved, half_width, *rect);
+            }
+            self.yuv
+                .read_rgba_damage(&self.halved, half_width, half_height, &halved);
+        } else {
+            self.yuv
+                .read_rgba_damage(pixmap.data(), width, height, damage);
+        }
         let stream = self
             .encoder
             .encode_at(&self.yuv, Timestamp::from_millis(ts_us / 1000))?;
@@ -633,13 +683,25 @@ fn bt709_chroma(pixels: [[u8; 3]; 4]) -> (u8, u8) {
     )
 }
 
-fn fits_h264(pixmap: &Pixmap) -> bool {
+/// The share of `pixmap`'s size, `1 / scale`, its video goes at: at its
+/// own size for a screen drawn at 1x, and halved for one drawn at 2x that
+/// halves evenly to a size H.264 takes. `None` when H.264 takes neither.
+fn video_scale(pixmap: &Pixmap, scale: i32) -> Option<usize> {
     let (Ok(width), Ok(height)) = (
         usize::try_from(pixmap.width()),
         usize::try_from(pixmap.height()),
     ) else {
-        return false;
+        return None;
     };
+    let halves = scale == 2 && width % 2 == 0 && height % 2 == 0;
+    if halves && fits_h264(width / 2, height / 2) {
+        Some(2)
+    } else {
+        fits_h264(width, height).then_some(1)
+    }
+}
+
+fn fits_h264(width: usize, height: usize) -> bool {
     let (even_width, even_height) = (width + width % 2, height + height % 2);
     even_width >= H264_MIN_SIDE
         && even_height >= H264_MIN_SIDE
@@ -649,6 +711,57 @@ fn fits_h264(pixmap: &Pixmap) -> bool {
 
 fn side(pixels: u32) -> Result<i32, EncodeError> {
     i32::try_from(pixels).map_err(|_| EncodeError::ScreenTooLarge)
+}
+
+fn side_of(pixels: usize) -> Result<i32, EncodeError> {
+    i32::try_from(pixels).map_err(|_| EncodeError::ScreenTooLarge)
+}
+
+/// The pixels of a screen at half its size that `rect` touches.
+fn halve(rect: Rect) -> Option<Rect> {
+    let (x, y) = (rect.x().div_euclid(2), rect.y().div_euclid(2));
+    let right = rect.right().saturating_add(1).div_euclid(2);
+    let bottom = rect.bottom().saturating_add(1).div_euclid(2);
+    Rect::new(x, y, right - x, bottom - y)
+}
+
+/// Writes `rect` of `halved`, RGBA `half_width` pixels wide, as the mean
+/// of each 2 by 2 block of `rgba`, RGBA twice that size, `width` wide.
+/// What lies outside either is left as it is.
+fn box_halve(rgba: &[u8], width: usize, halved: &mut [u8], half_width: usize, rect: Rect) {
+    let (Ok(x), Ok(y), Ok(right), Ok(bottom)) = (
+        usize::try_from(rect.x()),
+        usize::try_from(rect.y()),
+        usize::try_from(rect.right()),
+        usize::try_from(rect.bottom()),
+    ) else {
+        return;
+    };
+    let right = right.min(half_width);
+    if x >= right {
+        return;
+    }
+    let stride = width * 4;
+    for row in y..bottom {
+        let start = 2 * row * stride;
+        let (Some(top), Some(below), Some(out)) = (
+            rgba.get(start + 8 * x..start + 8 * right),
+            rgba.get(start + stride + 8 * x..start + stride + 8 * right),
+            halved.get_mut(4 * (row * half_width + x)..4 * (row * half_width + right)),
+        ) else {
+            return;
+        };
+        let pairs = top.as_chunks::<8>().0.iter().zip(below.as_chunks::<8>().0);
+        for ((above, under), pixel) in pairs.zip(out.as_chunks_mut::<4>().0) {
+            for (channel, value) in pixel.iter_mut().enumerate() {
+                let sum = u16::from(above[channel])
+                    + u16::from(above[channel + 4])
+                    + u16::from(under[channel])
+                    + u16::from(under[channel + 4]);
+                *value = u8::try_from((sum + 2) / 4).unwrap_or(u8::MAX);
+            }
+        }
+    }
 }
 
 /// `damage` clipped to the frame and merged.
@@ -823,10 +936,7 @@ impl AudioEncoder {
         if pcm.len() != AUDIO_FRAME_SAMPLES {
             return Err(EncodeError::PcmLength(pcm.len()));
         }
-        let silent = pcm
-            .iter()
-            .all(|sample| sample.unsigned_abs() <= SILENCE_PEAK);
-        if silent {
+        if is_silent(pcm) {
             if self.hangover == 0 {
                 return Ok(None);
             }
@@ -852,6 +962,14 @@ impl AudioEncoder {
             opus: self.packet.get(..len).unwrap_or_default().to_vec(),
         }))
     }
+}
+
+/// Whether a chunk of samples is silence, which is sent only for
+/// [`AUDIO_HANGOVER`] chunks after sound.
+#[must_use]
+pub fn is_silent(pcm: &[i16]) -> bool {
+    pcm.iter()
+        .all(|sample| sample.unsigned_abs() <= SILENCE_PEAK)
 }
 
 /// The Opus encoder's errors are `Debug` only.
@@ -884,6 +1002,10 @@ pub struct EncoderPipeline {
     running: Arc<AtomicBool>,
     /// Whether the Seat records, read before each frame.
     recording: Arc<AtomicBool>,
+    /// Whether anyone watches the stream: unwatched, nothing is submitted.
+    watched: AtomicBool,
+    /// Audio chunks the encoder thread is done with, to read into again.
+    spare_pcm: Receiver<Vec<i16>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -915,6 +1037,7 @@ impl EncoderPipeline {
         let (frames, frames_in) = bounded(FRAME_QUEUE);
         let (audio_out, audio_in) = bounded(AUDIO_QUEUE);
         let (output_out, output) = bounded(OUTPUT_QUEUE);
+        let (spare_out, spare_pcm) = bounded(AUDIO_QUEUE);
         let (stop, stop_in) = bounded(0);
         let running = Arc::new(AtomicBool::new(true));
         let recording = Arc::new(AtomicBool::new(false));
@@ -931,6 +1054,7 @@ impl EncoderPipeline {
                     Inputs {
                         frames: &frames_in,
                         pcm: audio_in,
+                        spare_pcm: &spare_out,
                         recording: &recorded,
                         stop: &stop_in,
                     },
@@ -945,6 +1069,8 @@ impl EncoderPipeline {
             stop: Some(stop),
             running,
             recording,
+            watched: AtomicBool::new(true),
+            spare_pcm,
             worker: Some(worker),
         };
         Ok((pipeline, output))
@@ -954,6 +1080,27 @@ impl EncoderPipeline {
     /// the Seat's replay ([`VideoEncoder::set_recording`]).
     pub fn set_recording(&self, on: bool) {
         self.recording.store(on, Ordering::Release);
+    }
+
+    /// Notes whether anyone watches the stream; until told, someone does.
+    pub fn set_watched(&self, watched: bool) {
+        self.watched.store(watched, Ordering::Release);
+    }
+
+    /// Whether anyone watches the stream: frames and audio are submitted
+    /// only while someone does.
+    #[must_use]
+    pub fn is_watched(&self) -> bool {
+        self.watched.load(Ordering::Acquire)
+    }
+
+    /// A buffer for the next audio chunk: one the encoder thread is done
+    /// with when there is one, so chunks reuse their memory.
+    #[must_use]
+    pub fn pcm_buffer(&self) -> Vec<i16> {
+        self.spare_pcm
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(AUDIO_FRAME_SAMPLES))
     }
 
     /// Queues a frame without blocking. When two are already waiting, the
@@ -1049,6 +1196,8 @@ fn take_over(frame: &mut VideoFrame, stale: VideoFrame) {
 struct Inputs<'a> {
     frames: &'a Receiver<VideoFrame>,
     pcm: Receiver<(Vec<i16>, Instant)>,
+    /// Where encoded chunks' buffers go back to, for the next.
+    spare_pcm: &'a Sender<Vec<i16>>,
     recording: &'a AtomicBool,
     /// Never sent on: disconnects when the thread is to stop.
     stop: &'a Receiver<()>,
@@ -1064,6 +1213,7 @@ fn run(
     let Inputs {
         frames,
         mut pcm,
+        spare_pcm,
         recording,
         stop,
     } = inputs;
@@ -1088,7 +1238,10 @@ fn run(
                     pcm = never();
                     continue;
                 };
-                audio.encode(&chunk, at).map(Vec::from_iter)
+                let encoded = audio.encode(&chunk, at).map(Vec::from_iter);
+                // Full, the buffer goes: the pump makes another.
+                let _ = spare_pcm.try_send(chunk);
+                encoded
             },
             // `select!` picks among ready arms at random: a frame waiting
             // goes first, as a refresh of the one before it would be
@@ -1204,6 +1357,7 @@ mod tests {
             damage,
             at,
             restart: false,
+            scale: 1,
         }
     }
 
@@ -1524,6 +1678,70 @@ mod tests {
             .encode(frame(&screen, vec![motion], later))
             .expect("encodes");
         assert!(luma_at(&moved, &mut decoder) > 200, "white");
+    }
+
+    #[test]
+    fn double_density_motion_goes_out_at_half_size_averaged_and_tiles_stay_sharp() {
+        let start = Instant::now();
+        let mut video = VideoEncoder::new(start).expect("encoder");
+        let mut decoder = openh264::decoder::Decoder::new().expect("decoder");
+        let mut screen = pixmap(128, 96, ColorU8::from_rgba(0, 0, 0, 255));
+        let doubled = |screen: &Pixmap, damage: Vec<Rect>, at: Instant| VideoFrame {
+            scale: 2,
+            ..frame(screen, damage, at)
+        };
+        let picture = |frames: &[StreamFrame], decoder: &mut openh264::decoder::Decoder| {
+            let [StreamFrame::Video { h264, .. }] = frames else {
+                panic!("expected video, got {frames:?}");
+            };
+            let picture = decoder.decode(h264).expect("decodes").expect("a picture");
+            let stride = picture.strides().0;
+            let luma = |x: usize, y: usize| picture.y()[y * stride + x];
+            (picture.dimensions(), luma(4, 4), luma(40, 30))
+        };
+        let full = rect(0, 0, 128, 96);
+        let first = video
+            .encode(doubled(&screen, vec![full], start))
+            .expect("encodes");
+        let (size, corner, middle) = picture(&first, &mut decoder);
+        assert_eq!(size, (64, 48), "half the pixels each way");
+        assert!(corner < 40 && middle < 40, "black");
+        // Motion over part of the screen, from an odd row: only its
+        // half-size area changes, a fine pattern averaging to grey.
+        let moved = rect(0, 41, 128, 39);
+        for y in moved.y()..moved.bottom() {
+            for x in moved.x()..moved.right() {
+                let white = (x + y) % 2 == 0;
+                let level = if white { 255 } else { 0 };
+                paint(
+                    &mut screen,
+                    rect(x, y, 1, 1),
+                    ColorU8::from_rgba(level, level, level, 255).premultiply(),
+                );
+            }
+        }
+        let next = video
+            .encode(doubled(&screen, vec![moved], start))
+            .expect("encodes");
+        let (_, corner, middle) = picture(&next, &mut decoder);
+        assert!(corner < 40, "untouched stays black");
+        assert!((100..160).contains(&middle), "averaged grey, got {middle}");
+        // A small, rare change is a tile in the screen's own pixels.
+        let later = start + Duration::from_secs(2);
+        let tile = video
+            .encode(doubled(&screen, vec![rect(2, 2, 6, 6)], later))
+            .expect("encodes");
+        let [StreamFrame::Tile { width, height, .. }] = tile.as_slice() else {
+            panic!("expected a tile, got {tile:?}");
+        };
+        assert_eq!((*width, *height), (6, 6));
+        // A screen whose sides don't halve evenly goes out whole.
+        let odd = pixmap(129, 96, ColorU8::from_rgba(0, 0, 0, 255));
+        let whole = video
+            .encode(doubled(&odd, vec![rect(0, 0, 129, 96)], later))
+            .expect("encodes");
+        let mut fresh = openh264::decoder::Decoder::new().expect("decoder");
+        assert_eq!(picture(&whole, &mut fresh).0, (130, 96));
     }
 
     #[test]

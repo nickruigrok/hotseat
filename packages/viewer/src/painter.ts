@@ -28,11 +28,17 @@ interface Place {
  * never shows under an older one that finishes later. Once a picture over
  * the whole canvas is ready, every one before it is dropped unpainted, even
  * those still decoding.
+ *
+ * A picture ready when nothing was painted this display frame paints at
+ * once; those ready later in the frame wait for the next, so pictures the
+ * screen would never show are closed unpainted.
  */
 export class Painter {
   readonly #canvas: HTMLCanvasElement;
   #context: CanvasRenderingContext2D | null = null;
   #line: Place[] = [];
+  /** The display frame armed after a paint, until which pictures wait. */
+  #frame: number | null = null;
   /** Whether anything was painted, so resizing has a picture to keep. */
   #painted = false;
 
@@ -50,7 +56,11 @@ export class Painter {
         return;
       }
       place.picture = picture;
-      this.#paint();
+      if (this.#frame === null) {
+        this.#paintThenWait();
+      } else if (picture?.whole === true) {
+        this.#dropBeforeWhole();
+      }
     };
   }
 
@@ -80,6 +90,12 @@ export class Painter {
 
   /** Drops every picture waiting, as for a new screen. */
   clear(): void {
+    if (this.#frame !== null) {
+      this.#canvas.ownerDocument.defaultView?.cancelAnimationFrame?.(
+        this.#frame
+      );
+      this.#frame = null;
+    }
     const line = this.#line;
     this.#line = [];
     for (const place of line) {
@@ -88,8 +104,24 @@ export class Painter {
     }
   }
 
-  /** Paints the pictures ready at the head of the line. */
-  #paint(): void {
+  /**
+   * Paints what is ready, then holds what comes ready next until the next
+   * display frame, when there is one to wait for.
+   */
+  #paintThenWait(): void {
+    if (!this.#paint()) {
+      return;
+    }
+    const view = this.#canvas.ownerDocument.defaultView;
+    this.#frame =
+      view?.requestAnimationFrame?.(() => {
+        this.#frame = null;
+        this.#paintThenWait();
+      }) ?? null;
+  }
+
+  /** Closes and drops entries before the newest whole-canvas picture. */
+  #dropBeforeWhole(): void {
     const whole = this.#line.findLastIndex(
       ({ picture }) => picture?.whole === true
     );
@@ -97,6 +129,14 @@ export class Painter {
       place.open = false;
       place.picture?.close();
     }
+  }
+
+  /**
+   * Paints the pictures ready at the head of the line; whether it painted
+   * any.
+   */
+  #paint(): boolean {
+    this.#dropBeforeWhole();
     const waiting = this.#line.findIndex(
       ({ picture }) => picture === undefined
     );
@@ -105,12 +145,14 @@ export class Painter {
       waiting === -1 ? this.#line.length : waiting
     );
     const context = ready.length > 0 ? this.#context2d() : null;
+    let painted = false;
     for (const place of ready) {
       place.open = false;
       const { picture } = place;
       try {
         if (picture && context) {
           picture.draw(context);
+          painted = true;
           this.#painted = true;
         }
       } catch {
@@ -120,6 +162,7 @@ export class Painter {
         picture?.close();
       }
     }
+    return painted;
   }
 
   /**

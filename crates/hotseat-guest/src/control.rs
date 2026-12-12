@@ -1582,6 +1582,7 @@ impl Session {
                 }
             }
             HostMessage::Refresh => compositor.refresh(),
+            HostMessage::SetWatched { watched } => compositor.set_watched(watched),
             HostMessage::Shutdown => return ControlFlow::Break(()),
             // The I/O thread serves these itself.
             HostMessage::FilePut { .. }
@@ -1820,14 +1821,16 @@ impl Session {
                 reason,
             ),
             // Frames only the guest sends, a keyframe request, which the
-            // host answers with a refresh, and a viewer's zone, which it
-            // turns into `SetTimeZone`.
+            // host answers with a refresh, a viewer's zone, which it turns
+            // into `SetTimeZone`, and whether a viewer watches, which it
+            // turns into `SetWatched`.
             StreamFrame::Config { .. }
             | StreamFrame::Tile { .. }
             | StreamFrame::Video { .. }
             | StreamFrame::Cursor { .. }
             | StreamFrame::Audio { .. }
             | StreamFrame::FileDownload { .. }
+            | StreamFrame::Watch { .. }
             | StreamFrame::RequestKeyframe
             | StreamFrame::TimeZone { .. } => {}
         }

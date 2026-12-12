@@ -118,6 +118,8 @@ const frames: Record<string, StreamFrame> = {
     tsUs: 1_700_000_000_000_000n,
     type: "video",
   },
+  watch_active: { active: true, type: "watch" },
+  watch_inactive: { active: false, type: "watch" },
 };
 
 const vectorHex: Record<string, string> = vectors;

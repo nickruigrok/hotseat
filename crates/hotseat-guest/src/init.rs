@@ -862,8 +862,13 @@ fn reap_exited() -> bool {
 #[cfg(target_os = "linux")]
 pub use pid1::{
     bring_up_loopback, enable_zram_swap, is_pid1, mount_data_disk, mount_pseudo_filesystems,
-    power_off, protect_from_oom_killer, stop_all_processes,
+    power_off, protect_from_oom_killer, reclaim_memory, stop_all_processes, tune_memory,
 };
+
+/// Gives the host back memory the Seat holds without need: only the VM's
+/// init does, on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn reclaim_memory() {}
 #[cfg(target_os = "linux")]
 pub(crate) use pid1::{is_mounted, mount_system_layers};
 
@@ -1138,10 +1143,11 @@ mod pid1 {
     use std::os::unix::fs::{PermissionsExt, fchown};
     use std::path::Path;
     use std::process::{Command, Stdio};
+    use std::sync::{Mutex, PoisonError};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, RawMode, fchmod, fstat};
+    use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, RawMode, fchmod, fstat, renameat};
     use rustix::io::Errno;
     use rustix::mount::{MountFlags, UnmountFlags, mount, mount_bind, mount_remount, unmount};
     use rustix::process::{Pid, Signal, kill_process};
@@ -1235,15 +1241,75 @@ mod pid1 {
         }
     }
 
+    /// How the VM's memory is tuned, swap or not: dirty pages written out
+    /// from 16 MiB and writers held at 64 MiB, rather than at shares of a
+    /// memory that may grow; files' metadata let go of sooner; free memory
+    /// kept up a little ahead of need; and no boost of it after
+    /// fragmenting, which would hold memory the host could have back.
+    const MEMORY_TUNING: &[(&str, &str)] = &[
+        ("/proc/sys/vm/dirty_background_bytes", "16777216"),
+        ("/proc/sys/vm/dirty_bytes", "67108864"),
+        ("/proc/sys/vm/vfs_cache_pressure", "150"),
+        ("/proc/sys/vm/watermark_scale_factor", "50"),
+        ("/proc/sys/vm/watermark_boost_factor", "0"),
+    ];
+
+    /// Tunes the VM's memory ([`MEMORY_TUNING`]). A setting the kernel
+    /// lacks is logged.
+    pub fn tune_memory() {
+        for &(path, value) in MEMORY_TUNING {
+            if let Err(error) = fs::write(path, value) {
+                tracing::warn!(%error, path, "tuning memory failed");
+            }
+        }
+    }
+
+    /// The least time between two [`reclaim_memory`] runs.
+    const RECLAIM_INTERVAL: Duration = Duration::from_secs(60);
+
+    /// Gives the host back what the Seat's memory holds only as a cache,
+    /// as once nobody watches it: on its own thread, so nothing waits on
+    /// it, and at most once a [`RECLAIM_INTERVAL`]. It drops clean cached
+    /// files' pages, never data not yet written, and compacts what is left,
+    /// so whole free blocks go back through the balloon's free page
+    /// reporting. Only as the VM's init.
+    pub fn reclaim_memory() {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        if !is_pid1() {
+            return;
+        }
+        {
+            let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if last.is_some_and(|at| now < at + RECLAIM_INTERVAL) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let spawned = thread::Builder::new()
+            .name("hotseat-reclaim".to_owned())
+            .spawn(|| {
+                for path in ["/proc/sys/vm/drop_caches", "/proc/sys/vm/compact_memory"] {
+                    if let Err(error) = fs::write(path, "1") {
+                        tracing::debug!(%error, path, "reclaiming memory failed");
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::debug!(%error, "the memory reclaim thread couldn't start");
+        }
+    }
+
     /// [`ZRAM`]'s block device.
     const ZRAM_DEVICE: &CStr = c"/dev/zram0";
     /// Swap on [`ZRAM`] is used before any other.
     const ZRAM_PRIORITY: u16 = 100;
-    /// What the kernel is tuned to for swap in memory: swapping as readily
-    /// as dropping files' pages, and a page at a time, as reading ahead
-    /// gains nothing there.
+    /// What the kernel is tuned to for swap in memory: swapping more
+    /// readily than dropping files' pages, as a compressed page in memory
+    /// comes back faster than a file's from disk, and a page at a time, as
+    /// reading ahead gains nothing there.
     const ZRAM_TUNING: &[(&str, &str)] = &[
-        ("/proc/sys/vm/swappiness", "100"),
+        ("/proc/sys/vm/swappiness", "160"),
         ("/proc/sys/vm/page-cluster", "0"),
     ];
 
@@ -1310,9 +1376,17 @@ mod pid1 {
         "lazy_itable_init=1,lazy_journal_init=1",
     ];
     /// How the data disk is mounted: `noinit_itable`, as its inode tables
-    /// started as zeros on the host. No `nosuid`: `/usr`'s writable layer,
-    /// on it, keeps `sudo` setuid.
-    const DATA_MOUNT_OPTIONS: &CStr = c"noinit_itable";
+    /// started as zeros on the host, and `discard`, so what is deleted on
+    /// it frees the host's sparse file again where the disk passes that
+    /// on. No `nosuid`: `/usr`'s writable layer, on it, keeps `sudo`
+    /// setuid.
+    const DATA_MOUNT_OPTIONS: &CStr = c"noinit_itable,discard";
+    /// The data disk's directory bound to `/tmp`, empty at each boot, so
+    /// temporary files take disk rather than memory.
+    const DATA_TMP: &str = "tmp";
+    /// Where an earlier boot's [`DATA_TMP`] goes to be emptied, off the
+    /// boot's path.
+    const DATA_TMP_TRASH: &str = "tmp-trash";
 
     /// Mounts the Seat's data disk at [`DATA_DIR`] when the VM has one,
     /// formatting it first if it is blank, and binds its home to
@@ -1371,23 +1445,105 @@ mod pid1 {
         let home = ensure_dir_nofollow_in(root.as_fd(), Path::new(DATA_HOME), 0o755, 0o755)?;
         let layers = ensure_dir_nofollow_in(root.as_fd(), Path::new(DATA_LAYERS), 0o700, 0o700)?;
         own_dir_by_root(&layers, 0o700)?;
-        if is_mounted(SEAT_HOME) {
-            return Ok(());
+        if !is_mounted(SEAT_HOME) {
+            if !Path::new(SEAT_HOME).is_dir() {
+                fs::create_dir_all(SEAT_HOME)?;
+            }
+            mount_bind(format!("/proc/self/fd/{}", home.as_raw_fd()), SEAT_HOME)?;
+            if let Err(errno) = mount_remount(
+                SEAT_HOME,
+                MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
+                "",
+            ) {
+                drop(home);
+                if unmount(SEAT_HOME, UnmountFlags::empty()).is_err() {
+                    let _ = unmount(SEAT_HOME, UnmountFlags::DETACH);
+                }
+                return Err(errno.into());
+            }
         }
-        if !Path::new(SEAT_HOME).is_dir() {
-            fs::create_dir_all(SEAT_HOME)?;
+        if let Err(error) = bind_tmp(&root) {
+            tracing::warn!(%error, "/tmp stays in memory");
         }
-        mount_bind(format!("/proc/self/fd/{}", home.as_raw_fd()), SEAT_HOME)?;
+        Ok(())
+    }
+
+    /// Binds a fresh, empty [`DATA_TMP`] of the data disk at `root` to
+    /// `/tmp`, in place of the `tmpfs` there, sticky and open to all as
+    /// `/tmp` is. What an earlier boot left in it is emptied on a thread of
+    /// its own.
+    fn bind_tmp(root: &OwnedFd) -> io::Result<()> {
+        let trash = ensure_dir_nofollow_in(root.as_fd(), Path::new(DATA_TMP_TRASH), 0o700, 0o700)?;
+        own_dir_by_root(&trash, 0o700)?;
+        // Named by the time (plus a suffix if an earlier boot's clock matched).
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let mut renamed = false;
+        for attempt in 0u32..16 {
+            let gone = if attempt == 0 {
+                stamp.to_string()
+            } else {
+                format!("{stamp}-{attempt}")
+            };
+            match renameat(root, DATA_TMP, &trash, gone.as_str()) {
+                Ok(()) | Err(Errno::NOENT) => {
+                    renamed = true;
+                    break;
+                }
+                Err(Errno::EXIST | Errno::NOTEMPTY) => {}
+                Err(errno) => return Err(errno.into()),
+            }
+        }
+        if !renamed {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "couldn't pick a unique name in tmp-trash",
+            ));
+        }
+        let tmp = ensure_dir_nofollow_in(root.as_fd(), Path::new(DATA_TMP), 0o700, 0o700)?;
+        own_dir_by_root(&tmp, 0o1777)?;
+        let had_tmp_mount = is_mounted("/tmp");
+        if had_tmp_mount && unmount("/tmp", UnmountFlags::empty()).is_err() {
+            let _ = unmount("/tmp", UnmountFlags::DETACH);
+        }
+        let restore_tmpfs = || {
+            if had_tmp_mount {
+                let _ = mount(
+                    "tmpfs",
+                    "/tmp",
+                    "tmpfs",
+                    MountFlags::NOSUID.union(MountFlags::NODEV),
+                    c"mode=1777",
+                );
+            }
+        };
+        if let Err(errno) = mount_bind(format!("/proc/self/fd/{}", tmp.as_raw_fd()), "/tmp") {
+            restore_tmpfs();
+            return Err(errno.into());
+        }
         if let Err(errno) = mount_remount(
-            SEAT_HOME,
+            "/tmp",
             MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
             "",
         ) {
-            drop(home);
-            if unmount(SEAT_HOME, UnmountFlags::empty()).is_err() {
-                let _ = unmount(SEAT_HOME, UnmountFlags::DETACH);
+            drop(tmp);
+            if unmount("/tmp", UnmountFlags::empty()).is_err() {
+                let _ = unmount("/tmp", UnmountFlags::DETACH);
             }
+            restore_tmpfs();
             return Err(errno.into());
+        }
+        let emptied = thread::Builder::new()
+            .name("hotseat-tmp".to_owned())
+            .spawn(|| {
+                let trash = Path::new(DATA_DIR).join(DATA_TMP_TRASH);
+                if let Err(error) = fs::remove_dir_all(&trash) {
+                    tracing::warn!(%error, "an earlier boot's /tmp stays on the data disk");
+                }
+            });
+        if let Err(error) = emptied {
+            tracing::warn!(%error, "an earlier boot's /tmp stays on the data disk");
         }
         Ok(())
     }

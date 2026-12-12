@@ -83,6 +83,8 @@ pub enum FrameTag {
     RequestKeyframe = 0x13,
     /// Client to server: the viewer's time zone.
     TimeZone = 0x14,
+    /// Client to server: whether the viewer shows the stream.
+    Watch = 0x15,
     /// Both ways: a mode request or confirmation.
     Mode = 0x20,
 }
@@ -104,6 +106,7 @@ impl TryFrom<u8> for FrameTag {
             0x12 => Self::FileDrop,
             0x13 => Self::RequestKeyframe,
             0x14 => Self::TimeZone,
+            0x15 => Self::Watch,
             0x20 => Self::Mode,
             other => return Err(ProtocolError::UnknownTag(other)),
         })
@@ -296,6 +299,13 @@ pub enum StreamFrame {
         /// time when it has no rules for `name`.
         offset_minutes: i16,
     },
+    /// Whether the viewer shows the stream, as when its page is hidden or
+    /// shown again: a Seat nobody watches encodes no picture or sound.
+    /// `[bool active]`.
+    Watch {
+        /// The viewer shows the stream.
+        active: bool,
+    },
 }
 
 impl StreamFrame {
@@ -316,6 +326,7 @@ impl StreamFrame {
             Self::Mode { .. } => FrameTag::Mode,
             Self::RequestKeyframe => FrameTag::RequestKeyframe,
             Self::TimeZone { .. } => FrameTag::TimeZone,
+            Self::Watch { .. } => FrameTag::Watch,
         }
     }
 
@@ -506,6 +517,7 @@ impl StreamFrame {
                 name,
                 offset_minutes,
             } => w.time_zone(name, *offset_minutes)?,
+            Self::Watch { active } => w.u8(u8::from(*active)),
         }
         Ok(())
     }
@@ -596,6 +608,9 @@ impl StreamFrame {
                     offset_minutes,
                 }
             }
+            FrameTag::Watch => Self::Watch {
+                active: r.bool("active")?,
+            },
         };
         r.finish()?;
         Ok(frame)
@@ -948,7 +963,7 @@ mod tests {
 
     #[test]
     fn decode_refuses_unknown_tags() {
-        for tag in [0x00, 0x08, 0x15, 0x21, 0xff] {
+        for tag in [0x00, 0x08, 0x16, 0x21, 0xff] {
             assert_eq!(
                 StreamFrame::decode(&header(tag, 0)),
                 Err(ProtocolError::UnknownTag(tag))
@@ -1061,7 +1076,7 @@ mod tests {
 
     #[test]
     fn decode_refuses_malformed_payloads() {
-        let cases: [(FrameTag, &[u8], ProtocolError); 15] = [
+        let cases: [(FrameTag, &[u8], ProtocolError); 17] = [
             (
                 FrameTag::Resize,
                 &[0, 1, 0, 1, 0],
@@ -1136,6 +1151,12 @@ mod tests {
                 FrameTag::FileDrop,
                 &[0, 0, 0, 0, 0, 2, 0, 1, b'a'],
                 ProtocolError::Truncated(FrameTag::FileDrop),
+            ),
+            (FrameTag::Watch, &[2], ProtocolError::InvalidValue("active")),
+            (
+                FrameTag::Watch,
+                &[1, 0],
+                ProtocolError::TrailingBytes(FrameTag::Watch),
             ),
         ];
         for (tag, payload, error) in cases {

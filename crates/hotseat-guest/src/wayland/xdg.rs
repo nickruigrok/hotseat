@@ -620,6 +620,8 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
         let Role::Xdg(xdg) = std::mem::replace(&mut entry.role, Role::None) else {
             return;
         };
+        // Shown again only under a new role, from a buffer it commits then.
+        entry.pixels = None;
         match xdg.kind {
             XdgKind::Toplevel(toplevel) => {
                 if let Some(window) = toplevel.window {
@@ -740,10 +742,15 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
         if !matches!(&xdg.kind, XdgKind::Toplevel(toplevel) if toplevel.resource == *resource) {
             return;
         }
-        if let XdgKind::Toplevel(toplevel) = std::mem::replace(&mut xdg.kind, XdgKind::Unassigned)
-            && let Some(window) = toplevel.window
-        {
-            state.unmap_window(window);
+        if let XdgKind::Toplevel(toplevel) = std::mem::replace(&mut xdg.kind, XdgKind::Unassigned) {
+            // Shown again only as a new toplevel, from a buffer it commits
+            // once configured.
+            if let Some(entry) = state.surfaces.get_mut(&surface.id()) {
+                entry.pixels = None;
+            }
+            if let Some(window) = toplevel.window {
+                state.unmap_window(window);
+            }
         }
     }
 }

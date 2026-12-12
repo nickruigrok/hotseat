@@ -65,7 +65,10 @@ CONFIG_VMGENID=y
 # Memory: swap to zram, which the guest sets up at boot as compressed
 # swap in memory, zstd by default; a virtio balloon whose free page
 # reporting gives what the guest frees back to the host (it selects
-# PAGE_REPORTING); and pressure stall information in /proc/pressure.
+# PAGE_REPORTING); compaction, which gathers free pages into the whole
+# blocks that reporting hands back; and pressure stall information in
+# /proc/pressure.
+CONFIG_COMPACTION=y
 CONFIG_SWAP=y
 CONFIG_ZRAM=y
 CONFIG_ZRAM_BACKEND_ZSTD=y
