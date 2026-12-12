@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::os::fd::AsFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hotseat_proto::Viewport;
 use tiny_skia::Pixmap;
@@ -30,7 +30,7 @@ use wayland_server::{
 use super::mapping::Mapping;
 use super::shm::{BufferSpec, PixelFormat, Pool};
 use super::{
-    AppCursor, BufferChange, MAX_FRAME_CALLBACKS, MAX_PENDING_DAMAGE, MAX_PENDING_FRAMES,
+    AppCursor, BufferChange, Change, MAX_FRAME_CALLBACKS, MAX_PENDING_DAMAGE, MAX_PENDING_FRAMES,
     MAX_SURFACE_BYTES, MAX_SURFACES, MAX_SURFACES_PER_CLIENT, Pending, Role, State, Subsurface,
     Surface, Xdg, keys,
 };
@@ -46,6 +46,30 @@ impl ClientData for ClientState {
 
 /// `wl_display.error`'s `no_memory` code.
 const NO_MEMORY: u32 = 2;
+
+/// The most rectangles one `wl_region` adds and subtracts: past them, its
+/// app is disconnected, so none can fill the compositor's memory.
+const MAX_REGION_RECTS: usize = 256;
+
+/// A `wl_region`: rectangles added to it and subtracted from it, in order,
+/// in surface coordinates. Empty until one is added.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Region {
+    /// Each rectangle, and whether it was added rather than subtracted.
+    rects: Vec<(bool, Rect)>,
+}
+
+impl Region {
+    /// Whether the point `x`, `y` is in it: the last rectangle holding it
+    /// says, added or subtracted.
+    pub(super) fn contains(&self, x: i32, y: i32) -> bool {
+        self.rects
+            .iter()
+            .rev()
+            .find(|(_, rect)| rect.contains(x, y))
+            .is_some_and(|&(added, _)| added)
+    }
+}
 
 /// Disconnects the app that owns `resource` for `wl_display`'s
 /// `no_memory`, as libwayland's `wl_client_post_no_memory` does: it asked
@@ -79,6 +103,7 @@ pub(super) fn create_globals(dh: &DisplayHandle) {
     dh.create_global::<State, WlSeat, ()>(8, ());
     super::cursor_shape::create_globals(dh);
     super::data::create_globals(dh);
+    super::toplevel_icon::create_globals(dh);
     super::xdg::create_globals(dh);
 }
 
@@ -175,6 +200,7 @@ impl Dispatch<WlCompositor, ()> for State {
                         pending: Pending::default(),
                         pixels: None,
                         mapping: Mapping::default(),
+                        input_region: None,
                         role: Role::None,
                         children: Vec::new(),
                     },
@@ -186,25 +212,51 @@ impl Dispatch<WlCompositor, ()> for State {
                 }
             }
             wl_compositor::Request::CreateRegion { id } => {
-                data_init.init(id, ());
+                data_init.init(id, Mutex::new(Region::default()));
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<WlRegion, ()> for State {
+/// Regions shape where a surface takes the pointer
+/// (`wl_surface.set_input_region`); an opaque region, a hint for
+/// compositors that skip what is hidden, is never read.
+impl Dispatch<WlRegion, Mutex<Region>> for State {
     fn request(
         _state: &mut Self,
         _client: &Client,
-        _resource: &WlRegion,
-        _request: wl_region::Request,
-        _data: &(),
-        _dh: &DisplayHandle,
+        resource: &WlRegion,
+        request: wl_region::Request,
+        region: &Mutex<Region>,
+        dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        // Regions only shape input and opaque areas, which a software
-        // compositor that hit-tests by buffer doesn't need.
+        let (added, x, y, width, height) = match request {
+            wl_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => (true, x, y, width, height),
+            wl_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => (false, x, y, width, height),
+            _ => return,
+        };
+        // An empty rectangle changes nothing.
+        let Some(rect) = Rect::new(x, y, width, height) else {
+            return;
+        };
+        let mut region = region.lock().unwrap_or_else(PoisonError::into_inner);
+        if region.rects.len() >= MAX_REGION_RECTS {
+            post_no_memory(dh, resource, "too many region rectangles");
+            return;
+        }
+        region.rects.push((added, rect));
     }
 }
 
@@ -293,6 +345,24 @@ impl Dispatch<WlSurface, ()> for State {
                     resource.post_error(wl_surface::Error::InvalidTransform, "unknown transform");
                 }
             },
+            // The region as it is now: changing it later changes no
+            // surface it was set on.
+            wl_surface::Request::SetInputRegion { region } => {
+                let region = region.as_ref().map(|region| {
+                    region
+                        .data::<Mutex<Region>>()
+                        .map(|region| {
+                            region
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .clone()
+                        })
+                        .unwrap_or_default()
+                });
+                if let Some(surface) = state.surfaces.get_mut(&id) {
+                    surface.pending.input_region = Some(Change(region));
+                }
+            }
             _ => {}
         }
     }
@@ -400,6 +470,9 @@ impl State {
             return;
         };
         let mut pending = std::mem::take(&mut surface.pending);
+        if let Some(Change(region)) = pending.input_region.take() {
+            surface.input_region = region;
+        }
         let children = surface.children.clone();
         if matches!(surface.role, Role::Cursor) {
             self.cursor_dirty = true;
@@ -943,6 +1016,15 @@ pub(super) fn send_output_mode(output: &WlOutput, viewport: Viewport, scale: i32
     if output.version() >= 2 {
         output.scale(scale);
         output.done();
+    }
+}
+
+/// Shows `surface` on the outputs its app bound.
+pub(super) fn enter_outputs(outputs: &[WlOutput], surface: &WlSurface) {
+    for output in outputs {
+        if output.id().same_client_as(&surface.id()) {
+            surface.enter(output);
+        }
     }
 }
 

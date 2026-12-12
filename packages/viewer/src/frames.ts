@@ -28,6 +28,12 @@ export const MAX_PAYLOAD_LENGTH = 16 * 1024 * 1024;
 /** The most paths one `file_drop` frame carries. */
 export const MAX_DROP_PATHS = 64;
 
+/** The longest time zone name, in bytes. */
+export const MAX_TIME_ZONE_NAME_LENGTH = 64;
+
+/** The farthest a time zone's offset is from UTC, in minutes either way. */
+export const MAX_TIME_ZONE_OFFSET_MINUTES = 14 * 60;
+
 /** Each frame type's tag, its first byte. */
 export const FRAME_TAGS = {
   audio: 0x06,
@@ -41,6 +47,7 @@ export const FRAME_TAGS = {
   request_keyframe: 0x13,
   resize: 0x11,
   tile: 0x02,
+  time_zone: 0x14,
   video: 0x03,
 } as const satisfies Record<StreamFrame["type"], number>;
 
@@ -56,6 +63,7 @@ const FRAME_TYPES: readonly StreamFrame["type"][] = [
   "resize",
   "file_drop",
   "request_keyframe",
+  "time_zone",
   "mode",
 ];
 const TYPES_BY_TAG = new Map<number, StreamFrame["type"]>(
@@ -98,6 +106,36 @@ const invalid = (field: string): ProtocolError =>
 const checkDropCount = (count: number): void => {
   if (count < 1 || count > MAX_DROP_PATHS) {
     throw invalid("path count");
+  }
+};
+
+/** A segment of a time zone name, such as `Buenos_Aires` or `GMT+5`. */
+const ZONE_SEGMENT = /^[\w.+-]+$/u;
+
+/**
+ * Whether `name` is an IANA time zone name, such as `Europe/Amsterdam`,
+ * safe to look up as a path: ASCII letters, digits, `.`, `_`, `+` and `-`
+ * in segments that are neither empty, `.` nor `..`.
+ */
+export const isTimeZoneName = (name: string): boolean =>
+  name.length <= MAX_TIME_ZONE_NAME_LENGTH &&
+  name
+    .split("/")
+    .every(
+      (segment) =>
+        segment !== "." && segment !== ".." && ZONE_SEGMENT.test(segment)
+    );
+
+/**
+ * Refuses a time zone name that is neither empty nor a zone's, and an
+ * offset no zone has.
+ */
+const checkTimeZone = (name: string, offsetMinutes: number): void => {
+  if (name !== "" && !isTimeZoneName(name)) {
+    throw invalid("time zone name");
+  }
+  if (Math.abs(offsetMinutes) > MAX_TIME_ZONE_OFFSET_MINUTES) {
+    throw invalid("time zone offset");
   }
 };
 
@@ -216,6 +254,12 @@ const encodePayload = (frame: StreamFrame, w: Writer): void => {
       break;
     }
     case "request_keyframe": {
+      break;
+    }
+    case "time_zone": {
+      checkTimeZone(frame.name, frame.offsetMinutes);
+      w.str(frame.name, "time zone name");
+      w.i16(frame.offsetMinutes, "time zone offset");
       break;
     }
     case "mode": {
@@ -367,6 +411,12 @@ const decodePayload = (type: StreamFrame["type"], r: Reader): StreamFrame => {
     }
     case "request_keyframe": {
       return { type };
+    }
+    case "time_zone": {
+      const name = r.str("time zone name");
+      const offsetMinutes = r.i16();
+      checkTimeZone(name, offsetMinutes);
+      return { name, offsetMinutes, type };
     }
     case "mode": {
       const mode = r.oneOf(MODES, "mode");

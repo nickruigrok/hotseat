@@ -25,6 +25,7 @@ use crate::files::open_home_folder;
 use crate::files_app::{Kind, Properties, label};
 use crate::mime::{self, IMAGE_VIEWER, TEXT_EDITOR};
 use crate::shell_ipc::ShellRequest;
+use crate::time_zone::TimeZone;
 use crate::ui::draw::{CAPTION, LabelCache, STRONG};
 use crate::ui::icons::{AppIcon, Glyph};
 use crate::ui::image_view::{ImageView, is_image};
@@ -161,7 +162,7 @@ fn load(path: &Path, home: &Path) -> (String, Body) {
 fn properties(path: &Path) -> Option<Properties> {
     let parent = path.parent()?;
     let dir = std::fs::File::open(parent).ok()?;
-    Properties::read(dir, path.file_name()?, parent).ok()
+    Properties::read(dir, path.file_name()?, parent, TimeZone::local()).ok()
 }
 
 impl QuickLook {

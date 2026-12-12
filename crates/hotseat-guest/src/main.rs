@@ -26,7 +26,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 mod guest {
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::{CStr, OsStr, OsString};
     use std::path::PathBuf;
     use std::process::ExitCode;
 
@@ -242,6 +242,26 @@ mod guest {
         Container,
     }
 
+    impl App {
+        /// What the process is called while it runs the app, as Activity
+        /// Monitor lists it: at most 15 bytes, the kernel's limit.
+        const fn process_name(&self) -> &'static CStr {
+            match self {
+                Self::Settings => c"settings",
+                Self::Files { .. } => c"files",
+                Self::Image { .. } => c"image-viewer",
+                Self::Edit { .. } => c"text-editor",
+                Self::Preview { .. } => c"quick-look",
+                Self::Monitor => c"activity",
+                Self::Open { .. } => c"open",
+                Self::Extract { .. } => c"archive",
+                Self::Install { .. } => c"installer",
+                Self::Uninstall { .. } => c"uninstaller",
+                Self::Container => c"hotseat-init",
+            }
+        }
+    }
+
     /// `path` from the working directory, as an app opened from a
     /// terminal is given it.
     fn absolute(path: PathBuf) -> PathBuf {
@@ -265,6 +285,9 @@ mod guest {
             .with_target(false)
             .init();
         let args = Args::parse();
+        if let Some(app) = &args.app {
+            hotseat_guest::init::name_process(app.process_name());
+        }
         match args.app {
             Some(App::Settings) => return app_exit("Settings", hotseat_guest::settings::run()),
             Some(App::Files { dir, trash }) => {

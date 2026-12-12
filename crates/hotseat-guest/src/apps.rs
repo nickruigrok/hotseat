@@ -145,6 +145,9 @@ pub struct AppEntry {
     /// Whether its entry says `NoDisplay`: the Start menu leaves it out,
     /// and it still opens the files it handles.
     pub no_display: bool,
+    /// Its entry's `StartupWMClass`: the app id or `WM_CLASS` its windows
+    /// have where that isn't its desktop file id.
+    pub startup_wm_class: Option<String>,
 }
 
 impl AppEntry {
@@ -503,6 +506,16 @@ impl AppSources {
             self.apps(),
             MimeApps::load(&self.mimeapps, &trust).with_mime_types(&self.mime_types, &trust),
         )
+    }
+
+    /// The icon a window's app names, by its name in the icon themes, as
+    /// an untrusted entry's `Icon` is looked up: no path.
+    #[must_use]
+    pub fn icon_named(&self, name: &str) -> Option<Arc<Pixmap>> {
+        if Path::new(name).is_absolute() {
+            return None;
+        }
+        find_icon(name, &self.icon_dirs, false, &self.trust())
     }
 
     /// The apps ([`discover_apps`]), with their icons: those the Start
@@ -1105,7 +1118,26 @@ fn parse_entry_inner(
             .unwrap_or_default(),
         exec_template: Some(exec),
         no_display: flag("NoDisplay"),
+        startup_wm_class: get("StartupWMClass")
+            .map(unescape)
+            .filter(|class| !class.is_empty()),
     })
+}
+
+/// The app among `apps` whose windows have the app id or `WM_CLASS`
+/// `app_id`, ignoring case: by its desktop file id, else its entry's
+/// `StartupWMClass`, else its program's file name, each tried over all the
+/// apps before the next.
+#[must_use]
+pub fn app_for_window<'a>(apps: &'a [AppEntry], app_id: &str) -> Option<&'a AppEntry> {
+    let named = |name: Option<&str>| name.is_some_and(|name| name.eq_ignore_ascii_case(app_id));
+    apps.iter()
+        .find(|app| named(Some(&app.id)))
+        .or_else(|| {
+            apps.iter()
+                .find(|app| named(app.startup_wm_class.as_deref()))
+        })
+        .or_else(|| apps.iter().find(|app| named(file_name(&app.program))))
 }
 
 /// Whether `program` runs: an executable file at its absolute path, or one
@@ -2137,6 +2169,49 @@ mod tests {
         assert_eq!(
             parse_untrusted_entry("viewer", &text, &[], OsStr::new(""), None),
             None
+        );
+    }
+
+    #[test]
+    fn a_window_finds_its_app_by_id_then_startup_wm_class_then_program() {
+        let dir = Dir::new("wm-class");
+        dir.entry(
+            "org.example.Mail",
+            &format!(
+                "{}StartupWMClass=MailClient\n",
+                app("Mail", "/opt/mail/mail-bin %U")
+            ),
+        )
+        .entry("notes", &app("Notes", "/usr/bin/notes-app"))
+        .entry(
+            "mailclient",
+            &app("Mail Helper", "/usr/bin/mailclient-helper"),
+        );
+        let apps = discover_apps(
+            std::slice::from_ref(&dir.0),
+            &[],
+            OsStr::new(""),
+            &Trust::default(),
+        );
+        let found = |app_id: &str| app_for_window(&apps, app_id).map(|app| app.id.as_str());
+        assert_eq!(found("org.example.mail"), Some("org.example.Mail"));
+        assert_eq!(
+            found("MAILCLIENT"),
+            Some("mailclient"),
+            "a desktop file id comes first"
+        );
+        assert_eq!(found("notes-app"), Some("notes"), "by its program");
+        assert_eq!(found("mail-bin"), Some("org.example.Mail"));
+        assert_eq!(found("unknown"), None);
+
+        let class_only: Vec<AppEntry> = apps
+            .into_iter()
+            .filter(|app| app.id != "mailclient")
+            .collect();
+        assert_eq!(
+            app_for_window(&class_only, "mailclient").map(|app| app.id.as_str()),
+            Some("org.example.Mail"),
+            "by its StartupWMClass"
         );
     }
 

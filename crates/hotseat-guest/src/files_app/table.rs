@@ -19,6 +19,7 @@ use super::{Column, Entry, UNKNOWN_SIZE, list_fd, modified_label, size_label};
 use crate::damage::Rect;
 use crate::files::open_dir;
 use crate::shell::{Palette, to_f32};
+use crate::time_zone::TimeZone;
 use crate::ui::draw::{self, BODY, CAPTION, CAPTION_STRONG, LabelCache, with_alpha};
 use crate::ui::icons::{Direction, Glyph};
 use crate::ui::thumbnails::{self, Thumb, Thumbnails};
@@ -393,7 +394,7 @@ impl Table {
                 Column::Modified => {
                     let text = entry
                         .modified
-                        .map(|modified| modified_label(modified, now))
+                        .map(|modified| modified_label(modified, now, TimeZone::local()))
                         .unwrap_or_default();
                     ui.label_centered(&text, (x, center_y), CAPTION.tabular(), muted, room);
                 }

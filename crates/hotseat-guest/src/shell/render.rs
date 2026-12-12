@@ -1541,7 +1541,7 @@ fn draw_scene(
 /// since a damage edge across the bar's rounded items draws them a shade
 /// off.
 fn popups_damaged_in_part(wm: &WindowManager, rects: &[Rect], screen: Rect) -> Vec<Rect> {
-    let bar = wm.taskbar_layout().map(|layout| layout.bar);
+    let bar = (!wm.taskbar_covered()).then(|| wm.taskbar_bar()).flatten();
     popup_areas(wm)
         .filter_map(|area| area.intersect(screen))
         .filter(|&area| {
@@ -2024,12 +2024,14 @@ fn draw_client(
 }
 
 fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelCache) {
+    // Laid out only when drawn: most frames change only a window. A
+    // focused full-screen window covers it.
+    if wm.taskbar_covered() || !wm.taskbar_bar().is_some_and(|bar| canvas.visible(bar)) {
+        return;
+    }
     let Some(layout) = wm.taskbar_layout() else {
         return;
     };
-    if !canvas.visible(layout.bar) {
-        return;
-    }
     let palette = canvas.palette;
     let bar = layout.bar;
     canvas.glass(
@@ -2066,9 +2068,10 @@ fn draw_taskbar(canvas: &mut Canvas<'_>, wm: &WindowManager, labels: &mut LabelC
         icons::launcher_glyph(&mut canvas.pixmap, launcher, color, canvas.transform);
     }
 
+    let all_windows = wm.task_windows_all();
     for (task, button) in wm.drawn_tasks(&layout) {
         if canvas.visible(button) {
-            draw_task(canvas, wm, task, button, labels);
+            draw_task(canvas, wm, task, all_windows.for_task(task), button, labels);
         }
     }
     if let Some(mark) = wm.taskbar_pin_mark() {
@@ -2151,24 +2154,33 @@ fn draw_show_desktop(canvas: &mut Canvas<'_>, wm: &WindowManager, sliver: Rect) 
     canvas.fill_rect(hairline, palette.border);
 }
 
+/// A running app's tile on the taskbar, its glass brightened as it is lit.
+fn draw_task_tile(canvas: &mut Canvas<'_>, tile: Rect, radii: [f32; 4], card: TaskCard, lit: f32) {
+    let (fill, edge) = task_card_tones(&canvas.palette, card);
+    let fill = brighten_task_card(&canvas.palette, fill, lit);
+    canvas.fill_round(tile, radii, fill);
+    canvas.outline(tile, radii, 1.0, edge);
+}
+
 /// A taskbar button, a pinned app's or a group of windows': a compact
 /// square with its app icon centered, the same for every app. Raised
 /// while its app has the focus, lit as the pointer's glow on it eases,
 /// its icon shrinking while held and hopping as its app starts. More
 /// than one window draws it as a front tile with a thinner card tucked
 /// behind its right edge, all inside the button, its icon and mark
-/// centered on the tile; the one mark underneath shows its app runs, wide
-/// in the accent while focused.
+/// centered on the tile; one window draws the tile alone, and a pinned app
+/// not running only its icon until lit. The one mark underneath shows its
+/// app runs, wide in the accent while focused.
 fn draw_task(
     canvas: &mut Canvas<'_>,
     wm: &WindowManager,
     task: Task,
+    windows: &[WindowId],
     button: Rect,
     labels: &mut LabelCache,
 ) {
     let palette = canvas.palette;
     let radii = [to_f32(BAR.item_radius); 4];
-    let windows = wm.task_windows(task);
     let focused = wm.focused().is_some_and(|id| windows.contains(&id));
     let previewed = wm
         .task_preview()
@@ -2202,23 +2214,22 @@ fn draw_task(
         let (fill, edge) = task_card_tones(&palette, TaskCard::Behind);
         canvas.fill_round(back, back_radii, fill);
         canvas.outline(back, back_radii, 1.0, edge);
-        let radii = [STACK_RADIUS; 4];
         let card = if focused || lit > 0.0 {
             TaskCard::Active
         } else {
             TaskCard::Resting
         };
-        let (fill, edge) = task_card_tones(&palette, card);
-        let fill = brighten_task_card(&palette, fill, lit);
-        canvas.fill_round(front, radii, fill);
-        canvas.outline(front, radii, 1.0, edge);
+        draw_task_tile(canvas, front, [STACK_RADIUS; 4], card, lit);
         front
     } else {
-        if focused {
-            let (fill, edge) = task_card_tones(&palette, TaskCard::Active);
-            let fill = brighten_task_card(&palette, fill, lit);
-            canvas.fill_round(button, radii, fill);
-            canvas.outline(button, radii, 1.0, edge);
+        if !windows.is_empty() {
+            // A running app's tile, as a stack's front one is.
+            let card = if focused {
+                TaskCard::Active
+            } else {
+                TaskCard::Resting
+            };
+            draw_task_tile(canvas, button, radii, card, lit);
         } else if lit > 0.0 {
             let (fill, edge) = task_card_tones(&palette, TaskCard::Active);
             let scale = lit.min(1.0);
@@ -2258,7 +2269,7 @@ fn draw_task(
 
     // A whole pill of rows a pixel above the button's foot, centered to
     // the subpixel as it widens or narrows.
-    let (width, accent) = wm.task_mark(task);
+    let (width, accent) = wm.task_mark(windows);
     let center = to_f32(button.x()) + to_f32(button.width()) / 2.0;
     let top = to_f32(button.bottom() - 1) - MARK_HEIGHT;
     if width > 0.0

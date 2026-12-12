@@ -20,7 +20,7 @@ use std::str::Chars;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use std::os::fd::AsFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, openat, renameat_with, statat,
@@ -33,8 +33,10 @@ pub use view::FilesView;
 
 use crate::calendar::civil_from_days;
 use crate::damage::Rect;
+use crate::elf::{self, ElfKind};
 use crate::files::open_dir;
 use crate::shell_ipc::{self, ShellClient, ShellRequest};
+use crate::time_zone::TimeZone;
 use crate::trash;
 use crate::ui::draw::with_alpha;
 use crate::ui::icons::{AppIcon, Glyph};
@@ -192,9 +194,11 @@ pub(crate) enum Kind {
     Archive,
     /// A Debian package, which the Package Installer installs.
     Package,
-    /// A program: an executable file that is an ELF binary or a script
-    /// ([`is_program`]), known by what it holds rather than its name.
+    /// A program: an executable file that is an ELF program or a script
+    /// ([`executable_kind`]), known by what it holds rather than its name.
     Program,
+    /// A shared library: an ELF file only other programs load, never run.
+    SharedLibrary,
     File,
 }
 
@@ -234,7 +238,7 @@ impl Kind {
             Self::Text => Glyph::Text,
             Self::Code => Glyph::Code,
             Self::Archive | Self::Package => Glyph::Archive,
-            Self::Program | Self::File => Glyph::File,
+            Self::Program | Self::SharedLibrary | Self::File => Glyph::File,
         }
     }
 
@@ -258,6 +262,7 @@ pub(crate) fn type_label(kind: Kind, name: &OsStr) -> String {
     match (kind, extension(name)) {
         (Kind::Folder, _) => "Folder".to_owned(),
         (Kind::Program, _) => "Program".to_owned(),
+        (Kind::SharedLibrary, _) => "Shared library".to_owned(),
         (Kind::Package, _) => "Debian package".to_owned(),
         (_, None) => "File".to_owned(),
         (kind, Some(extension)) => {
@@ -278,18 +283,22 @@ pub(crate) fn type_label(kind: Kind, name: &OsStr) -> String {
     }
 }
 
-/// Whether the file `name` in `dir`, executable by someone, is a
-/// program: an ELF binary or a script by its first bytes, read without
-/// following a link, taking a terminal or waiting on a FIFO.
-pub(crate) fn is_program(dir: impl AsFd, name: impl rustix::path::Arg) -> bool {
+/// What the file `name` in `dir`, executable by someone, is by what it
+/// holds: a program, an ELF program or a script, or a shared library
+/// ([`crate::elf`]); `None` for anything else. Read without following a
+/// link, taking a terminal or waiting on a FIFO.
+pub(crate) fn executable_kind(dir: impl AsFd, name: impl rustix::path::Arg) -> Option<Kind> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
-    let Ok(file) = openat(dir, name, flags | OFlags::CLOEXEC, Mode::empty()) else {
-        return false;
-    };
-    let mut magic = [0; 4];
-    let read = rustix::io::read(&file, &mut magic).unwrap_or(0);
-    let magic = magic.get(..read).unwrap_or_default();
-    magic.starts_with(b"\x7fELF") || magic.starts_with(b"#!")
+    let file = File::from(openat(dir, name, flags | OFlags::CLOEXEC, Mode::empty()).ok()?);
+    match elf::kind_of(&file) {
+        Some(ElfKind::Program) => return Some(Kind::Program),
+        Some(ElfKind::SharedLibrary) => return Some(Kind::SharedLibrary),
+        Some(ElfKind::Other) => return None,
+        None => {}
+    }
+    let mut magic = [0; 2];
+    file.read_exact_at(&mut magic, 0).ok()?;
+    (magic == *b"#!").then_some(Kind::Program)
 }
 
 /// Draws an item's icon as Files lists it, filling `square`: `own`, an
@@ -534,9 +543,12 @@ fn entry_in_dir(dir: impl AsFd, name: OsString) -> Entry {
     let executable = target.is_some_and(|stat| {
         Mode::from_raw_mode(stat.st_mode).intersects(Mode::XUSR | Mode::XGRP | Mode::XOTH)
     });
-    if regular && executable && is_program(&dir, entry.name.as_os_str()) {
-        entry.kind = Kind::Program;
-        entry.type_label = type_label(Kind::Program, &entry.name);
+    if regular
+        && executable
+        && let Some(kind) = executable_kind(&dir, entry.name.as_os_str())
+    {
+        entry.kind = kind;
+        entry.type_label = type_label(kind, &entry.name);
     }
     entry
 }
@@ -578,9 +590,12 @@ fn entry_at(name: OsString, path: &Path) -> Entry {
     let executable = metadata
         .as_ref()
         .is_some_and(|metadata| metadata.permissions().mode() & EXECUTABLE != 0);
-    if regular && executable && is_program(CWD, path) {
-        entry.kind = Kind::Program;
-        entry.type_label = type_label(Kind::Program, &entry.name);
+    if regular
+        && executable
+        && let Some(kind) = executable_kind(CWD, path)
+    {
+        entry.kind = kind;
+        entry.type_label = type_label(kind, &entry.name);
     }
     entry
 }
@@ -598,20 +613,26 @@ pub struct Properties {
     pub location: String,
     /// A file's size, or how many items a folder holds.
     pub size: String,
-    /// When it last changed, in UTC.
+    /// When it last changed, on the zone's clocks it was read for.
     pub modified: String,
     /// Who may read, write and run it, as `rwxr-xr-x`.
     pub permissions: String,
 }
 
 impl Properties {
-    /// The item `name` in the folder `dir`, which is at `location`; a
-    /// folder that can't be listed has its size unknown.
+    /// The item `name` in the folder `dir`, which is at `location`, with
+    /// when it changed on `zone`'s clocks; a folder that can't be listed
+    /// has its size unknown.
     ///
     /// # Errors
     ///
     /// When it isn't there.
-    pub(crate) fn read(dir: impl AsFd, name: &OsStr, location: &Path) -> io::Result<Self> {
+    pub(crate) fn read(
+        dir: impl AsFd,
+        name: &OsStr,
+        location: &Path,
+        zone: &TimeZone,
+    ) -> io::Result<Self> {
         let stat = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let bytes = size_label(u64::try_from(stat.st_size).unwrap_or(0));
         let (kind, size) = match FileType::from_raw_mode(stat.st_mode) {
@@ -628,7 +649,7 @@ impl Properties {
             kind,
             location: location.to_string_lossy().into_owned(),
             size,
-            modified: date_time_label(stat.st_mtime),
+            modified: date_time_label(zone.wall_seconds(stat.st_mtime)),
             permissions: permissions(Mode::from_raw_mode(stat.st_mode)),
         })
     }
@@ -823,8 +844,8 @@ pub(crate) fn size_label(bytes: u64) -> String {
 }
 
 /// When a file changed, from `now`: "Just now", "5 min ago", "3 hr ago",
-/// "2 days ago", then its date in UTC, as the Seat has no time zone.
-pub(crate) fn modified_label(modified: SystemTime, now: SystemTime) -> String {
+/// "2 days ago", then its date on `zone`'s clocks.
+pub(crate) fn modified_label(modified: SystemTime, now: SystemTime, zone: &TimeZone) -> String {
     const MINUTE: u64 = 60;
     const HOUR: u64 = 60 * MINUTE;
     const DAY: u64 = 24 * HOUR;
@@ -843,7 +864,7 @@ pub(crate) fn modified_label(modified: SystemTime, now: SystemTime) -> String {
         Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
         Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
     };
-    date_label(seconds)
+    date_label(zone.wall_seconds(seconds))
 }
 
 /// The date `seconds` after 1970 began, in UTC: "12 Mar 2026".
@@ -855,7 +876,7 @@ fn date_label(seconds: i64) -> String {
     format!("{day} {month} {year}")
 }
 
-/// The date and time `seconds` after 1970 began, in UTC as the taskbar
+/// The date and time `seconds` after 1970 began, in UTC, as the taskbar
 /// clock shows it: "12 Mar 2026, 14:05".
 pub(crate) fn date_time_label(seconds: i64) -> String {
     let minutes = seconds.rem_euclid(86_400) / 60;
@@ -1084,7 +1105,8 @@ mod tests {
     #[test]
     fn times_read_as_an_age_then_a_date() {
         let now = UNIX_EPOCH + Duration::from_secs(1_773_300_001);
-        let ago = |seconds| modified_label(now - Duration::from_secs(seconds), now);
+        let utc = TimeZone::default();
+        let ago = |seconds| modified_label(now - Duration::from_secs(seconds), now, &utc);
         assert_eq!(ago(5), "Just now");
         assert_eq!(ago(5 * 60), "5 min ago");
         assert_eq!(ago(3 * 3600 + 59), "3 hr ago");
@@ -1093,15 +1115,19 @@ mod tests {
         assert_eq!(ago(30 * 86_400), "10 Feb 2026");
         let tomorrow = now + Duration::from_hours(24);
         assert_eq!(
-            modified_label(tomorrow, now),
+            modified_label(tomorrow, now, &utc),
             "13 Mar 2026",
             "a future time"
         );
-        assert_eq!(modified_label(UNIX_EPOCH, now), "1 Jan 1970");
+        assert_eq!(modified_label(UNIX_EPOCH, now, &utc), "1 Jan 1970");
+        // An hour west of UTC, the first second of 1970 was in 1969.
+        let west = TimeZone::load("", Some(-60));
+        assert_eq!(modified_label(UNIX_EPOCH, now, &west), "31 Dec 1969");
+        assert_eq!(date_time_label(west.wall_seconds(0)), "31 Dec 1969, 23:00");
         let leap = UNIX_EPOCH + Duration::from_secs(951_782_401);
-        assert_eq!(modified_label(leap, now), "29 Feb 2000");
+        assert_eq!(modified_label(leap, now, &utc), "29 Feb 2000");
         let before = UNIX_EPOCH - Duration::from_secs(1);
-        assert_eq!(modified_label(before, now), "31 Dec 1969");
+        assert_eq!(modified_label(before, now, &utc), "31 Dec 1969");
     }
 
     #[test]
@@ -1158,6 +1184,29 @@ mod tests {
         assert_eq!(entry("Makefile").type_label, "File");
         assert_eq!(entry(".profile").type_label, "File");
         assert!(entry(".profile").hidden());
+    }
+
+    #[test]
+    fn an_executable_is_a_program_or_a_shared_library_by_what_it_holds() {
+        use crate::elf::testing::image;
+        let dir = std::env::temp_dir().join(format!("hotseat-kinds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).expect("writes");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+            entry_at(name.into(), &path)
+        };
+        let program = file("tool", &image(true, false, 3, &[6, 3, 1], 0));
+        assert_eq!(program.kind, Kind::Program);
+        assert_eq!(program.type_label, "Program");
+        let library = file("libssl3.so", &image(true, false, 3, &[1, 1, 2], 0));
+        assert_eq!(library.kind, Kind::SharedLibrary);
+        assert_eq!(library.type_label, "Shared library");
+        assert_eq!(file("run", b"#!/bin/sh\n").kind, Kind::Program);
+        assert_eq!(file("notes.txt", b"plain words").kind, Kind::Text);
+        fs::remove_dir_all(&dir).expect("cleans up");
     }
 
     #[test]

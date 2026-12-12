@@ -2,7 +2,12 @@ import { AudioPlayer } from "./audio-player.ts";
 import { SeatClipboardEvent } from "./clipboard-event.ts";
 import { cursorStyle } from "./cursor.ts";
 import { SeatFileDownloadEvent } from "./file-download-event.ts";
-import { decodeFrame, encodeFrame } from "./frames.ts";
+import {
+  decodeFrame,
+  encodeFrame,
+  isTimeZoneName,
+  MAX_TIME_ZONE_OFFSET_MINUTES,
+} from "./frames.ts";
 import { forwardInput, seatPoint } from "./input.ts";
 import { Painter } from "./painter.ts";
 import type { Fill } from "./painter.ts";
@@ -164,6 +169,23 @@ const canvasPixels = (css: number, dpr: number): number => {
 };
 
 /**
+ * The person's time zone, as their browser has it, for the Seat to show
+ * their local time: its name when it is a zone's, and its offset now.
+ */
+const localTimeZone = (): StreamFrame => {
+  const { timeZone } = new Intl.DateTimeFormat().resolvedOptions();
+  const offset = -new Date().getTimezoneOffset() || 0;
+  return {
+    name: isTimeZoneName(timeZone) ? timeZone : "",
+    offsetMinutes: Math.max(
+      -MAX_TIME_ZONE_OFFSET_MINUTES,
+      Math.min(MAX_TIME_ZONE_OFFSET_MINUTES, Math.round(offset))
+    ),
+    type: "time_zone",
+  };
+};
+
+/**
  * Decodes a tile beside the others and fills its place in line, for the
  * painter to paint after the frames before it.
  */
@@ -302,6 +324,7 @@ export class HotseatViewer extends EventTarget {
       "open",
       () => {
         this.#update({ closeReason: null, connected: true });
+        this.#send(localTimeZone());
       },
       { signal }
     );
@@ -506,7 +529,8 @@ export class HotseatViewer extends EventTarget {
       case "input":
       case "resize":
       case "file_drop":
-      case "request_keyframe": {
+      case "request_keyframe":
+      case "time_zone": {
         // Only viewers send these.
         break;
       }

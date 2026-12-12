@@ -22,6 +22,7 @@ pub(crate) mod keys;
 mod mapping;
 mod protocol;
 mod shm;
+mod toplevel_icon;
 mod x11;
 mod xdg;
 
@@ -66,8 +67,9 @@ use self::data::{AppDrag, Clip, ClipKind, DesktopFiles, DropOffer};
 use self::mapping::Mapping;
 #[cfg(test)]
 pub(crate) use self::x11::MAX_X11_WINDOWS;
-pub(crate) use self::x11::{X11Properties, X11Request};
+pub(crate) use self::x11::{X11Properties, X11Request, X11WindowType};
 use crate::a11y::A11yWindow;
+use crate::app_trash::TrashedApp;
 use crate::apps::{AppEntry, AppSources};
 use crate::audio::AudioControl;
 use crate::calendar;
@@ -82,6 +84,7 @@ use crate::shell::desktop::Pasted;
 use crate::shell::theme::ShellStyle;
 use crate::shell::wm::{Cell, DesktopDrop, SystemLoad, ToastKind};
 use crate::shell::{DesktopDir, DesktopItem, ShellAction, ShellRenderer, WindowId, WindowManager};
+use crate::time_zone::TimeZone;
 use crate::ui::draw;
 use crate::watch::DirWatch;
 use crate::xwayland::{Server, XWayland};
@@ -230,12 +233,10 @@ pub enum LaunchRequest<'a> {
     },
 }
 
-/// The first bytes of every ELF binary.
-const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
-
 /// Whether `path` in the apps' home is a program to run as it is: a regular
-/// file, itself and not a link, with an execute bit, that starts as an ELF
-/// binary does, as an app's own binary or an `.AppImage`. Only paths inside
+/// file, itself and not a link, with an execute bit, that is an ELF
+/// program ([`crate::elf`]), as an app's own binary or an `.AppImage`, and
+/// not a shared library. Only paths inside
 /// the apps' home are inspected, walked one plain segment at a time via
 /// `desktop.home_folder` and never through a link, so an app can't point the
 /// root guest at a file or device outside its home. A script is never run on
@@ -267,9 +268,8 @@ fn is_elf_program(desktop: &DesktopDir, path: &Path) -> bool {
     let Ok(fd) = openat(&dir, name, flags, Mode::empty()) else {
         return false;
     };
-    let runnable = fstat(&fd).is_ok_and(|stat| is_exec_regular(stat.st_mode));
-    let mut magic = [0; 4];
-    runnable && File::from(fd).read_exact(&mut magic).is_ok() && magic == ELF_MAGIC
+    fstat(&fd).is_ok_and(|stat| is_exec_regular(stat.st_mode))
+        && crate::elf::kind_of(&File::from(fd)) == Some(crate::elf::ElfKind::Program)
 }
 
 /// What starts `app`: the Seat's browser, with its flags, when it is
@@ -288,13 +288,13 @@ fn app_request(app: &AppEntry) -> LaunchRequest<'_> {
 /// Starts an app: `Launch` actions' browser, or the Start menu's choice.
 pub type Launcher = Box<dyn FnMut(LaunchRequest<'_>) -> io::Result<()>>;
 
-/// Takes a paste or drop onto the desktop to run off the compositor's
+/// Takes a change to the desktop's files to run off the compositor's
 /// thread, or hands it back when too many already wait.
 pub type DesktopJobs = Box<dyn FnMut(DesktopJob) -> Option<DesktopJob>>;
 
-/// A paste or a drop onto the desktop, which copies or moves files: run
-/// off the compositor's thread ([`DesktopJob::run`]), so a large or slow
-/// one never stalls the desktop, then shown
+/// A change to the desktop's files, such as a paste, a drop or a delete:
+/// run off the compositor's thread ([`DesktopJob::run`]), so a large or
+/// slow one never stalls the desktop, then shown
 /// ([`Compositor::finish_desktop_job`]).
 #[derive(Debug)]
 pub struct DesktopJob {
@@ -319,6 +319,14 @@ enum DesktopWork {
     /// Saves a screenshot, `image`, as a PNG named `name` and numbered
     /// when taken.
     Screenshot { name: String, image: Pixmap },
+    /// Deletes the desktop's items `names` for good.
+    Delete(Vec<String>),
+    /// Moves the desktop's items `names` to the Trash.
+    Trash(Vec<String>),
+    /// Moves the desktop's items `names` into its folder `folder`.
+    MoveInto { names: Vec<String>, folder: String },
+    /// Empties the Trash.
+    EmptyTrash,
 }
 
 /// What a [`DesktopJob`] did, for the compositor to show.
@@ -340,6 +348,14 @@ enum Done {
     Dropped { files: DesktopFiles, pasted: Pasted },
     /// The screenshot's PNG, saved, or why it wasn't.
     Screenshot(io::Result<Vec<u8>>),
+    /// Whether a delete, move to the Trash or move into a folder changed
+    /// all it was asked to, or why none; `failed` says what wasn't.
+    Changed {
+        failed: String,
+        changed: io::Result<bool>,
+    },
+    /// The apps among what the emptied Trash held, or why it wasn't.
+    EmptiedTrash(io::Result<Vec<TrashedApp>>),
 }
 
 impl DesktopJob {
@@ -376,6 +392,22 @@ impl DesktopJob {
                     .map_err(io::Error::other)
                     .and_then(|png| desktop.save_png(&name, &png).map(|_| png)),
             ),
+            DesktopWork::Delete(names) => Done::Changed {
+                failed: format!("Couldn't delete {}", items(&names)),
+                changed: each(&names, |name| desktop.delete(name)).map(|()| true),
+            },
+            DesktopWork::Trash(names) => Done::Changed {
+                failed: format!("Couldn't move {} to the Trash", items(&names)),
+                changed: each(&names, |name| desktop.trash(name)).map(|()| true),
+            },
+            // Each icon that couldn't move is logged as it is tried.
+            DesktopWork::MoveInto { names, folder } => Done::Changed {
+                failed: format!("Couldn't move {} into {}", items(&names), quoted(&folder)),
+                changed: desktop
+                    .move_into_folder(&names, &folder)
+                    .map(|moved| moved == names.len()),
+            },
+            DesktopWork::EmptyTrash => Done::EmptiedTrash(desktop.empty_trash()),
         })
     }
 }
@@ -404,15 +436,15 @@ pub struct Compositor {
     x11_server: Option<Server>,
     /// When the taskbar clock next turns a minute.
     clock_due: Instant,
+    /// The zone the Seat's clock shows: the system's until the host says.
+    time_zone: TimeZone,
     /// The desktop's icons' folder, when the desktop shows one, and it
     /// and the Trash watched for changes made elsewhere: in a terminal,
     /// in Files or by an agent.
     desktop: Option<DesktopDir>,
     desktop_watch: DirWatch,
-    /// Where the apps are read from, when they are kept up to date, and
-    /// those places watched for apps installed or removed, as in the app
-    /// container.
-    app_sources: Option<AppSources>,
+    /// The places the apps are read from ([`State::app_sources`]) watched
+    /// for apps installed or removed, as in the app container.
     apps_watch: DirWatch,
     /// Quick Look's off-thread selection notifier while open.
     quick_look: Option<crate::preview_app::Notifier>,
@@ -488,9 +520,9 @@ impl Compositor {
             xwayland: None,
             x11_server: None,
             clock_due: Instant::now(),
+            time_zone: TimeZone::read_local(),
             desktop: None,
             desktop_watch: DirWatch::new(),
-            app_sources: None,
             apps_watch: DirWatch::new(),
             quick_look: None,
             theme_choice: None,
@@ -506,9 +538,17 @@ impl Compositor {
     /// Shows the time on the taskbar clock and the date in its tooltip,
     /// and when it next turns.
     fn tick_clock(&mut self) {
-        let (text, date, today, next) = wall_clock(SystemTime::now());
+        let (text, date, today, next) = wall_clock(SystemTime::now(), &self.time_zone);
         self.state.wm.set_clock(text, date, today);
         self.clock_due = Instant::now() + next;
+    }
+
+    /// Shows the Seat's time in `zone`: on the taskbar clock at once, and
+    /// in screenshots' names and the desktop's Properties from now on.
+    pub fn set_time_zone(&mut self, zone: TimeZone) {
+        self.time_zone = zone;
+        self.tick_clock();
+        self.state.wm_has_damage = true;
     }
 
     /// Sets the apps the Start menu offers, in its order.
@@ -520,14 +560,14 @@ impl Compositor {
     /// Reads the apps and what opens which file from `sources`, and reads
     /// them again whenever they change.
     pub fn set_app_sources(&mut self, sources: AppSources) {
-        self.app_sources = Some(sources);
+        self.state.app_sources = Some(sources);
         self.reload_apps();
     }
 
     /// Reads the apps and their associations from their sources again,
     /// and watches the places they were read from.
     fn reload_apps(&mut self) {
-        let Some(sources) = &self.app_sources else {
+        let Some(sources) = &self.state.app_sources else {
             return;
         };
         // Watched first, so a change while they are read is seen.
@@ -696,16 +736,13 @@ impl Compositor {
         self.quick_look = Some(crate::preview_app::Notifier::new(socket, user));
     }
 
-    /// Empties the Trash from the desktop, uninstalling any trashed package
-    /// apps and sweeping personal app data inside the app container.
-    fn empty_desktop_trash(&mut self) {
-        let failed = "Couldn't empty the Trash".to_owned();
-        let Some(apps) = self.change_desktop(failed, DesktopDir::empty_trash) else {
-            return;
-        };
+    /// Finishes removing the apps the emptied Trash held: uninstalls the
+    /// package apps and sweeps personal app data inside the app container.
+    fn uninstall_trashed_apps(&mut self, apps: Vec<TrashedApp>) {
         for app in apps {
             let entry = app.package.then(|| {
-                self.app_sources
+                self.state
+                    .app_sources
                     .as_ref()
                     .and_then(|sources| sources.package_entry(&app.id))
             });
@@ -741,6 +778,7 @@ impl Compositor {
     pub fn set_default_handler(&mut self, path: &Path, app_id: &str) -> io::Result<()> {
         let refused = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
         let home = self
+            .state
             .app_sources
             .as_ref()
             .map(|sources| sources.home.clone())
@@ -928,7 +966,10 @@ impl Compositor {
     pub fn finish_desktop_job(&mut self, done: DesktopDone) {
         self.refresh_desktop();
         match done.0 {
-            Done::Received(Ok(_)) => {}
+            Done::Received(Ok(_))
+            | Done::Changed {
+                changed: Ok(true), ..
+            } => {}
             Done::Received(Err(error)) => {
                 let text = "Couldn't move the dropped files to Desktop".to_owned();
                 self.report_failure(&error, text);
@@ -970,6 +1011,18 @@ impl Compositor {
             }
             Done::Screenshot(Err(error)) => {
                 self.report_failure(&error, SCREENSHOT_FAILED.to_owned());
+            }
+            Done::Changed {
+                failed,
+                changed: Ok(false),
+            } => self.show_toast(ToastKind::Failed, failed),
+            Done::Changed {
+                failed,
+                changed: Err(error),
+            } => self.report_failure(&error, failed),
+            Done::EmptiedTrash(Ok(apps)) => self.uninstall_trashed_apps(apps),
+            Done::EmptiedTrash(Err(error)) => {
+                self.report_failure(&error, "Couldn't empty the Trash".to_owned());
             }
         }
     }
@@ -1026,15 +1079,17 @@ impl Compositor {
             ShellAction::OpenTerminal(path) => self.open_terminal_from_desktop(&path),
             ShellAction::DesktopProperties(name) => self.show_desktop_properties(&name),
             ShellAction::DesktopRename { from, to } => self.rename_on_desktop(&from, &to),
+            // Refused when too many wait, which a toast says.
             ShellAction::DesktopDelete(names) => {
-                let failed = format!("Couldn't delete {}", items(&names));
-                self.change_desktop(failed, |desktop| each(&names, |name| desktop.delete(name)));
+                let _ = self.run_desktop_job(DesktopWork::Delete(names));
             }
             ShellAction::DesktopTrash(names) => {
-                let failed = format!("Couldn't move {} to the Trash", items(&names));
-                self.change_desktop(failed, |desktop| each(&names, |name| desktop.trash(name)));
+                let _ = self.run_desktop_job(DesktopWork::Trash(names));
             }
-            ShellAction::DesktopMoveInto { names, folder } => self.move_into_folder(names, &folder),
+            ShellAction::DesktopMoveInto { names, folder } => {
+                let names = names.into_iter().filter(|name| *name != folder).collect();
+                let _ = self.run_desktop_job(DesktopWork::MoveInto { names, folder });
+            }
             ShellAction::DesktopCopy { names, cut } => self.copy_from_desktop(&names, cut),
             ShellAction::DesktopPaste => self.paste_on_desktop(),
             ShellAction::DesktopDropOnWindow { x, y, names } => {
@@ -1062,7 +1117,9 @@ impl Compositor {
                     self.state.wm.paste_into_desktop_rename(line);
                 }
             }
-            ShellAction::EmptyTrash => self.empty_desktop_trash(),
+            ShellAction::EmptyTrash => {
+                let _ = self.run_desktop_job(DesktopWork::EmptyTrash);
+            }
             ShellAction::DesktopRefresh => {
                 // Apps just installed or edited show too.
                 self.reload_apps();
@@ -1092,7 +1149,7 @@ impl Compositor {
             self.show_toast(ToastKind::Failed, SCREENSHOT_FAILED);
             return;
         }
-        let name = screenshot_name(SystemTime::now());
+        let name = screenshot_name(SystemTime::now(), &self.time_zone);
         self.settle_frame();
         let (width, height) = self.state.wm.size();
         let area = area
@@ -1153,7 +1210,7 @@ impl Compositor {
         let Some(desktop) = &self.desktop else {
             return;
         };
-        match desktop.properties(name) {
+        match desktop.properties(name, &self.time_zone) {
             Ok(properties) => self.state.wm.show_desktop_properties(properties),
             Err(error) => {
                 let text = format!("Couldn't read the properties of {}", quoted(name));
@@ -1174,20 +1231,6 @@ impl Compositor {
         let failed = format!("Couldn't open {}", quoted_file(&path));
         if let Err(error) = self.open_files(&["--dir".into(), path.into()]) {
             self.report_failure(&error, failed);
-        }
-    }
-
-    /// Moves the desktop's icons `names` into its folder `folder`; a toast
-    /// says so when not all of them could move.
-    fn move_into_folder(&mut self, names: Vec<String>, folder: &str) {
-        // Each icon that couldn't move is logged as it is tried.
-        let names: Vec<String> = names.into_iter().filter(|name| name != folder).collect();
-        let failed = format!("Couldn't move {} into {}", items(&names), quoted(folder));
-        let moved = self.change_desktop(failed.clone(), |desktop| {
-            desktop.move_into_folder(&names, folder)
-        });
-        if moved.is_some_and(|moved| moved < names.len()) {
-            self.show_toast(ToastKind::Failed, failed);
         }
     }
 
@@ -2148,6 +2191,13 @@ struct Toplevel {
     /// latched on `wl_surface.commit`.
     pending_min_size: (i32, i32),
     pending_max_size: (i32, i32),
+    /// A new icon of its own, or none, latched on `wl_surface.commit`
+    /// (`xdg_toplevel_icon_v1`).
+    pending_icon: Option<Change<Arc<Pixmap>>>,
+    /// Its own icon, kept while it is unmapped.
+    icon: Option<Arc<Pixmap>>,
+    /// Whether the app asked for full screen before its window mapped.
+    pending_fullscreen: bool,
 }
 
 #[derive(Debug)]
@@ -2159,6 +2209,11 @@ struct Popup {
     rect: Rect,
     grabbed: bool,
 }
+
+/// A value set since the last `wl_surface.commit`, latched by the next:
+/// `None` inside unsets it.
+#[derive(Debug)]
+struct Change<T>(Option<T>);
 
 #[derive(Debug)]
 enum BufferChange {
@@ -2176,6 +2231,8 @@ struct Pending {
     frame: Vec<WlCallback>,
     scale: Option<i32>,
     transform: Option<wayland_server::protocol::wl_output::Transform>,
+    /// A new input region: `None` inside for all of the surface.
+    input_region: Option<Change<protocol::Region>>,
 }
 
 #[derive(Debug)]
@@ -2186,6 +2243,8 @@ struct Surface {
     pixels: Option<Pixmap>,
     /// How `pixels` map onto the surface.
     mapping: Mapping,
+    /// Where it takes the pointer, within its size: `None` for all of it.
+    input_region: Option<protocol::Region>,
     role: Role,
     /// Subsurfaces, bottom to top, all above this surface.
     children: Vec<ObjectId>,
@@ -2197,6 +2256,19 @@ impl Surface {
     fn size(&self) -> Option<(i32, i32)> {
         let pixels = self.pixels.as_ref()?;
         self.mapping.surface_size(pixels.width(), pixels.height())
+    }
+
+    /// Whether it takes the pointer at `x`, `y` in its own coordinates:
+    /// inside its size and its input region.
+    fn accepts_input(&self, x: i32, y: i32) -> bool {
+        let inside = self
+            .size()
+            .is_some_and(|(width, height)| Rect::new_clamped(0, 0, width, height).contains(x, y));
+        inside
+            && self
+                .input_region
+                .as_ref()
+                .is_none_or(|region| region.contains(x, y))
     }
 }
 
@@ -2296,6 +2368,9 @@ pub(crate) struct State {
     cursor_dirty: bool,
     /// The X11 windows of the running Xwayland.
     x11: x11::X11,
+    /// Where the apps and their icons are read from, when they are kept
+    /// up to date; a window's icon named by its app is looked up there.
+    app_sources: Option<AppSources>,
 }
 
 impl fmt::Debug for State {
@@ -2339,6 +2414,7 @@ impl State {
             scratch: Vec::new(),
             cursor_dirty: false,
             x11: x11::X11::default(),
+            app_sources: None,
         })
     }
 
@@ -2905,16 +2981,15 @@ impl State {
 
     // ---- Input -------------------------------------------------------------
 
-    /// The topmost surface of `window` under client-area point `x`, `y`,
-    /// with the point in that surface.
+    /// The topmost surface of `window` that takes the pointer at
+    /// client-area point `x`, `y`, with the point in that surface: one
+    /// whose input region leaves the point out passes it to what is under
+    /// it.
     fn surface_at(&self, window: WindowId, x: i32, y: i32) -> Option<(WlSurface, f64, f64)> {
         let root = self.windows.get(&window)?;
         for (id, (sx, sy)) in self.window_surfaces(root) {
             let surface = self.surfaces.get(&id)?;
-            let Some((width, height)) = surface.size() else {
-                continue;
-            };
-            if Rect::new_clamped(sx, sy, width, height).contains(x, y) {
+            if surface.accepts_input(x.saturating_sub(sx), y.saturating_sub(sy)) {
                 return Some((surface.resource.clone(), offset(x, sx), offset(y, sy)));
             }
         }
@@ -3304,10 +3379,11 @@ fn each(names: &[String], mut change: impl FnMut(&str) -> io::Result<()>) -> io:
         .fold(Ok(()), Result::and)
 }
 
-/// The taskbar clock at `now`, in UTC: its time, such as `14:05`, the full
-/// date its tooltip shows, such as `Friday, 11 December 2026`, the day,
-/// counted from 1 January 1970, and how long until the next minute.
-fn wall_clock(now: SystemTime) -> (String, String, i64, Duration) {
+/// The taskbar clock at `now` in `zone`: its time, such as `14:05`, the
+/// full date its tooltip shows, such as `Friday, 11 December 2026`, the
+/// day, counted from 1 January 1970, and how long until the next minute.
+fn wall_clock(now: SystemTime, zone: &TimeZone) -> (String, String, i64, Duration) {
+    let now = zone.wall_time(now);
     let (days, second) = calendar::day_and_second(now);
     let text = format!("{:02}:{:02}", second / 3600, second / 60 % 60);
     let nanos = now
@@ -3322,10 +3398,10 @@ fn wall_clock(now: SystemTime) -> (String, String, i64, Duration) {
     )
 }
 
-/// A screenshot's name at `now`, in UTC: `Screenshot 2026-12-11 at
+/// A screenshot's name at `now` in `zone`: `Screenshot 2026-12-11 at
 /// 14.05.09`.
-fn screenshot_name(now: SystemTime) -> String {
-    let (date, [hours, minutes, seconds]) = calendar::utc_stamp(now);
+fn screenshot_name(now: SystemTime, zone: &TimeZone) -> String {
+    let (date, [hours, minutes, seconds]) = calendar::utc_stamp(zone.wall_time(now));
     format!("Screenshot {date} at {hours}.{minutes}.{seconds}")
 }
 
@@ -3424,11 +3500,13 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("mode");
             path
         };
-        let elf = b"\x7fELF\x02\x01\x01\0rest of the header";
+        let elf = &crate::elf::testing::image(true, false, 3, &[6, 3], 0);
+        let library = &crate::elf::testing::image(true, false, 3, &[1, 2], 0);
         let app = file(&home, "app", elf, 0o755);
         let nested_app = file(&nested, "tool", elf, 0o755);
         let owner_only = file(&home, "owner-only", elf, 0o700);
-        let unmarked = file(&home, "library.so", elf, 0o644);
+        let unmarked = file(&home, "unmarked", elf, 0o644);
+        let shared = file(&home, "libtool.so", library, 0o755);
         let script = file(&home, "run.sh", b"#!/bin/sh\necho hi\n", 0o755);
         let short = file(&home, "short", b"\x7fEL", 0o755);
         let link = home.join("link");
@@ -3466,6 +3544,7 @@ mod tests {
         assert!(is_elf_program(&desktop, &owner_only), "any execute bit");
         for not in [
             &unmarked,
+            &shared,
             &script,
             &short,
             &link,
@@ -3503,7 +3582,9 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_shows_utc_hours_and_minutes_until_the_next_minute_and_the_date() {
+    fn the_clock_shows_its_zones_hours_and_minutes_until_the_next_minute_and_the_date() {
+        let utc = TimeZone::default();
+        let wall_clock = |now| wall_clock(now, &utc);
         let at = |seconds: u64, nanos: u32| SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos);
         let afternoon = 20_000 * 86_400 + 14 * 3600 + 5 * 60;
         let date = "Friday, 4 October 2024".to_owned();
@@ -3543,12 +3624,31 @@ mod tests {
         assert_eq!(civil_date(789), "Tuesday, 29 February 1972");
         assert_eq!(civil_date(47_541), "Monday, 1 March 2100");
         assert_eq!(civil_date(20_798), "Friday, 11 December 2026");
+
+        // Five and a half hours east, the same moment is the next day.
+        let east = TimeZone::load("", Some(330));
+        assert_eq!(
+            super::wall_clock(at(afternoon + 9 * 3600 + 54 * 60 + 59, 0), &east),
+            (
+                "05:29".to_owned(),
+                "Saturday, 5 October 2024".to_owned(),
+                20_001,
+                Duration::from_secs(1)
+            )
+        );
     }
 
     #[test]
-    fn a_screenshot_is_named_for_when_it_was_taken_in_utc() {
+    fn a_screenshot_is_named_for_when_it_was_taken_in_its_zone() {
         let at =
             SystemTime::UNIX_EPOCH + Duration::from_secs(20_798 * 86_400 + 14 * 3600 + 5 * 60 + 9);
-        assert_eq!(screenshot_name(at), "Screenshot 2026-12-11 at 14.05.09");
+        assert_eq!(
+            screenshot_name(at, &TimeZone::default()),
+            "Screenshot 2026-12-11 at 14.05.09"
+        );
+        assert_eq!(
+            screenshot_name(at, &TimeZone::load("", Some(-600))),
+            "Screenshot 2026-12-11 at 04.05.09"
+        );
     }
 }

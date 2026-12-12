@@ -12,6 +12,7 @@
 use thiserror::Error;
 
 use crate::seat::{MouseButton, SeatMode, Viewport};
+use crate::time_zone::{is_time_zone_name, is_time_zone_offset};
 
 /// The largest payload a frame may carry: 16 MiB.
 pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
@@ -80,6 +81,8 @@ pub enum FrameTag {
     /// Client to server: the viewer lost its picture and needs the whole
     /// screen again, from a keyframe.
     RequestKeyframe = 0x13,
+    /// Client to server: the viewer's time zone.
+    TimeZone = 0x14,
     /// Both ways: a mode request or confirmation.
     Mode = 0x20,
 }
@@ -100,6 +103,7 @@ impl TryFrom<u8> for FrameTag {
             0x11 => Self::Resize,
             0x12 => Self::FileDrop,
             0x13 => Self::RequestKeyframe,
+            0x14 => Self::TimeZone,
             0x20 => Self::Mode,
             other => return Err(ProtocolError::UnknownTag(other)),
         })
@@ -280,6 +284,18 @@ pub enum StreamFrame {
     /// The viewer lost its picture, its decoder having failed: the guest
     /// sends the whole screen again, from a keyframe. No payload.
     RequestKeyframe,
+    /// The viewer's time zone, for the Seat's clock and apps to show its
+    /// person's local time: `[string name][i16 offset_minutes]`.
+    TimeZone {
+        /// Its IANA name, such as `Europe/Amsterdam`
+        /// ([`crate::is_time_zone_name`]), or empty when the viewer
+        /// doesn't know it.
+        name: String,
+        /// Its offset from UTC now, in minutes east, within
+        /// [`crate::MAX_TIME_ZONE_OFFSET_MINUTES`] either way: the Seat's
+        /// time when it has no rules for `name`.
+        offset_minutes: i16,
+    },
 }
 
 impl StreamFrame {
@@ -299,6 +315,7 @@ impl StreamFrame {
             Self::FileDrop { .. } => FrameTag::FileDrop,
             Self::Mode { .. } => FrameTag::Mode,
             Self::RequestKeyframe => FrameTag::RequestKeyframe,
+            Self::TimeZone { .. } => FrameTag::TimeZone,
         }
     }
 
@@ -308,7 +325,8 @@ impl StreamFrame {
     ///
     /// [`ProtocolError::FieldTooLong`] for a string over 65535 bytes,
     /// [`ProtocolError::InvalidValue`] for RGBA pixels that don't match the
-    /// cursor's size or a drop of no or over [`MAX_DROP_PATHS`] paths, and
+    /// cursor's size, a drop of no or over [`MAX_DROP_PATHS`] paths or a
+    /// time zone that is no zone's, and
     /// [`ProtocolError::PayloadTooLarge`] for a payload over
     /// [`MAX_PAYLOAD_LEN`].
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
@@ -481,15 +499,13 @@ impl StreamFrame {
             } => {
                 w.u8(mode_to_byte(*mode));
                 w.str(actor_id, "actor_id")?;
-                match reason {
-                    Some(reason) => {
-                        w.u8(1);
-                        w.str(reason, "reason")?;
-                    }
-                    None => w.u8(0),
-                }
+                w.optional_str(reason.as_deref(), "reason")?;
             }
             Self::RequestKeyframe => {}
+            Self::TimeZone {
+                name,
+                offset_minutes,
+            } => w.time_zone(name, *offset_minutes)?,
         }
         Ok(())
     }
@@ -573,6 +589,13 @@ impl StreamFrame {
                 },
             },
             FrameTag::RequestKeyframe => Self::RequestKeyframe,
+            FrameTag::TimeZone => {
+                let (name, offset_minutes) = r.time_zone()?;
+                Self::TimeZone {
+                    name,
+                    offset_minutes,
+                }
+            }
         };
         r.finish()?;
         Ok(frame)
@@ -663,6 +686,18 @@ fn decode_input(r: &mut Reader<'_>) -> Result<InputEvent, ProtocolError> {
     })
 }
 
+/// Refuses a zone name that is neither empty nor a zone's, and an offset
+/// no zone has.
+fn check_time_zone(name: &str, offset_minutes: i16) -> Result<(), ProtocolError> {
+    if !name.is_empty() && !is_time_zone_name(name) {
+        return Err(ProtocolError::InvalidValue("time zone name"));
+    }
+    if !is_time_zone_offset(offset_minutes) {
+        return Err(ProtocolError::InvalidValue("time zone offset"));
+    }
+    Ok(())
+}
+
 /// A drop's path count, 1 to [`MAX_DROP_PATHS`]; the bound keeps a decoder
 /// from allocating for paths the payload can't hold.
 fn drop_count(len: usize) -> Result<u16, ProtocolError> {
@@ -744,6 +779,23 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// A presence byte, then the string when there is one.
+    fn optional_str(
+        &mut self,
+        value: Option<&str>,
+        field: &'static str,
+    ) -> Result<(), ProtocolError> {
+        self.u8(u8::from(value.is_some()));
+        value.map_or(Ok(()), |value| self.str(value, field))
+    }
+
+    fn time_zone(&mut self, name: &str, offset_minutes: i16) -> Result<(), ProtocolError> {
+        check_time_zone(name, offset_minutes)?;
+        self.str(name, "time zone name")?;
+        self.0.extend_from_slice(&offset_minutes.to_be_bytes());
+        Ok(())
+    }
+
     fn viewport(&mut self, viewport: Viewport) -> Result<(), ProtocolError> {
         if !viewport.dpr.is_finite() || viewport.dpr <= 0.0 {
             return Err(ProtocolError::InvalidValue("dpr"));
@@ -813,6 +865,13 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| ProtocolError::InvalidUtf8(field))
+    }
+
+    fn time_zone(&mut self) -> Result<(String, i16), ProtocolError> {
+        let name = self.str("time zone name")?;
+        let offset_minutes = self.array().map(i16::from_be_bytes)?;
+        check_time_zone(&name, offset_minutes)?;
+        Ok((name, offset_minutes))
     }
 
     fn viewport(&mut self) -> Result<Viewport, ProtocolError> {
@@ -889,7 +948,7 @@ mod tests {
 
     #[test]
     fn decode_refuses_unknown_tags() {
-        for tag in [0x00, 0x08, 0x14, 0x21, 0xff] {
+        for tag in [0x00, 0x08, 0x15, 0x21, 0xff] {
             assert_eq!(
                 StreamFrame::decode(&header(tag, 0)),
                 Err(ProtocolError::UnknownTag(tag))
@@ -945,6 +1004,37 @@ mod tests {
                 Err(ProtocolError::InvalidValue("path count"))
             );
         }
+    }
+
+    #[test]
+    fn a_time_zone_names_a_zone_or_nothing_within_fourteen_hours() {
+        let zone = |name: &str, offset_minutes| StreamFrame::TimeZone {
+            name: name.to_owned(),
+            offset_minutes,
+        };
+        for refused in [zone("../etc/passwd", 0), zone("UTC", 841), zone("", -841)] {
+            assert!(matches!(
+                refused.encode(),
+                Err(ProtocolError::InvalidValue(_))
+            ));
+        }
+        let mut payload = vec![0, 3];
+        payload.extend_from_slice(b"../");
+        payload.extend_from_slice(&0_i16.to_be_bytes());
+        assert_eq!(
+            StreamFrame::decode(&frame(FrameTag::TimeZone, &payload)),
+            Err(ProtocolError::InvalidValue("time zone name"))
+        );
+        let mut payload = vec![0, 0];
+        payload.extend_from_slice(&(-900_i16).to_be_bytes());
+        assert_eq!(
+            StreamFrame::decode(&frame(FrameTag::TimeZone, &payload)),
+            Err(ProtocolError::InvalidValue("time zone offset"))
+        );
+        assert_eq!(
+            StreamFrame::decode(&frame(FrameTag::TimeZone, &[0, 0, 1])),
+            Err(ProtocolError::Truncated(FrameTag::TimeZone))
+        );
     }
 
     #[test]

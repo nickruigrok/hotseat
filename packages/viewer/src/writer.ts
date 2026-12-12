@@ -61,6 +61,12 @@ export class Writer {
     this.#view.setInt32(at, value);
   }
 
+  i16(value: number, field: string): void {
+    checkInteger(value, -0x80_00, 0x7f_ff, field);
+    const at = this.#take(2);
+    this.#view.setInt16(at, value);
+  }
+
   u64(value: bigint, field: string): void {
     if (value < 0n || value > 0xff_ff_ff_ff_ff_ff_ff_ffn) {
       throw new ProtocolError("invalid_value", `${field} is out of range`);

@@ -53,9 +53,12 @@ use x11rb::utils::RawFdContainer;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
+use tiny_skia::Pixmap;
+
 use crate::damage::Rect;
 use crate::init::{APP_PATH, OwnedChild, SEAT_HOME, SeatUser};
-use crate::wayland::{State, X11Properties, X11Request};
+use crate::ui::icons;
+use crate::wayland::{State, X11Properties, X11Request, X11WindowType};
 
 /// Where X11 display sockets go.
 pub const DEFAULT_SOCKET_DIR: &str = "/tmp/.X11-unix";
@@ -78,6 +81,12 @@ const MAX_EVENTS_PER_TURN: usize = 256;
 const MAX_READ_BYTES_PER_TURN: usize = 4 * 1024 * 1024;
 /// The most of a property read, in 32-bit units: 1 KiB of a title.
 const MAX_PROPERTY_LONGS: u32 = 256;
+/// The most of `_NET_WM_ICON` read, in 32-bit units: 512 KiB, its icons up
+/// to the largest read ([`crate::ui::icons::MAX_WINDOW_ICON_SIDE`]) at the
+/// sizes apps give.
+const MAX_ICON_LONGS: u32 = 128 * 1024;
+/// `_MOTIF_WM_HINTS`' flag saying it sets the decorations.
+const MWM_HINTS_DECORATIONS: u32 = 1 << 1;
 /// The most bytes Xwayland may write to say it is ready.
 const MAX_READY_BYTES: usize = 16;
 /// ICCCM's `WM_STATE` of a shown window.
@@ -649,6 +658,9 @@ x11rb::atom_manager! {
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_HIDDEN,
+        _NET_WM_STATE_FULLSCREEN,
+        _NET_WM_ICON,
+        _MOTIF_WM_HINTS,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NORMAL,
         _NET_WM_WINDOW_TYPE_DIALOG,
@@ -856,6 +868,8 @@ impl Xwm {
                 atoms._NET_WM_STATE_MAXIMIZED_VERT,
                 atoms._NET_WM_STATE_MAXIMIZED_HORZ,
                 atoms._NET_WM_STATE_HIDDEN,
+                atoms._NET_WM_STATE_FULLSCREEN,
+                atoms._NET_WM_ICON,
                 atoms._NET_WM_WINDOW_TYPE,
                 atoms._NET_WM_WINDOW_TYPE_NORMAL,
                 atoms._NET_WM_WINDOW_TYPE_DIALOG,
@@ -1012,6 +1026,12 @@ impl Xwm {
             let protocols = property(self.get(window, self.atoms.WM_PROTOCOLS)?)?;
             let delete = self.takes_delete(protocols.as_ref());
             state.x11_set_delete(window, delete);
+        } else if atom == self.atoms._MOTIF_WM_HINTS {
+            let hints = property(self.get(window, self.atoms._MOTIF_WM_HINTS)?)?;
+            state.x11_set_decorated(window, motif_decorated(&values32(hints.as_ref())));
+        } else if atom == self.atoms._NET_WM_ICON {
+            let icon = property(self.get_icon(window)?)?;
+            state.x11_set_icon(window, net_wm_icon(&values32(icon.as_ref())));
         }
         Ok(())
     }
@@ -1028,18 +1048,21 @@ impl Xwm {
                 state.x11_surface_id(event.window, data[0]);
             }
         } else if event.type_ == self.atoms._NET_WM_STATE {
-            let maximize = [
+            // `_NET_WM_STATE_REMOVE`, `_ADD` or `_TOGGLE`.
+            let wanted = match data[0] {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            };
+            let names = |atoms: &[u32]| atoms.contains(&data[1]) || atoms.contains(&data[2]);
+            if names(&[
                 self.atoms._NET_WM_STATE_MAXIMIZED_VERT,
                 self.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
-            ];
-            if maximize.contains(&data[1]) || maximize.contains(&data[2]) {
-                // `_NET_WM_STATE_REMOVE`, `_ADD` or `_TOGGLE`.
-                let wanted = match data[0] {
-                    0 => Some(false),
-                    1 => Some(true),
-                    _ => None,
-                };
+            ]) {
                 state.x11_maximize(event.window, wanted);
+            }
+            if names(&[self.atoms._NET_WM_STATE_FULLSCREEN]) {
+                state.x11_fullscreen(event.window, wanted);
             }
         }
     }
@@ -1051,12 +1074,19 @@ impl Xwm {
         let class = self.get(window, AtomEnum::WM_CLASS.into())?;
         let protocols = self.get(window, self.atoms.WM_PROTOCOLS)?;
         let kind = self.get(window, self.atoms._NET_WM_WINDOW_TYPE)?;
+        let net_state = self.get(window, self.atoms._NET_WM_STATE)?;
+        let hints = self.get(window, self.atoms._MOTIF_WM_HINTS)?;
+        let icon = self.get_icon(window)?;
         let title = title(property(net_name)?, property(name)?);
         Ok(X11Properties {
             title,
             app_id: app_id(property(class)?),
             delete: self.takes_delete(property(protocols)?.as_ref()),
-            popup: self.is_popup(property(kind)?.as_ref()),
+            window_type: self.window_type(property(kind)?.as_ref()),
+            fullscreen: values32(property(net_state)?.as_ref())
+                .contains(&self.atoms._NET_WM_STATE_FULLSCREEN),
+            decorated: motif_decorated(&values32(property(hints)?.as_ref())),
+            icon: net_wm_icon(&values32(property(icon)?.as_ref())),
         })
     }
 
@@ -1077,24 +1107,42 @@ impl Xwm {
         )
     }
 
+    /// `_NET_WM_ICON`, as much as [`MAX_ICON_LONGS`] of it.
+    fn get_icon(&self, window: u32) -> Result<PropertyCookie<'_>, ConnectionError> {
+        self.conn.get_property(
+            false,
+            window,
+            self.atoms._NET_WM_ICON,
+            AtomEnum::CARDINAL,
+            0,
+            MAX_ICON_LONGS,
+        )
+    }
+
     fn takes_delete(&self, protocols: Option<&GetPropertyReply>) -> bool {
         protocols
             .and_then(GetPropertyReply::value32)
             .is_some_and(|mut atoms| atoms.any(|atom| atom == self.atoms.WM_DELETE_WINDOW))
     }
 
-    /// Whether `_NET_WM_WINDOW_TYPE` makes a window a menu or a tooltip,
-    /// shown unframed.
-    fn is_popup(&self, kind: Option<&GetPropertyReply>) -> bool {
+    /// What `_NET_WM_WINDOW_TYPE` makes a window: a menu or a tooltip
+    /// shows unframed.
+    fn window_type(&self, kind: Option<&GetPropertyReply>) -> X11WindowType {
         let popups = [
             self.atoms._NET_WM_WINDOW_TYPE_MENU,
             self.atoms._NET_WM_WINDOW_TYPE_POPUP_MENU,
             self.atoms._NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
             self.atoms._NET_WM_WINDOW_TYPE_TOOLTIP,
         ];
-        kind.and_then(GetPropertyReply::value32)
+        let popup = kind
+            .and_then(GetPropertyReply::value32)
             .and_then(|mut kinds| kinds.next())
-            .is_some_and(|kind| popups.contains(&kind))
+            .is_some_and(|kind| popups.contains(&kind));
+        if popup {
+            X11WindowType::Popup
+        } else {
+            X11WindowType::Normal
+        }
     }
 
     /// Sends the X server what the shell asked of it.
@@ -1177,6 +1225,7 @@ impl Xwm {
                 X11Request::NetState {
                     window,
                     maximized,
+                    fullscreen,
                     hidden,
                 } => {
                     let maximized = [
@@ -1185,8 +1234,11 @@ impl Xwm {
                     ]
                     .into_iter()
                     .filter(|_| maximized);
+                    let fullscreen = [atoms._NET_WM_STATE_FULLSCREEN]
+                        .into_iter()
+                        .filter(|_| fullscreen);
                     let hidden = [atoms._NET_WM_STATE_HIDDEN].into_iter().filter(|_| hidden);
-                    let states: Vec<u32> = maximized.chain(hidden).collect();
+                    let states: Vec<u32> = maximized.chain(fullscreen).chain(hidden).collect();
                     self.conn.change_property32(
                         PropMode::REPLACE,
                         window,
@@ -1254,6 +1306,44 @@ fn title(net_name: Option<GetPropertyReply>, name: Option<GetPropertyReply>) -> 
         Some(name) => String::from_utf8_lossy(&name.value).into_owned(),
         None => String::new(),
     }
+}
+
+/// A 32-bit property's values, none when it is gone or of another format.
+fn values32(reply: Option<&GetPropertyReply>) -> Vec<u32> {
+    reply
+        .and_then(GetPropertyReply::value32)
+        .map(Iterator::collect)
+        .unwrap_or_default()
+}
+
+/// Whether the shell frames a window by its `_MOTIF_WM_HINTS`: `flags`,
+/// `functions`, `decorations` and more. Not when its flags say it sets the
+/// decorations (`MWM_HINTS_DECORATIONS`) and it sets none: its app draws
+/// its own frame.
+fn motif_decorated(hints: &[u32]) -> bool {
+    !matches!(hints, [flags, _, 0, ..] if flags & MWM_HINTS_DECORATIONS != 0)
+}
+
+/// The icon to show of those `_NET_WM_ICON` holds, each a width, a height
+/// and that many pixels in turn ([`icons::best_window_icon`]), made no
+/// larger than an app's icon is kept. Reading stops at the first that
+/// doesn't fit what is left.
+fn net_wm_icon(values: &[u32]) -> Option<Arc<Pixmap>> {
+    let mut found = Vec::new();
+    let mut rest = values;
+    while let [width, height, pixels @ ..] = rest {
+        let Ok(count) = usize::try_from(u64::from(*width) * u64::from(*height)) else {
+            break;
+        };
+        if count == 0 || count > pixels.len() {
+            break;
+        }
+        let (icon, after) = pixels.split_at(count);
+        found.push(((*width).max(*height), (*width, *height, icon)));
+        rest = after;
+    }
+    let (width, height, pixels) = icons::best_window_icon(found)?;
+    icons::shrink(icons::argb_icon(width, height, pixels)?).map(Arc::new)
 }
 
 /// A window's app id: `WM_CLASS`'s class, or its instance without one.

@@ -9,12 +9,14 @@
 //! - [`files`]: the paths of files moved in and out of a Seat.
 //! - [`budget`]: the byte budget the host and the guest each hold a Seat's
 //!   CDP queues to, and those queues.
+//! - [`time_zone`]: the time zone names and offsets a Seat is told.
 
 pub mod budget;
 pub mod files;
 pub mod frame;
 pub mod rpc;
 pub mod seat;
+pub mod time_zone;
 
 pub use budget::{
     Budgeted, BudgetedReceiver, BudgetedSender, ByteBudget, Received, Rejected, budgeted_queue,
@@ -42,4 +44,7 @@ pub use seat::{
     SeatSpec, SeatStatus, SecretString, TaskbarPosition, Theme, ThemeConfig, ThemePalette,
     UpdateSeatSpec, Viewport, WaitMs, Wallpaper, WallpaperImage, WallpaperPreset, WindowChrome,
     WindowControlsPosition, WindowInfo,
+};
+pub use time_zone::{
+    MAX_TIME_ZONE_NAME_LEN, MAX_TIME_ZONE_OFFSET_MINUTES, is_time_zone_name, is_time_zone_offset,
 };

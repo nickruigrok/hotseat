@@ -71,4 +71,9 @@ export type StreamFrame =
   | { type: "file_drop"; x: number; y: number; paths: string[] }
   /** The viewer lost its picture and needs the whole screen, from a keyframe. */
   | { type: "request_keyframe" }
+  /**
+   * The viewer's time zone: its IANA name, or empty when unknown, and its
+   * offset from UTC now in minutes east, at most 840 either way.
+   */
+  | { type: "time_zone"; name: string; offsetMinutes: number }
   | { type: "mode"; mode: SeatMode; actorId: string; reason?: string };

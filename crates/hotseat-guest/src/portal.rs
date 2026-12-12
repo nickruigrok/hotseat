@@ -7,8 +7,10 @@
 //! `org.freedesktop.appearance` `color-scheme`, and as GNOME's
 //! `org.gnome.desktop.interface` `color-scheme` and `gtk-theme`, which GTK 3
 //! (and so Chromium) reads through the portal instead when
-//! `GTK_USE_PORTAL=1`. Beside it, GNOME's font settings, which never
-//! change: GTK 3 reads them through the portal too.
+//! `GTK_USE_PORTAL=1`. Beside it, GNOME's font and cursor settings, which
+//! never change: GTK 3 reads them through the portal too. A call to any
+//! other interface, such as the file chooser's, is an unknown interface,
+//! so an app falls back to its own.
 //!
 //! It serves on a thread of its own, asleep in `poll` until a call comes
 //! from the bus or the compositor sets another scheme.
@@ -40,11 +42,19 @@ const GTK_THEME: &str = "gtk-theme";
 const FONT_ANTIALIASING: &str = "font-antialiasing";
 const FONT_HINTING: &str = "font-hinting";
 const FONT_RGBA_ORDER: &str = "font-rgba-order";
+const CURSOR_THEME: &str = "cursor-theme";
+const CURSOR_SIZE: &str = "cursor-size";
+/// The pointer's look apps draw over their windows: the image's cursor
+/// theme and size, as the portal serves them and `XCURSOR_THEME` and
+/// `XCURSOR_SIZE` say ([`crate::init`]).
+pub(crate) const CURSOR_THEME_NAME: &str = "Adwaita";
+pub(crate) const CURSOR_SIZE_PIXELS: i32 = 24;
 /// The version of the settings interface served: `ReadOne` came in 2.
 const VERSION: u32 = 2;
 const NOT_FOUND: &str = "org.freedesktop.portal.Error.NotFound";
 const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+const UNKNOWN_INTERFACE: &str = "org.freedesktop.DBus.Error.UnknownInterface";
 /// How long the bus, started just before, has to come up and take the
 /// portal's name.
 const CONNECT_TIME: Duration = Duration::from_secs(5);
@@ -57,6 +67,7 @@ const WRITE_TIME: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Value {
     U32(u32),
+    I32(i32),
     Str(&'static str),
 }
 
@@ -65,6 +76,7 @@ impl Value {
     fn write(self, out: &mut Writer) {
         match self {
             Self::U32(value) => out.variant("u", |out| out.u32(value)),
+            Self::I32(value) => out.variant("i", |out| out.i32(value)),
             Self::Str(value) => out.variant_string("s", value),
         }
     }
@@ -95,21 +107,24 @@ const fn scheme_settings(dark: bool) -> [Setting; 3] {
     ]
 }
 
-/// How text is drawn, whatever the scheme: grayscale antialiasing and
-/// slight hinting, as the system's fontconfig sets. GTK 3 on Wayland takes
-/// these from GNOME's namespace through the portal, and hints `medium`
-/// where they are missing, over fontconfig's `slight`, which leaves thin
-/// strokes jagged at 1x.
-const FONT_SETTINGS: [Setting; 3] = [
+/// How text is drawn and the pointer looks, whatever the scheme:
+/// grayscale antialiasing and slight hinting, as the system's fontconfig
+/// sets, and the image's cursor theme. GTK 3 on Wayland takes these from
+/// GNOME's namespace through the portal, and hints `medium` where they are
+/// missing, over fontconfig's `slight`, which leaves thin strokes jagged
+/// at 1x.
+const FIXED_SETTINGS: [Setting; 5] = [
     (GNOME_INTERFACE, FONT_ANTIALIASING, Value::Str("grayscale")),
     (GNOME_INTERFACE, FONT_HINTING, Value::Str("slight")),
     (GNOME_INTERFACE, FONT_RGBA_ORDER, Value::Str("none")),
+    (GNOME_INTERFACE, CURSOR_THEME, Value::Str(CURSOR_THEME_NAME)),
+    (GNOME_INTERFACE, CURSOR_SIZE, Value::I32(CURSOR_SIZE_PIXELS)),
 ];
 
 /// Every setting served while the scheme is `dark`, grouped by namespace.
-const fn settings(dark: bool) -> [Setting; 6] {
+const fn settings(dark: bool) -> [Setting; 8] {
     let [appearance, gnome_scheme, gtk_theme] = scheme_settings(dark);
-    let [antialiasing, hinting, rgba_order] = FONT_SETTINGS;
+    let [antialiasing, hinting, rgba_order, cursor_theme, cursor_size] = FIXED_SETTINGS;
     [
         appearance,
         gnome_scheme,
@@ -117,6 +132,8 @@ const fn settings(dark: bool) -> [Setting; 6] {
         antialiasing,
         hinting,
         rgba_order,
+        cursor_theme,
+        cursor_size,
     ]
 }
 
@@ -303,7 +320,7 @@ fn body(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
 }
 
 /// A `SettingChanged` for each setting that follows the scheme; the font
-/// settings never change, so they are never signalled.
+/// and cursor settings never change, so they are never signalled.
 ///
 /// `gtk-theme` is signalled twice. GTK 3 notifies `gtk-theme-name` before
 /// it has loaded the new theme's CSS, so an app that reads its style
@@ -449,6 +466,9 @@ fn answer(message: &Message, dark: bool) -> Option<Message> {
             _ => invalid(),
         },
         (_, Some(PEER), "Ping") => Message::method_return(message, "", Vec::new()),
+        (_, Some(interface), _) if ![SETTINGS, PROPERTIES, PEER].contains(&interface) => {
+            Message::error_reply(message, UNKNOWN_INTERFACE, "No such interface")
+        }
         _ => Message::error_reply(message, UNKNOWN_METHOD, "No such method"),
     })
 }
@@ -500,10 +520,11 @@ mod tests {
         assert_eq!(reader.signature().expect("g"), signature);
     }
 
-    /// A `v` of a `u` or an `s`, as `u 1` or `s default`.
+    /// A `v` of a `u`, an `i` or an `s`, as `u 1` or `s default`.
     fn value(reader: &mut Reader<'_>) -> String {
         match reader.signature().expect("g").as_str() {
             "u" => format!("u {}", reader.u32().expect("u")),
+            "i" => format!("i {}", reader.i32().expect("i")),
             "s" => format!("s {}", reader.string().expect("s")),
             other => panic!("a variant of {other}"),
         }
@@ -564,12 +585,14 @@ mod tests {
     }
 
     /// Every setting while the scheme is `dark`: those that follow it,
-    /// then the fonts', the same in either.
+    /// then the fonts' and the cursor's, the same in either.
     fn every(dark: bool) -> Vec<(String, String, String)> {
         let fonts = [
             (FONT_ANTIALIASING, "s grayscale"),
             (FONT_HINTING, "s slight"),
             (FONT_RGBA_ORDER, "s none"),
+            (CURSOR_THEME, "s Adwaita"),
+            (CURSOR_SIZE, "i 24"),
         ]
         .map(|(key, value)| (GNOME_INTERFACE.to_owned(), key.to_owned(), value.to_owned()));
         let mut every = scheme(dark);
@@ -686,10 +709,21 @@ mod tests {
     }
 
     #[test]
-    fn anything_else_is_an_unknown_method_and_only_calls_are_answered() {
+    fn anything_else_is_unknown_and_only_calls_are_answered() {
+        for interface in [
+            "org.freedesktop.portal.FileChooser",
+            "org.freedesktop.DBus.Introspectable",
+        ] {
+            assert_eq!(
+                answered(&call(interface, "OpenFile", "", |_| {}), true)
+                    .error_name
+                    .as_deref(),
+                Some(UNKNOWN_INTERFACE),
+                "{interface}"
+            );
+        }
         for unknown in [
             call(SETTINGS, "Write", "", |_| {}),
-            call("org.example.Other", "Read", "", |_| {}),
             Message {
                 path: Some("/elsewhere".to_owned()),
                 ..read("Read", APPEARANCE, COLOR_SCHEME)

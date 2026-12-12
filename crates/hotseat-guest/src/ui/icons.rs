@@ -29,6 +29,13 @@ const GRID: f32 = 40.0;
 /// The largest an app's own icon is kept, on its longer side: more than
 /// any size it is drawn at, on a 2x screen too.
 pub const STORED_ICON: i32 = 128;
+/// The side a window's own icon is best at, chosen among those its app
+/// gives ([`best_window_icon`]): the largest the shell draws one at, on a
+/// 2x screen.
+pub const WINDOW_ICON_SIDE: u32 = 48;
+/// The largest side of a window's own icon read: larger ones are passed
+/// over, so no app makes the compositor convert a huge image.
+pub const MAX_WINDOW_ICON_SIDE: u32 = 256;
 /// The thinnest stroke an app icon draws, in screen pixels.
 const MIN_STROKE: f32 = 1.25;
 /// The square a 16 pixel glyph is drawn in, its strokes and all.
@@ -416,6 +423,36 @@ pub fn fit(image: &Pixmap, side: i32) -> Option<Pixmap> {
         scaled(height)?,
         FilterQuality::Bicubic,
     )
+}
+
+/// Which of the icons a window's app gives, each by its side, to show:
+/// the smallest at least [`WINDOW_ICON_SIDE`], else the largest. None
+/// larger than [`MAX_WINDOW_ICON_SIDE`] is chosen.
+pub fn best_window_icon<T>(icons: impl IntoIterator<Item = (u32, T)>) -> Option<T> {
+    icons
+        .into_iter()
+        .filter(|&(side, _)| (1..=MAX_WINDOW_ICON_SIDE).contains(&side))
+        .min_by_key(|&(side, _)| (side < WINDOW_ICON_SIDE, side.abs_diff(WINDOW_ICON_SIDE)))
+        .map(|(_, icon)| icon)
+}
+
+/// An icon of `width` by `height` pixels, each a `u32` of alpha, red,
+/// green and blue from the high byte down, not premultiplied, as X11's
+/// `_NET_WM_ICON` holds them: premultiplied, as pixmaps are. `None` when
+/// `pixels` doesn't hold them all.
+#[must_use]
+pub fn argb_icon(width: u32, height: u32, pixels: &[u32]) -> Option<Pixmap> {
+    let count = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
+    let data = pixels
+        .get(..count)?
+        .iter()
+        .flat_map(|&argb| {
+            let [alpha, red, green, blue] = argb.to_be_bytes();
+            let color = ColorU8::from_rgba(red, green, blue, alpha).premultiply();
+            [color.red(), color.green(), color.blue(), color.alpha()]
+        })
+        .collect();
+    Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(width, height)?)
 }
 
 /// `image` made no larger than [`STORED_ICON`] on its longer side, to be

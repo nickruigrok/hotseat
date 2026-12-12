@@ -93,7 +93,7 @@ fn server_frames() -> [(&'static str, StreamFrame); 8] {
 }
 
 /// Frames the viewer sends (mode goes both ways).
-fn client_frames() -> [(&'static str, StreamFrame); 11] {
+fn client_frames() -> [(&'static str, StreamFrame); 13] {
     [
         (
             "input_pointer_move",
@@ -126,6 +126,20 @@ fn client_frames() -> [(&'static str, StreamFrame); 11] {
             }),
         ),
         ("request_keyframe", StreamFrame::RequestKeyframe),
+        (
+            "time_zone",
+            StreamFrame::TimeZone {
+                name: "America/St_Johns".to_owned(),
+                offset_minutes: -150,
+            },
+        ),
+        (
+            "time_zone_unnamed",
+            StreamFrame::TimeZone {
+                name: String::new(),
+                offset_minutes: 840,
+            },
+        ),
         (
             "input_key_down",
             StreamFrame::Input(InputEvent::KeyDown {

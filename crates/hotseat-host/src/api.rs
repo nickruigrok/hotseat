@@ -1351,6 +1351,13 @@ async fn receive_viewer_frames(
                 }
                 HostMessage::Refresh
             }
+            Some(StreamFrame::TimeZone {
+                name,
+                offset_minutes,
+            }) => HostMessage::SetTimeZone {
+                name,
+                offset_minutes: Some(offset_minutes),
+            },
             Some(frame) => {
                 activity.note();
                 HostMessage::Stream(frame)
@@ -1469,8 +1476,9 @@ fn reaches_viewer(frame: &[u8], scope: ViewerScope) -> bool {
 
 /// The frame a viewer sent, if its token lets it reach the guest. Any
 /// viewer may ask for a keyframe, as any viewer's decoder can fail. An
-/// `observe` viewer only watches: its input, resizes, clipboard, drops and
-/// mode requests are dropped, so it can never take over. A `human`
+/// `observe` viewer only watches: its input, resizes, clipboard, drops,
+/// time zone and mode requests are dropped, so it can never take over or
+/// change the Seat. A `human`
 /// viewer's mode requests carry its token's actor, not one it names.
 fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamFrame> {
     let (frame, used) = StreamFrame::decode(data).ok()?;
@@ -1487,7 +1495,8 @@ fn viewer_frame(data: &Bytes, scope: ViewerScope, actor: &str) -> Option<StreamF
         StreamFrame::Input(_)
         | StreamFrame::Resize(_)
         | StreamFrame::Clipboard { .. }
-        | StreamFrame::FileDrop { .. } => Some(frame),
+        | StreamFrame::FileDrop { .. }
+        | StreamFrame::TimeZone { .. } => Some(frame),
         StreamFrame::Mode { mode, reason, .. } => Some(StreamFrame::Mode {
             mode,
             actor_id: actor.to_owned(),
@@ -1832,6 +1841,10 @@ mod tests {
                 x: 1,
                 y: 2,
                 paths: vec!["a.txt".to_owned()],
+            },
+            StreamFrame::TimeZone {
+                name: "UTC".to_owned(),
+                offset_minutes: 0,
             },
         ];
         for frame in frames {
