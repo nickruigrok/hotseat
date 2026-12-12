@@ -122,6 +122,15 @@ pub enum HostMessage {
     /// Send the whole screen and the cursor again, for a viewer that joined
     /// the stream, or fell behind it, after the guest's first frames.
     Refresh,
+    /// Whether anyone watches the stream: a viewer showing it, or the
+    /// Seat's replay. Unwatched, the guest encodes no picture or sound,
+    /// while screenshots and everything else work as before; watched
+    /// again, it sends the whole screen. A guest the host hasn't told
+    /// streams.
+    SetWatched {
+        /// Someone watches.
+        watched: bool,
+    },
     /// Stop the Seat.
     Shutdown,
     /// Write a file under the Seat user's home, replacing it whole,
@@ -543,6 +552,7 @@ mod tests {
                 offset_minutes: None,
             },
             HostMessage::Refresh,
+            HostMessage::SetWatched { watched: false },
             HostMessage::Shutdown,
             HostMessage::FilePut {
                 id: 8,

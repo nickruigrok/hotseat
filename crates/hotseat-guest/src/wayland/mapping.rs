@@ -10,6 +10,7 @@ use tiny_skia::{FilterQuality, Paint, Pattern, Pixmap, SpreadMode, Transform};
 use wayland_server::protocol::wl_output::Transform as BufferTransform;
 
 use crate::damage::Rect;
+use crate::ui::draw;
 
 /// How a committed buffer maps onto its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,11 +95,14 @@ impl Mapping {
     /// point `x`, `y`; only the canvas pixels in `clip` change, each as a
     /// whole draw would leave it. A buffer at the output's scale, unturned,
     /// is copied pixel for pixel; one at another scale, such as a 1x app's
-    /// on a 2x screen, is smoothly resampled.
+    /// on a 2x screen, is smoothly resampled. An `opaque` buffer at the
+    /// output's scale, unturned, covers what is under it: its rows are
+    /// copied as they are, with no blending.
     pub(super) fn draw(
         self,
         canvas: &mut Pixmap,
         buffer: &Pixmap,
+        opaque: bool,
         (x, y): (i32, i32),
         output: i32,
         clip: Rect,
@@ -121,6 +125,11 @@ impl Mapping {
         .and_then(|to| to.intersect(clip)) else {
             return;
         };
+        let unturned = scale == output && self.transform == BufferTransform::Normal;
+        if opaque && unturned {
+            draw::copy_from(buffer, (x, y), canvas, to);
+            return;
+        }
         let Some(to) = tiny_skia::Rect::from_xywh(
             to_f32(to.x()),
             to_f32(to.y()),
@@ -336,7 +345,14 @@ mod tests {
         };
 
         let mut canvas = Pixmap::new(4, 4).expect("canvas");
-        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, (1, 1), 1, rect(0, 0, 4, 4));
+        mapping(2, BufferTransform::Normal).draw(
+            &mut canvas,
+            &buffer,
+            false,
+            (1, 1),
+            1,
+            rect(0, 0, 4, 4),
+        );
         assert_eq!(at(&canvas, 1, 1), (255, 0, 255));
         assert_eq!(at(&canvas, 2, 1), (0, 255, 255));
         assert_eq!(at(&canvas, 3, 1), (0, 0, 0), "a 2 by 1 surface");
@@ -344,7 +360,14 @@ mod tests {
 
         // Turned a quarter: 1 by 2, the buffer's left half on top.
         let mut canvas = Pixmap::new(4, 4).expect("canvas");
-        mapping(2, BufferTransform::_90).draw(&mut canvas, &buffer, (1, 1), 1, rect(0, 0, 4, 4));
+        mapping(2, BufferTransform::_90).draw(
+            &mut canvas,
+            &buffer,
+            false,
+            (1, 1),
+            1,
+            rect(0, 0, 4, 4),
+        );
         assert_eq!(at(&canvas, 1, 1), (255, 0, 255));
         assert_eq!(at(&canvas, 1, 2), (0, 255, 255));
         assert_eq!(at(&canvas, 2, 1), (0, 0, 0), "a 1 by 2 surface");
@@ -353,7 +376,14 @@ mod tests {
         // On a 2x screen, every buffer pixel lands on one of the screen's
         // own, at its surface position doubled.
         let mut canvas = Pixmap::new(8, 8).expect("canvas");
-        mapping(2, BufferTransform::Normal).draw(&mut canvas, &buffer, (1, 1), 2, rect(0, 0, 8, 8));
+        mapping(2, BufferTransform::Normal).draw(
+            &mut canvas,
+            &buffer,
+            false,
+            (1, 1),
+            2,
+            rect(0, 0, 8, 8),
+        );
         for (x, color) in [(2, (255, 0, 255)), (3, (255, 0, 255)), (4, (0, 255, 255))] {
             assert_eq!(at(&canvas, x, 2), color, "column {x}");
         }
@@ -362,7 +392,14 @@ mod tests {
 
         // A 1x buffer on a 2x screen covers twice its size.
         let mut canvas = Pixmap::new(8, 8).expect("canvas");
-        mapping(1, BufferTransform::Normal).draw(&mut canvas, &buffer, (0, 0), 2, rect(0, 0, 8, 8));
+        mapping(1, BufferTransform::Normal).draw(
+            &mut canvas,
+            &buffer,
+            false,
+            (0, 0),
+            2,
+            rect(0, 0, 8, 8),
+        );
         assert_eq!(at(&canvas, 0, 0), (255, 0, 255));
         assert_eq!(at(&canvas, 7, 3), (0, 255, 255));
         assert_eq!(at(&canvas, 0, 4), (0, 0, 0), "8 by 4 on the screen");
@@ -384,7 +421,7 @@ mod tests {
                 let draw = |clips: &[Rect]| {
                     let mut canvas = Pixmap::new(24, 24).expect("canvas");
                     for &clip in clips {
-                        map.draw(&mut canvas, &buffer, (1, 1), output, clip);
+                        map.draw(&mut canvas, &buffer, false, (1, 1), output, clip);
                     }
                     canvas
                 };
@@ -394,6 +431,34 @@ mod tests {
                 assert_eq!(
                     whole.data(),
                     parts.data(),
+                    "{transform:?}, scale {scale} on {output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_opaque_buffer_lands_as_drawing_it_over_leaves_it() {
+        let mut buffer = Pixmap::new(6, 4).expect("buffer");
+        for (index, pixel) in buffer.pixels_mut().iter_mut().enumerate() {
+            let value = u8::try_from(index * 10).expect("small");
+            *pixel = ColorU8::from_rgba(value, 255 - value, value / 2, 255).premultiply();
+        }
+        let mut under = Pixmap::new(12, 12).expect("canvas");
+        under.fill(tiny_skia::Color::from_rgba8(10, 20, 30, 128));
+        for transform in ALL {
+            for (scale, output) in [(1, 1), (2, 2), (1, 2)] {
+                let map = mapping(scale, transform);
+                let draw = |opaque: bool| {
+                    let mut canvas = under.clone();
+                    for clip in [rect(0, 0, 5, 7), rect(5, 0, 7, 12), rect(0, 7, 5, 5)] {
+                        map.draw(&mut canvas, &buffer, opaque, (1, 1), output, clip);
+                    }
+                    canvas
+                };
+                assert_eq!(
+                    draw(true).data(),
+                    draw(false).data(),
                     "{transform:?}, scale {scale} on {output}"
                 );
             }

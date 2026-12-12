@@ -22,7 +22,13 @@ import {
   stubMedia,
 } from "./fake-media.ts";
 import { FakeSocket } from "./fake-socket.ts";
-import { STREAM_URL, config, connectedSeat, sentFrames } from "./seat.ts";
+import {
+  STREAM_URL,
+  allSentFrames,
+  config,
+  connectedSeat,
+  sentFrames,
+} from "./seat.ts";
 
 const video = (keyframe: boolean, tsUs: bigint): Uint8Array =>
   encodeFrame({
@@ -421,7 +427,7 @@ describe("a Seat's media", () => {
       expect(viewer.state.connected).toBeTruthy();
     });
 
-    it("lets go of the decoder while the page is hidden and asks for the whole screen once it shows", () => {
+    it("lets go of the decoder while the page is hidden and watches again once it shows", () => {
       const decodeImage = vi.fn<typeof createImageBitmap>();
       vi.stubGlobal("createImageBitmap", decodeImage);
       const { canvas, socket } = connectedSeat("agent");
@@ -443,7 +449,13 @@ describe("a Seat's media", () => {
 
       hidden.mockReturnValue(false);
       page.dispatchEvent(new Event("visibilitychange"));
-      expect(keyframeRequests(socket)).toBe(1);
+      // Watching again brings the whole screen: no keyframe is asked for.
+      expect(
+        allSentFrames(socket).flatMap((frame) =>
+          frame.type === "watch" ? [frame.active] : []
+        )
+      ).toStrictEqual([true, false, true]);
+      expect(keyframeRequests(socket)).toBe(0);
       socket.receive(video(true, 3n));
       expect(chunkTypes(lastDecoder())).toStrictEqual(["key"]);
     });
@@ -491,6 +503,28 @@ describe("a Seat's media", () => {
         [new Float32Array([0.5, -0.5]), new Float32Array([0.25, -0.25])],
       ]);
       expect(sound.closed).toBeTruthy();
+    });
+
+    it("lets the context sleep while no sound comes, and wakes it for the next", async () => {
+      const { socket } = await unmuted();
+      const [context] = FakeAudioContext.made;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        socket.receive(audio(1n));
+        vi.advanceTimersByTime(999);
+        expect(context?.state).toBe("running");
+        socket.receive(audio(2n));
+        vi.advanceTimersByTime(999);
+        expect(context?.state).toBe("running");
+        vi.advanceTimersByTime(1);
+        expect(context?.state).toBe("suspended");
+
+        socket.receive(audio(3n));
+        expect(context?.state).toBe("running");
+        expect(lastDecoder().chunks).toHaveLength(3);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("mutes by suspending, emptying the worklet and closing the decoder", async () => {

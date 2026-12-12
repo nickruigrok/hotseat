@@ -1727,6 +1727,7 @@ impl Compositor {
     /// none.
     fn frame_deadline(&self, now: Instant) -> Option<Instant> {
         let waiting = !self.damage.is_empty()
+            || !self.state.unpresented.is_empty()
             || !self.state.frame_callbacks.is_empty()
             || self.state.wm_has_damage
             || self.state.wm.has_active_animations()
@@ -1738,6 +1739,7 @@ impl Compositor {
     /// Draws the damage, hands the frame to the encoder and tells apps
     /// their frame is shown.
     fn draw(&mut self, now: Instant) {
+        self.state.present_committed();
         // A new wallpaper is drawn before its fade's clock starts, which
         // it would otherwise outlast.
         self.renderer.prepare(&self.state.wm);
@@ -1755,7 +1757,9 @@ impl Compositor {
         } else {
             self.renderer.render(&self.state.wm, &damage)
         };
-        if !damage.is_empty() {
+        // Unwatched, the frame is drawn, for screenshots and apps, but not
+        // encoded: the stream starts over once someone watches.
+        if !damage.is_empty() && self.encoder.is_watched() {
             // The frame is in buffer pixels, the screen's times its scale.
             let scale = self.state.scale();
             let _ = self.encoder.try_submit(VideoFrame {
@@ -1763,8 +1767,12 @@ impl Compositor {
                 damage: damage.iter().map(|rect| rect.scale(scale)).collect(),
                 at: now,
                 restart: std::mem::take(&mut self.restart_stream),
+                scale,
             });
         }
+        // Presentation or shell ticks may uncover a window whose frame
+        // callbacks were held while covered: release them before firing.
+        self.state.release_held_callbacks();
         let time = self.state.time();
         for callback in std::mem::take(&mut self.state.frame_callbacks) {
             if callback.is_alive() {
@@ -1966,6 +1974,22 @@ impl Compositor {
         self.encoder.set_recording(on);
     }
 
+    /// Encodes the stream, picture and sound, only while someone watches
+    /// it ([`HostMessage::SetWatched`](hotseat_proto::HostMessage::SetWatched)):
+    /// watched again, it sends the whole screen. Once nobody watches, the
+    /// Seat gives the host back memory it holds only as a cache
+    /// ([`crate::init::reclaim_memory`]).
+    pub fn set_watched(&mut self, watched: bool) {
+        let was = self.encoder.is_watched();
+        if watched && !was {
+            self.refresh();
+        }
+        self.encoder.set_watched(watched);
+        if was && !watched {
+            crate::init::reclaim_memory();
+        }
+    }
+
     /// Switches the shell's theme live. Apps are configured again so
     /// built-in ones restyle, unless only the wallpaper changed, which no
     /// app draws.
@@ -2137,6 +2161,7 @@ impl Compositor {
     /// shows the screen as it settles.
     fn settle_frame(&mut self) {
         self.state.sync_windows();
+        self.state.present_committed();
         self.damage.extend(self.state.wm.take_damage());
         if !self.damage.is_empty() {
             self.draw(Instant::now());
@@ -2317,6 +2342,9 @@ struct Surface {
     pending: Pending,
     /// A copy of the last committed buffer.
     pixels: Option<Pixmap>,
+    /// Whether every pixel of `pixels` is opaque, as its buffer's format
+    /// says.
+    opaque: bool,
     /// How `pixels` map onto the surface.
     mapping: Mapping,
     /// Where it takes the pointer, within its size: `None` for all of it.
@@ -2433,9 +2461,15 @@ pub(crate) struct State {
     /// app each went to, oldest first.
     input_serials: VecDeque<(ClientId, u32)>,
     frame_callbacks: Vec<WlCallback>,
-    /// Frame callbacks of minimized windows, held until each is restored:
-    /// an app nobody sees isn't asked for 60 frames a second.
+    /// Frame callbacks of windows nothing of which shows, minimized or
+    /// covered, held until each shows again: an app nobody sees isn't
+    /// asked for 60 frames a second.
     held_callbacks: Vec<(WindowId, WlCallback)>,
+    /// Windows whose apps committed since the last frame, with what
+    /// changed in their client areas, empty for all of it: each is
+    /// presented once, as the next frame is drawn, however often its app
+    /// committed.
+    unpresented: Vec<(WindowId, Vec<Rect>)>,
     outbox: Vec<GuestMessage>,
     /// Apps chosen in the Start menu, started once events settle.
     launches: Vec<AppEntry>,
@@ -2485,6 +2519,7 @@ impl State {
             input_serials: VecDeque::new(),
             frame_callbacks: Vec::new(),
             held_callbacks: Vec::new(),
+            unpresented: Vec::new(),
             outbox: Vec::new(),
             launches: Vec::new(),
             scratch: Vec::new(),
@@ -2652,30 +2687,40 @@ impl State {
         false
     }
 
-    /// The minimized window a surface draws in, whose frame callbacks are
-    /// held until it is restored.
-    fn minimized_window_of(&self, surface: &ObjectId) -> Option<WindowId> {
-        self.window_of(surface).filter(|&window| {
-            self.wm
-                .window(window)
-                .is_some_and(crate::shell::Window::is_minimized)
-        })
+    /// The window a surface draws in when nothing of it shows, whose
+    /// frame callbacks are held until it shows again ([`Self::is_hidden`]).
+    fn hidden_window_of(&self, surface: &ObjectId) -> Option<WindowId> {
+        self.window_of(surface)
+            .filter(|&window| self.is_hidden(window))
     }
 
-    /// Hands the held frame callbacks of windows restored, or gone, to
+    /// Whether nothing of a window shows ([`WindowManager::is_hidden`]): a
+    /// popup it has open may reach past the window over it, so only a
+    /// minimized one with a popup counts.
+    fn is_hidden(&self, window: WindowId) -> bool {
+        let minimized = self
+            .wm
+            .window(window)
+            .is_some_and(crate::shell::Window::is_minimized);
+        let popup = self.windows.get(&window).is_some_and(|root| {
+            self.popups
+                .iter()
+                .any(|popup| self.root_of(popup.clone()).as_ref() == Some(root))
+        });
+        (minimized || !popup) && self.wm.is_hidden(window, self.scale())
+    }
+
+    /// Hands the held frame callbacks of windows shown again, or gone, to
     /// the next frame, which they then draw for.
     fn release_held_callbacks(&mut self) {
         if self.held_callbacks.is_empty() {
             return;
         }
-        let wm = &self.wm;
-        let (released, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_callbacks)
+        let held = std::mem::take(&mut self.held_callbacks);
+        let (released, held): (Vec<_>, Vec<_>) = held
             .into_iter()
             .filter(|(_, callback)| callback.is_alive())
-            .partition(|&(window, _)| {
-                !wm.window(window)
-                    .is_some_and(crate::shell::Window::is_minimized)
-            });
+            .partition(|&(window, _)| !self.is_hidden(window));
         self.held_callbacks = held;
         self.frame_callbacks
             .extend(released.into_iter().map(|(_, callback)| callback));
@@ -2710,6 +2755,28 @@ impl State {
     /// client area: popups first, then the toplevel's tree.
     fn window_surfaces(&self, root: &ObjectId) -> Vec<(ObjectId, (i32, i32))> {
         self.surface_view().window_surfaces(root)
+    }
+
+    /// Presents `window` as the next frame is drawn, `damage` being what
+    /// changed in its client area's screen pixels, empty for all of it.
+    fn present_later(&mut self, window: WindowId, damage: Vec<Rect>) {
+        /// Past this many rectangles, all of it is presented.
+        const MAX_RECTS: usize = 32;
+        match self.unpresented.iter_mut().find(|(id, _)| *id == window) {
+            Some((_, pending)) if pending.is_empty() => {}
+            Some((_, pending)) if damage.is_empty() || pending.len() + damage.len() > MAX_RECTS => {
+                pending.clear();
+            }
+            Some((_, pending)) => pending.extend(damage),
+            None => self.unpresented.push((window, damage)),
+        }
+    }
+
+    /// Presents every window whose apps committed since the last frame.
+    fn present_committed(&mut self) {
+        for (window, damage) in std::mem::take(&mut self.unpresented) {
+            self.present(window, &damage);
+        }
     }
 
     /// Draws a window's surfaces into one image of its client area, in
@@ -2747,15 +2814,8 @@ impl State {
         // One plain surface exactly over the client area at the screen's
         // scale, as most apps are, onto pixels of the same size: only its
         // damage is copied, into those pixels.
-        let plain = Mapping {
-            scale,
-            ..Mapping::default()
-        };
-        if let [(id, (0, 0))] = surfaces.as_slice()
-            && let Some(surface) = self.surfaces.get(id)
-            && let Some(pixels) = &surface.pixels
-            && surface.mapping == plain
-            && (pixels.width(), pixels.height()) == (width, height)
+        let single = single_plain_surface(&self.surfaces, &surfaces, scale, (width, height));
+        if let Some((pixels, opaque)) = single
             && let Some(buffer) = self.wm.client_buffer_mut(window)
             && (buffer.width(), buffer.height()) == (width, height)
         {
@@ -2769,10 +2829,12 @@ impl State {
                     draw::copy_rect(pixels, buffer, rect.scale(scale));
                 }
             }
+            self.wm.set_client_opaque(window, opaque);
             self.wm.damage_client_buffer(window, damage);
             self.wm_has_damage = true;
             return;
         }
+        let plain_opaque = single.is_some_and(|(_, opaque)| opaque);
         // Otherwise the window's pixels, kept between commits, are drawn
         // again where damaged: cleared there and every surface drawn over
         // it. A smoothly scaled surface blends each pixel with its
@@ -2808,7 +2870,9 @@ impl State {
                 if let Some(surface) = self.surfaces.get(id)
                     && let Some(pixels) = &surface.pixels
                 {
-                    surface.mapping.draw(canvas, pixels, *origin, scale, clip);
+                    surface
+                        .mapping
+                        .draw(canvas, pixels, surface.opaque, *origin, scale, clip);
                 }
             }
         }
@@ -2818,6 +2882,9 @@ impl State {
             }
             None => self.wm.damage_client_buffer(window, &redraw),
         }
+        // Only a single plain opaque surface covering the whole client area
+        // is guaranteed opaque; composite or partial surfaces may show through.
+        self.wm.set_client_opaque(window, plain_opaque);
         self.wm_has_damage = true;
     }
 
@@ -3295,7 +3362,9 @@ impl State {
             return css("default");
         };
         let whole = Rect::new_clamped(0, 0, i32::from(width), i32::from(height));
-        surface.mapping.draw(&mut image, pixels, (0, 0), 1, whole);
+        surface
+            .mapping
+            .draw(&mut image, pixels, surface.opaque, (0, 0), 1, whole);
         let pixels = &image;
         let mut rgba = Vec::with_capacity(pixels.data().len());
         for pixel in pixels.pixels() {
@@ -3466,6 +3535,27 @@ impl SurfaceView<'_> {
         }
         self.surface_at(window, x, y).is_some()
     }
+}
+
+/// When a window is drawn from one uncropped, unrotated surface covering its
+/// entire client area at `scale`, returns that surface's pixels and opacity.
+fn single_plain_surface<'a>(
+    all: &'a HashMap<ObjectId, Surface>,
+    surfaces: &[(ObjectId, (i32, i32))],
+    scale: i32,
+    size: (u32, u32),
+) -> Option<(&'a Pixmap, bool)> {
+    let [(id, (0, 0))] = surfaces else {
+        return None;
+    };
+    let surface = all.get(id)?;
+    let plain = Mapping {
+        scale,
+        ..Mapping::default()
+    };
+    let pixels = surface.pixels.as_ref()?;
+    (surface.mapping == plain && (pixels.width(), pixels.height()) == size)
+        .then_some((pixels, surface.opaque))
 }
 
 /// What share of `whole` `part` is, in whole percent.

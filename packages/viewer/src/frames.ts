@@ -49,6 +49,7 @@ export const FRAME_TAGS = {
   tile: 0x02,
   time_zone: 0x14,
   video: 0x03,
+  watch: 0x15,
 } as const satisfies Record<StreamFrame["type"], number>;
 
 const FRAME_TYPES: readonly StreamFrame["type"][] = [
@@ -64,6 +65,7 @@ const FRAME_TYPES: readonly StreamFrame["type"][] = [
   "file_drop",
   "request_keyframe",
   "time_zone",
+  "watch",
   "mode",
 ];
 const TYPES_BY_TAG = new Map<number, StreamFrame["type"]>(
@@ -262,6 +264,10 @@ const encodePayload = (frame: StreamFrame, w: Writer): void => {
       w.i16(frame.offsetMinutes, "time zone offset");
       break;
     }
+    case "watch": {
+      w.u8(frame.active ? 1 : 0, "active");
+      break;
+    }
     case "mode": {
       w.u8(MODES.indexOf(frame.mode), "mode");
       w.str(frame.actorId, "actorId");
@@ -417,6 +423,10 @@ const decodePayload = (type: StreamFrame["type"], r: Reader): StreamFrame => {
       const offsetMinutes = r.i16();
       checkTimeZone(name, offsetMinutes);
       return { name, offsetMinutes, type };
+    }
+    case "watch": {
+      const active = r.bool("active");
+      return { active, type };
     }
     case "mode": {
       const mode = r.oneOf(MODES, "mode");

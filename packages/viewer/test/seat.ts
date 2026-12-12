@@ -21,14 +21,18 @@ export const config = (
   viewport,
 });
 
+/** Every frame a viewer sent, decoded. */
+export const allSentFrames = (socket: FakeSocket): StreamFrame[] =>
+  socket.sent.map((bytes) => decodeFrame(bytes).frame);
+
 /**
- * The frames a viewer sent, decoded, but the time zone it says as it
- * connects, which a test of its own checks.
+ * The frames a viewer sent, decoded, but the time zone and whether it
+ * watches, which it says as it connects and tests of their own check.
  */
 export const sentFrames = (socket: FakeSocket): StreamFrame[] =>
-  socket.sent
-    .map((bytes) => decodeFrame(bytes).frame)
-    .filter(({ type }) => type !== "time_zone");
+  allSentFrames(socket).filter(
+    ({ type }) => type !== "time_zone" && type !== "watch"
+  );
 
 /** A viewer connected to a Seat that has sent its `config` frame. */
 export const connectedSeat = (

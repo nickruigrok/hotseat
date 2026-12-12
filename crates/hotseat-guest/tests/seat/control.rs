@@ -26,6 +26,7 @@ use hotseat_proto::{
     WindowInfo, decode_guest_message, encode_host_message,
 };
 
+use openh264::formats::YUVSource;
 use wayland_client::protocol::wl_data_device_manager;
 
 use crate::app::{Client, PointerEvent, decode_webp, open_red_toplevel, open_red_window, pixel};
@@ -851,6 +852,149 @@ fn a_host_asks_for_the_whole_screen_again_for_a_new_viewer() {
                 ..
             }) if (width, height) == (1440, 900) => screen = true,
             _ => {}
+        }
+    }
+    assert!(guest.shut_down().is_ok());
+}
+
+/// Follows a Seat's stream as a viewer shows it, to tell whether a picture
+/// streamed shows a red pixel.
+struct Shown {
+    video: openh264::decoder::Decoder,
+}
+
+impl Shown {
+    fn new() -> Self {
+        Self {
+            video: openh264::decoder::Decoder::new().expect("decoder"),
+        }
+    }
+
+    /// Whether `frame` is a picture over `at` showing red there: every
+    /// video frame goes to the decoder, as a viewer's would.
+    fn red_at(&mut self, frame: &StreamFrame, at: Point) -> bool {
+        let (px, py) = (i32::from(at.x), i32::from(at.y));
+        match frame {
+            StreamFrame::Video { h264, .. } => {
+                let Ok(Some(picture)) = self.video.decode(h264) else {
+                    return false;
+                };
+                let (luma, _, chroma) = picture.strides();
+                let (x, y) = (usize::from(at.x), usize::from(at.y));
+                // Red in BT.709: dark luma, chroma far towards red.
+                picture.y()[y * luma + x] < 110 && picture.v()[y / 2 * chroma + x / 2] > 200
+            }
+            StreamFrame::Tile {
+                x,
+                y,
+                width,
+                height,
+                webp,
+            } => {
+                let (tx, ty) = (px - i32::from(*x), py - i32::from(*y));
+                if !(0..i32::from(*width)).contains(&tx) || !(0..i32::from(*height)).contains(&ty) {
+                    return false;
+                }
+                let (tile_width, _, rgba) = decode_webp(webp);
+                let [red, green, blue, _] = pixel(&rgba, tile_width, tx, ty);
+                red > 200 && green < 60 && blue < 60
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether `frame` shows the whole 1440 by 900 screen.
+fn whole_screen(frame: &StreamFrame) -> bool {
+    matches!(
+        frame,
+        StreamFrame::Video { keyframe: true, .. }
+            | StreamFrame::Tile {
+                x: 0,
+                y: 0,
+                width: 1440,
+                height: 900,
+                ..
+            }
+    )
+}
+
+#[test]
+fn a_seat_nobody_watches_streams_no_picture_yet_screenshots_and_shows_all_once_watched() {
+    let mut guest = Guest::start(Viewport::default());
+    // Every frame streamed, in order: what a viewer would have shown.
+    let mut streamed = Vec::new();
+    loop {
+        let message = guest.recv();
+        if let GuestMessage::Stream(frame) = message {
+            let cursor = matches!(frame, StreamFrame::Cursor { .. });
+            streamed.push(frame);
+            if cursor {
+                break;
+            }
+        }
+    }
+    guest.send(&HostMessage::SetWatched { watched: false });
+    // Answered in order: the guest has heard it before the app draws.
+    let settled = guest.start_action(ControlAction::Windows);
+    loop {
+        match guest.recv() {
+            GuestMessage::Stream(frame) => streamed.push(frame),
+            GuestMessage::ActionResult { id, .. } if id == settled => break,
+            _ => {}
+        }
+    }
+
+    let mut app = Client::connect(&guest.wayland);
+    open_red_window(&mut app);
+    let listed = guest.start_action(ControlAction::Windows);
+    let shot = guest.start_action(ControlAction::Screenshot);
+    let (mut windows, mut screenshot) = (None, None);
+    while windows.is_none() || screenshot.is_none() {
+        match guest.recv() {
+            GuestMessage::Stream(frame) => streamed.push(frame),
+            GuestMessage::ActionResult { id, result } if id == listed => windows = Some(result),
+            GuestMessage::ActionResult { id, result } if id == shot => screenshot = Some(result),
+            _ => {}
+        }
+    }
+    let Some(ActionOutcome::Ok {
+        data: ActionData::Windows { windows },
+    }) = windows
+    else {
+        panic!("no windows: {windows:?}");
+    };
+    let inside = point(&windows[0], 20, 20);
+    let Some(ActionOutcome::Ok {
+        data: ActionData::Screenshot { data, .. },
+    }) = screenshot
+    else {
+        panic!("not a screenshot: {screenshot:?}");
+    };
+    let (width, _, rgba) = decode_webp(&data);
+    assert_eq!(
+        pixel(&rgba, width, inside.x.into(), inside.y.into()),
+        [255, 0, 0, 255],
+        "a screenshot shows what nobody watches"
+    );
+    // Pictures already on their way may still have come, but none
+    // showed the window.
+    let mut shown = Shown::new();
+    for frame in &streamed {
+        assert!(
+            !shown.red_at(frame, inside),
+            "streamed unwatched: {frame:?}"
+        );
+    }
+
+    // Watched again, the whole screen goes out, window and all.
+    guest.send(&HostMessage::SetWatched { watched: true });
+    loop {
+        if let GuestMessage::Stream(frame) = guest.recv()
+            && shown.red_at(&frame, inside)
+        {
+            assert!(whole_screen(&frame), "first shown in part: {frame:?}");
+            break;
         }
     }
     assert!(guest.shut_down().is_ok());

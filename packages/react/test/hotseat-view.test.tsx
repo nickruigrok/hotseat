@@ -118,10 +118,14 @@ const clickButton = (): void => {
 const text = (selector: string): string | null | undefined =>
   document.querySelector(selector)?.textContent;
 
+/**
+ * The frames the viewer sent, but the time zone and whether it watches,
+ * which it says as it connects.
+ */
 const sentFrames = (socket: FakeSocket): StreamFrame[] =>
   socket.sent
     .map((bytes) => decodeFrame(bytes).frame)
-    .filter(({ type }) => type !== "time_zone");
+    .filter(({ type }) => type !== "time_zone" && type !== "watch");
 
 /** Renders the desktop and lets the host accept its connection. */
 const connectedDesktop = (

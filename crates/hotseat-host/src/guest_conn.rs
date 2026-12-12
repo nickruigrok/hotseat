@@ -200,6 +200,8 @@ struct Shared {
     cdp_budget: Arc<ByteBudget>,
     /// The Seat's replay, when it records one.
     tap: Option<ReplayTap>,
+    /// How many viewers show the stream now ([`Watching`]).
+    watchers: watch::Sender<usize>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -508,6 +510,39 @@ impl Shared {
     }
 }
 
+/// One viewer counted as watching the stream while it is active; dropping
+/// it stops counting it.
+#[derive(Debug)]
+pub struct Watching {
+    watchers: watch::Sender<usize>,
+    active: bool,
+}
+
+impl Watching {
+    /// Counts the viewer while `active`, as its page is shown, and not
+    /// while hidden. True when that changed whether it counts.
+    pub fn set_active(&mut self, active: bool) -> bool {
+        if active == self.active {
+            return false;
+        }
+        self.active = active;
+        self.watchers.send_modify(|count| {
+            *count = if active {
+                count.saturating_add(1)
+            } else {
+                count.saturating_sub(1)
+            };
+        });
+        true
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
+}
+
 /// A live connection to one guest.
 #[derive(Debug)]
 pub struct GuestConn {
@@ -575,6 +610,7 @@ impl GuestConn {
             agent_activity: watch::channel(0).0,
             cdp_budget: ByteBudget::new(MAX_CDP_QUEUED_BYTES),
             tap,
+            watchers: watch::channel(0).0,
         });
         let reader = tokio::spawn(read_guest(read, leftover, Arc::clone(&shared)));
         let writer = tokio::spawn(write_host(write, queue, Arc::clone(&shared)));
@@ -744,6 +780,20 @@ impl GuestConn {
         StreamSubscription {
             initial,
             frames: self.shared.frames.subscribe(),
+        }
+    }
+
+    /// Counts a viewer as watching the stream until it says it hides it
+    /// ([`Watching::set_active`]) or the returned guard drops. The guest
+    /// encodes the stream only while a viewer watches or the Seat records.
+    #[must_use]
+    pub fn watching(&self) -> Watching {
+        self.shared
+            .watchers
+            .send_modify(|count| *count = count.saturating_add(1));
+        Watching {
+            watchers: self.shared.watchers.clone(),
+            active: true,
         }
     }
 
@@ -1100,17 +1150,36 @@ async fn write_host(
 ) {
     let closed = until_closed(shared.closed.subscribe());
     tokio::pin!(closed);
+    // The guest hears at once whether anyone watches, then each time that
+    // changes: a recorded Seat always is, for its replay.
+    let mut watchers = shared.watchers.subscribe();
+    let mut told = None;
     loop {
-        tokio::select! {
-            message = queue.recv() => {
-                let Some(message) = message else { break };
-                if let Err(error) = write.write_all(&message).await {
-                    tracing::warn!(%error, "writing to the guest failed");
-                    shared.lose();
-                    break;
+        let watched = shared.tap.is_some() || *watchers.borrow_and_update() > 0;
+        let message = if told == Some(watched) {
+            tokio::select! {
+                message = queue.recv() => {
+                    let Some(message) = message else { break };
+                    message
+                }
+                // `shared` holds the sender, so it never closes here.
+                _ = watchers.changed() => continue,
+                () = &mut closed => break,
+            }
+        } else {
+            told = Some(watched);
+            match encode_host_message(&HostMessage::SetWatched { watched }) {
+                Ok(message) => message,
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't encode a message for the guest");
+                    continue;
                 }
             }
-            () = &mut closed => break,
+        };
+        if let Err(error) = write.write_all(&message).await {
+            tracing::warn!(%error, "writing to the guest failed");
+            shared.lose();
+            break;
         }
     }
     let _ = write.shutdown().await;
@@ -1376,6 +1445,54 @@ mod tests {
             assert_ne!(read, 0, "the host hung up");
             buffer.extend_from_slice(&chunk[..read]);
         }
+    }
+
+    #[tokio::test]
+    async fn the_guest_hears_whether_anyone_watches_as_viewers_come_hide_and_go() {
+        let dir = Dir::new();
+        let path = dir.0.join("vsock.sock");
+        let listener = UnixListener::bind(&path).expect("binds");
+        let (told, mut heard) = mpsc::unbounded_channel();
+        let guest = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let mut request = [0; "CONNECT 7\n".len()];
+            stream.read_exact(&mut request).await.expect("reads");
+            stream.write_all(b"OK 5\n").await.expect("writes");
+            let ready = GuestMessage::Ready {
+                viewport: Viewport::default(),
+                mode: SeatMode::Agent,
+            };
+            write_guest(&mut stream, &ready).await;
+            let mut buffer = Vec::new();
+            loop {
+                if let HostMessage::SetWatched { watched } =
+                    read_host(&mut stream, &mut buffer).await
+                {
+                    told.send(watched).expect("the test listens");
+                }
+            }
+        });
+        let transport = GuestTransport::VsockUds { path, port: 7 };
+        let (conn, _) = GuestConn::connect(&transport, TIMEOUT)
+            .await
+            .expect("connects");
+        let mut next = async || {
+            tokio::time::timeout(TIMEOUT, heard.recv())
+                .await
+                .expect("in time")
+                .expect("the guest")
+        };
+        assert!(!next().await, "nobody watches a new Seat");
+        let mut first = conn.watching();
+        assert!(next().await, "a viewer watches as it connects");
+        let second = conn.watching();
+        assert!(first.set_active(false), "hiding counts");
+        assert!(!first.set_active(false), "hiding twice changes nothing");
+        drop(second);
+        assert!(!next().await, "the last shown viewer went");
+        assert!(first.set_active(true));
+        assert!(next().await, "a viewer shown again watches");
+        guest.abort();
     }
 
     #[tokio::test]

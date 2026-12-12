@@ -341,8 +341,10 @@ fn extract_within(
     // highly compressed `.zst` or a ZIP of empty files) still show it.
     meter.announce();
     let mut staging = Staging::new(root, limits, cancel);
-    let placed = staging
-        .fill(format, &stem, file, &mut meter)
+    let filled = staging.fill(format, &stem, &file, &mut meter);
+    // Read once, start to end: its pages needn't stay.
+    crate::files::drop_cache(&file);
+    let placed = filled
         .and_then(|()| checked(cancel))
         .and_then(|()| staging.place(&parent, &staging_name, &stem, format))
         // Whatever failed once cancelled, as a read cut off is, was that.
@@ -632,7 +634,9 @@ impl<'a> Staging<'a> {
             created => created?,
         };
         let mut out = File::from(fd);
-        let written = copy(data, &mut out, limit, &mut self.buffer, self.cancel)?;
+        let written = copy(data, &mut out, limit, &mut self.buffer, self.cancel);
+        crate::files::drop_cache(&out);
+        let written = written?;
         if written > limit {
             return Err(if size.is_some() {
                 ExtractError::Damaged
@@ -721,12 +725,12 @@ impl<'a> Staging<'a> {
         &mut self,
         format: Format,
         stem: &OsStr,
-        file: File,
+        file: &File,
         meter: &mut Meter<'_>,
     ) -> Result<()> {
         match format {
             Format::Tar(codec) => self.tar(codec.decoder(meter.reader(file))?)?,
-            Format::Zip => self.zip(&file, meter)?,
+            Format::Zip => self.zip(file, meter)?,
             Format::Single(codec) => self.file(
                 &[stem.to_owned()],
                 0o644,

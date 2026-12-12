@@ -418,6 +418,9 @@ pub struct Window {
     unfullscreen: Placement,
     minimized: bool,
     buffer: Option<Pixmap>,
+    /// Whether `buffer` may show what is under it, as its app's buffer
+    /// format says.
+    alpha: Alpha,
     /// How shown it is, from 0 hidden to 1 shown: it eases in when the
     /// window opens or is restored, and out when it is minimized.
     shown: Tween,
@@ -440,6 +443,15 @@ pub struct Window {
     /// freshly created windows from existing X11 windows whose surface was
     /// temporarily detached.
     draw_state: DrawState,
+}
+
+/// Whether a window's pixels may show what is under them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alpha {
+    /// Some may be translucent: they are blended over what is under them.
+    Blended,
+    /// Every pixel is opaque: drawn over, it hides what is under it.
+    Opaque,
 }
 
 /// Whether a window has ever committed a client buffer.
@@ -631,6 +643,13 @@ impl Window {
     #[must_use]
     pub const fn buffer(&self) -> Option<&Pixmap> {
         self.buffer.as_ref()
+    }
+
+    /// Whether every pixel of its app's [`buffer`](Self::buffer) is opaque,
+    /// as its app's buffer format says.
+    #[must_use]
+    pub fn is_opaque(&self) -> bool {
+        self.alpha == Alpha::Opaque
     }
 }
 
@@ -2283,6 +2302,7 @@ impl WindowManager {
             unfullscreen: Placement::Normal,
             minimized: false,
             buffer: None,
+            alpha: Alpha::Blended,
             // It eases in from the next tick; drawn without one, it is
             // shown at once.
             shown: Tween::settled(0.0),
@@ -2625,6 +2645,7 @@ impl WindowManager {
             .as_ref()
             .is_none_or(|old| old.width() != buffer.width() || old.height() != buffer.height());
         window.buffer = Some(buffer);
+        window.alpha = Alpha::Blended;
         window.draw_state = DrawState::Drawn;
         self.damage_client_buffer(id, if resized { &[] } else { damage });
         true
@@ -2636,6 +2657,18 @@ impl WindowManager {
     pub fn client_buffer_mut(&mut self, id: WindowId) -> Option<&mut Pixmap> {
         let index = self.index(id)?;
         self.windows[index].buffer.as_mut()
+    }
+
+    /// Notes whether every pixel of a window's pixels is opaque, as its
+    /// app's buffer format says; a new buffer is not, until said.
+    pub fn set_client_opaque(&mut self, id: WindowId, opaque: bool) {
+        if let Some(index) = self.index(id) {
+            self.windows[index].alpha = if opaque {
+                Alpha::Opaque
+            } else {
+                Alpha::Blended
+            };
+        }
     }
 
     /// Damages what of `damage`, in the client area's screen pixels, of a
@@ -2669,6 +2702,7 @@ impl WindowManager {
         let visible = self.visible_windows().any(|window| window.id == id);
         let client = self.client_rect(&self.windows[index]);
         let window = &mut self.windows[index];
+        window.alpha = Alpha::Blended;
         if window.buffer.take().is_none() {
             return false;
         }
@@ -4836,6 +4870,58 @@ impl WindowManager {
 
     fn index(&self, id: WindowId) -> Option<usize> {
         self.windows.iter().position(|window| window.id == id)
+    }
+
+    /// Whether nothing of a window's app shows, its pixels drawn at
+    /// `scale`: it is minimized, or a window shown over it, at rest, whose
+    /// opaque app reaches across all of its client area, square of its
+    /// rounded corners.
+    #[must_use]
+    pub fn is_hidden(&self, id: WindowId, scale: i32) -> bool {
+        let Some(index) = self.index(id) else {
+            return false;
+        };
+        let window = &self.windows[index];
+        if window.minimized {
+            return true;
+        }
+        let client = self.drawn_client_rect(window);
+        let shown: Vec<WindowId> = self.visible_windows().map(Window::id).collect();
+        self.windows[index + 1..]
+            .iter()
+            .filter(|above| shown.contains(&above.id))
+            .filter_map(|above| self.opaque_client(above, scale))
+            .any(|solid| solid.intersect(client) == Some(client))
+    }
+
+    /// Where a window's app is drawn opaque, when it is at rest, not a
+    /// panel, and its app's pixels, at `scale`, are all opaque: what of
+    /// its client area its pixels reach, square of rounded corners.
+    fn opaque_client(&self, window: &Window, scale: i32) -> Option<Rect> {
+        if !window.is_opaque() || window.is_panel() || !self.window_motion(window).is_rest() {
+            return None;
+        }
+        let buffer = window.buffer.as_ref()?;
+        let client = self.drawn_client_rect(window);
+        let corner = if !self.is_borderless() && window.placement == Placement::Normal {
+            i32::from(self.style.radius)
+        } else {
+            0
+        };
+        let side = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX) / scale.max(1);
+        let shown = Rect::new(
+            client.x(),
+            client.y(),
+            side(buffer.width()),
+            side(buffer.height()),
+        )?
+        .intersect(client)?;
+        Rect::new(
+            shown.x(),
+            shown.y() + corner,
+            shown.width(),
+            shown.height() - 2 * corner,
+        )
     }
 
     /// Puts `window` on top of the others, and under the Quick Look panel
