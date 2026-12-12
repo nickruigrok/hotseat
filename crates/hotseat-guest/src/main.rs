@@ -35,7 +35,9 @@ mod guest {
     use hotseat_guest::cdp::DEFAULT_CDP_PORT;
     use hotseat_guest::control::{self, Endpoint, GuestConfig};
     use hotseat_guest::egress::Upstream;
-    use hotseat_guest::init::{SeatUser, seat_home};
+    use hotseat_guest::init::{
+        GVISOR, LIBKRUN, SANDBOX_ENV, SeatUser, is_microvm, seat_home, sets_up_vm,
+    };
     use hotseat_guest::wayland::MAX_SCREEN_SIDE;
     use hotseat_guest::xwayland::{DEFAULT_BINARY, DEFAULT_SOCKET_DIR, XWaylandConfig};
     use hotseat_proto::Viewport;
@@ -54,13 +56,6 @@ mod guest {
         "--hide-crash-restore-bubble",
         "--disable-session-crashed-bubble",
     ];
-    /// Names the sandbox the host runs the Seat in, when it isn't
-    /// Firecracker: `gvisor` or `libkrun`.
-    const SANDBOX_ENV: &str = "HOTSEAT_SANDBOX";
-    /// The sandbox that runs the guest in gVisor without nested namespaces.
-    const GVISOR: &str = "gvisor";
-    /// The sandbox that boots the guest under its own init.
-    const LIBKRUN: &str = "libkrun";
     /// The sandboxes where the browser's own sandbox can't start: gVisor,
     /// which is the sandbox and lacks the kernel features it needs, and
     /// libkrun, whose kernel ships with libkrun and whose root file system,
@@ -86,19 +81,6 @@ mod guest {
             })
             .map(OsString::from)
             .collect()
-    }
-
-    /// Whether the guest sets the VM up: as its init, or as the one child
-    /// of libkrun's.
-    fn sets_up_vm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
-        pid1 || sandbox == Some(OsStr::new(LIBKRUN))
-    }
-
-    /// Whether the guest runs in a microVM (Firecracker or libkrun), where
-    /// it owns a Linux kernel and runs desktop apps in the app container
-    /// rather than under gVisor's fixed `noNewPrivileges` sandbox.
-    fn is_microvm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
-        sets_up_vm(pid1, sandbox) && sandbox != Some(OsStr::new(GVISOR))
     }
 
     /// PID 1 inside a Seat: the desktop, its stream and the link to the

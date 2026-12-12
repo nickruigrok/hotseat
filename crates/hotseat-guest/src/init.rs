@@ -859,14 +859,39 @@ fn reap_exited() -> bool {
     }
 }
 
+/// Names the sandbox the host runs the Seat in, when it isn't Firecracker:
+/// [`GVISOR`] or [`LIBKRUN`].
+pub const SANDBOX_ENV: &str = "HOTSEAT_SANDBOX";
+/// The sandbox that runs the guest in gVisor without nested namespaces.
+pub const GVISOR: &str = "gvisor";
+/// The sandbox that boots the guest under its own init (so the guest is not
+/// PID 1, but still owns the VM).
+pub const LIBKRUN: &str = "libkrun";
+
+/// Whether the guest sets up and owns the sandboxed environment: as PID 1,
+/// or as the one child of [`LIBKRUN`]'s built-in init.
+#[must_use]
+pub fn sets_up_vm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
+    pid1 || sandbox == Some(OsStr::new(LIBKRUN))
+}
+
+/// Whether the guest runs inside a microVM (Firecracker or [`LIBKRUN`]),
+/// where it owns a Linux kernel with its own VM sysctls and app container
+/// rather than gVisor's fixed sandbox.
+#[must_use]
+pub fn is_microvm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
+    sets_up_vm(pid1, sandbox) && sandbox != Some(OsStr::new(GVISOR))
+}
+
 #[cfg(target_os = "linux")]
 pub use pid1::{
     bring_up_loopback, enable_zram_swap, is_pid1, mount_data_disk, mount_pseudo_filesystems,
-    power_off, protect_from_oom_killer, reclaim_memory, stop_all_processes, tune_memory,
+    owns_vm, power_off, protect_from_oom_killer, reclaim_memory, runs_in_microvm,
+    stop_all_processes, tune_memory,
 };
 
-/// Gives the host back memory the Seat holds without need: only the VM's
-/// init does, on Linux.
+/// Gives the host back memory the Seat holds without need: only inside a
+/// Linux microVM.
 #[cfg(not(target_os = "linux"))]
 pub fn reclaim_memory() {}
 #[cfg(target_os = "linux")]
@@ -1213,6 +1238,22 @@ mod pid1 {
         std::process::id() == 1
     }
 
+    /// Whether the guest owns the Seat's environment (PID 1 in Firecracker or
+    /// gVisor, or the child of `libkrun`'s built-in init).
+    #[must_use]
+    pub fn owns_vm() -> bool {
+        let sandbox = std::env::var_os(super::SANDBOX_ENV);
+        super::sets_up_vm(is_pid1(), sandbox.as_deref())
+    }
+
+    /// Whether the guest owns a microVM kernel (Firecracker or `libkrun`, not
+    /// gVisor or local development).
+    #[must_use]
+    pub fn runs_in_microvm() -> bool {
+        let sandbox = std::env::var_os(super::SANDBOX_ENV);
+        super::is_microvm(is_pid1(), sandbox.as_deref())
+    }
+
     /// Mounts `/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/tmp` and
     /// `/run`, skipping any already mounted, as by an initramfs. One that
     /// fails is logged and the rest are still mounted: a Seat without
@@ -1272,10 +1313,10 @@ mod pid1 {
     /// it, and at most once a [`RECLAIM_INTERVAL`]. It drops clean cached
     /// files' pages, never data not yet written, and compacts what is left,
     /// so whole free blocks go back through the balloon's free page
-    /// reporting. Only as the VM's init.
+    /// reporting. Runs inside microVMs (Firecracker and `libkrun`).
     pub fn reclaim_memory() {
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        if !is_pid1() {
+        if !runs_in_microvm() {
             return;
         }
         {

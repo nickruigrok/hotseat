@@ -1750,7 +1750,7 @@ impl Session {
 
     /// Shows the Seat's time in the zone `name`, or `offset_minutes` east
     /// of UTC when the image has no zone of that name: on its clock, and
-    /// in the apps started from now on. A guest that is the VM's init
+    /// in the apps started from now on. A guest that owns the Seat's VM
     /// points the system's zone there too, for the apps already running.
     fn set_time_zone(&self, compositor: &mut Compositor, name: &str, offset_minutes: Option<i16>) {
         let zone = TimeZone::load(name, offset_minutes);
@@ -1759,7 +1759,7 @@ impl Session {
             apps.set(Some(&tz));
         }
         #[cfg(target_os = "linux")]
-        if init::is_pid1()
+        if init::owns_vm()
             && let Err(error) = init::set_localtime_zone(&zone)
         {
             tracing::warn!(%error, tz, "couldn't set the system's time zone");
