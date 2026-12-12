@@ -1989,27 +1989,22 @@ impl WindowManager {
     /// installed Start menu app that has its own icon image.
     #[must_use]
     pub fn has_app_icon_for_id(&self, app_id: &str) -> bool {
-        if AppIcon::is_hotseat(app_id) {
-            return true;
-        }
-        if app_id.is_empty() {
-            return false;
-        }
-        let program = std::ffi::OsString::from(app_id.to_ascii_lowercase());
-        apps::app_for_window(&self.apps, app_id)
-            .or_else(|| {
-                self.apps
-                    .iter()
-                    .find(|app| app.is_browser && apps::is_browser(&program, &app.program))
-            })
-            .is_some_and(|app| app.icon.is_some())
+        AppIcon::is_hotseat(app_id)
+            || self
+                .app_for_id(app_id)
+                .is_some_and(|app| app.icon.is_some())
     }
 
     /// A window's Start menu app, the one its app id names
     /// ([`apps::app_for_window`]), or the browser when it names the
     /// browser's program.
     fn window_app(&self, window: &Window) -> Option<&AppEntry> {
-        let id = window.app_id.as_str();
+        self.app_for_id(window.app_id.as_str())
+    }
+
+    /// The Start menu app matching `id`, or the browser when `id` names its
+    /// program.
+    fn app_for_id(&self, id: &str) -> Option<&AppEntry> {
         if id.is_empty() {
             return None;
         }

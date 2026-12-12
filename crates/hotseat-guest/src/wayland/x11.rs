@@ -309,6 +309,9 @@ impl State {
             let Some(entry) = self.x11.windows.get_mut(&window) else {
                 return;
             };
+            if entry.properties.app_id == app_id {
+                return;
+            }
             entry.properties.app_id = app_id;
             (
                 entry.shown.filter(|_| !entry.kind.unframed()),
@@ -358,6 +361,23 @@ impl State {
         if let Some(id) = shown {
             let effective = icon.or_else(|| self.resolve_window_fallback_icon(None, &app_id));
             self.wm.set_window_icon(id, effective);
+            self.wm_has_damage = true;
+        }
+    }
+
+    /// Re-evaluates fallback icons for mapped X11 windows without an
+    /// explicit `_NET_WM_ICON` after apps reload.
+    pub(super) fn x11_refresh_fallback_icons(&mut self) {
+        let windows: Vec<(WindowId, String)> = self
+            .x11
+            .windows
+            .values()
+            .filter(|entry| !entry.kind.unframed() && entry.properties.icon.is_none())
+            .filter_map(|entry| Some((entry.shown?, entry.properties.app_id.clone())))
+            .collect();
+        for (window, app_id) in windows {
+            let fallback = self.resolve_window_fallback_icon(None, &app_id);
+            self.wm.set_window_icon(window, fallback);
             self.wm_has_damage = true;
         }
     }

@@ -317,9 +317,11 @@ const OTHER_READ: RawMode = 0o004;
 /// it is reached one part at a time from that root, each part opened
 /// refusing a link, and read from the directory it was found in: nothing
 /// swapped in on the way leads elsewhere. An entry there never has its
-/// `TryExec` probed or an absolute `Icon` read. The Seat image's own
-/// directories are read-only, so a link in them, as its packages make, is
-/// followed.
+/// `TryExec` probed; an absolute `Icon` is allowed only inside the Seat
+/// image's or installed packages' icon roots ([`PACKAGE_ICON_ROOTS`]),
+/// read without following untrusted links and enforcing world/owner read
+/// permissions. The Seat image's own directories are read-only, so a link
+/// in them, as its packages make, is followed.
 #[derive(Debug, Clone, Default)]
 pub struct Trust {
     /// The roots below which nothing is trusted, absolute.
@@ -331,6 +333,16 @@ pub struct Trust {
     /// The user whose permissions what is below them is read with, as the
     /// root guest would otherwise read what that user may not.
     owner_uid: Option<u32>,
+    /// When `true` and `owner_uid` is `None`, require world (`other`)
+    /// permission bits so the root compositor never reads `0600`/`0700`
+    /// private files under package or bundle roots on an untrusted entry's
+    /// behalf.
+    require_other: bool,
+    /// Optional overlay layers root (`0o700` on a live Seat); when an
+    /// untrusted root lies under `layers` (such as `layers/usr/upper` or
+    /// `layers/opt/upper`), walking from `layers` to that upperdir uses
+    /// `O_NOFOLLOW` without requiring `other` search on `layers` itself.
+    layers_root: Option<PathBuf>,
 }
 
 impl Trust {
@@ -341,6 +353,8 @@ impl Trust {
             untrusted,
             icons: system_icon_roots(),
             owner_uid: None,
+            require_other: false,
+            layers_root: None,
         }
     }
 
@@ -352,15 +366,80 @@ impl Trust {
             untrusted: vec![PathBuf::from("/")],
             icons: system_icon_roots(),
             owner_uid,
+            require_other: false,
+            layers_root: None,
         }
     }
 
-    /// The untrusted root `path` is below, if any.
+    /// Confined trust for reading package/bundle icons on behalf of
+    /// untrusted desktop entries, shortcuts, or Wayland clients:
+    /// - Enforces `O_NOFOLLOW` on `home`, `layers/{usr,opt}/upper`, `/usr`,
+    ///   and `/opt` (preserving read-only image icon symlinks only when
+    ///   `allow_image_symlinks` is `true`).
+    /// - Enforces `owner_uid` or world (`other`) permission bits below the
+    ///   upperdir/root boundary, never failing on a `0o700` `layers` parent.
+    fn for_package_icons(
+        home: Option<&Path>,
+        layers: Option<&Path>,
+        owner_uid: Option<u32>,
+        allow_image_symlinks: bool,
+    ) -> Self {
+        let mut untrusted = Vec::new();
+        if let Some(home) = home
+            && home != Path::new("/")
+        {
+            untrusted.push(home.to_path_buf());
+        }
+        if let Some(root) = layers {
+            untrusted.push(root.join("usr/upper"));
+            untrusted.push(root.join("opt/upper"));
+            untrusted.push(root.to_path_buf());
+        }
+        untrusted.push(PathBuf::from("/usr"));
+        untrusted.push(PathBuf::from("/opt"));
+        Self {
+            untrusted,
+            icons: if allow_image_symlinks {
+                system_icon_roots()
+            } else {
+                Vec::new()
+            },
+            owner_uid,
+            require_other: owner_uid.is_none(),
+            layers_root: layers.map(Path::to_path_buf),
+        }
+    }
+
+    /// The untrusted root `path` is below, if any (longest prefix wins so
+    /// `layers/usr/upper` is chosen over `layers` or `/`).
     fn root(&self, path: &Path) -> Option<&Path> {
         self.untrusted
             .iter()
-            .find(|root| root.is_absolute() && path.starts_with(root))
+            .filter(|root| root.is_absolute() && path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
             .map(PathBuf::as_path)
+    }
+
+    /// Opens an untrusted `root` with `O_NOFOLLOW`: when `root` sits below
+    /// `self.layers_root` (such as `layers/usr/upper`), walks from
+    /// `layers_root` with `O_NOFOLLOW` before `owner_uid`/`other` checks
+    /// apply so a `0o700` `layers_root` does not block container-visible
+    /// `0o755` upperdirs.
+    fn open_untrusted_root(&self, root: &Path) -> Option<OwnedFd> {
+        if let Some(layers) = &self.layers_root
+            && let Ok(rel) = root.strip_prefix(layers)
+            && !rel.as_os_str().is_empty()
+        {
+            let mut at = rustix::fs::open(layers, DIR_FLAGS, Mode::empty()).ok()?;
+            for part in rel.components() {
+                let Component::Normal(name) = part else {
+                    return None;
+                };
+                at = openat(&at, name, DIR_FLAGS, Mode::empty()).ok()?;
+            }
+            return Some(at);
+        }
+        rustix::fs::open(root, DIR_FLAGS, Mode::empty()).ok()
     }
 
     /// Whether `path` is the Seat image's own: absolute, below no
@@ -376,8 +455,8 @@ impl Trust {
 
     /// The directory `dir`, open: below an untrusted root, reached from it,
     /// itself no link, without a link on the way and, for
-    /// [`Trust::owner_uid`], as that user may list it; elsewhere by its
-    /// path.
+    /// [`Trust::owner_uid`] or [`Trust::require_other`], as allowed;
+    /// elsewhere by its path.
     fn open_dir(&self, dir: &Path) -> Option<OwnedFd> {
         if self.trusts(dir) {
             return rustix::fs::open(dir, DIR_FLAGS.difference(OFlags::NOFOLLOW), Mode::empty())
@@ -385,7 +464,7 @@ impl Trust {
         }
         let root = self.root(dir)?;
         let below = dir.strip_prefix(root).ok()?;
-        let root = rustix::fs::open(root, DIR_FLAGS, Mode::empty()).ok()?;
+        let root = self.open_untrusted_root(root)?;
         let dir = if below.as_os_str().is_empty() {
             root
         } else {
@@ -396,7 +475,7 @@ impl Trust {
 
     /// `rel` below the directory open as `from`, its last part opened with
     /// `flags` and every directory on the way refusing a link, as
-    /// [`Trust::owner_uid`] may search it.
+    /// [`Trust::owner_uid`] or [`Trust::require_other`] may search it.
     fn walk(&self, from: &OwnedFd, rel: &Path, flags: OFlags) -> Option<OwnedFd> {
         let mut at: Option<OwnedFd> = None;
         let mut parts = rel.components().peekable();
@@ -418,12 +497,17 @@ impl Trust {
         at
     }
 
-    /// Whether [`Trust::owner_uid`], if any, owns what is open as `fd` or
-    /// has the `other` permission bits on it.
+    /// Whether [`Trust::owner_uid`] owns what is open as `fd`, or (when
+    /// `owner_uid` is set or `require_other` is enabled) the `other`
+    /// permission bits allow access.
     fn may(&self, fd: &OwnedFd, other: RawMode) -> bool {
-        self.owner_uid.is_none_or(|uid| {
+        if let Some(uid) = self.owner_uid {
             fstat(fd).is_ok_and(|stat| stat.st_uid == uid || stat.st_mode & other == other)
-        })
+        } else if self.require_other {
+            fstat(fd).is_ok_and(|stat| stat.st_mode & other == other)
+        } else {
+            true
+        }
     }
 
     /// The bytes of the regular file `rel` below the directory open as
@@ -634,7 +718,9 @@ impl AppSources {
         for dir in &self.icon_dirs {
             if dir.ends_with("hicolor/scalable/apps") {
                 for depth in [2, 3] {
-                    if let Some(root) = dir.ancestors().nth(depth) {
+                    if let Some(root) = dir.ancestors().nth(depth)
+                        && !root.as_os_str().is_empty()
+                    {
                         let root = root.to_path_buf();
                         if !places.contains(&root) {
                             places.push(root);
@@ -701,8 +787,9 @@ fn collect_folders(
 ///
 /// What `trust` doesn't trust is read as it says: an entry there, whose
 /// programs and icon files may be the app container's or written by the
-/// apps' user, never has its `TryExec` probed and its `Icon` is looked up
-/// by name alone.
+/// apps' user, never has its `TryExec` probed and an absolute `Icon` is
+/// allowed only inside the Seat image's or installed packages' icon roots
+/// ([`PACKAGE_ICON_ROOTS`]).
 #[must_use]
 pub fn discover_apps(
     dirs: &[PathBuf],
@@ -910,12 +997,18 @@ fn is_icon_extension(ext: &str) -> bool {
         .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
+/// Whether `path` is an absolute path containing only plain normal
+/// segments (no `.`, `..`, or prefixes).
+fn is_plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+}
+
 /// Whether `path` is a plain absolute path under [`PACKAGE_ICON_ROOTS`].
 fn is_package_icon_path(path: &Path) -> bool {
-    let plain = path
-        .components()
-        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-    plain
+    is_plain_absolute(path)
         && PACKAGE_ICON_ROOTS
             .iter()
             .any(|root| path.starts_with(Path::new(root)))
@@ -1007,19 +1100,21 @@ fn find_absolute_icon(
     trust: &Trust,
     layers: Option<&Path>,
 ) -> Option<Arc<Pixmap>> {
-    let plain = path
-        .components()
-        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-    if !plain {
+    if !is_plain_absolute(path) {
         return None;
     }
-    let allowed = trusted || trust.is_image_icon(path) || is_package_icon_path(path);
+    let package = is_package_icon_path(path);
+    let allowed = trusted || trust.is_image_icon(path) || package;
     if !allowed {
         return None;
     }
     let ext = path.extension().and_then(OsStr::to_str)?;
     if !is_icon_extension(ext) {
         return None;
+    }
+    if !trusted && package {
+        let confined = Trust::for_package_icons(None, layers, trust.owner_uid, true);
+        return read_icon_path(path, ext, &confined, layers, true);
     }
     read_icon_path(path, ext, trust, layers, true)
 }
@@ -1057,9 +1152,12 @@ fn read_icon_path(
             && let Some(file_str) = file.to_str()
             && let Some(target) = resolve_package_symlink(dir, &fd, file_str, layers)
             && let Some(target_ext) = target.extension().and_then(OsStr::to_str)
-            && let Some(icon) = read_icon_path(&target, target_ext, trust, layers, false)
         {
-            return Some(icon);
+            // Never allow a second symlink hop anywhere (including `/usr/share/icons`).
+            let confined = Trust::for_package_icons(None, layers, trust.owner_uid, false);
+            if let Some(icon) = read_icon_path(&target, target_ext, &confined, layers, false) {
+                return Some(icon);
+            }
         }
     }
     None
@@ -1084,15 +1182,16 @@ fn icon_in(dir: &Path, name: &str, trust: &Trust, layers: Option<&Path>) -> Opti
             && let Some(target) = resolve_package_symlink(dir, &fd, &file, layers)
             && let Some(target_ext) = target.extension().and_then(OsStr::to_str)
         {
-            return read_icon_path(&target, target_ext, trust, layers, false);
+            let confined = Trust::for_package_icons(None, layers, trust.owner_uid, false);
+            return read_icon_path(&target, target_ext, &confined, layers, false);
         }
         None
     })
 }
 
-/// Any unlisted `hicolor` size folder (such as `96x96` or `192x192`)
-/// beside the standard [`ICON_SIZES`], ordered closest to
-/// [`crate::ui::icons::STORED_ICON`] first.
+/// Any unlisted `hicolor` `<w>x<h>` size folder (such as `96x96` or
+/// `192x192`) beside the standard [`ICON_SIZES`], ordered closest to
+/// [`crate::ui::icons::STORED_ICON`] first and capped at [`MAX_THEMES`].
 fn find_hicolor_other_sizes(
     name: &str,
     icon_dirs: &[PathBuf],
@@ -1114,14 +1213,17 @@ fn find_hicolor_other_sizes(
                 if raw.starts_with('.') || ICON_SIZES.contains(&raw) {
                     return None;
                 }
-                let width = raw
-                    .split_once('x')
-                    .and_then(|(w, _)| w.parse::<u32>().ok())
-                    .unwrap_or(0);
+                let (w, h) = raw.split_once('x')?;
+                let width = w.parse::<u32>().ok().filter(|&v| v > 0)?;
+                let height = h.parse::<u32>().ok().filter(|&v| v > 0)?;
+                if width != height {
+                    return None;
+                }
                 Some((width < target, width.abs_diff(target), raw.to_owned()))
             })
             .collect();
         sizes.sort();
+        sizes.truncate(MAX_THEMES);
         sizes
             .into_iter()
             .find_map(|(_, _, size)| icon_in(&hicolor.join(size).join("apps"), name, trust, layers))
@@ -1291,7 +1393,7 @@ fn best_icon_in_dir(dir: &Path, trust: &Trust) -> Option<Arc<Pixmap>> {
     let trusted = trust.trusts(dir);
     let listed = Dir::read_from(&dir_fd).ok()?;
     let stored = u32::try_from(crate::ui::icons::STORED_ICON).unwrap_or(128);
-    let mut best: Option<((bool, u32), String, String)> = None;
+    let mut candidates: Vec<((bool, u32), String, String)> = Vec::new();
     for entry in listed.filter_map(Result::ok).take(MAX_BUNDLE_DIR_ENTRIES) {
         let raw = entry.file_name();
         let Some(name) = OsStr::from_bytes(raw.to_bytes()).to_str() else {
@@ -1320,14 +1422,17 @@ fn best_icon_in_dir(dir: &Path, trust: &Trust) -> Option<Arc<Pixmap>> {
         if side == 0 || side > MAX_ICON_SIDE {
             continue;
         }
-        let key = (side < stored, side.abs_diff(stored));
-        if best.as_ref().is_none_or(|(best_key, _, _)| key < *best_key) {
-            best = Some((key, name.to_owned(), ext.to_owned()));
-        }
+        candidates.push((
+            (side < stored, side.abs_diff(stored)),
+            name.to_owned(),
+            ext.to_owned(),
+        ));
     }
-    let (_, winner, ext) = best?;
-    let bytes = trust.read_at(&dir_fd, Path::new(&winner), trusted, MAX_ICON_BYTES)?;
-    decode_icon(&bytes, &ext)
+    candidates.sort();
+    candidates.into_iter().find_map(|(_, name, ext)| {
+        let bytes = trust.read_at(&dir_fd, Path::new(&name), trusted, MAX_ICON_BYTES)?;
+        decode_icon(&bytes, &ext)
+    })
 }
 
 /// Reads only the first 24 bytes of a regular PNG file in `dir_fd` to get
@@ -1420,7 +1525,11 @@ fn bundle_icon_in_dir(
     //    `browser/chrome/icons/default` and `chrome/icons/default`, and
     //    Electron `resources/app` / `resources`).
     let icons_dir = bundle_dir.join("icons");
-    for name in names {
+    for name in names
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once("app"))
+    {
         if let Some(icon) = icon_in(&icons_dir, name, trust, layers) {
             return Some(icon);
         }
@@ -1437,7 +1546,6 @@ fn bundle_icon_in_dir(
         bundle_dir.join("resources/app"),
         bundle_dir.join("resources"),
         bundle_dir.join("resources/app/icons"),
-        icons_dir,
     ] {
         for name in names
             .iter()
@@ -1528,23 +1636,18 @@ fn bundle_icon_with_layers(
     layers: Option<&Path>,
     owner_uid: Option<u32>,
 ) -> Option<Arc<Pixmap>> {
-    // Only look inside the user's home or system package directories (`/usr`,
-    // `/opt`), never arbitrary locations such as `/tmp` or `/var`.
+    // Only look inside plain paths under the user's home or system package
+    // directories (`/usr`, `/opt`), never `..` traversals or `/tmp`/`/var`.
+    if !is_plain_absolute(exe) {
+        return None;
+    }
     let allowed = exe.starts_with(home) || exe.starts_with("/usr") || exe.starts_with("/opt");
     if !allowed {
         return None;
     }
     let exe_stem = exe.file_stem().and_then(OsStr::to_str);
     let names = candidate_icon_names(app_id, exe_stem);
-    let mut untrusted = vec![home.to_path_buf()];
-    if let Some(root) = layers {
-        untrusted.push(root.to_path_buf());
-    }
-    let trust = Trust {
-        untrusted,
-        icons: system_icon_roots(),
-        owner_uid,
-    };
+    let trust = Trust::for_package_icons(Some(home), layers, owner_uid, false);
     for root in bundle_roots_for_exe(exe, home) {
         let candidates = if root.starts_with("/usr") || root.starts_with("/opt") {
             container_paths(&root, layers)
@@ -1566,7 +1669,7 @@ fn folder_matches_exe(folder_name: &str, exe_name: &str) -> bool {
     if exe_name.eq_ignore_ascii_case("AppRun") {
         return true;
     }
-    if exe_name.is_empty() || exe_name.len() < 2 {
+    if exe_name.len() < 2 {
         return false;
     }
     let folder = folder_name.to_ascii_lowercase();
@@ -1591,12 +1694,23 @@ pub fn executable_bundle_icon(
     home: &Path,
     owner_uid: Option<u32>,
 ) -> Option<Arc<Pixmap>> {
-    let trust = Trust {
-        untrusted: vec![layers_root(), home.to_path_buf()],
-        icons: system_icon_roots(),
-        owner_uid,
-    };
+    if !is_plain_absolute(dir) {
+        return None;
+    }
     let active_layers = layers();
+    let allowed = dir.starts_with(home) || dir.starts_with("/usr") || dir.starts_with("/opt");
+    if !allowed {
+        return None;
+    }
+    let mut trust =
+        Trust::for_package_icons(Some(home), active_layers.as_deref(), owner_uid, false);
+    // When called in-process by Files (running as the unprivileged seat
+    // user, `owner_uid == None`), Files already runs with the user's own
+    // kernel DAC credentials, so allow reading user-owned `0600` icons in
+    // `home` while still enforcing `O_NOFOLLOW`.
+    if owner_uid.is_none() && dir.starts_with(home) {
+        trust.require_other = false;
+    }
     if !exe_name.is_empty()
         && !exe_name.starts_with('.')
         && !exe_name.contains('/')
@@ -1868,6 +1982,9 @@ fn parse_entry_inner(
 #[must_use]
 pub fn app_for_window<'a>(apps: &'a [AppEntry], app_id: &str) -> Option<&'a AppEntry> {
     let app_id = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+    if app_id.is_empty() {
+        return None;
+    }
     let named = |name: Option<&str>| name.is_some_and(|name| name.eq_ignore_ascii_case(app_id));
     apps.iter()
         .find(|app| named(Some(&app.id)))
@@ -3494,5 +3611,105 @@ mod tests {
         assert!(executable_bundle_icon(&browser, "updater", &home.0, None).is_none());
         assert!(executable_bundle_icon(&browser, "portable-browser-bin", &home.0, None).is_none());
         assert!(executable_bundle_icon(&appdir, "AppRun", &home.0, None).is_some());
+
+        // 8. Non-plain `..` traversal and directories outside `home`/`/usr`/`/opt` are refused.
+        assert!(
+            bundle_icon_with_layers(
+                Path::new("/opt/../../tmp/evil/app"),
+                "app",
+                &home.0,
+                None,
+                None,
+            )
+            .is_none()
+        );
+        assert!(executable_bundle_icon(&outside.0, "secret", &home.0, None).is_none());
+
+        // 9. Corrupt higher-ranked SVG in `chrome/icons/default` falls through to valid PNG.
+        let fallthrough = home.0.join("Downloads/fallthrough");
+        let ft_icons = fallthrough.join("chrome/icons/default");
+        fs::create_dir_all(&ft_icons).expect("mkdir");
+        fs::write(ft_icons.join("broken.svg"), b"not valid svg").expect("writes");
+        fs::write(ft_icons.join("default64.png"), png(64, 64)).expect("writes");
+        let icon = bundle_icon_with_layers(
+            &fallthrough.join("fallthrough"),
+            "fallthrough",
+            &home.0,
+            None,
+            None,
+        )
+        .expect("falls through to valid PNG");
+        assert_eq!((icon.width(), icon.height()), (64, 64));
+    }
+
+    #[test]
+    fn package_icons_enforce_world_read_and_traverse_0700_layers_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let layers = Dir::new("pkg-dac");
+        let opt_upper = layers.0.join("opt/upper");
+        let app_dir = opt_upper.join("VendorApp");
+        fs::create_dir_all(&app_dir).expect("mkdir");
+        let public_icon = app_dir.join("icon.png");
+        let private_icon = app_dir.join("secret.png");
+        fs::write(&public_icon, png(64, 64)).expect("writes");
+        fs::write(&private_icon, png(64, 64)).expect("writes");
+        fs::set_permissions(&public_icon, fs::Permissions::from_mode(0o644)).expect("chmod");
+        fs::set_permissions(&private_icon, fs::Permissions::from_mode(0o600)).expect("chmod");
+        fs::set_permissions(&opt_upper, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        // Live Seat sets `layers_root()` to `0o700` while upperdirs are `0o755`.
+        fs::set_permissions(&layers.0, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let trust = Trust::new(vec![layers.0.clone()]);
+        // Untrusted absolute package icon enforces `OTHER_READ` even with `owner_uid = None`.
+        assert!(
+            find_icon_with_layers(
+                "/opt/VendorApp/icon.png",
+                &[],
+                false,
+                &trust,
+                Some(&layers.0)
+            )
+            .is_some()
+        );
+        assert!(
+            find_icon_with_layers(
+                "/opt/VendorApp/secret.png",
+                &[],
+                false,
+                &trust,
+                Some(&layers.0),
+            )
+            .is_none()
+        );
+
+        // Non-owner UID (`65534`) still reaches `0o755` `opt/upper` through
+        // `0o700` `layers_root`, while `0o600` private files stay refused.
+        let other_uid = Some(65_534);
+        assert!(
+            bundle_icon_with_layers(
+                Path::new("/opt/VendorApp/vendorapp"),
+                "vendorapp",
+                Path::new("/home/seat"),
+                Some(&layers.0),
+                other_uid,
+            )
+            .is_some()
+        );
+        assert!(
+            find_icon_with_layers(
+                "/opt/VendorApp/secret.png",
+                &[],
+                false,
+                &Trust::nothing(other_uid),
+                Some(&layers.0),
+            )
+            .is_none()
+        );
+
+        // Restore permissions so `Dir::drop` cleans up cleanly.
+        let _ = fs::set_permissions(&layers.0, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&private_icon, fs::Permissions::from_mode(0o644));
     }
 }

@@ -6,8 +6,6 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tiny_skia::Pixmap;
-
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_decoration_manager_v1::{
     self, ZxdgDecorationManagerV1,
 };
@@ -111,9 +109,28 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             );
         }
         XdgKind::Toplevel(toplevel) => {
-            if toplevel.latch_icon(&mut state.wm) {
+            let surface = surface.clone();
+            let latched_clear = toplevel.latch_icon(&mut state.wm);
+            if latched_clear.0 {
                 state.wm_has_damage = true;
             }
+            if let Some((window, app_id)) = latched_clear.1 {
+                let fallback = state.resolve_window_fallback_icon(Some(&surface), &app_id);
+                if let Some(toplevel) = state.toplevel_mut(&surface) {
+                    toplevel.fallback_icon.clone_from(&fallback);
+                }
+                state.wm.set_window_icon(window, fallback);
+            }
+            let Some(Surface {
+                role: Role::Xdg(xdg),
+                ..
+            }) = state.surfaces.get_mut(id)
+            else {
+                return;
+            };
+            let XdgKind::Toplevel(toplevel) = &mut xdg.kind else {
+                return;
+            };
             if detached {
                 toplevel.pending_min_size = (0, 0);
                 toplevel.pending_max_size = (0, 0);
@@ -142,7 +159,6 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
                 }
                 return;
             }
-            let surface = surface.clone();
             map_toplevel(state, id, &surface, (min_size, max_size));
         }
         XdgKind::Popup(popup) => {
@@ -227,24 +243,27 @@ impl Toplevel {
         }
     }
 
-    /// The icon shown on the window: explicit `xdg_toplevel_icon_v1` if
-    /// set, else any resolved bundle/theme fallback.
-    fn effective_icon(&self) -> Option<Arc<Pixmap>> {
-        self.icon.clone().or_else(|| self.fallback_icon.clone())
-    }
-
-    /// Latches a new icon of its own, and shows it on its window; returns
-    /// whether it has one to show it on.
-    fn latch_icon(&mut self, wm: &mut WindowManager) -> bool {
+    /// Latches a new icon of its own, and shows it on its window. Returns
+    /// `(changed_on_window, cleared_fallback_target)`: when an explicit
+    /// icon is cleared (`None`) on a mapped window, the caller re-resolves
+    /// the window's fallback icon for its current `app_id`.
+    fn latch_icon(
+        &mut self,
+        wm: &mut WindowManager,
+    ) -> (bool, Option<(crate::shell::WindowId, String)>) {
         let Some(Change(icon)) = self.pending_icon.take() else {
-            return false;
+            return (false, None);
         };
         self.icon = icon;
         let Some(window) = self.window else {
-            return false;
+            return (false, None);
         };
-        wm.set_window_icon(window, self.effective_icon());
-        true
+        if let Some(explicit) = &self.icon {
+            wm.set_window_icon(window, Some(Arc::clone(explicit)));
+            (true, None)
+        } else {
+            (true, Some((window, self.app_id.clone())))
+        }
     }
 }
 
@@ -694,8 +713,14 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
                 }
             }
             xdg_toplevel::Request::SetAppId { app_id } => {
+                if toplevel.app_id == app_id {
+                    return;
+                }
                 toplevel.app_id.clone_from(&app_id);
                 let needs_fallback = toplevel.icon.is_none();
+                if !needs_fallback {
+                    toplevel.fallback_icon = None;
+                }
                 if let Some(window) = window {
                     state.wm.set_app_id(window, &app_id);
                     if needs_fallback {
