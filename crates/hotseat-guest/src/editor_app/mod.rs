@@ -465,6 +465,7 @@ impl AppView for TextEditor {
     }
 
     fn on_scroll(&mut self, x: i32, y: i32, delta: (f32, f32), smooth: bool) -> bool {
+        let smooth = smooth && !self.link.reduced_motion();
         self.document
             .as_mut()
             .is_ok_and(|view| view.on_scroll(x, y, delta, smooth))
@@ -533,7 +534,11 @@ impl AppView for TextEditor {
     }
 
     fn on_configure(&mut self) -> bool {
-        self.link.refresh()
+        let changed = self.link.refresh();
+        if self.link.reduced_motion() {
+            self.finish_animations();
+        }
+        changed
     }
 
     fn cursor(&self) -> &'static str {

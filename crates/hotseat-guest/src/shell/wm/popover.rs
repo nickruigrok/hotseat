@@ -39,10 +39,23 @@ impl Rise {
 
     /// Heads in if `open`, else out, from where it is at `now`; whether it
     /// still moves at `now`, and whether it did at `before`, the last
-    /// tick, so the frame it ends on is drawn too.
-    pub(super) fn tick(&mut self, open: bool, now: Instant, before: Instant) -> (bool, bool) {
+    /// tick, so the frame it ends on is drawn too. Under `reduced_motion`,
+    /// it settles at once on the target state.
+    pub(super) fn tick(
+        &mut self,
+        open: bool,
+        now: Instant,
+        before: Instant,
+        reduced_motion: bool,
+    ) -> (bool, bool) {
+        let to = target(open);
+        if reduced_motion {
+            let moved = (self.0.value(before) - to).abs() >= f32::EPSILON;
+            self.0 = Tween::settled(to);
+            return (false, moved);
+        }
         let duration = if open { POPOVER_OPEN } else { POPOVER_CLOSE };
-        self.0.retarget(target(open), now, duration);
+        self.0.retarget(to, now, duration);
         (self.0.is_active(now), self.0.is_active(before))
     }
 
@@ -114,9 +127,9 @@ impl<T> Popover<T> {
     /// Opens `popover` as of `at`, rising from then rather than from the
     /// next tick: one a timer opens rises from when it was due, so a tick
     /// late for it finds it as far along as it should be.
-    pub(super) fn open_at(&mut self, popover: T, at: Instant) {
+    pub(super) fn open_at(&mut self, popover: T, at: Instant, reduced_motion: bool) {
         self.open(popover);
-        self.rise.tick(true, at, at);
+        self.rise.tick(true, at, at, reduced_motion);
     }
 
     /// Closes it at `now`: at once for everything but drawing, which fades
@@ -139,8 +152,13 @@ impl<T> Popover<T> {
 
     /// Moves its rise on to `now` from the tick `before`; whether it moves
     /// now, and whether it moved then. A popover faded out is let go.
-    pub(super) fn tick(&mut self, now: Instant, before: Instant) -> (bool, bool) {
-        let moving = self.rise.tick(self.is_open(), now, before);
+    pub(super) fn tick(
+        &mut self,
+        now: Instant,
+        before: Instant,
+        reduced_motion: bool,
+    ) -> (bool, bool) {
+        let moving = self.rise.tick(self.is_open(), now, before, reduced_motion);
         if !moving.0 && self.open.is_none() {
             self.closing = None;
         }

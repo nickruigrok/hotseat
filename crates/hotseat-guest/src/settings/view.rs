@@ -108,6 +108,7 @@ enum Action {
     TogglePicker,
     Image(usize),
     Accent(usize),
+    ReducedMotion,
     Taskbar(TaskbarPosition),
     Controls(WindowControlsPosition),
     Clock,
@@ -213,12 +214,36 @@ impl SettingsView {
         };
         let changed = info != self.info || self.notice.is_some();
         self.style = ShellStyle::resolve(&info.theme);
+        if self.style.reduced_motion {
+            self.finish_animations();
+        }
+        if info.locked.wallpaper {
+            self.picker_open = false;
+        }
         self.info = info;
         self.notice = None;
         changed
     }
 
+    /// Whether the host locked the setting `action` would change.
+    const fn is_locked(&self, action: Action) -> bool {
+        let locked = self.info.locked;
+        match action {
+            Action::Section(_) => false,
+            Action::Mode(_) => locked.mode,
+            Action::Wallpaper(_) | Action::TogglePicker | Action::Image(_) => locked.wallpaper,
+            Action::Accent(_) => locked.accent,
+            Action::ReducedMotion => locked.reduced_motion,
+            Action::Taskbar(_) => locked.taskbar,
+            Action::Controls(_) => locked.window_controls,
+            Action::Clock => locked.clock,
+        }
+    }
+
     fn act(&mut self, action: Action) {
+        if self.is_locked(action) {
+            return;
+        }
         let from = self.position(action);
         // Only what the click changes goes to the desktop, so what the
         // person never touched stays the host's to decide.
@@ -257,6 +282,10 @@ impl SettingsView {
                 set_palettes(&mut config, |palette| palette.accent = Some(accent.clone()));
                 config.accent = Some(accent);
             }
+            Action::ReducedMotion => {
+                self.refresh();
+                config.reduced_motion = Some(!self.style.reduced_motion);
+            }
             Action::Taskbar(position) => config.taskbar = Some(position),
             Action::Controls(position) => config.window_controls = Some(position),
             Action::Clock => {
@@ -272,7 +301,9 @@ impl SettingsView {
         self.set_theme(Theme::Config(Box::new(config)));
         if self.notice.is_none() {
             self.picked = picked;
-            if let (Some(from), Some(to)) = (from, self.position(action)) {
+            if self.style.reduced_motion {
+                self.slide = None;
+            } else if let (Some(from), Some(to)) = (from, self.position(action)) {
                 let mut slide = Tween::settled(from);
                 slide.retarget(to, Instant::now(), FAST);
                 self.slide = Some((discriminant(&action), slide));
@@ -294,6 +325,7 @@ impl SettingsView {
                 usize::from(style.window_controls == WindowControlsPosition::Left)
             }
             Action::Clock => usize::from(style.clock),
+            Action::ReducedMotion => usize::from(style.reduced_motion),
             _ => return None,
         };
         Some(to_f32(i32::try_from(index).unwrap_or(0)))
@@ -355,6 +387,12 @@ impl SettingsView {
             None => self.info.theme = personalize(self.info.theme.clone(), Some(&choice)),
         }
         self.style = ShellStyle::resolve(&self.info.theme);
+        if self.style.reduced_motion {
+            self.finish_animations();
+        }
+        if self.info.locked.wallpaper {
+            self.picker_open = false;
+        }
     }
 
     /// The click target under the pointer.
@@ -401,7 +439,8 @@ impl SettingsView {
     /// when `smooth`; returns whether that moved it.
     fn scroll_by(&mut self, delta: f32, smooth: bool) -> bool {
         let target = (self.scroll.target() + delta).clamp(0.0, self.max_scroll());
-        self.scroll.scroll(target, Instant::now(), smooth)
+        self.scroll
+            .scroll(target, Instant::now(), smooth && !self.style.reduced_motion)
     }
 
     /// Keeps the page within its length, at once.
@@ -431,6 +470,10 @@ impl SettingsView {
     /// The colors to draw with at `now`: the theme's, its accent easing in
     /// from the one drawn before when it changed.
     fn palette(&mut self, now: Instant) -> Palette {
+        if self.style.reduced_motion {
+            self.accent = ColorFade::settled(self.style.palette.accent);
+            return self.style.palette;
+        }
         self.accent
             .retarget(self.style.palette.accent, now, ACCENT_FADE);
         self.style.palette.with_accent(self.accent.value(now))
@@ -698,6 +741,7 @@ impl SettingsView {
     }
 
     fn appearance(&mut self, ui: &mut Ui<'_, Action>, left: i32, y: i32, width: i32) -> i32 {
+        let locked = self.info.locked;
         let y = y + PAGE_TITLE_GAP;
         let beside = swatches_beside(width);
         let accent_row = if beside {
@@ -714,32 +758,74 @@ impl SettingsView {
         let (options, glyphs) = (["Light", "Dark"], [Glyph::Sun, Glyph::Moon]);
         let size = (ui.segmented_width(&options, &glyphs), CONTROL_HEIGHT);
         let description = Some("Light or dark, across the seat");
-        let control = ui.row((left, y), width, "Mode", description, size);
+        let control = ui.row_or_disabled((left, y), width, "Mode", description, size, !locked.mode);
         let selected = self.drawn_position(Action::Mode(self.style.scheme));
-        ui.segmented(control, &options, &glyphs, selected, |index| {
+        let mode_action = |index| {
             Action::Mode(if index == 0 {
                 ColorScheme::Light
             } else {
                 ColorScheme::Dark
             })
-        });
+        };
+        ui.segmented_or_disabled(
+            control,
+            &options,
+            &glyphs,
+            selected,
+            (!locked.mode).then_some(&mode_action),
+        );
         let y = y + TALL_ROW_HEIGHT;
         ui.divider(left + CARD_INSET, y, width - 2 * CARD_INSET);
-        let y = accents(ui, (left, y), width, beside, self.accent_index());
+        let y = accents(
+            ui,
+            (left, y),
+            width,
+            beside,
+            self.accent_index(),
+            !locked.accent,
+        );
         let y = ui.section("Wallpaper", left, y, width);
-        self.wallpapers(ui, left, y, width)
+        let y = self.wallpapers(ui, left, y, width, !locked.wallpaper);
+        let y = ui.section("Motion", left, y, width);
+        ui.card(Rect::new_clamped(left, y, width, TALL_ROW_HEIGHT));
+        let control = ui.row_or_disabled(
+            (left, y),
+            width,
+            "Reduce motion",
+            Some("Turn off animations across the desktop and apps"),
+            TOGGLE_SIZE,
+            !locked.reduced_motion,
+        );
+        let position = self.drawn_position(Action::ReducedMotion);
+        ui.toggle_or_disabled(
+            (control.x(), control.y()),
+            position,
+            (!locked.reduced_motion).then_some(Action::ReducedMotion),
+        );
+        y + TALL_ROW_HEIGHT
     }
 
     /// The wallpaper card: the presets in one row, then a custom image
     /// and its picker. Returns where it ends.
-    fn wallpapers(&mut self, ui: &mut Ui<'_, Action>, left: i32, y: i32, width: i32) -> i32 {
+    fn wallpapers(
+        &mut self,
+        ui: &mut Ui<'_, Action>,
+        left: i32,
+        y: i32,
+        width: i32,
+        enabled: bool,
+    ) -> i32 {
         let palette = ui.palette;
         let presets = i32::try_from(WallpaperPreset::ALL.len()).unwrap_or(1);
         let tile_width = (width - 2 * CARD_INSET - TILE_GAP * (presets - 1)) / presets;
         let tile_height = tile_width * 9 / 16;
         // The tiles, their names on a 16 pixel line, and 12 pixels under.
         let tiles = CARD_INSET + tile_height + TILE_NAME_GAP + 16 + 12;
-        let picker = self.picker_height();
+        let picker = if enabled {
+            self.picker_height()
+        } else {
+            TALL_ROW_HEIGHT
+        };
         let card = Rect::new_clamped(left, y, width, tiles + picker);
         ui.card(card);
         // Thumbnails in the pixmap's pixels, so they stay sharp.
@@ -757,7 +843,7 @@ impl SettingsView {
                 tile_height,
             );
             let chosen = self.style.wallpaper == Wallpaper::Preset(preset);
-            wallpaper_tile(ui, tile, preset, thumbnail, chosen);
+            wallpaper_tile(ui, tile, preset, thumbnail, chosen, enabled);
         }
         let y = y + tiles;
         ui.divider(left + CARD_INSET, y, width - 2 * CARD_INSET);
@@ -770,9 +856,17 @@ impl SettingsView {
         );
         ui.fill(icon, to_f32(CONTROL_RADIUS), palette.hover);
         let center = (icon.x() + ROW_ICON / 2, icon.y() + ROW_ICON / 2);
-        ui.glyph(Glyph::Image, center, palette.text_muted);
+        ui.glyph(
+            Glyph::Image,
+            center,
+            if enabled {
+                palette.text_muted
+            } else {
+                draw::with_alpha(palette.text_muted, 120)
+            },
+        );
         let lead = ROW_ICON + ROW_ICON_GAP;
-        let toggle = if self.picker_open {
+        let toggle = if enabled && self.picker_open {
             "Hide"
         } else {
             "Choose..."
@@ -785,16 +879,22 @@ impl SettingsView {
         } else {
             0
         };
-        let control = ui.row(
+        let control = ui.row_or_disabled(
             (left + lead, y),
             width - lead,
             "Custom image",
             Some("A PNG or WebP image from your Documents"),
             (badge + button, CONTROL_HEIGHT),
+            enabled,
         );
         if custom {
             let center_y = control.y() + CONTROL_HEIGHT / 2;
-            ui.pill(IN_USE, (control.x(), center_y), palette.accent);
+            let pill_accent = if enabled {
+                palette.accent
+            } else {
+                draw::with_alpha(palette.accent, 140)
+            };
+            ui.pill(IN_USE, (control.x(), center_y), pill_accent);
         }
         let button = Rect::new_clamped(
             control.right() - button,
@@ -802,8 +902,8 @@ impl SettingsView {
             button,
             CONTROL_HEIGHT,
         );
-        ui.button(button, toggle, Action::TogglePicker);
-        if self.picker_open {
+        ui.button_or_disabled(button, toggle, enabled.then_some(Action::TogglePicker));
+        if enabled && self.picker_open {
             self.image_picker(ui, left, y + TALL_ROW_HEIGHT, width, custom);
         }
         card.bottom()
@@ -854,20 +954,38 @@ impl SettingsView {
 
     fn desktop(&self, ui: &mut Ui<'_, Action>, left: i32, y: i32, width: i32) -> i32 {
         let style = &self.style;
+        let locked = self.info.locked;
         let y = ui.section("Taskbar", left, y, width);
         ui.card(Rect::new_clamped(left, y, width, 2 * ROW_HEIGHT));
         let options = ["Bottom", "Top", "Hidden"];
         let size = (ui.segmented_width(&options, &[]), CONTROL_HEIGHT);
-        let control = ui.row((left, y), width, "Position", None, size);
+        let control = ui.row_or_disabled((left, y), width, "Position", None, size, !locked.taskbar);
         let selected = self.drawn_position(Action::Taskbar(style.taskbar));
-        ui.segmented(control, &options, &[], selected, |index| {
-            Action::Taskbar(TASKBAR_POSITIONS.get(index).copied().unwrap_or_default())
-        });
+        let taskbar_action =
+            |index| Action::Taskbar(TASKBAR_POSITIONS.get(index).copied().unwrap_or_default());
+        ui.segmented_or_disabled(
+            control,
+            &options,
+            &[],
+            selected,
+            (!locked.taskbar).then_some(&taskbar_action),
+        );
         let y = y + ROW_HEIGHT;
         ui.divider(left + CARD_INSET, y, width - 2 * CARD_INSET);
-        let control = ui.row((left, y), width, "Show clock", None, TOGGLE_SIZE);
+        let control = ui.row_or_disabled(
+            (left, y),
+            width,
+            "Show clock",
+            None,
+            TOGGLE_SIZE,
+            !locked.clock,
+        );
         let position = self.drawn_position(Action::Clock);
-        ui.toggle((control.x(), control.y()), position, Action::Clock);
+        ui.toggle_or_disabled(
+            (control.x(), control.y()),
+            position,
+            (!locked.clock).then_some(Action::Clock),
+        );
         let y = y + ROW_HEIGHT;
 
         let y = ui.section("Windows", left, y, width);
@@ -875,11 +993,24 @@ impl SettingsView {
         let sides = [WindowControlsPosition::Right, WindowControlsPosition::Left];
         let options = ["Right", "Left"];
         let size = (ui.segmented_width(&options, &[]), CONTROL_HEIGHT);
-        let control = ui.row((left, y), width, "Window buttons", None, size);
+        let control = ui.row_or_disabled(
+            (left, y),
+            width,
+            "Window buttons",
+            None,
+            size,
+            !locked.window_controls,
+        );
         let selected = self.drawn_position(Action::Controls(style.window_controls));
-        ui.segmented(control, &options, &[], selected, |index| {
-            Action::Controls(sides.get(index).copied().unwrap_or_default())
-        });
+        let controls_action =
+            |index| Action::Controls(sides.get(index).copied().unwrap_or_default());
+        ui.segmented_or_disabled(
+            control,
+            &options,
+            &[],
+            selected,
+            (!locked.window_controls).then_some(&controls_action),
+        );
         y + ROW_HEIGHT
     }
 
@@ -921,11 +1052,12 @@ fn wallpaper_tile(
     preset: WallpaperPreset,
     thumbnail: &Pixmap,
     chosen: bool,
+    enabled: bool,
 ) {
     let palette = ui.palette;
     let name_line = tile.bottom() + TILE_NAME_GAP + 8;
     let hit = Rect::new_clamped(tile.x(), tile.y(), tile.width(), name_line + 8 - tile.y());
-    let hovered = ui.hit(hit, Action::Wallpaper(preset));
+    let hovered = enabled && ui.hit(hit, Action::Wallpaper(preset));
     let transform = ui.transform();
     let radius = to_f32(CONTROL_RADIUS);
     draw::image_rounded(
@@ -936,9 +1068,14 @@ fn wallpaper_tile(
         [radius; 4],
         transform,
     );
+    if !enabled {
+        let wash = if chosen { 40 } else { 110 };
+        ui.fill(tile, radius, draw::with_alpha(palette.card, wash));
+    }
     ui.outline(tile, radius, palette.border);
     let ring = match (chosen, hovered) {
-        (true, _) => Some(palette.accent),
+        (true, _) if enabled => Some(palette.accent),
+        (true, _) => Some(draw::with_alpha(palette.accent, 120)),
         (false, true) => Some(draw::with_alpha(palette.text, 38)),
         (false, false) => None,
     };
@@ -955,7 +1092,13 @@ fn wallpaper_tile(
         );
     }
     let name = preset_name(preset);
-    let (style, color) = if chosen {
+    let (style, color) = if !enabled {
+        if chosen {
+            (CAPTION_STRONG, palette.text_muted)
+        } else {
+            (CAPTION, draw::with_alpha(palette.text_muted, 120))
+        }
+    } else if chosen {
         (CAPTION_STRONG, palette.text)
     } else {
         (CAPTION, palette.text_muted)
@@ -997,15 +1140,16 @@ fn accents(
     width: i32,
     beside: bool,
     active: Option<usize>,
+    enabled: bool,
 ) -> i32 {
     let description = Some("Selection, focus and highlights");
     let (first, pitch, bottom) = if beside {
         let size = (swatches_width(), 2 * SWATCH_RADIUS);
-        let control = ui.row((left, y), width, "Accent", description, size);
+        let control = ui.row_or_disabled((left, y), width, "Accent", description, size, enabled);
         let first = (control.x() + SWATCH_REACH, control.y() + SWATCH_RADIUS);
         (first, SWATCH_PITCH, y + TALL_ROW_HEIGHT)
     } else {
-        ui.row((left, y), width, "Accent", description, (0, 0));
+        ui.row_or_disabled((left, y), width, "Accent", description, (0, 0), enabled);
         // Closer together when the card is too narrow even for that.
         let gaps = i32::try_from(ACCENTS.len() - 1).unwrap_or(1).max(1);
         let room = width - 2 * CARD_INSET - 2 * SWATCH_REACH;
@@ -1020,7 +1164,13 @@ fn accents(
         let center = (first.0 + column * pitch, first.1);
         let chosen = active == Some(index);
         let color = accent_color(*color);
-        ui.swatch(center, SWATCH_RADIUS, color, chosen, Action::Accent(index));
+        ui.swatch_or_disabled(
+            center,
+            SWATCH_RADIUS,
+            color,
+            chosen,
+            enabled.then_some(Action::Accent(index)),
+        );
     }
     bottom
 }
@@ -1045,6 +1195,7 @@ mod tests {
         ShellInfo {
             theme: Theme::default(),
             scheme: ColorScheme::Light,
+            locked: crate::shell::LockedTheme::default(),
             viewport: Viewport::default(),
             xwayland_active: false,
             files_dir: PathBuf::from("/home/seat"),
@@ -1529,5 +1680,102 @@ mod tests {
         drop(view);
         desktop.join().expect("the desktop ran");
         std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    #[test]
+    fn reduce_motion_toggles_and_settles_controls_accent_and_scroll() {
+        let mut view = SettingsView::new(info(), "seat".to_owned());
+        draw(&mut view);
+        assert!(
+            view.content_height <= i32::try_from(super::super::WINDOW_SIZE.1).expect("height"),
+            "Appearance with Motion fits in the default window without scrolling ({})",
+            view.content_height
+        );
+        assert!(!view.style.reduced_motion);
+
+        // Turning Reduce motion on settles immediately without sliding.
+        click(&mut view, Action::ReducedMotion);
+        assert!(view.style.reduced_motion);
+        assert!(!view.animating(), "turning Reduce motion on snaps cleanly");
+
+        // Changing mode, accent, and wheel-scrolling all settle without animating.
+        click(&mut view, Action::Mode(ColorScheme::Dark));
+        assert_eq!(view.style.scheme, ColorScheme::Dark);
+        assert!(!view.animating());
+
+        click(&mut view, Action::Accent(5));
+        let now = Instant::now();
+        let palette = view.palette(now);
+        assert_eq!(palette.accent, view.style.palette.accent);
+        assert!(!view.animating());
+
+        draw_at(&mut view, (780, 320));
+        assert!(view.on_scroll(0, 0, (0.0, 120.0), true));
+        assert!(!view.animating(), "wheel scroll jumps directly");
+        assert_eq!(scrolled(&view), 120);
+
+        // Turning Reduce motion back off restores the toggle to false.
+        click(&mut view, Action::ReducedMotion);
+        assert!(!view.style.reduced_motion);
+    }
+
+    #[test]
+    fn locked_settings_are_disabled_and_ignore_interaction() {
+        let mut locked_info = info();
+        locked_info.theme = Theme::Config(Box::new(ThemeConfig {
+            locked: Some(true),
+            mode: Some(ColorScheme::Dark),
+            reduced_motion: Some(true),
+            taskbar: Some(TaskbarPosition::Bottom),
+            clock: Some(false),
+            dark: Some(ThemePalette {
+                wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Dunes)),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+        locked_info.scheme = ColorScheme::Dark;
+        locked_info.locked =
+            crate::shell::LockedTheme::from_host(&locked_info.theme, ColorScheme::Dark);
+
+        let mut view = SettingsView::new(locked_info, "seat".to_owned());
+        draw(&mut view);
+        // Locked controls produce no hit targets, while unlocked Accent stays interactive.
+        assert!(
+            !view.hits.iter().any(|(_, action)| matches!(
+                action,
+                Action::Mode(_)
+                    | Action::Wallpaper(_)
+                    | Action::TogglePicker
+                    | Action::ReducedMotion
+            )),
+            "locked Appearance controls are not clickable"
+        );
+        assert!(
+            view.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Accent(_))),
+            "unlocked Accent remains interactive"
+        );
+        // Direct calls to act() on locked controls are ignored too.
+        view.act(Action::Mode(ColorScheme::Light));
+        view.act(Action::ReducedMotion);
+        assert_eq!(view.style.scheme, ColorScheme::Dark);
+        assert!(view.style.reduced_motion);
+
+        // Desktop section disables locked Taskbar and Clock while keeping Window buttons enabled.
+        view.show(Section::Desktop);
+        draw(&mut view);
+        assert!(
+            !view
+                .hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Taskbar(_) | Action::Clock))
+        );
+        assert!(
+            view.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Controls(_)))
+        );
     }
 }

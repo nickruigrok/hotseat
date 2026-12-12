@@ -462,6 +462,13 @@ pub struct ThemeConfig {
     /// Whether the taskbar shows the clock.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clock: Option<bool>,
+    /// Whether desktop and app animations are turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reduced_motion: Option<bool>,
+    /// When `true`, fields explicitly configured in this theme cannot be
+    /// changed by the user in Settings or desktop controls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
     /// Window corner radius in pixels (`0..=16`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub radius: Option<CornerRadius>,
@@ -507,6 +514,26 @@ impl Theme {
         match self {
             Self::Mode(scheme) => *scheme,
             Self::Config(config) => config.mode.unwrap_or_default(),
+        }
+    }
+
+    /// Whether desktop and app animations are turned off (`false` when
+    /// unspecified).
+    #[must_use]
+    pub fn reduced_motion(&self) -> bool {
+        match self {
+            Self::Mode(_) => false,
+            Self::Config(config) => config.reduced_motion.unwrap_or(false),
+        }
+    }
+
+    /// Whether fields explicitly configured in this theme are locked against
+    /// user edits (`false` when unspecified).
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        match self {
+            Self::Mode(_) => false,
+            Self::Config(config) => config.locked.unwrap_or(false),
         }
     }
 
@@ -1690,6 +1717,8 @@ mod tests {
                 "chrome": "windowed",
                 "taskbar": "bottom",
                 "windowControls": "right",
+                "reducedMotion": true,
+                "locked": true,
                 "radius": 10,
                 "accent": "#635BFF",
                 "light": { "wallpaper": "mesh", "surface": "#FFFFFF" },
@@ -1704,17 +1733,23 @@ mod tests {
         .expect("parses");
 
         assert_eq!(spec.theme.mode(), ColorScheme::Light);
+        assert!(spec.theme.reduced_motion());
+        assert!(spec.theme.is_locked());
         // A spec that names no disk size gets the default, and says it.
         assert_eq!(spec.resources.disk_mb, DEFAULT_DISK_MB);
         assert_eq!(to_json(&spec)["resources"]["diskMb"], DEFAULT_DISK_MB);
+        assert_eq!(to_json(&spec)["theme"]["reducedMotion"], true);
+        assert_eq!(to_json(&spec)["theme"]["locked"], true);
         assert_eq!(
             serde_json::from_value::<SeatSpec>(to_json(&spec)).expect("round-trips"),
             spec
         );
 
-        // Updating with `"dark"` preserves both palettes and chrome layout.
+        // Updating with `"dark"` preserves palettes, reducedMotion, locked and chrome layout.
         spec.theme.apply_update(Theme::Mode(ColorScheme::Dark));
         assert_eq!(spec.theme.mode(), ColorScheme::Dark);
+        assert!(spec.theme.reduced_motion());
+        assert!(spec.theme.is_locked());
         let config = match &spec.theme {
             Theme::Config(config) => Some(config),
             Theme::Mode(_) => None,

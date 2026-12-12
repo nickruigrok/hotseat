@@ -286,9 +286,12 @@ impl Extractor {
             width - 2 * PADDING,
             PROGRESS_HEIGHT,
         );
-        let phase = self
-            .since
-            .map_or(0.28, |since| progress_phase(since.elapsed()));
+        let phase = if self.link.reduced_motion() {
+            0.5
+        } else {
+            self.since
+                .map_or(0.28, |since| progress_phase(since.elapsed()))
+        };
         ui.progress_bar(track, self.fraction(), phase);
     }
 }
@@ -385,7 +388,7 @@ impl AppView for Extractor {
     }
 
     fn animating(&self) -> bool {
-        self.worker.is_some() && self.fraction().is_none()
+        !self.link.reduced_motion() && self.worker.is_some() && self.fraction().is_none()
     }
 
     fn watch_fds(&self) -> Vec<BorrowedFd<'_>> {

@@ -24,7 +24,7 @@ use hotseat_host::{
     DriverConfig, DriverKind, EgressGuard, EgressRules, HostError, SeatManager, TokenSigner,
     ViewerScope,
 };
-use hotseat_proto::{EgressPolicy, SeatId, SeatInfo, SeatSpec};
+use hotseat_proto::{EgressPolicy, SeatId, SeatInfo, SeatSpec, Theme, ThemeConfig};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::http::uri::Authority;
 use hyper::{Method, Request, StatusCode, header};
@@ -173,6 +173,12 @@ enum Command {
         /// cloud metadata stay blocked whatever it says.
         #[arg(long, value_name = "POLICY", default_value = "deny", value_parser = parse_egress)]
         egress: EgressPolicy,
+        /// Turn off desktop and app animations across the Seat.
+        #[arg(long)]
+        reduced_motion: bool,
+        /// Lock theme settings set at launch so they cannot be changed in the UI.
+        #[arg(long)]
+        lock_theme: bool,
     },
     /// List Seats.
     Ls {
@@ -441,7 +447,18 @@ async fn run_command(command: Command, overrides: &[&str]) -> Result<(), CliErro
             api_key,
             no_open,
             egress,
+            reduced_motion,
+            lock_theme,
         } => {
+            let theme = if reduced_motion || lock_theme {
+                Theme::Config(Box::new(ThemeConfig {
+                    reduced_motion: reduced_motion.then_some(true),
+                    locked: lock_theme.then_some(true),
+                    ..ThemeConfig::default()
+                }))
+            } else {
+                Theme::default()
+            };
             up(
                 UpArgs {
                     listen,
@@ -454,6 +471,7 @@ async fn run_command(command: Command, overrides: &[&str]) -> Result<(), CliErro
                     spec: SeatSpec {
                         egress,
                         audio: true,
+                        theme,
                         ..SeatSpec::default()
                     },
                 },
@@ -1377,11 +1395,25 @@ mod tests {
 
     #[test]
     fn parses_every_subcommand() {
-        let up = Cli::try_parse_from(["hotseat", "up", "--no-open", "--rootfs", "/r"]).expect("up");
+        let up = Cli::try_parse_from([
+            "hotseat",
+            "up",
+            "--no-open",
+            "--reduced-motion",
+            "--lock-theme",
+            "--rootfs",
+            "/r",
+        ])
+        .expect("up");
         assert!(matches!(
             up.command,
-            Command::Up { no_open: true, sandbox: SandboxArgs { rootfs: Some(ref path), .. }, .. }
-                if path == Path::new("/r")
+            Command::Up {
+                no_open: true,
+                reduced_motion: true,
+                lock_theme: true,
+                sandbox: SandboxArgs { rootfs: Some(ref path), .. },
+                ..
+            } if path == Path::new("/r")
         ));
         let ls =
             Cli::try_parse_from(["hotseat", "ls", "--host", "http://10.0.0.2:7420"]).expect("ls");

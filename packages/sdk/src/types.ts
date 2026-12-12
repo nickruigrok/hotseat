@@ -68,6 +68,10 @@ export interface ThemeConfig {
   modeIndicator?: boolean;
   /** Whether the taskbar shows the clock. */
   clock?: boolean;
+  /** Whether desktop and app animations are turned off. */
+  reducedMotion?: boolean;
+  /** When `true`, fields explicitly configured in this theme cannot be changed from Settings or desktop controls. */
+  locked?: boolean;
   /** Window corner radius in pixels (`0`–`16`). */
   radius?: number;
   /** Optional bounded PNG/SVG data URL or asset path for the taskbar launcher button. */

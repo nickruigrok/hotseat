@@ -274,6 +274,7 @@ impl WindowManager {
     /// while its button is still hovered, rising from when it was due, and
     /// it rises or fades, redrawn as it moves. Whether it still moves.
     pub(super) fn tick_task_preview(&mut self, now: Instant, before: Instant) -> bool {
+        let reduced = self.style.reduced_motion;
         if let Some((task, due)) = self.preview_due
             && due <= now
         {
@@ -286,6 +287,7 @@ impl WindowManager {
                         hovered: None,
                     },
                     due,
+                    reduced,
                 );
                 self.damage_task_preview();
             }
@@ -296,7 +298,7 @@ impl WindowManager {
             .drawn()
             .and_then(|preview| self.preview_card(preview.task))
             .map(|layout| layout.area(from_above));
-        let (moving, moved) = self.task_preview.tick(now, before);
+        let (moving, moved) = self.task_preview.tick(now, before, reduced);
         if (moving || moved)
             && let Some(area) = area
         {

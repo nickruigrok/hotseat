@@ -226,12 +226,20 @@ fn draw_controls(
     } else {
         (Glyph::Sun, "Light")
     };
-    for (part, glyph, (name, state), on) in [
-        (ControlPart::Appearance, glyph, ("Appearance", state), dark),
+    let mode_locked = wm.locked().mode;
+    for (part, glyph, (name, state), on, disabled) in [
+        (
+            ControlPart::Appearance,
+            glyph,
+            ("Appearance", state),
+            dark,
+            mode_locked,
+        ),
         (
             ControlPart::Screenshot,
             Glyph::Screenshot,
             ("Screenshot", "Region"),
+            false,
             false,
         ),
     ] {
@@ -239,9 +247,14 @@ fn draw_controls(
             canvas,
             labels,
             layout.part(part),
-            lit(wm, center, part),
+            if disabled {
+                (false, false)
+            } else {
+                lit(wm, center, part)
+            },
             (glyph, on),
             (name, state),
+            disabled,
         );
     }
 }
@@ -256,6 +269,7 @@ fn draw_tile(
     (hovered, pressed): (bool, bool),
     (glyph, on): (Glyph, bool),
     (name, state): (&str, &str),
+    disabled: bool,
 ) {
     let palette = canvas.palette;
     let scheme = usize::from(palette.dark);
@@ -270,7 +284,16 @@ fn draw_tile(
 
     let middle = rect.y() + rect.height() / 2;
     let badge = (rect.x() + BADGE_INSET + BADGE / 2, middle);
-    let (fill, ink) = if on {
+    let (fill, ink) = if disabled {
+        (
+            if on {
+                with_alpha(palette.accent, 110)
+            } else {
+                with_alpha(palette.text, BADGE_TINT[scheme] / 2)
+            },
+            with_alpha(if on { palette.on_accent } else { palette.text }, 120),
+        )
+    } else if on {
         (palette.accent, palette.on_accent)
     } else if pressed {
         (
@@ -294,9 +317,17 @@ fn draw_tile(
 
     let left = rect.x() + BADGE_INSET + BADGE + BADGE_GAP;
     let room = rect.right() - BADGE_INSET - left;
+    let (name_color, state_color) = if disabled {
+        (
+            with_alpha(palette.text, 120),
+            with_alpha(palette.text_muted, 120),
+        )
+    } else {
+        (palette.text, palette.text_muted)
+    };
     for (words, style, color, y) in [
-        (name, TILE_NAME, palette.text, middle - NAME_RISE),
-        (state, TILE_STATE, palette.text_muted, middle + STATE_DROP),
+        (name, TILE_NAME, name_color, middle - NAME_RISE),
+        (state, TILE_STATE, state_color, middle + STATE_DROP),
     ] {
         if let Some(label) = labels.get(words, style, color, room) {
             canvas.label_centered(label, left, y);

@@ -852,6 +852,20 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         description: Option<&str>,
         size: (i32, i32),
     ) -> Rect {
+        self.row_or_disabled(at, width, title, description, size, true)
+    }
+
+    /// As [`Self::row`], muting its title and description when `enabled` is
+    /// `false` so a locked setting reads as disabled at a glance.
+    pub fn row_or_disabled(
+        &mut self,
+        at: (i32, i32),
+        width: i32,
+        title: &str,
+        description: Option<&str>,
+        size: (i32, i32),
+        enabled: bool,
+    ) -> Rect {
         let palette = self.palette;
         let (left, y) = at;
         let height = if description.is_some() {
@@ -874,16 +888,26 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         } else {
             y + height / 2
         };
+        let title_color = if enabled {
+            palette.text
+        } else {
+            palette.text_muted
+        };
+        let desc_color = if enabled {
+            palette.text_muted
+        } else {
+            with_alpha(palette.text_muted, 160)
+        };
         self.label_centered(
             title,
             (left + CARD_INSET, title_y),
             STRONG,
-            palette.text,
+            title_color,
             room,
         );
         if let Some(description) = description {
             let at = (left + CARD_INSET, y + height / 2 + 9);
-            self.label_centered(description, at, CAPTION, palette.text_muted, room);
+            self.label_centered(description, at, CAPTION, desc_color, room);
         }
         control
     }
@@ -957,8 +981,17 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
     /// A toggle switch with its top-left corner at `at`; `position` runs
     /// from 0 (off) to 1 (on), in between while it slides.
     pub fn toggle(&mut self, at: (i32, i32), position: f32, action: A) {
+        self.toggle_or_disabled(at, position, Some(action));
+    }
+
+    /// A toggle switch with its top-left corner at `at`; without an action it
+    /// is disabled: dimmed and never hit.
+    pub fn toggle_or_disabled(&mut self, at: (i32, i32), position: f32, action: Option<A>) {
         let rect = Rect::new_clamped(at.0, at.1, TOGGLE_SIZE.0, TOGGLE_SIZE.1);
-        self.hit(rect, action);
+        let enabled = action.is_some();
+        if let Some(action) = action {
+            self.hit(rect, action);
+        }
         let palette = self.palette;
         let off = if palette.dark {
             rgb(0x3A, 0x3A, 0x40)
@@ -967,7 +1000,13 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         };
         let position = position.clamp(0.0, 1.0);
         let half = to_f32(TOGGLE_SIZE.1) / 2.0;
-        self.fill(rect, half, mix(off, palette.accent, position));
+        let track = mix(off, palette.accent, position);
+        let track = if enabled {
+            track
+        } else {
+            with_alpha(track, DIMMED_ALPHA)
+        };
+        self.fill(rect, half, track);
         let knob = 9.0;
         let travel = to_f32(TOGGLE_SIZE.0) - 2.0 * (knob + 2.0);
         let center = (
@@ -979,10 +1018,15 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
             self.pixmap,
             (center.0, center.1 + 1.0),
             knob + 0.5,
-            ColorU8::from_rgba(0, 0, 0, 36),
+            ColorU8::from_rgba(0, 0, 0, if enabled { 36 } else { 18 }),
             transform,
         );
-        draw::fill_circle(self.pixmap, center, knob, WHITE, transform);
+        let knob_fill = if enabled {
+            WHITE
+        } else {
+            with_alpha(WHITE, 190)
+        };
+        draw::fill_circle(self.pixmap, center, knob, knob_fill, transform);
         if !palette.dark {
             draw::stroke_circle(self.pixmap, center, knob - 0.5, 1.0, LIGHT_EDGE, transform);
         }
@@ -1024,8 +1068,27 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         selected: f32,
         action: impl Fn(usize) -> A,
     ) {
+        self.segmented_or_disabled(rect, options, glyphs, selected, Some(&action));
+    }
+
+    /// As [`Self::segmented`]; without `action` it is disabled: dimmed and
+    /// never hit.
+    pub fn segmented_or_disabled(
+        &mut self,
+        rect: Rect,
+        options: &[&str],
+        glyphs: &[Glyph],
+        selected: f32,
+        action: Option<&impl Fn(usize) -> A>,
+    ) {
         let palette = self.palette;
-        self.fill(rect, to_f32(CONTROL_RADIUS), palette.hover);
+        let enabled = action.is_some();
+        let track = if enabled {
+            palette.hover
+        } else {
+            with_alpha(palette.hover, palette.hover.alpha() * 2 / 3)
+        };
+        self.fill(rect, to_f32(CONTROL_RADIUS), track);
         let widths: Vec<i32> = options
             .iter()
             .enumerate()
@@ -1058,10 +1121,9 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
             .collect();
         let states: Vec<(bool, bool)> = (0..)
             .zip(&segments)
-            .map(|(position, segment)| {
-                segment.map_or((false, false), |segment| {
-                    self.press(segment, action(position))
-                })
+            .map(|(position, segment)| match (segment, action) {
+                (Some(segment), Some(action)) => self.press(*segment, action(position)),
+                _ => (false, false),
             })
             .collect();
         let chosen = to_i32(selected.round());
@@ -1072,11 +1134,18 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         }
         if let Some(segment) = thumb_rect(&segments, selected) {
             if palette.dark {
-                self.fill(segment, thumb, ColorU8::from_rgba(255, 255, 255, 26));
-            } else {
+                self.fill(
+                    segment,
+                    thumb,
+                    ColorU8::from_rgba(255, 255, 255, if enabled { 26 } else { 14 }),
+                );
+            } else if enabled {
                 self.fill(segment.translate(0, 1), thumb, LIGHT_EDGE);
                 self.fill(segment, thumb, palette.card);
                 self.outline(segment, thumb, LIGHT_EDGE);
+            } else {
+                self.fill(segment, thumb, with_alpha(palette.card, 165));
+                self.outline(segment, thumb, with_alpha(LIGHT_EDGE, 10));
             }
         }
         for (((position, option), segment), &(hovered, _)) in
@@ -1085,7 +1154,13 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
             let Some(segment) = *segment else {
                 continue;
             };
-            let color = if position == chosen {
+            let color = if !enabled {
+                if position == chosen {
+                    palette.text_muted
+                } else {
+                    with_alpha(palette.text_muted, DIMMED_ALPHA)
+                }
+            } else if position == chosen {
                 palette.text
             } else if hovered {
                 with_alpha(palette.text, 217)
@@ -1133,17 +1208,36 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         selected: bool,
         action: A,
     ) {
+        self.swatch_or_disabled(center, radius, color, selected, Some(action));
+    }
+
+    /// As [`Self::swatch`]; without an action it is disabled: dimmed and never
+    /// hit.
+    pub fn swatch_or_disabled(
+        &mut self,
+        center: (i32, i32),
+        radius: i32,
+        color: ColorU8,
+        selected: bool,
+        action: Option<A>,
+    ) {
         let rect = Rect::new_clamped(
             center.0 - radius - 4,
             center.1 - radius - 4,
             2 * radius + 8,
             2 * radius + 8,
         );
-        let (hovered, pressed) = self.press(rect, action);
+        let enabled = action.is_some();
+        let (hovered, pressed) = action.map_or((false, false), |action| self.press(rect, action));
         let (x, y) = (to_f32(center.0), to_f32(center.1));
         let transform = self.transform();
+        let draw_color = if enabled {
+            color
+        } else {
+            with_alpha(color, DIMMED_ALPHA)
+        };
         let ring = match (selected, hovered) {
-            (true, _) => Some(color),
+            (true, _) => Some(draw_color),
             (false, true) => Some(with_alpha(self.palette.text, 38)),
             (false, false) => None,
         };
@@ -1153,8 +1247,8 @@ impl<'a, A: Copy + PartialEq> Ui<'a, A> {
         }
         // Pressed, it sinks a pixel into its ring.
         let radius = to_f32(radius - i32::from(pressed));
-        draw::fill_circle(self.pixmap, (x, y), radius, color, transform);
-        let edge = ColorU8::from_rgba(0, 0, 0, 31);
+        draw::fill_circle(self.pixmap, (x, y), radius, draw_color, transform);
+        let edge = ColorU8::from_rgba(0, 0, 0, if enabled { 31 } else { 16 });
         draw::stroke_circle(self.pixmap, (x, y), radius - 0.5, 1.0, edge, transform);
     }
 

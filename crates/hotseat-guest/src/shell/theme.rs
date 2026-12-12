@@ -4,6 +4,7 @@ use hotseat_proto::{
     ColorScheme, HexColor, TaskbarPosition, Theme, ThemeConfig, ThemePalette, Wallpaper,
     WindowChrome, WindowControlsPosition,
 };
+use serde::{Deserialize, Serialize};
 use tiny_skia::ColorU8;
 
 use crate::ui::draw::{mix, rgb, with_alpha};
@@ -68,6 +69,52 @@ impl Palette {
     }
 }
 
+/// Which appearance and desktop settings the host locked for the active color
+/// scheme: set when the host's [`ThemeConfig`] has `locked: true` and
+/// explicitly configured that setting.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag mirrors one lockable ThemeConfig setting"
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LockedTheme {
+    pub mode: bool,
+    pub accent: bool,
+    pub wallpaper: bool,
+    pub reduced_motion: bool,
+    pub taskbar: bool,
+    pub clock: bool,
+    pub window_controls: bool,
+}
+
+impl LockedTheme {
+    /// Derives the locked UI controls from the host's `theme` while
+    /// `active_scheme` is shown.
+    #[must_use]
+    pub fn from_host(theme: &Theme, active_scheme: ColorScheme) -> Self {
+        let Theme::Config(config) = theme else {
+            return Self::default();
+        };
+        if config.locked != Some(true) {
+            return Self::default();
+        }
+        let palette = match active_scheme {
+            ColorScheme::Light => config.light.as_ref(),
+            ColorScheme::Dark => config.dark.as_ref(),
+        };
+        Self {
+            mode: config.mode.is_some(),
+            accent: config.accent.is_some() || palette.is_some_and(|p| p.accent.is_some()),
+            wallpaper: palette.is_some_and(|p| p.wallpaper.is_some()),
+            reduced_motion: config.reduced_motion.is_some(),
+            taskbar: config.taskbar.is_some(),
+            clock: config.clock.is_some(),
+            window_controls: config.window_controls.is_some(),
+        }
+    }
+}
+
 /// Everything the shell needs to lay out and draw itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShellStyle {
@@ -81,6 +128,8 @@ pub struct ShellStyle {
     pub window_controls: WindowControlsPosition,
     /// Whether the taskbar shows the clock.
     pub clock: bool,
+    /// Whether desktop and app animations are turned off.
+    pub reduced_motion: bool,
     /// Corner radius of floating windows, in pixels.
     pub radius: u8,
     /// The desktop's wallpaper.
@@ -159,6 +208,7 @@ impl ShellStyle {
             taskbar: config.taskbar.unwrap_or_default(),
             window_controls: config.window_controls.unwrap_or_default(),
             clock: config.clock.unwrap_or(true),
+            reduced_motion: config.reduced_motion.unwrap_or(false),
             radius: config
                 .radius
                 .map_or_else(|| u8::try_from(WINDOW_RADIUS).unwrap_or(u8::MAX), u8::from),
@@ -304,6 +354,7 @@ mod tests {
             window_controls: Some(WindowControlsPosition::Left),
             radius: Some(CornerRadius::try_from(0).expect("valid radius")),
             clock: Some(false),
+            reduced_motion: Some(true),
             ..ThemeConfig::default()
         }));
         let style = ShellStyle::resolve(&theme);
@@ -314,6 +365,7 @@ mod tests {
         assert_eq!(style.window_controls, WindowControlsPosition::Left);
         assert_eq!(style.radius, 0);
         assert!(!style.clock);
+        assert!(style.reduced_motion);
 
         let mut light = theme;
         light.apply_update(Theme::Mode(ColorScheme::Light));
@@ -321,6 +373,7 @@ mod tests {
         assert_eq!(style.palette.accent, rgb(0x11, 0x22, 0x33));
         assert_eq!(style.wallpaper, Wallpaper::Preset(WallpaperPreset::Dunes));
         assert_eq!(style.chrome, WindowChrome::Borderless);
+        assert!(style.reduced_motion);
     }
 
     #[test]
@@ -340,5 +393,48 @@ mod tests {
         assert_ne!(palette.surface, palette.sheet);
         assert_ne!(palette.sheet, palette.card);
         assert_eq!(palette.window, palette.sheet);
+    }
+
+    #[test]
+    fn locked_theme_marks_only_explicit_host_fields_for_active_scheme() {
+        let unlocked = Theme::Config(Box::new(ThemeConfig {
+            mode: Some(ColorScheme::Dark),
+            reduced_motion: Some(true),
+            ..ThemeConfig::default()
+        }));
+        assert_eq!(
+            LockedTheme::from_host(&unlocked, ColorScheme::Dark),
+            LockedTheme::default()
+        );
+
+        let locked = Theme::Config(Box::new(ThemeConfig {
+            locked: Some(true),
+            reduced_motion: Some(true),
+            light: Some(ThemePalette {
+                wallpaper: Some(Wallpaper::Preset(WallpaperPreset::Dunes)),
+                ..ThemePalette::default()
+            }),
+            dark: Some(ThemePalette {
+                accent: Some(hex("#635BFF")),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+        assert_eq!(
+            LockedTheme::from_host(&locked, ColorScheme::Light),
+            LockedTheme {
+                wallpaper: true,
+                reduced_motion: true,
+                ..LockedTheme::default()
+            }
+        );
+        assert_eq!(
+            LockedTheme::from_host(&locked, ColorScheme::Dark),
+            LockedTheme {
+                accent: true,
+                reduced_motion: true,
+                ..LockedTheme::default()
+            }
+        );
     }
 }

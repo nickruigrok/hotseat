@@ -1859,21 +1859,27 @@ impl WindowManager {
         if let Some((x, y)) = self.desktop.aim.take_expired(now) {
             self.hover_menu_item(x, y);
         }
-        let before_shown = self.desktop.menu_shown.is_active(before);
         let target = if self.desktop.menu.is_some() {
             1.0
         } else {
             0.0
         };
-        self.desktop.menu_shown.retarget(target, now, FAST);
-        let active = self.desktop.menu_shown.is_active(now);
+        let (active, changed) = if self.style.reduced_motion {
+            let moved = (self.desktop.menu_shown.value(before) - target).abs() >= f32::EPSILON;
+            self.desktop.menu_shown = Tween::settled(target);
+            (false, moved)
+        } else {
+            let before_shown = self.desktop.menu_shown.is_active(before);
+            self.desktop.menu_shown.retarget(target, now, FAST);
+            (self.desktop.menu_shown.is_active(now), before_shown)
+        };
         let drawn = self
             .desktop
             .menu
             .as_ref()
             .or(self.desktop.closing_menu.as_ref());
         if let Some(area) = drawn.map(ContextMenu::area)
-            && (active || before_shown)
+            && (active || changed)
         {
             self.damage_context_menu(area);
         }
@@ -2027,6 +2033,9 @@ impl WindowManager {
             Some(Submenu::TaskbarPosition(..)) => {
                 let position = *TASKBAR_POSITIONS.get(index)?;
                 self.take_context_menu();
+                if self.locked.taskbar {
+                    return None;
+                }
                 return Some(ShellAction::SetTaskbarPosition(position));
             }
             Some(Submenu::OpenWith(_)) | None => {}

@@ -446,8 +446,22 @@ impl WindowManager {
     }
 
     /// Sets each icon in `from` gliding from there into its tile, from the
-    /// next tick.
+    /// next tick. Under reduced motion, it jumps directly and damages both
+    /// rects once.
     fn glide_desktop_items(&mut self, from: Vec<(String, Rect)>) {
+        if self.style.reduced_motion {
+            for (name, from) in from {
+                if let Some(tile) = self
+                    .desktop_index(&name)
+                    .and_then(|index| self.desktop_tile(index))
+                    && tile != from
+                {
+                    self.damage.add(from);
+                    self.damage.add(tile);
+                }
+            }
+            return;
+        }
         for (name, from) in from {
             let moved = self
                 .desktop_index(&name)
@@ -477,6 +491,18 @@ impl WindowManager {
             })
             .collect();
         let mut damage = Vec::new();
+        if self.style.reduced_motion {
+            for (name, glide) in self.desktop.glides.drain(..) {
+                damage.push(glide.current(before));
+                if let Some(&Some(tile)) = tiles.get(&name) {
+                    damage.push(tile);
+                }
+            }
+            for rect in damage {
+                self.damage.add(rect);
+            }
+            return false;
+        }
         self.desktop.glides.retain_mut(|(name, glide)| {
             damage.push(glide.current(before));
             let Some(&Some(tile)) = tiles.get(name) else {

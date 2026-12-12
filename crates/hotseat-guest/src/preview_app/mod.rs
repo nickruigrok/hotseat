@@ -462,6 +462,7 @@ impl AppView for QuickLook {
 
     fn on_scroll(&mut self, x: i32, y: i32, delta: (f32, f32), smooth: bool) -> bool {
         let body = self.body_rect();
+        let smooth = smooth && !self.link.reduced_motion();
         match &mut self.body {
             Body::Image(image) => image.on_scroll(x, y, delta, self.modifiers & CONTROL != 0),
             Body::Text(view) => view.on_scroll(x, y, delta, smooth),
@@ -475,10 +476,17 @@ impl AppView for QuickLook {
             return false;
         }
         let body = self.body_rect();
+        let reduced = self.link.reduced_motion();
         let taken = match &mut self.body {
             Body::Image(image) => image.key(key, modifiers),
             Body::Text(view) => view.on_key(key, modifiers),
-            Body::Folder(folder) => folder.key(body, key, modifiers),
+            Body::Folder(folder) => {
+                let taken = folder.key(body, key, modifiers);
+                if taken && reduced {
+                    folder.finish_animations();
+                }
+                taken
+            }
             Body::Other(_) => false,
         };
         if taken {
@@ -526,7 +534,11 @@ impl AppView for QuickLook {
     }
 
     fn on_configure(&mut self) -> bool {
-        self.link.refresh()
+        let changed = self.link.refresh();
+        if self.link.reduced_motion() {
+            self.finish_animations();
+        }
+        changed
     }
 
     fn cursor(&self) -> &'static str {

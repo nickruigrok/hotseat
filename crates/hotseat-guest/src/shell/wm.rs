@@ -47,7 +47,7 @@ pub use self::screenshot::{MIN_REGION, REGION_BADGE_HEIGHT, REGION_BADGE_MAX_WID
 pub use self::task_preview::{PREVIEW_CLOSE, TaskPreview, TaskPreviewLayout};
 use self::taskbar::Fades;
 use super::text::clip_label;
-use super::theme::ShellStyle;
+use super::theme::{LockedTheme, ShellStyle};
 use super::to_f32;
 use crate::apps::{self, AppEntry};
 use crate::damage::{DamageTracker, Rect};
@@ -1177,23 +1177,36 @@ impl Toast {
     }
 
     /// How shown it is at `now`, from 0 to 1: eased in over [`FAST`], then
-    /// shown, then eased out over [`FAST`] to end at [`TOAST_LIFE`].
-    fn opacity(&self, now: Instant) -> f32 {
+    /// shown, then eased out over [`FAST`] to end at [`TOAST_LIFE`]. Under
+    /// `reduced_motion`, it shows at full opacity for [`TOAST_LIFE`] without
+    /// fading.
+    fn opacity(&self, now: Instant, reduced_motion: bool) -> f32 {
+        let age = self.age(now);
+        if reduced_motion {
+            return if age < TOAST_LIFE { 1.0 } else { 0.0 };
+        }
         let fade = FAST.as_secs_f32();
-        let into = self.age(now).as_secs_f32() / fade;
-        let left = TOAST_LIFE.saturating_sub(self.age(now)).as_secs_f32() / fade;
+        let into = age.as_secs_f32() / fade;
+        let left = TOAST_LIFE.saturating_sub(age).as_secs_f32() / fade;
         ease_out_cubic(into).min(1.0 - ease_out_cubic(1.0 - left))
     }
 
     /// Whether it fades in or out at `now`.
-    fn is_fading(&self, now: Instant) -> bool {
+    fn is_fading(&self, now: Instant, reduced_motion: bool) -> bool {
+        if reduced_motion {
+            return false;
+        }
         let age = self.age(now);
         age < FAST || (TOAST_LIFE.saturating_sub(FAST)..TOAST_LIFE).contains(&age)
     }
 
     /// When it next changes with no frame drawing it: when it starts to
-    /// fade out, then when it is gone.
-    fn deadline(&self, now: Instant) -> Instant {
+    /// fade out, then when it is gone (or straight to gone under
+    /// `reduced_motion`).
+    fn deadline(&self, now: Instant, reduced_motion: bool) -> Instant {
+        if reduced_motion {
+            return self.shown_at + TOAST_LIFE;
+        }
         let fade_out = self.shown_at + TOAST_LIFE.saturating_sub(FAST);
         if now < fade_out {
             fade_out
@@ -1210,6 +1223,7 @@ pub struct WindowManager {
     height: i32,
     theme: Theme,
     style: ShellStyle,
+    locked: LockedTheme,
     mode: SeatMode,
     /// Bottom to top.
     windows: Vec<Window>,
@@ -1330,6 +1344,7 @@ impl WindowManager {
             width: i32::from(width).max(1),
             height: i32::from(height).max(1),
             style: ShellStyle::resolve(&theme),
+            locked: LockedTheme::from_host(&theme, theme.mode()),
             theme,
             mode,
             windows: Vec::new(),
@@ -1413,6 +1428,29 @@ impl WindowManager {
     #[must_use]
     pub const fn mode(&self) -> SeatMode {
         self.mode
+    }
+
+    /// Which settings the host locked for the active color scheme.
+    #[must_use]
+    pub const fn locked(&self) -> LockedTheme {
+        self.locked
+    }
+
+    /// Updates which settings the host locked for the active color scheme.
+    pub fn set_locked(&mut self, locked: LockedTheme) {
+        if self.locked == locked {
+            return;
+        }
+        self.locked = locked;
+        if locked.mode && self.control_center.is_open() {
+            if let Some(center) = self.control_center.get_mut() {
+                center.clear_hovered(ControlPart::Appearance);
+            }
+            if matches!(self.drag, Some(Drag::Control(ControlPart::Appearance))) {
+                self.drag = None;
+            }
+            self.damage_control_center();
+        }
     }
 
     /// Every window, bottom to top.
@@ -1686,7 +1724,7 @@ impl WindowManager {
     #[must_use]
     pub fn drawn_toast(&self) -> Option<(ToastKind, &str, f32)> {
         let toast = self.toast.as_ref()?;
-        let opacity = toast.opacity(self.now);
+        let opacity = toast.opacity(self.now, self.style.reduced_motion);
         (opacity > 0.0).then_some((toast.kind, toast.text.as_str(), opacity))
     }
 
@@ -1710,7 +1748,10 @@ impl WindowManager {
     /// nothing waits, so an idle desktop sleeps.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
-        let toast = self.toast.as_ref().map(|toast| toast.deadline(self.now));
+        let toast = self
+            .toast
+            .as_ref()
+            .map(|toast| toast.deadline(self.now, self.style.reduced_motion));
         self.tooltip
             .deadline()
             .into_iter()
@@ -1765,7 +1806,7 @@ impl WindowManager {
             || self
                 .toast
                 .as_ref()
-                .is_some_and(|toast| toast.is_fading(self.now))
+                .is_some_and(|toast| toast.is_fading(self.now, self.style.reduced_motion))
     }
 
     /// Moves animations on to `now`, before a frame is drawn: those that
@@ -1774,75 +1815,43 @@ impl WindowManager {
     /// Returns whether one still runs.
     pub fn tick(&mut self, now: Instant) -> bool {
         let before = std::mem::replace(&mut self.now, now);
+        let reduced = self.style.reduced_motion;
         let (menu_rising, menu_rose) =
             self.menu_rise
-                .tick(self.launcher_menu.is_some(), now, before);
+                .tick(self.launcher_menu.is_some(), now, before, reduced);
         let popovers = self.tick_popovers(now, before);
         let preview = self.tick_task_preview(now, before);
         let focused = self.focused();
+        let mut mark_changed = false;
         if focused != self.mark_windows.1 {
             self.mark_windows = (self.mark_windows.1, focused);
-            self.mark = Tween::settled(0.0);
-            self.mark.animate_to(1.0, now, MARK_GLIDE);
+            if reduced {
+                self.mark = Tween::settled(1.0);
+                mark_changed = true;
+            } else {
+                self.mark = Tween::settled(0.0);
+                self.mark.animate_to(1.0, now, MARK_GLIDE);
+            }
+        } else if reduced && self.mark.is_active(before) {
+            self.mark.finish();
+            mark_changed = true;
         }
         let (taskbar, taskbar_moved) = self.tick_taskbar(now, before);
-        // Each window moving, and each that stopped since the last tick
-        // for its last frame, is redrawn.
-        let mut moving = Vec::new();
-        for window in &mut self.windows {
-            let (shown, duration) = match (window.minimized, window.opening) {
-                (true, _) => (0.0, WINDOW_MINIMIZE),
-                (false, true) => (1.0, WINDOW_OPEN),
-                (false, false) => (1.0, WINDOW_MINIMIZE),
-            };
-            window.shown.retarget(shown, now, duration);
-            if window.shown.is_active(now) || window.shown.is_active(before) {
-                moving.push(window.rect);
-            }
-            if let Some(bounds) = &mut window.bounds {
-                if bounds.target() != window.rect {
-                    bounds.retarget(window.rect, now, NORMAL);
-                }
-                moving.push(bounds.extent());
-                if !bounds.is_active(now) {
-                    window.bounds = None;
-                }
-            }
-        }
-        for (window, _) in &mut self.closing {
-            window.shown.retarget(0.0, now, FAST);
-            moving.push(window.rect);
-        }
-        self.closing
-            .retain(|(window, _)| window.shown.is_active(now));
-        // A damage edge across the taskbar's or the Start menu's rounded
-        // corners would draw them a shade off: one reached is redrawn whole.
-        let (bar, menu) = if moving.is_empty() {
-            (None, None)
-        } else {
-            let menu = self.drawn_launcher_menu().map(|(_, layout)| layout.card);
-            (self.taskbar_bar(), menu)
-        };
-        let (mut under_bar, mut under_menu) = (false, false);
-        for rect in moving {
-            let area = rect.outset(SHADOW_EXTENT);
-            let area = Rect::new_clamped(
-                area.x(),
-                area.y(),
-                area.width(),
-                area.height() + MINIMIZE_DROP,
-            );
-            self.damage.add(area);
-            under_bar |= bar.is_some_and(|bar| area.intersect(bar).is_some());
-            under_menu |= menu.is_some_and(|card| area.intersect(card).is_some());
-        }
+        let (under_bar, under_menu) = self.tick_windows(now, before);
         let desktop = self.tick_desktop(now, before);
         self.tooltip.wake(now);
         let toast = self.tick_toast(now, before);
         self.tick_snap_preview(now, before);
         let shown = if self.switcher.is_some() { 1.0 } else { 0.0 };
-        self.switcher_shown.retarget(shown, now, FAST);
-        if self.switcher_shown.is_active(now) || self.switcher_shown.is_active(before) {
+        let switcher_changed = if reduced {
+            let moved = (self.switcher_shown.value(before) - shown).abs() >= f32::EPSILON;
+            self.switcher_shown = Tween::settled(shown);
+            moved
+        } else {
+            self.switcher_shown.retarget(shown, now, FAST);
+            self.switcher_shown.is_active(now) || self.switcher_shown.is_active(before)
+        };
+        if switcher_changed {
             self.damage_switcher();
         }
         if self.switcher.is_none() && !self.switcher_shown.is_active(now) {
@@ -1865,6 +1874,7 @@ impl WindowManager {
         if taskbar
             || taskbar_moved
             || under_bar
+            || mark_changed
             || self.mark.is_active(now)
             || self.mark.is_active(before)
         {
@@ -1879,6 +1889,78 @@ impl WindowManager {
         self.animating = active;
         // The toast redraws only itself as it fades.
         active || toast
+    }
+
+    /// Moves windows' open/minimize/close/bounds tweens on to `now` from
+    /// `before` and damages each moved area; returns whether any moved area
+    /// overlapped the taskbar or Start menu.
+    fn tick_windows(&mut self, now: Instant, before: Instant) -> (bool, bool) {
+        let reduced = self.style.reduced_motion;
+        let mut moving = Vec::new();
+        for window in &mut self.windows {
+            let (shown, duration) = match (window.minimized, window.opening) {
+                (true, _) => (0.0, WINDOW_MINIMIZE),
+                (false, true) => (1.0, WINDOW_OPEN),
+                (false, false) => (1.0, WINDOW_MINIMIZE),
+            };
+            if reduced {
+                if (window.shown.value(before) - shown).abs() >= f32::EPSILON {
+                    moving.push(window.rect);
+                }
+                window.shown = Tween::settled(shown);
+                if let Some(bounds) = window.bounds.take() {
+                    moving.push(bounds.extent().union(window.rect));
+                }
+            } else {
+                window.shown.retarget(shown, now, duration);
+                if window.shown.is_active(now) || window.shown.is_active(before) {
+                    moving.push(window.rect);
+                }
+                if let Some(bounds) = &mut window.bounds {
+                    if bounds.target() != window.rect {
+                        bounds.retarget(window.rect, now, NORMAL);
+                    }
+                    moving.push(bounds.extent());
+                    if !bounds.is_active(now) {
+                        window.bounds = None;
+                    }
+                }
+            }
+        }
+        if reduced {
+            for (window, _) in self.closing.drain(..) {
+                moving.push(window.rect);
+            }
+        } else {
+            for (window, _) in &mut self.closing {
+                window.shown.retarget(0.0, now, FAST);
+                moving.push(window.rect);
+            }
+            self.closing
+                .retain(|(window, _)| window.shown.is_active(now));
+        }
+        // A damage edge across the taskbar's or the Start menu's rounded
+        // corners would draw them a shade off: one reached is redrawn whole.
+        let (bar, menu) = if moving.is_empty() {
+            (None, None)
+        } else {
+            let menu = self.drawn_launcher_menu().map(|(_, layout)| layout.card);
+            (self.taskbar_bar(), menu)
+        };
+        let (mut under_bar, mut under_menu) = (false, false);
+        for rect in moving {
+            let area = rect.outset(SHADOW_EXTENT);
+            let area = Rect::new_clamped(
+                area.x(),
+                area.y(),
+                area.width(),
+                area.height() + MINIMIZE_DROP,
+            );
+            self.damage.add(area);
+            under_bar |= bar.is_some_and(|bar| area.intersect(bar).is_some());
+            under_menu |= menu.is_some_and(|card| area.intersect(card).is_some());
+        }
+        (under_bar, under_menu)
     }
 
     /// Ends every animation where it is heading, as a screenshot shows the
@@ -1908,12 +1990,17 @@ impl WindowManager {
         self.finish_desktop_animations();
         if let Some(toast) = &mut self.toast {
             let age = toast.age(self.now);
-            if age >= TOAST_LIFE.saturating_sub(FAST) {
+            if self.style.reduced_motion {
+                if age >= TOAST_LIFE {
+                    self.toast = None;
+                }
+            } else if age >= TOAST_LIFE.saturating_sub(FAST) {
                 self.toast = None;
             } else if age < FAST {
                 toast.shown_at = self.now.checked_sub(FAST).unwrap_or(toast.shown_at);
             }
         }
+        self.animating = false;
         self.damage.add_all();
     }
 
@@ -1925,7 +2012,9 @@ impl WindowManager {
             .control_center
             .drawn()
             .map(|_| self.control_center_card().card);
-        let (moving, moved) = self.control_center.tick(now, before);
+        let (moving, moved) = self
+            .control_center
+            .tick(now, before, self.style.reduced_motion);
         if let Some(card) = center.filter(|_| moving || moved) {
             self.damage_card(card);
         }
@@ -1941,10 +2030,15 @@ impl WindowManager {
         } else {
             0.0
         };
-        self.snap_shown.retarget(shown, now, FAST);
-        if (self.snap_shown.is_active(now) || self.snap_shown.is_active(before))
-            && let Some(drawn) = self.snap_drawn
-        {
+        let changed = if self.style.reduced_motion {
+            let moved = (self.snap_shown.value(before) - shown).abs() >= f32::EPSILON;
+            self.snap_shown = Tween::settled(shown);
+            moved
+        } else {
+            self.snap_shown.retarget(shown, now, FAST);
+            self.snap_shown.is_active(now) || self.snap_shown.is_active(before)
+        };
+        if changed && let Some(drawn) = self.snap_drawn {
             self.damage.add(drawn);
         }
         if self.snap_preview.is_none() && !self.snap_shown.is_active(now) {
@@ -1959,9 +2053,10 @@ impl WindowManager {
         let Some(toast) = &self.toast else {
             return false;
         };
+        let reduced = self.style.reduced_motion;
         let over = toast.age(now) >= TOAST_LIFE;
-        let fading = !over && toast.is_fading(now);
-        if (fading || over || toast.is_fading(before))
+        let fading = !over && toast.is_fading(now, reduced);
+        if (fading || over || toast.is_fading(before, reduced))
             && let Some(area) = self.toast_area()
         {
             self.damage.add(area);
@@ -2765,6 +2860,9 @@ impl WindowManager {
             );
         if relaid {
             self.clear_chrome_interaction();
+        }
+        if self.style.reduced_motion && !old.reduced_motion {
+            self.finish_animations();
         }
         self.relayout();
         self.damage.add_all();
@@ -3930,13 +4028,7 @@ impl WindowManager {
             | Hit::TaskPreview(Some(_))
             | Hit::Switcher(Some(_))
             | Hit::Window(_, Part::Button(_)) => POINTER_CURSOR,
-            Hit::ControlCenter
-                if self
-                    .control_center_layout()
-                    .is_some_and(|layout| layout.part_at(x, y).is_some()) =>
-            {
-                POINTER_CURSOR
-            }
+            Hit::ControlCenter if self.control_center_part_at(x, y).is_some() => POINTER_CURSOR,
             Hit::Menu if in_layout(|layout, x, y| layout.search.contains(x, y)) => TEXT_CURSOR,
             Hit::Menu if in_layout(|layout, x, y| layout.item_at(x, y).is_some()) => POINTER_CURSOR,
             Hit::ContextMenu if self.context_menu_item_at(x, y) => POINTER_CURSOR,
@@ -9986,5 +10078,104 @@ mod tests {
         let before = desk.rect(regular);
         desk.wm.set_size_limits(regular, (640, 400), (0, 0));
         assert_eq!(desk.rect(regular), before, "cascaded origin preserved");
+    }
+
+    #[test]
+    fn reduced_motion_settles_windows_popovers_taskbar_and_toasts_without_extra_frames() {
+        let theme = Theme::Config(Box::new(ThemeConfig {
+            reduced_motion: Some(true),
+            ..ThemeConfig::default()
+        }));
+        let mut desk = Desk::new(theme);
+        let start = Instant::now();
+        let id = desk.wm.add_window("App");
+        assert!(!desk.wm.tick(start), "opening settles on the first tick");
+        assert!(!desk.wm.has_active_animations());
+        assert_eq!(
+            desk.wm
+                .window_motion(desk.wm.window(id).expect("open"))
+                .opacity,
+            1.0
+        );
+
+        // Maximizing and minimizing settle immediately with no active tweens.
+        desk.wm.set_maximized(id, true);
+        assert!(!desk.wm.tick(start + Duration::from_millis(16)));
+        assert!(!desk.wm.has_active_animations());
+        assert_eq!(
+            desk.wm.frame_rect(desk.wm.window(id).expect("open")),
+            desk.wm.work_area()
+        );
+        desk.wm.minimize(id);
+        assert!(!desk.wm.tick(start + Duration::from_millis(32)));
+        assert!(!desk.wm.has_active_animations());
+
+        // Start menu open and close settle in one tick without fade frames.
+        desk.wm.toggle_launcher_menu();
+        assert!(!desk.wm.tick(start + Duration::from_millis(48)));
+        assert!(!desk.wm.has_active_animations());
+        desk.wm.toggle_launcher_menu();
+        assert!(!desk.wm.tick(start + Duration::from_millis(64)));
+        assert!(!desk.wm.has_active_animations());
+        assert!(desk.wm.drawn_launcher_menu().is_none());
+
+        // Toasts show at full opacity with no fade frames and wake only at TOAST_LIFE.
+        let toast_at = start + Duration::from_millis(80);
+        desk.wm.show_toast(ToastKind::Done, "Saved", toast_at);
+        assert!(!desk.wm.tick(toast_at));
+        assert!(!desk.wm.has_active_animations());
+        assert_eq!(desk.wm.drawn_toast(), Some((ToastKind::Done, "Saved", 1.0)));
+        assert_eq!(
+            desk.wm.deadline(),
+            Some(toast_at + TOAST_LIFE),
+            "only wakes when the toast expires"
+        );
+        assert!(!desk.wm.tick(toast_at + TOAST_LIFE));
+        assert_eq!(desk.wm.toast(), None);
+    }
+
+    #[test]
+    fn locked_mode_and_taskbar_disable_desktop_controls() {
+        let theme = Theme::Config(Box::new(ThemeConfig {
+            locked: Some(true),
+            mode: Some(ColorScheme::Dark),
+            taskbar: Some(TaskbarPosition::Bottom),
+            ..ThemeConfig::default()
+        }));
+        let mut desk = Desk::new(theme);
+        assert!(desk.wm.locked().mode);
+        assert!(desk.wm.locked().taskbar);
+
+        // Control Center Appearance tile is not hoverable, clickable, or pointer-cursored.
+        let clock = desk.wm.taskbar_layout().expect("bar").clock.expect("clock");
+        desk.click(
+            clock.x() + clock.width() / 2,
+            clock.y() + clock.height() / 2,
+        );
+        let layout = desk.wm.control_center_layout().expect("control center");
+        let tile = layout.part(ControlPart::Appearance);
+        let (ax, ay) = (tile.x() + tile.width() / 2, tile.y() + tile.height() / 2);
+        desk.move_to(ax, ay);
+        assert_eq!(
+            desk.wm.control_center().and_then(ControlCenter::hovered),
+            None,
+            "locked Appearance tile does not light up"
+        );
+        assert_eq!(desk.wm.cursor(), DEFAULT_CURSOR);
+        assert_eq!(desk.click(ax, ay), None);
+        desk.key("Escape", true);
+
+        // Right-clicking the taskbar omits Taskbar position when locked.
+        let bar = desk.wm.taskbar_bar().expect("bar");
+        let (bx, by) = (bar.x() + bar.width() / 2, bar.y() + bar.height() / 2);
+        desk.right_click((bx, by));
+        let menu = desk.wm.context_menu().expect("taskbar menu");
+        assert!(
+            !menu
+                .lines
+                .iter()
+                .any(|line| matches!(line, MenuLine::Item(MenuCommand::TaskbarPosition))),
+            "Taskbar position is hidden when locked"
+        );
     }
 }

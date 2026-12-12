@@ -65,6 +65,26 @@ fn the_window_shows_how_much_is_read_and_glides_only_while_that_is_unknown() {
 }
 
 #[test]
+fn reduced_motion_keeps_indeterminate_progress_still() {
+    let (wake, _writer) = io::pipe().expect("pipe");
+    let (_send, progress) = mpsc::channel();
+    let worker = Worker {
+        wake,
+        progress,
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    let mut info = test_info(ColorScheme::Light);
+    info.theme = hotseat_proto::Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+        reduced_motion: Some(true),
+        ..hotseat_proto::ThemeConfig::default()
+    }));
+    let view =
+        Extractor::new(ShellLink::offline(info), "archive.tar.gz".to_owned()).watching(worker);
+    assert!(view.fraction().is_none());
+    assert!(!view.animating());
+}
+
+#[test]
 fn cancelling_stops_the_thread_and_closes_once_it_has_cleaned_up() {
     for cancel_by in ["escape", "ctrl+w", "close button", "cancel button"] {
         let (mut view, _send, writer, cancel) = watched();

@@ -103,8 +103,31 @@ impl<K: Copy + PartialEq> Fades<K> {
     /// Heads `on`'s fade toward 1 and every other's toward 0 at `now`,
     /// letting go of those settled at 0; whether any still moves at `now`,
     /// and whether any moved at `before`, the last tick, so the frame it
-    /// ends on is drawn too.
-    pub(super) fn tick(&mut self, on: Option<K>, now: Instant, before: Instant) -> (bool, bool) {
+    /// ends on is drawn too. Under `reduced_motion`, it snaps to the new
+    /// target in one frame.
+    pub(super) fn tick(
+        &mut self,
+        on: Option<K>,
+        now: Instant,
+        before: Instant,
+        reduced_motion: bool,
+    ) -> (bool, bool) {
+        if reduced_motion {
+            let mut moved = self.fades.iter().any(|(key, fade)| {
+                let target = if Some(*key) == on { 1.0 } else { 0.0 };
+                (fade.value(before) - target).abs() >= f32::EPSILON
+            });
+            if let Some(on) = on
+                && !self.fades.iter().any(|(key, _)| *key == on)
+            {
+                moved = true;
+            }
+            self.fades.clear();
+            if let Some(on) = on {
+                self.fades.push((on, Tween::settled(1.0)));
+            }
+            return (false, moved);
+        }
         if let Some(on) = on
             && !self.fades.iter().any(|(key, _)| *key == on)
         {
@@ -449,22 +472,31 @@ impl WindowManager {
     /// glides. Whether any still moves, and whether any moved at
     /// `before`, so the frame it ends on is drawn too.
     pub(super) fn tick_taskbar(&mut self, now: Instant, before: Instant) -> (bool, bool) {
+        let reduced = self.style.reduced_motion;
         let lit = self.hover.filter(|&hover| is_taskbar_hover(hover));
-        let (glowing, glowed) = self.task_glow.tick(lit, now, before);
+        let (glowing, glowed) = self.task_glow.tick(lit, now, before, reduced);
         let held = self.pressed_task();
-        let (pressing, pressed) = self.task_press.tick(held, now, before);
-        let (hopping, hopped) = self.bounce.as_mut().map_or((false, false), |(_, hop)| {
-            hop.retarget(1.0, now, LAUNCH_HOP);
-            (hop.is_active(now), hop.is_active(before))
-        });
+        let (pressing, pressed) = self.task_press.tick(held, now, before, reduced);
+        let (hopping, hopped) = if reduced {
+            (false, self.bounce.take().is_some())
+        } else {
+            self.bounce.as_mut().map_or((false, false), |(_, hop)| {
+                hop.retarget(1.0, now, LAUNCH_HOP);
+                (hop.is_active(now), hop.is_active(before))
+            })
+        };
         if !hopping {
             self.bounce = None;
         }
         let glided = !self.task_glides.is_empty();
-        for glide in &mut self.task_glides {
-            glide.offset.retarget(0.0, now, glide.duration);
+        if reduced {
+            self.task_glides.clear();
+        } else {
+            for glide in &mut self.task_glides {
+                glide.offset.retarget(0.0, now, glide.duration);
+            }
+            self.task_glides.retain(|glide| glide.offset.is_active(now));
         }
-        self.task_glides.retain(|glide| glide.offset.is_active(now));
         let gliding = !self.task_glides.is_empty();
         (
             glowing || pressing || hopping || gliding,
@@ -492,7 +524,7 @@ impl WindowManager {
     /// over `duration` from the next tick.
     pub(super) fn glide_task(&mut self, task: Task, offset: f32, duration: Duration) {
         self.task_glides.retain(|glide| glide.task != task);
-        if offset.abs() >= 0.5 {
+        if !self.style.reduced_motion && offset.abs() >= 0.5 {
             self.task_glides.push(TaskGlide {
                 task,
                 offset: Tween::settled(offset),
@@ -541,7 +573,9 @@ impl WindowManager {
         match (task, windows.as_slice()) {
             (Task::Pinned(index), []) => {
                 let app = self.pinned_app(index)?.clone();
-                self.bounce = Some((index, Tween::settled(0.0)));
+                if !self.style.reduced_motion {
+                    self.bounce = Some((index, Tween::settled(0.0)));
+                }
                 self.damage_taskbar();
                 Some(ShellAction::LaunchApp(app))
             }
@@ -816,15 +850,19 @@ impl WindowManager {
                 (groups, MenuTarget::Pinned(id), None)
             }
             Hit::Taskbar => {
-                let groups = vec![
-                    vec![
-                        MenuLine::Item(MenuCommand::TaskbarPosition),
-                        MenuLine::Item(MenuCommand::ShowDesktop),
-                    ],
-                    vec![MenuLine::Item(MenuCommand::Settings)],
-                ];
-                let position = Submenu::TaskbarPosition(Choices::default(), self.style.taskbar);
-                (groups, MenuTarget::Taskbar, Some(position))
+                let mut main = Vec::new();
+                let submenu = if self.locked.taskbar {
+                    None
+                } else {
+                    main.push(MenuLine::Item(MenuCommand::TaskbarPosition));
+                    Some(Submenu::TaskbarPosition(
+                        Choices::default(),
+                        self.style.taskbar,
+                    ))
+                };
+                main.push(MenuLine::Item(MenuCommand::ShowDesktop));
+                let groups = vec![main, vec![MenuLine::Item(MenuCommand::Settings)]];
+                (groups, MenuTarget::Taskbar, submenu)
             }
             _ => return,
         };
