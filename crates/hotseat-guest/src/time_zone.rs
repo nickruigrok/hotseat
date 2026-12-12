@@ -120,10 +120,13 @@ impl TimeZone {
         {
             return value;
         }
-        let name = std::fs::read_link(localtime).ok().and_then(|link| {
-            let (_, name) = link.to_str()?.rsplit_once("zoneinfo/")?;
-            is_time_zone_name(name).then(|| name.to_owned())
-        });
+        let name = std::fs::canonicalize(localtime)
+            .or_else(|_| std::fs::read_link(localtime))
+            .ok()
+            .and_then(|link| {
+                let (_, name) = link.to_str()?.rsplit_once("zoneinfo/")?;
+                is_time_zone_name(name).then(|| name.to_owned())
+            });
         read_rules(localtime).map_or_else(Self::default, |rules| Self { name, rules })
     }
 
@@ -249,7 +252,7 @@ fn runtime_time_zone_path() -> Option<PathBuf> {
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta: Metadata = std::fs::symlink_metadata(path).ok()?;
+    let meta: Metadata = std::fs::metadata(path).ok()?;
     Some(FileStamp {
         dev: meta.dev(),
         ino: meta.ino(),

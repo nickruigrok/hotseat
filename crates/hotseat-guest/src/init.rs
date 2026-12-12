@@ -776,18 +776,62 @@ pub fn name_process(name: &CStr) {
     let _ = name;
 }
 
-/// Points [`LOCALTIME`] at `zone`: symlinks to the zone database when `zone`
-/// has an IANA name, else atomically writes a minimal fixed-offset `TZif`
-/// file so apps reading `/etc/localtime` follow fallback offsets too.
+/// Per-Seat writable localtime target in `/run` (root-owned `tmpfs`, visible
+/// inside both the root mount namespace and the app container). `/etc/localtime`
+/// inside the app container (and on writable roots) points here so timezone
+/// updates work even when `/` is a read-only squashfs or shared directory.
+pub const SEAT_LOCALTIME: &str = "/run/hotseat-localtime";
+
+/// Points [`SEAT_LOCALTIME`] at `zone` (symlinking into the zone database when
+/// `zone` has an IANA name, else writing a minimal fixed-offset `TZif` file),
+/// and ensures [`LOCALTIME`] points to [`SEAT_LOCALTIME`] when `/etc` is
+/// writable.
 ///
 /// # Errors
 ///
-/// When the zone file or link cannot be created or moved into place.
+/// When [`SEAT_LOCALTIME`] cannot be updated.
 pub fn set_localtime_zone(zone: &crate::time_zone::TimeZone) -> io::Result<()> {
+    let target = Path::new(SEAT_LOCALTIME);
     if let Some(name) = zone.name() {
-        return link_localtime(Path::new(ZONE_DATABASE), Path::new(LOCALTIME), name);
+        link_localtime(Path::new(ZONE_DATABASE), target, name)?;
+    } else {
+        write_fixed_localtime(target, &zone.fixed_tzif())?;
     }
-    write_fixed_localtime(Path::new(LOCALTIME), &zone.fixed_tzif())
+    // On writable roots without an app container (such as gVisor), point
+    // `/etc/localtime` at `SEAT_LOCALTIME` too; read-only roots expect the
+    // app container's writable `/etc` overlay to hold that link.
+    let _ = point_etc_localtime(Path::new(LOCALTIME), target);
+    Ok(())
+}
+
+/// Points `etc_localtime` at `seat_localtime` atomically if it does not
+/// already point there, initializing `seat_localtime` to `Etc/UTC` first if
+/// it does not exist yet so `/etc/localtime` is never a dangling link.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_container_localtime() {
+    let target = Path::new(SEAT_LOCALTIME);
+    if std::fs::symlink_metadata(target).is_err() {
+        let _ = link_localtime(Path::new(ZONE_DATABASE), target, "Etc/UTC");
+    }
+    if std::fs::symlink_metadata(target).is_ok()
+        && let Err(error) = point_etc_localtime(Path::new(LOCALTIME), target)
+    {
+        tracing::warn!(%error, "couldn't point /etc/localtime at {SEAT_LOCALTIME}");
+    }
+}
+
+/// Atomically symlinks `localtime` -> `target` if it does not already match.
+fn point_etc_localtime(localtime: &Path, target: &Path) -> io::Result<()> {
+    if std::fs::read_link(localtime).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    let staged = localtime.with_file_name(".localtime.new");
+    match std::fs::remove_file(&staged) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(target, &staged)?;
+    std::fs::rename(&staged, localtime)
 }
 
 /// Atomically replaces `localtime` with a fixed-offset `TZif` file.
