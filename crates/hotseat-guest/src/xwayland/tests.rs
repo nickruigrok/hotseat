@@ -14,6 +14,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use hotseat_proto::{
     ActionData, InputEvent, MouseButton, SeatMode, StreamFrame, Theme, Viewport, WindowInfo,
 };
+use tiny_skia::Pixmap;
 use wayland_client::Proxy as _;
 use wayland_client::protocol::wl_surface::WlSurface;
 use x11rb::connection::Connection as _;
@@ -1164,4 +1165,136 @@ fn retained_x11_frames_count_toward_the_desktop_window_limit() {
     );
     assert_eq!(x11.seat.windows().len(), 256);
     drop(held);
+}
+
+#[test]
+fn a_window_whose_motif_hints_drop_the_decorations_shows_unframed() {
+    let mut x11 = X11::start();
+    let window = 0x0040_0001;
+    let hints: Vec<u8> = [2_u32, 0, 0, 0, 0]
+        .iter()
+        .flat_map(|long| long.to_ne_bytes())
+        .collect();
+    x11.server
+        .set_property(window, "_MOTIF_WM_HINTS", "_MOTIF_WM_HINTS", 32, &hints);
+    let (_surface, info) = x11.open(window, "Frameless", false);
+
+    // Its client area is the whole frame, its own pixels where a titlebar
+    // would be.
+    let whole = (
+        Some(info.x),
+        Some(info.y),
+        Some(info.width),
+        Some(info.height),
+    );
+    x11.server.wait_for("the whole frame", |seen| {
+        configured(seen, window) == Some(whole)
+    });
+    eventually("its pixels at the top", || {
+        x11.seat.pixel(info.x + 20, info.y + 5) == SHOWN_RED
+    });
+}
+
+#[test]
+fn an_x11_window_goes_fullscreen_and_back_when_it_asks() {
+    let mut x11 = X11::start();
+    let window = 0x0040_0001;
+    let (_surface, info) = x11.open(window, "Player", false);
+    let fullscreen = x11.server.atom("_NET_WM_STATE_FULLSCREEN");
+
+    x11.server
+        .client_message(window, "_NET_WM_STATE", [1, fullscreen, 0, 0, 0], false);
+    let whole = only_window(&x11, "the whole screen", |shown| {
+        (shown.x, shown.y, shown.width, shown.height) == (0, 0, 1280, 800)
+    });
+    assert_eq!(whole.id, info.id);
+    x11.server
+        .wait_for("the screen as its client area", |seen| {
+            configured(seen, window) == Some((Some(0), Some(0), Some(1280), Some(800)))
+        });
+    eventually("the fullscreen state", || {
+        x11.server
+            .property(window, "_NET_WM_STATE")
+            .is_some_and(|state| longs(&state.data) == [fullscreen])
+    });
+
+    x11.server
+        .client_message(window, "_NET_WM_STATE", [0, fullscreen, 0, 0, 0], false);
+    let back = only_window(&x11, "the old frame", |shown| {
+        (shown.x, shown.y, shown.width, shown.height) == (info.x, info.y, info.width, info.height)
+    });
+    assert_eq!(back.id, info.id);
+    eventually("the state cleared", || {
+        x11.server
+            .property(window, "_NET_WM_STATE")
+            .is_some_and(|state| state.data.is_empty())
+    });
+}
+
+#[test]
+fn motif_hints_drop_the_frame_only_when_they_set_no_decorations() {
+    assert!(super::motif_decorated(&[]));
+    assert!(super::motif_decorated(&[2]), "too short to say");
+    assert!(
+        super::motif_decorated(&[0, 0, 0, 0, 0]),
+        "decorations unset"
+    );
+    assert!(super::motif_decorated(&[2, 0, 1, 0, 0]));
+    assert!(!super::motif_decorated(&[2, 0, 0, 0, 0]));
+    assert!(!super::motif_decorated(&[3, 1, 0]));
+}
+
+/// `_NET_WM_ICON`'s longs for a `side`-square icon of one `argb`.
+fn net_icon(side: u32, argb: u32) -> Vec<u32> {
+    let count = usize::try_from(side * side).unwrap();
+    let mut longs = vec![side, side];
+    longs.extend(std::iter::repeat_n(argb, count));
+    longs
+}
+
+#[test]
+fn net_wm_icon_picks_the_icon_nearest_above_48_and_skips_bad_ones() {
+    let red = 0xffff_0000;
+    let blue = 0xff00_00ff;
+    let half_white = 0x80ff_ffff;
+    let first = |icon: &Pixmap| icon.pixel(0, 0).unwrap();
+
+    let mut longs = net_icon(16, red);
+    longs.extend(net_icon(64, blue));
+    longs.extend(net_icon(32, red));
+    let icon = super::net_wm_icon(&longs).unwrap();
+    assert_eq!((icon.width(), icon.height()), (64, 64));
+    let pixel = first(&icon);
+    assert_eq!(
+        (pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()),
+        (0, 0, 255, 255)
+    );
+
+    // Only smaller ones: the largest, its colour premultiplied.
+    let mut longs = net_icon(16, red);
+    longs.extend(net_icon(24, half_white));
+    let icon = super::net_wm_icon(&longs).unwrap();
+    assert_eq!(icon.width(), 24);
+    let pixel = first(&icon);
+    assert_eq!((pixel.red(), pixel.alpha()), (128, 128));
+
+    // Larger than any read is passed over.
+    let mut longs = net_icon(300, red);
+    longs.extend(net_icon(16, blue));
+    assert_eq!(super::net_wm_icon(&longs).unwrap().width(), 16);
+    assert!(super::net_wm_icon(&net_icon(300, red)).is_none());
+
+    // An icon claiming more pixels than follow ends the list there.
+    let mut longs = net_icon(16, red);
+    longs.extend([64, 64, blue]);
+    assert_eq!(super::net_wm_icon(&longs).unwrap().width(), 16);
+    let mut longs = net_icon(16, red);
+    longs.extend([u32::MAX, u32::MAX, blue]);
+    assert_eq!(super::net_wm_icon(&longs).unwrap().width(), 16);
+
+    // Empty, zero-sized, truncated or headerless: no icon.
+    assert!(super::net_wm_icon(&[]).is_none());
+    assert!(super::net_wm_icon(&[16]).is_none());
+    assert!(super::net_wm_icon(&[0, 16]).is_none());
+    assert!(super::net_wm_icon(&[2, 2, red]).is_none());
 }

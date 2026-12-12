@@ -22,6 +22,7 @@ mod taskbar;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hotseat_proto::{
@@ -110,8 +111,6 @@ const DEFAULT_HEIGHT: i32 = 640;
 /// centered on it: every app's alike, pinned or not, running or not.
 pub const TASK_BUTTON: i32 = 40;
 pub const TASK_ICON: i32 = 24;
-/// The gap between the pinned apps and the running apps not pinned.
-const TASK_GROUP_GAP: i32 = 8;
 /// The clock's button, which opens the Control Center: its digits with
 /// comfortable room either side.
 const CLOCK_WIDTH: i32 = 64;
@@ -207,6 +206,9 @@ pub enum Placement {
     SnappedLeft,
     /// The right half of the work area.
     SnappedRight,
+    /// The whole screen, over the taskbar while it has the focus, with no
+    /// frame, as its app asked.
+    Fullscreen,
 }
 
 /// A titlebar button.
@@ -405,11 +407,15 @@ pub struct Window {
     title: String,
     /// The app's id: xdg's app id, or X11's `WM_CLASS`; empty when unset.
     app_id: String,
+    /// The icon its app gave it, which it shows over its app's.
+    icon: Option<Arc<Pixmap>>,
     /// The frame as drawn now, titlebar included.
     rect: Rect,
     /// The floating frame to restore to.
     normal: Rect,
     placement: Placement,
+    /// The placement it leaves full screen for.
+    unfullscreen: Placement,
     minimized: bool,
     buffer: Option<Pixmap>,
     /// How shown it is, from 0 hidden to 1 shown: it eases in when the
@@ -515,10 +521,10 @@ impl Window {
     }
 
     /// Whether the shell draws its frame; `false` when the app draws its
-    /// own.
+    /// own, or it is full screen.
     #[must_use]
-    pub const fn is_decorated(&self) -> bool {
-        self.decorated && !self.is_panel()
+    pub fn is_decorated(&self) -> bool {
+        self.decorated && !self.is_panel() && self.placement != Placement::Fullscreen
     }
 
     /// Whether it is the Quick Look panel, floating over the windows.
@@ -529,7 +535,7 @@ impl Window {
 
     /// How tall the shell's titlebar on it is: none when the app draws
     /// its own frame.
-    const fn titlebar_height(&self) -> i32 {
+    fn titlebar_height(&self) -> i32 {
         if self.is_decorated() {
             TITLEBAR_HEIGHT
         } else {
@@ -1749,9 +1755,9 @@ impl WindowManager {
     /// Returns whether one still runs.
     pub fn tick(&mut self, now: Instant) -> bool {
         let before = std::mem::replace(&mut self.now, now);
-        let (menu_rising, _) = self
-            .menu_rise
-            .tick(self.launcher_menu.is_some(), now, before);
+        let (menu_rising, menu_rose) =
+            self.menu_rise
+                .tick(self.launcher_menu.is_some(), now, before);
         let popovers = self.tick_popovers(now, before);
         let preview = self.tick_task_preview(now, before);
         let focused = self.focused();
@@ -1790,6 +1796,15 @@ impl WindowManager {
         }
         self.closing
             .retain(|(window, _)| window.shown.is_active(now));
+        // A damage edge across the taskbar's or the Start menu's rounded
+        // corners would draw them a shade off: one reached is redrawn whole.
+        let (bar, menu) = if moving.is_empty() {
+            (None, None)
+        } else {
+            let menu = self.drawn_launcher_menu().map(|(_, layout)| layout.card);
+            (self.taskbar_bar(), menu)
+        };
+        let (mut under_bar, mut under_menu) = (false, false);
         for rect in moving {
             let area = rect.outset(SHADOW_EXTENT);
             let area = Rect::new_clamped(
@@ -1799,6 +1814,8 @@ impl WindowManager {
                 area.height() + MINIMIZE_DROP,
             );
             self.damage.add(area);
+            under_bar |= bar.is_some_and(|bar| area.intersect(bar).is_some());
+            under_menu |= menu.is_some_and(|card| area.intersect(card).is_some());
         }
         let desktop = self.tick_desktop(now, before);
         self.tooltip.wake(now);
@@ -1824,8 +1841,17 @@ impl WindowManager {
                 window.shown.is_active(now) || window.bounds.is_some_and(|b| b.is_active(now))
             })
             || desktop;
-        if active || self.animating || taskbar_moved {
+        // The taskbar and the Start menu redraw for their own motion, and
+        // on the frame it ends, and where a window moves under them.
+        if taskbar
+            || taskbar_moved
+            || under_bar
+            || self.mark.is_active(now)
+            || self.mark.is_active(before)
+        {
             self.damage_taskbar();
+        }
+        if menu_rising || menu_rose || under_menu {
             self.damage_menu_card();
         }
         if self.launcher_menu.is_none() && !menu_rising {
@@ -1927,32 +1953,33 @@ impl WindowManager {
         fading
     }
 
-    /// A window's icon: that of its Start menu app, or else one from its
-    /// app id and title.
+    /// A window's icon: the one its app gave it, else that of its Start
+    /// menu app, or else one from its app id and title.
     #[must_use]
     pub fn window_icon(&self, window: &Window) -> AppIcon {
+        if let Some(icon) = &window.icon {
+            return AppIcon::Image(Arc::clone(icon));
+        }
         self.window_app(window).map_or_else(
             || AppIcon::for_window(&window.app_id, &window.title),
             AppIcon::for_app,
         )
     }
 
-    /// A window's Start menu app: the one its app id names, ignoring case,
-    /// or the browser when it names the browser's program.
+    /// A window's Start menu app, the one its app id names
+    /// ([`apps::app_for_window`]), or the browser when it names the
+    /// browser's program.
     fn window_app(&self, window: &Window) -> Option<&AppEntry> {
         let id = window.app_id.as_str();
         if id.is_empty() {
             return None;
         }
         let program = std::ffi::OsString::from(id.to_ascii_lowercase());
-        self.apps
-            .iter()
-            .find(|app| app.id.eq_ignore_ascii_case(id))
-            .or_else(|| {
-                self.apps
-                    .iter()
-                    .find(|app| app.is_browser && apps::is_browser(&program, &app.program))
-            })
+        apps::app_for_window(&self.apps, id).or_else(|| {
+            self.apps
+                .iter()
+                .find(|app| app.is_browser && apps::is_browser(&program, &app.program))
+        })
     }
 
     /// The apps matching the Start menu's search, in the menu's order:
@@ -2106,7 +2133,8 @@ impl WindowManager {
     }
 
     /// The taskbar, or `None` when it is hidden.
-    fn taskbar_bar(&self) -> Option<Rect> {
+    #[must_use]
+    pub fn taskbar_bar(&self) -> Option<Rect> {
         let y = match self.style.taskbar {
             _ if self.is_borderless() => return None,
             TaskbarPosition::Hidden => return None,
@@ -2248,9 +2276,11 @@ impl WindowManager {
             id,
             title: label(title),
             app_id: String::new(),
+            icon: None,
             rect: normal,
             normal,
             placement: Placement::Normal,
+            unfullscreen: Placement::Normal,
             minimized: false,
             buffer: None,
             // It eases in from the next tick; drawn without one, it is
@@ -2537,6 +2567,28 @@ impl WindowManager {
         self.reflow_taskbar(taskbar, previewed);
     }
 
+    /// Sets the icon a window's app gave it, or none, for its own.
+    pub fn set_window_icon(&mut self, id: WindowId, icon: Option<Arc<Pixmap>>) {
+        let Some(window) = self.windows.iter_mut().find(|window| window.id == id) else {
+            return;
+        };
+        if window.icon == icon {
+            return;
+        }
+        window.icon = icon;
+        let (rect, minimized) = (window.rect, window.minimized);
+        if !minimized && !self.is_borderless() {
+            self.damage.add(Rect::new_clamped(
+                rect.x(),
+                rect.y(),
+                rect.width(),
+                TITLEBAR_HEIGHT,
+            ));
+        }
+        self.damage_taskbar();
+        self.damage_window_previews();
+    }
+
     /// Sets a window's title.
     pub fn set_title(&mut self, id: WindowId, title: impl Into<String>) {
         let title = label(title);
@@ -2690,16 +2742,47 @@ impl WindowManager {
         }
     }
 
-    /// Maximizes or restores a window, as its app asked.
+    /// Maximizes or restores a window, as its app asked; a full-screen
+    /// one does so when it leaves full screen.
     pub fn set_maximized(&mut self, id: WindowId, maximized: bool) {
-        let Some(placement) = self.window(id).map(|window| window.placement) else {
+        let Some(index) = self.index(id) else {
             return;
         };
-        if maximized && placement != Placement::Maximized {
+        let window = &mut self.windows[index];
+        let placement = window.placement;
+        if placement == Placement::Fullscreen {
+            if maximized {
+                window.unfullscreen = Placement::Maximized;
+            } else if window.unfullscreen == Placement::Maximized {
+                window.unfullscreen = Placement::Normal;
+            }
+        } else if maximized && placement != Placement::Maximized {
             self.place(id, Placement::Maximized);
         } else if !maximized && placement == Placement::Maximized {
             self.place(id, Placement::Normal);
         }
+    }
+
+    /// Makes a window fill the screen, framed by nothing, or puts it back
+    /// where it was before, as its app asked.
+    pub fn set_fullscreen(&mut self, id: WindowId, fullscreen: bool) {
+        let Some(window) = self.window(id) else {
+            return;
+        };
+        if fullscreen && window.placement != Placement::Fullscreen {
+            self.place(id, Placement::Fullscreen);
+        } else if !fullscreen && window.placement == Placement::Fullscreen {
+            self.place(id, window.unfullscreen);
+        }
+    }
+
+    /// Whether the focused window is full screen, so it covers the
+    /// taskbar, which neither shows nor takes the pointer.
+    #[must_use]
+    pub fn taskbar_covered(&self) -> bool {
+        self.focused()
+            .and_then(|id| self.window(id))
+            .is_some_and(|window| window.placement == Placement::Fullscreen)
     }
 
     /// Whether a window's frame is being dragged to a new size.
@@ -2740,7 +2823,11 @@ impl WindowManager {
     /// it is released. `false`, changing nothing, in borderless chrome or
     /// for a window that isn't shown or is the Quick Look panel.
     pub fn begin_move(&mut self, id: WindowId) -> bool {
-        let Some(rect) = self.shown_window(id).map(|window| window.rect) else {
+        let Some(rect) = self
+            .shown_window(id)
+            .filter(|window| window.placement != Placement::Fullscreen)
+            .map(|window| window.rect)
+        else {
             return false;
         };
         self.raise(id);
@@ -2935,9 +3022,21 @@ impl WindowManager {
     /// puts the tooltip away; anything else lets the pointer rest on what
     /// it is over now, whose tooltip shows after a while.
     pub fn handle_input(&mut self, event: &InputEvent, now: Instant) -> Option<ShellAction> {
+        self.handle_input_with(event, now, &|_, _, _| true)
+    }
+
+    /// [`Self::handle_input`], asking `client_hit` whether a window's client
+    /// area accepts pointer input at a client-local point so transparent
+    /// regions let input pass through to windows or the desktop underneath.
+    pub fn handle_input_with(
+        &mut self,
+        event: &InputEvent,
+        now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         let action = match self.region_input(event) {
             ControlFlow::Break(action) => action,
-            ControlFlow::Continue(()) => self.dispatch_input(event, now),
+            ControlFlow::Continue(()) => self.dispatch_input(event, now, client_hit),
         };
         match event {
             InputEvent::PointerDown { .. }
@@ -2956,16 +3055,21 @@ impl WindowManager {
     }
 
     /// Hands `event` to what handles its kind.
-    fn dispatch_input(&mut self, event: &InputEvent, now: Instant) -> Option<ShellAction> {
+    fn dispatch_input(
+        &mut self,
+        event: &InputEvent,
+        now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         match event {
             InputEvent::PointerMove { x, y } => {
-                self.pointer_move(i32::from(*x), i32::from(*y), now)
+                self.pointer_move(i32::from(*x), i32::from(*y), now, client_hit)
             }
             InputEvent::PointerDown { x, y, button } => {
-                self.pointer_down(i32::from(*x), i32::from(*y), *button, now)
+                self.pointer_down(i32::from(*x), i32::from(*y), *button, now, client_hit)
             }
             InputEvent::PointerUp { x, y, button } => {
-                self.pointer_up(i32::from(*x), i32::from(*y), *button, now)
+                self.pointer_up(i32::from(*x), i32::from(*y), *button, now, client_hit)
             }
             InputEvent::Wheel {
                 x,
@@ -2973,13 +3077,25 @@ impl WindowManager {
                 dx,
                 dy,
                 continuous,
-            } => self.wheel(i32::from(*x), i32::from(*y), (*dx, *dy), *continuous),
-            InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym, now),
+            } => self.wheel(
+                i32::from(*x),
+                i32::from(*y),
+                (*dx, *dy),
+                *continuous,
+                client_hit,
+            ),
+            InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym, now, client_hit),
             InputEvent::KeyUp { code, .. } => self.key_up(code),
         }
     }
 
-    fn pointer_move(&mut self, x: i32, y: i32, now: Instant) -> Option<ShellAction> {
+    fn pointer_move(
+        &mut self,
+        x: i32,
+        y: i32,
+        now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         let pressed = (
             self.pressed_pill(),
             self.pressed_tile(),
@@ -3029,7 +3145,7 @@ impl WindowManager {
             }
             Some(Drag::Client { id, .. }) => self.pointer_action(id, x, y),
             None => {
-                let hit = self.hit_test(x, y);
+                let hit = self.hit_test_with(x, y, client_hit);
                 self.update_hover(hit);
                 // Nothing beneath the Properties card follows the pointer.
                 if self.desktop_properties().is_some() {
@@ -3097,6 +3213,7 @@ impl WindowManager {
         y: i32,
         button: MouseButton,
         now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
     ) -> Option<ShellAction> {
         self.pointer = (x, y);
         match &mut self.drag {
@@ -3108,7 +3225,7 @@ impl WindowManager {
             Some(_) => return None,
             None => {}
         }
-        let hit = self.hit_test(x, y);
+        let hit = self.hit_test_with(x, y, client_hit);
         if let Hit::Switcher(tile) = hit {
             self.press_switcher(tile, button);
             return None;
@@ -3231,6 +3348,7 @@ impl WindowManager {
         y: i32,
         button: MouseButton,
         now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
     ) -> Option<ShellAction> {
         self.pointer = (x, y);
         if let Some(Drag::Client { id, buttons }) = self.drag {
@@ -3243,7 +3361,7 @@ impl WindowManager {
             let action = self.pointer_action(id, x, y);
             if held == 0 {
                 self.drag = None;
-                let hit = self.hit_test(x, y);
+                let hit = self.hit_test_with(x, y, client_hit);
                 self.update_hover(hit);
             } else {
                 self.drag = Some(Drag::Client { id, buttons: held });
@@ -3262,7 +3380,7 @@ impl WindowManager {
         ) = self.drag
         {
             let action = self.drop_desktop(x, y, now);
-            let hit = self.hit_test(x, y);
+            let hit = self.hit_test_with(x, y, client_hit);
             self.update_hover(hit);
             return action;
         }
@@ -3329,7 +3447,7 @@ impl WindowManager {
                 }
             }
         };
-        let hit = self.hit_test(x, y);
+        let hit = self.hit_test_with(x, y, client_hit);
         self.update_hover(hit);
         action
     }
@@ -3344,6 +3462,7 @@ impl WindowManager {
         y: i32,
         (dx, dy): (i32, i32),
         continuous: bool,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
     ) -> Option<ShellAction> {
         if self.drag.is_none() {
             if self.context_menu().is_some() {
@@ -3352,7 +3471,7 @@ impl WindowManager {
                 }
                 return None;
             }
-            match self.hit_test(x, y) {
+            match self.hit_test_with(x, y, client_hit) {
                 Hit::Menu => {
                     let (_, step_y) = self.scroll_steps((dx, dy), continuous);
                     for _ in 0..step_y.unsigned_abs().min(MAX_SCROLL_STEPS) {
@@ -3382,7 +3501,7 @@ impl WindowManager {
                 _ => {}
             }
         }
-        self.forward_pointer(x, y)
+        self.forward_pointer(x, y, client_hit)
     }
 
     /// A wheel or touchpad over the Control Center's volume row nudges
@@ -3405,11 +3524,16 @@ impl WindowManager {
         }
     }
 
-    fn forward_pointer(&self, x: i32, y: i32) -> Option<ShellAction> {
+    fn forward_pointer(
+        &self,
+        x: i32,
+        y: i32,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         match self.drag {
             Some(Drag::Client { id, .. }) => self.pointer_action(id, x, y),
             Some(_) => None,
-            None => match self.hit_test(x, y) {
+            None => match self.hit_test_with(x, y, client_hit) {
                 Hit::Window(id, Part::Client) | Hit::Overlay(id) => self.pointer_action(id, x, y),
                 _ => None,
             },
@@ -3429,7 +3553,21 @@ impl WindowManager {
     /// the point in its client area: where something dropped there lands.
     #[must_use]
     pub fn client_at(&self, x: i32, y: i32) -> Option<(WindowId, i32, i32)> {
-        let (Hit::Window(id, Part::Client) | Hit::Overlay(id)) = self.hit_test(x, y) else {
+        self.client_at_with(x, y, &|_, _, _| true)
+    }
+
+    /// [`Self::client_at`], skipping windows whose client area rejects the
+    /// point according to `client_hit`.
+    #[must_use]
+    pub fn client_at_with(
+        &self,
+        x: i32,
+        y: i32,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<(WindowId, i32, i32)> {
+        let (Hit::Window(id, Part::Client) | Hit::Overlay(id)) =
+            self.hit_test_with(x, y, client_hit)
+        else {
             return None;
         };
         let client = self.drawn_client_area(id)?;
@@ -3445,7 +3583,13 @@ impl WindowManager {
         })
     }
 
-    fn key_down(&mut self, code: &str, keysym: u32, now: Instant) -> Option<ShellAction> {
+    fn key_down(
+        &mut self,
+        code: &str,
+        keysym: u32,
+        now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         self.modifiers.update(code, true);
         // Escape drops what a drag on the desktop carries, where it was;
         // it reaches no window while one is under way.
@@ -3463,7 +3607,7 @@ impl WindowManager {
             self.end_desktop_drag();
             self.drag = None;
             let (x, y) = self.pointer;
-            let hit = self.hit_test(x, y);
+            let hit = self.hit_test_with(x, y, client_hit);
             self.update_hover(hit);
             return None;
         }
@@ -3568,6 +3712,15 @@ impl WindowManager {
     // ---- Behaviors ---------------------------------------------------------
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
+        self.hit_test_with(x, y, &|_, _, _| true)
+    }
+
+    fn hit_test_with(
+        &self,
+        x: i32,
+        y: i32,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Hit {
         if self.switcher.is_some()
             && let Some((card, tiles)) = self.switcher_layout()
             && card.contains(x, y)
@@ -3603,8 +3756,10 @@ impl WindowManager {
         {
             return Hit::Overlay(overlay.id);
         }
-        if let Some(layout) = self.taskbar_layout()
-            && layout.bar.contains(x, y)
+        // Laid out only under the pointer: most moves cross the desktop.
+        if !self.taskbar_covered()
+            && self.taskbar_bar().is_some_and(|bar| bar.contains(x, y))
+            && let Some(layout) = self.taskbar_layout()
         {
             if layout.launcher.contains(x, y) {
                 return Hit::Launcher;
@@ -3627,6 +3782,19 @@ impl WindowManager {
         let windows: Vec<&Window> = self.visible_windows().collect();
         for window in windows.into_iter().rev() {
             if let Some(part) = self.window_part(window, x, y) {
+                if part == Part::Client {
+                    let client = self.drawn_client_rect(window);
+                    if !client_hit(window.id, x - client.x(), y - client.y()) {
+                        continue;
+                    }
+                } else if matches!(part, Part::Resize(_)) && !window.decorated {
+                    let client = self.drawn_client_rect(window);
+                    let cx = (x - client.x()).clamp(0, client.width().saturating_sub(1));
+                    let cy = (y - client.y()).clamp(0, client.height().saturating_sub(1));
+                    if !client_hit(window.id, cx, cy) {
+                        continue;
+                    }
+                }
                 return Hit::Window(window.id, part);
             }
         }
@@ -4460,6 +4628,9 @@ impl WindowManager {
         if window.placement == Placement::Normal {
             window.normal = window.rect;
         }
+        if placement == Placement::Fullscreen && window.placement != Placement::Fullscreen {
+            window.unfullscreen = window.placement;
+        }
         self.set_rect(index, rect, placement);
         let window = &mut self.windows[index];
         if glides && !window.minimized && drawn != rect {
@@ -4477,6 +4648,7 @@ impl WindowManager {
         match placement {
             Placement::Normal => normal,
             Placement::Maximized => work,
+            Placement::Fullscreen => Rect::new_clamped(0, 0, self.width, self.height),
             Placement::SnappedLeft => Rect::new_clamped(work.x(), work.y(), half, work.height()),
             Placement::SnappedRight => Rect::new_clamped(
                 work.x() + half,
@@ -5346,7 +5518,7 @@ mod tests {
         let mut desk = Desk::new(theme);
         desk.wm.set_apps(vec![
             AppEntry {
-                icon: Pixmap::new(4, 4).map(std::sync::Arc::new),
+                icon: Pixmap::new(4, 4).map(Arc::new),
                 icon_name: None,
                 ..entry("chromium", "Chromium", Some("Browse the web"), true)
             },
@@ -5438,11 +5610,11 @@ mod tests {
         let left = layout.launcher.right() + BAR.edge;
         let step = TASK_BUTTON + BAR.gap;
         assert_eq!(layout.pinned, [(0, button(left)), (1, button(left + step))]);
-        let first = left + 2 * step + TASK_GROUP_GAP;
+        let first = left + 2 * step;
         assert_eq!(
             layout.pills,
             [(doc, button(first)), (long, button(first + step))],
-            "as wide as each other, whatever their titles"
+            "as wide as each other, whatever their titles, one gap apart as the pinned are"
         );
 
         // A pinned app's window goes under its button: nothing moves.
@@ -5541,7 +5713,11 @@ mod tests {
         desk.wm.focus_window(first);
         assert!(desk.wm.tick(start), "focus moved: the marks glide");
         assert!(desk.wm.tick(start + MARK_GLIDE / 2));
-        let mark = |desk: &Desk, id| desk.wm.task_mark(Task::Windows(id)).0;
+        let mark = |desk: &Desk, id| {
+            desk.wm
+                .task_mark(&desk.wm.task_windows(Task::Windows(id)))
+                .0
+        };
         assert!(mark(&desk, first) > RESTING_MARK && mark(&desk, first) < ACTIVE_MARK);
         assert!(mark(&desk, second) > RESTING_MARK && mark(&desk, second) < ACTIVE_MARK);
         let start = start + Duration::from_secs(1);

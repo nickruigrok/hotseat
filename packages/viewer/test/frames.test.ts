@@ -97,6 +97,12 @@ const frames: Record<string, StreamFrame> = {
   },
   mode_without_reason: { actorId: "", mode: "human", type: "mode" },
   request_keyframe: { type: "request_keyframe" },
+  time_zone: {
+    name: "America/St_Johns",
+    offsetMinutes: -150,
+    type: "time_zone",
+  },
+  time_zone_unnamed: { name: "", offsetMinutes: 840, type: "time_zone" },
   resize: { type: "resize", viewport: { dpr: 2, height: 600, width: 800 } },
   tile: {
     height: 32,
@@ -241,6 +247,13 @@ describe(decodeFrame, () => {
       payload: bytes(0, 0, 0, 0, 0, 2, 0, 1, 0x61),
       tag: 0x12,
     },
+    { code: "truncated", payload: bytes(0, 0, 1), tag: 0x14 },
+    {
+      code: "invalid_value",
+      payload: bytes(0, 3, 0x2e, 0x2e, 0x2f, 0, 0),
+      tag: 0x14,
+    },
+    { code: "invalid_value", payload: bytes(0, 0, 0xfc, 0x7c), tag: 0x14 },
   ] as const)(
     "refuses malformed payload $payload of tag $tag",
     ({ tag, payload, code }) => {
@@ -327,6 +340,21 @@ describe(encodeFrame, () => {
             y: 0,
           })
         )
+      ).toBe("invalid_value");
+    }
+  });
+
+  it("refuses a time zone that is no zone's", () => {
+    for (const [name, offsetMinutes] of [
+      ["../etc/passwd", 0],
+      ["Europe//Amsterdam", 0],
+      ["Europe/Zürich", 0],
+      ["A".repeat(65), 0],
+      ["UTC", 841],
+      ["", -841],
+    ] as const) {
+      expect(
+        codeOf(() => encodeFrame({ name, offsetMinutes, type: "time_zone" }))
       ).toBe("invalid_value");
     }
   });

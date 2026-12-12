@@ -2829,6 +2829,85 @@ fn a_window_of_several_surfaces_shows_what_changed_with_its_subsurfaces_still_ov
 }
 
 #[test]
+fn a_subsurface_takes_the_pointer_only_inside_its_input_region() {
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let parent = open_red_window(&mut client);
+    let window = only_window(&seat);
+    let child = mapped_subsurface(
+        &mut client,
+        &parent,
+        (100, 100, &GREEN.repeat(100 * 100)),
+        1,
+        wl_output::Transform::Normal,
+    );
+    let qh = client.queue.handle();
+    // Where the pointer goes in at a point of the window, coming from far
+    // off it, so each point is entered anew.
+    let entered = |client: &mut Client, x: i32, y: i32| {
+        let (fx, fy) = at(&window, 300, 300);
+        seat.input(InputEvent::PointerMove { x: fx, y: fy });
+        let (x, y) = at(&window, x, y);
+        seat.input(InputEvent::PointerMove { x, y });
+        client.roundtrip();
+        client.app.entered.clone().expect("entered")
+    };
+    assert_eq!(entered(&mut client, 50, 50), child, "all of it by default");
+
+    // An empty region lets every press through to the window under it.
+    let empty = client.compositor.create_region(&qh, ());
+    child.set_input_region(Some(&empty));
+    child.commit();
+    client.roundtrip();
+    assert_eq!(entered(&mut client, 50, 50), parent);
+    let (x, y) = at(&window, 50, 50);
+    client.app.pointer.clear();
+    seat.input(InputEvent::PointerDown {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    client.roundtrip();
+    assert_eq!(client.app.entered.as_ref(), Some(&parent));
+    assert!(
+        client
+            .app
+            .pointer
+            .contains(&PointerEvent::Button(0x110, true)),
+        "{:?}",
+        client.app.pointer
+    );
+    seat.input(InputEvent::PointerUp {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+
+    // The left half, with a hole carved in it, takes the pointer; the rest
+    // passes it through.
+    let half = client.compositor.create_region(&qh, ());
+    half.add(0, 0, 50, 100);
+    half.subtract(10, 10, 10, 10);
+    child.set_input_region(Some(&half));
+    child.commit();
+    // Changed after it was set, the region changes no surface.
+    half.add(50, 0, 50, 100);
+    client.roundtrip();
+    assert_eq!(entered(&mut client, 25, 50), child);
+    assert_eq!(entered(&mut client, 75, 50), parent, "outside the region");
+    assert_eq!(entered(&mut client, 15, 15), parent, "in the hole");
+    assert_eq!(entered(&mut client, 150, 50), parent, "outside the surface");
+
+    // No region again: all of it.
+    child.set_input_region(None);
+    child.commit();
+    client.roundtrip();
+    assert_eq!(entered(&mut client, 75, 50), child);
+    assert_eq!(entered(&mut client, 15, 15), child);
+}
+
+#[test]
 fn a_scaled_buffer_is_drawn_and_pointed_at_in_surface_pixels() {
     const GREEN: [u8; 4] = [0, 255, 0, 255];
     let seat = Seat::start(Viewport::default());
@@ -3039,14 +3118,14 @@ fn a_2x_screen_takes_2x_buffers_and_streams_every_pixel_of_them() {
         (window.width, window.height),
         (
             u32::try_from(width).expect("w"),
-            u32::try_from(height + TITLEBAR_HEIGHT).expect("h")
+            u32::try_from(height).expect("h")
         ),
-        "windows are placed in screen pixels"
+        "windows are placed in screen pixels, unframed as the app asked for no decoration"
     );
 
     // A lossless tile, in the frame's pixels, shows both columns of every
     // screen pixel.
-    let (left, top) = (2 * (window.x + 20), 2 * (window.y + TITLEBAR_HEIGHT + 20));
+    let (left, top) = (2 * (window.x + 20), 2 * (window.y + 20));
     let stripe = [[0, 255, 0, 255], [255, 0, 0, 255]];
     assert_eq!(
         streamed(&seat, &[(left, top), (left + 1, top)], &stripe),
@@ -3061,7 +3140,7 @@ fn a_2x_screen_takes_2x_buffers_and_streams_every_pixel_of_them() {
     surface.damage_buffer(0, 0, 40, 40);
     surface.commit();
     client.roundtrip();
-    let corner = (2 * window.x + 39, 2 * (window.y + TITLEBAR_HEIGHT) + 39);
+    let corner = (2 * window.x + 39, 2 * window.y + 39);
     let shown = [[0, 0, 255, 255]];
     assert_eq!(streamed(&seat, &[corner], &shown), shown, "the far corner");
     drop((toplevel, xdg, surface));
@@ -4029,4 +4108,289 @@ fn ctrl_shift_4_over_an_app_switches_cursor_to_crosshair_immediately() {
     key(&seat, "Digit4", false);
     key(&seat, "ShiftLeft", false);
     key(&seat, "ControlLeft", false);
+}
+
+/// How many of the screen's pixels are pure green.
+fn green_pixels(seat: &Seat) -> usize {
+    let ActionData::Screenshot { data, .. } =
+        seat.with(|compositor| compositor.screenshot().expect("screenshot"))
+    else {
+        panic!("not a screenshot");
+    };
+    let (_, _, rgba) = decode_webp(&data);
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&pixel| pixel == [0, 255, 0, 255])
+        .count()
+}
+
+#[test]
+fn a_window_shows_the_icon_its_app_gives_it_until_it_takes_it_back() {
+    use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+
+    let seat = Seat::start(Viewport::default());
+    let mut client = Client::connect(&seat.socket);
+    let (surface, _xdg, toplevel) = open_red_toplevel(&mut client);
+    let qh = client.queue.handle();
+    let manager: XdgToplevelIconManagerV1 = client
+        .globals
+        .bind(&qh, 1..=1, ())
+        .expect("xdg_toplevel_icon_manager_v1");
+    client.roundtrip();
+    assert_eq!(client.app.asked_icon_sizes, Some(vec![24, 32, 48, 64]));
+    assert_eq!(green_pixels(&seat), 0);
+
+    // Its pixels in two sizes: the shell shows them once the window
+    // commits, on its titlebar and taskbar button.
+    let icon = manager.create_icon(&qh, ());
+    let small = client.buffer(16, 16, [0, 255, 0, 255]);
+    let large = client.buffer(64, 64, [0, 255, 0, 255]);
+    icon.add_buffer(&small, 1);
+    icon.add_buffer(&large, 1);
+    icon.set_name("no-such-icon-anywhere".to_owned());
+    manager.set_icon(&toplevel, Some(&icon));
+    icon.destroy();
+    client.roundtrip();
+    assert_eq!(green_pixels(&seat), 0, "not before the commit");
+    surface.commit();
+    client.roundtrip();
+    assert!(green_pixels(&seat) > 0);
+
+    // Taken back, the window shows its app's again.
+    manager.set_icon(&toplevel, None);
+    surface.commit();
+    client.roundtrip();
+    assert_eq!(green_pixels(&seat), 0);
+}
+
+#[test]
+fn an_icon_refuses_changes_once_given_and_buffers_that_arent_square() {
+    use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+
+    let seat = Seat::start(Viewport::default());
+    let bind = |client: &mut Client| -> XdgToplevelIconManagerV1 {
+        let qh = client.queue.handle();
+        client.globals.bind(&qh, 1..=1, ()).expect("manager")
+    };
+
+    let mut given = Client::connect(&seat.socket);
+    let (_surface, _xdg, toplevel) = open_red_toplevel(&mut given);
+    let manager = bind(&mut given);
+    let qh = given.queue.handle();
+    let icon = manager.create_icon(&qh, ());
+    icon.set_name("folder".to_owned());
+    manager.set_icon(&toplevel, Some(&icon));
+    icon.set_name("other".to_owned());
+    assert!(given.queue.roundtrip(&mut given.app).is_err());
+
+    let mut oblong = Client::connect(&seat.socket);
+    let manager = bind(&mut oblong);
+    let qh = oblong.queue.handle();
+    let icon = manager.create_icon(&qh, ());
+    let buffer = oblong.buffer(32, 16, [0, 255, 0, 255]);
+    icon.add_buffer(&buffer, 1);
+    assert!(oblong.queue.roundtrip(&mut oblong.app).is_err());
+
+    let mut bad_scale = Client::connect(&seat.socket);
+    let manager = bind(&mut bad_scale);
+    let qh = bad_scale.queue.handle();
+    let icon = manager.create_icon(&qh, ());
+    let buffer = bad_scale.buffer(24, 24, [0, 255, 0, 255]);
+    icon.add_buffer(&buffer, 0);
+    assert!(bad_scale.queue.roundtrip(&mut bad_scale.app).is_err());
+
+    let mut indivisible = Client::connect(&seat.socket);
+    let manager = bind(&mut indivisible);
+    let qh = indivisible.queue.handle();
+    let icon = manager.create_icon(&qh, ());
+    let buffer = indivisible.buffer(30, 30, [0, 255, 0, 255]);
+    icon.add_buffer(&buffer, 4);
+    assert!(indivisible.queue.roundtrip(&mut indivisible.app).is_err());
+
+    // Other apps carry on.
+    let mut other = Client::connect(&seat.socket);
+    open_red_window(&mut other);
+    assert_eq!(seat.with(|compositor| compositor.windows()).len(), 1);
+}
+
+#[test]
+fn deleting_or_trashing_desktop_icons_is_done_off_the_compositor_thread() {
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    let notes = home.0.join("Desktop/notes.md");
+    home.show(&seat);
+    let (jobs_out, jobs) = unbounded();
+    seat.with(move |compositor| {
+        compositor.set_desktop_jobs(Box::new(move |job| {
+            jobs_out.send(job).err().map(SendError::into_inner)
+        }));
+    });
+    let select_notes = || {
+        // The Trash, then `notes.md`, down the first column.
+        let (x, y) = desktop_icon(1);
+        let button = MouseButton::Left;
+        seat.input(InputEvent::PointerDown { x, y, button });
+        seat.input(InputEvent::PointerUp { x, y, button });
+    };
+
+    select_notes();
+    tap(&seat, "Delete");
+    let job = jobs.try_recv().expect("handed off");
+    assert!(notes.is_file(), "nothing moved on the compositor's thread");
+    let done = job.run();
+    assert!(!notes.exists());
+    assert!(home.0.join(".local/share/Trash/files/notes.md").is_file());
+    seat.with(move |compositor| compositor.finish_desktop_job(done));
+    assert_eq!(toast(&seat), None);
+
+    // Gone before its delete runs, the desktop says it couldn't.
+    std::fs::write(&notes, "again").expect("writes");
+    seat.with(Compositor::refresh_desktop);
+    select_notes();
+    chord(&seat, "ShiftLeft", "Delete");
+    let job = jobs.try_recv().expect("handed off");
+    assert!(notes.is_file());
+    std::fs::remove_file(&notes).expect("removes");
+    let done = job.run();
+    seat.with(move |compositor| compositor.finish_desktop_job(done));
+    assert!(
+        toast(&seat).is_some_and(|text| text.starts_with("Couldn't delete")),
+        "{:?}",
+        toast(&seat)
+    );
+}
+
+#[test]
+fn the_desktop_shows_when_a_file_changed_in_the_seats_time_zone() {
+    use hotseat_guest::time_zone::TimeZone;
+
+    let seat = Seat::start(Viewport::default());
+    let home = DesktopHome::new();
+    home.show(&seat);
+    // The minutes past midnight the Properties card of `notes.md`, the
+    // first icon after the Trash, says it changed at.
+    let modified_minutes = || {
+        let (x, y) = desktop_icon(1);
+        let button = MouseButton::Left;
+        seat.input(InputEvent::PointerDown { x, y, button });
+        seat.input(InputEvent::PointerUp { x, y, button });
+        chord(&seat, "AltLeft", "Enter");
+        let modified = seat
+            .with(|compositor| {
+                compositor
+                    .desktop_properties()
+                    .map(|card| card.modified.clone())
+            })
+            .expect("the card");
+        tap(&seat, "Escape");
+        let (_, time) = modified.rsplit_once(", ").expect("a date and a time");
+        let (hours, minutes) = time.split_once(':').expect("hours and minutes");
+        hours.parse::<i32>().expect("hours") * 60 + minutes.parse::<i32>().expect("minutes")
+    };
+
+    seat.with(|compositor| compositor.set_time_zone(TimeZone::load("", Some(0))));
+    let utc = modified_minutes();
+    seat.with(|compositor| compositor.set_time_zone(TimeZone::load("", Some(330))));
+    assert_eq!(modified_minutes(), (utc + 330) % (24 * 60));
+}
+
+#[test]
+fn wayland_fullscreen_covers_the_screen_and_restores_including_before_first_commit() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel::State as ToplevelState;
+
+    let viewport = Viewport::default();
+    let seat = Seat::start(viewport);
+    let mut client = Client::connect(&seat.socket);
+    let qh = client.queue.handle();
+    let surface = client.compositor.create_surface(&qh, ());
+    let xdg = client.wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg.get_toplevel(&qh, ());
+    // Request full screen before the initial commit.
+    toplevel.set_fullscreen(None);
+    surface.commit();
+    client.roundtrip();
+
+    let buffer = client.buffer(320, 200, [20, 40, 200, 255]);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    client.roundtrip();
+
+    let windows = seat.with(|compositor| compositor.windows());
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].x, 0);
+    assert_eq!(windows[0].y, 0);
+    assert_eq!(windows[0].width, u32::from(viewport.width));
+    assert_eq!(windows[0].height, u32::from(viewport.height));
+    assert!(
+        client
+            .app
+            .states
+            .contains(&(ToplevelState::Fullscreen as u32))
+    );
+
+    // Unsetting full screen returns the window to normal placement.
+    toplevel.unset_fullscreen();
+    client.roundtrip();
+    let restored = seat.with(|compositor| compositor.windows());
+    assert_eq!(restored.len(), 1);
+    assert!(restored[0].height < u32::from(viewport.height));
+    assert!(
+        !client
+            .app
+            .states
+            .contains(&(ToplevelState::Fullscreen as u32))
+    );
+}
+
+#[test]
+fn transparent_toplevel_passes_clicks_through_to_window_underneath() {
+    let seat = Seat::start(Viewport::default());
+    let mut bottom = Client::connect(&seat.socket);
+    open_red_window(&mut bottom);
+    let bottom_info = seat.with(|compositor| compositor.windows()).remove(0);
+
+    let mut top = Client::connect(&seat.socket);
+    let (surface, _xdg, _toplevel) = open_red_toplevel(&mut top);
+    // Give the top window an empty input region so clicks pass through it.
+    let qh = top.queue.handle();
+    let empty = top.compositor.create_region(&qh, ());
+    surface.set_input_region(Some(&empty));
+    surface.commit();
+    top.roundtrip();
+
+    // Move top window directly over bottom window's client area.
+    let windows = seat.with(|compositor| compositor.windows());
+    assert_eq!(windows.len(), 2);
+    let top_info = windows
+        .iter()
+        .find(|w| w.id != bottom_info.id)
+        .expect("top");
+    let overlap_x = u16::try_from(bottom_info.x.max(top_info.x) + 30).expect("x");
+    let overlap_y = u16::try_from(bottom_info.y.max(top_info.y) + 50).expect("y");
+    let before = bottom.app.button_serial;
+    seat.input(InputEvent::PointerMove {
+        x: overlap_x,
+        y: overlap_y,
+    });
+    seat.input(InputEvent::PointerDown {
+        x: overlap_x,
+        y: overlap_y,
+        button: MouseButton::Left,
+    });
+    seat.input(InputEvent::PointerUp {
+        x: overlap_x,
+        y: overlap_y,
+        button: MouseButton::Left,
+    });
+    bottom.roundtrip();
+    top.roundtrip();
+    assert!(
+        bottom.app.button_serial > before,
+        "bottom window should receive click through transparent top window"
+    );
+    assert_eq!(
+        top.app.button_serial, 0,
+        "transparent top window must not receive clicks outside its input region"
+    );
 }

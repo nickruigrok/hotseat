@@ -107,6 +107,18 @@ pub enum HostMessage {
         /// What to do.
         action: ControlAction,
     },
+    /// Shows the Seat's time in a time zone: the host's at boot, then the
+    /// person's whose viewer says its own.
+    SetTimeZone {
+        /// Its IANA name, such as `Europe/Amsterdam`
+        /// ([`crate::is_time_zone_name`]), or empty when unknown.
+        name: String,
+        /// Its offset from UTC now, in minutes east, when the sender knows
+        /// it ([`crate::is_time_zone_offset`]): the Seat's time when it
+        /// has no rules for `name`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_minutes: Option<i16>,
+    },
     /// Send the whole screen and the cursor again, for a viewer that joined
     /// the stream, or fell behind it, after the guest's first frames.
     Refresh,
@@ -521,6 +533,14 @@ mod tests {
             HostMessage::Action {
                 id: 7,
                 action: ControlAction::Windows,
+            },
+            HostMessage::SetTimeZone {
+                name: "Europe/Amsterdam".to_owned(),
+                offset_minutes: Some(60),
+            },
+            HostMessage::SetTimeZone {
+                name: "Asia/Kolkata".to_owned(),
+                offset_minutes: None,
             },
             HostMessage::Refresh,
             HostMessage::Shutdown,

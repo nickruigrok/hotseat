@@ -22,9 +22,9 @@ use super::desktop::{Choices, MenuCommand, MenuLine, MenuTarget, Submenu};
 use super::task_preview::PreviewBefore;
 use super::{
     ACTIVE_MARK, BAR, CLOCK_WIDTH, Drag, Hit, Hover, PILL_GLIDE, PILL_SETTLE, Placement,
-    RESTING_MARK, SHOW_DESKTOP_GAP, SHOW_DESKTOP_WIDTH, ShellAction, TASK_BUTTON, TASK_GROUP_GAP,
-    TASK_REFLOW, Task, TaskGlide, TaskbarLayout, ToastKind, Window, WindowId, WindowManager,
-    dragged_pill, item_y,
+    RESTING_MARK, SHOW_DESKTOP_GAP, SHOW_DESKTOP_WIDTH, ShellAction, TASK_BUTTON, TASK_REFLOW,
+    Task, TaskGlide, TaskbarLayout, ToastKind, Window, WindowId, WindowManager, dragged_pill,
+    item_y,
 };
 use crate::apps::AppEntry;
 use crate::damage::Rect;
@@ -63,9 +63,25 @@ enum GroupKey {
 /// The windows under each app's button, in the taskbar's order: each
 /// pinned app's, by its place among the pinned apps, and the groups of
 /// the apps not pinned, in the order of their first windows.
-struct TaskWindows {
+pub(in crate::shell) struct TaskWindows {
     pinned: Vec<Vec<WindowId>>,
     groups: Vec<Vec<WindowId>>,
+}
+
+impl TaskWindows {
+    /// The windows under `task`'s button, in the taskbar's order: empty for
+    /// a pinned app not running.
+    pub(in crate::shell) fn for_task(&self, task: Task) -> &[WindowId] {
+        match task {
+            Task::Pinned(index) => self.pinned.get(index).map(Vec::as_slice),
+            Task::Windows(id) => self
+                .groups
+                .iter()
+                .find(|group| group.first() == Some(&id))
+                .map(Vec::as_slice),
+        }
+        .unwrap_or(&[])
+    }
 }
 
 /// Lights easing in on one key and out on the others, such as the
@@ -160,8 +176,9 @@ impl WindowManager {
     }
 
     /// The taskbar's parts, or `None` when it is hidden: the launcher at
-    /// the left, then the pinned apps' buttons, anchored, then after a gap
-    /// the running apps not pinned, and the tray at the right. Every
+    /// the left, then the pinned apps' buttons, anchored, then the running
+    /// apps not pinned, every button the bar's gap apart, and the tray at
+    /// the right. Every
     /// running app keeps its button while there is room; the pinned apps
     /// not running take what is left, in their order. Past what fits, the
     /// last running apps are left out. Hit testing and drawing both use
@@ -177,15 +194,10 @@ impl WindowManager {
         let tasks = self.task_windows_all();
         let fits = |pinned: usize, groups: usize| {
             let count = i32::try_from(pinned + groups).unwrap_or(i32::MAX);
-            let gap = if pinned > 0 && groups > 0 {
-                TASK_GROUP_GAP
-            } else {
-                0
-            };
             count == 0
                 || count
                     .saturating_mul(TASK_BUTTON + BAR.gap)
-                    .saturating_add(gap - BAR.gap)
+                    .saturating_sub(BAR.gap)
                     <= right - left
         };
         let installed: Vec<usize> = (0..self.pinned_apps.len())
@@ -215,14 +227,6 @@ impl WindowManager {
         };
         let pinned: Vec<(usize, Rect)> =
             pinned.map_while(|index| Some((index, place()?))).collect();
-        if !pinned.is_empty() {
-            x += TASK_GROUP_GAP;
-        }
-        let mut place = || {
-            let rect = Rect::new_clamped(x, y, TASK_BUTTON, BAR.item);
-            x += TASK_BUTTON + BAR.gap;
-            (rect.right() <= right).then_some(rect)
-        };
         let pills: Vec<(WindowId, Rect)> = tasks
             .groups
             .iter()
@@ -303,7 +307,7 @@ impl WindowManager {
     }
 
     /// The windows under each app's button.
-    fn task_windows_all(&self) -> TaskWindows {
+    pub(in crate::shell) fn task_windows_all(&self) -> TaskWindows {
         let mut pinned = vec![Vec::new(); self.pinned_apps.len()];
         let mut groups: Vec<(GroupKey, Vec<WindowId>)> = Vec::new();
         for window in self.taskbar_order.iter().filter_map(|&id| self.window(id)) {
@@ -356,13 +360,13 @@ impl WindowManager {
         })
     }
 
-    /// `task`'s mark under its button now: its width, and how much of the
-    /// accent it takes, from 0 to 1. The focused app's is wide in the
+    /// The mark under the button of `windows`, a task's
+    /// ([`WindowManager::task_windows`]), now: its width, and how much of
+    /// the accent it takes, from 0 to 1. The focused app's is wide in the
     /// accent, a running one's narrow, one not running's gone; when focus
     /// moves between apps, the two apps' marks glide between the two.
     #[must_use]
-    pub fn task_mark(&self, task: Task) -> (f32, f32) {
-        let windows = self.task_windows(task);
+    pub fn task_mark(&self, windows: &[WindowId]) -> (f32, f32) {
         if windows.is_empty() {
             return (0.0, 0.0);
         }

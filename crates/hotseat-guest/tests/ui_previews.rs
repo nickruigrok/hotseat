@@ -734,6 +734,45 @@ fn taskbar_window_menu(scheme: ColorScheme) -> Pixmap {
     render_all(&wm)
 }
 
+/// The taskbar's buttons side by side at 2x, cut to them: Chromium pinned
+/// and focused in its one window, Terminal pinned with two windows, GIMP
+/// pinned with one it doesn't focus, Inkscape pinned and not running, and
+/// Files running unpinned, all the same gap apart.
+fn taskbar_tasks(scheme: ColorScheme) -> Pixmap {
+    const SCALE: i32 = 2;
+    let mut wm = taskbar_desk(scheme);
+    for (title, app_id) in [
+        ("~ - Terminal", "foot"),
+        ("~/src - Terminal", "foot"),
+        ("Untitled - GIMP", "gimp"),
+    ] {
+        let id = wm.add_window(title);
+        wm.set_app_id(id, app_id);
+    }
+    let chromium = wm.task_windows(Task::Pinned(0));
+    assert!(wm.focus_window(chromium[0]), "Chromium's window focused");
+    assert_eq!(wm.task_windows(Task::Pinned(1)).len(), 2, "two terminals");
+    assert_eq!(wm.task_windows(Task::Pinned(3)), Vec::new(), "Inkscape");
+    let layout = wm.taskbar_layout().expect("taskbar");
+    assert_eq!((layout.pinned.len(), layout.pills.len()), (4, 1));
+    let (_, first) = layout.pinned[0];
+    let (_, last) = layout.pills[0];
+    wm.finish_animations();
+    let mut renderer = ShellRenderer::with_text(&wm, text()).expect("renderer");
+    renderer.set_scale(SCALE);
+    renderer.render(&wm, &[Rect::new_clamped(0, 0, 1280, 800)]);
+    let bar = wm.taskbar_bar().expect("the taskbar");
+    let margin = 24;
+    let strip = tiny_skia::IntRect::from_xywh(
+        (first.x() - margin) * SCALE,
+        bar.y() * SCALE,
+        u32::try_from((last.right() - first.x() + 2 * margin) * SCALE).expect("width"),
+        u32::try_from(bar.height() * SCALE).expect("height"),
+    )
+    .expect("a strip");
+    renderer.frame().clone_rect(strip).expect("on the screen")
+}
+
 /// The empty taskbar right-clicked, the pointer on `Taskbar position`
 /// with its submenu open.
 fn taskbar_menu(scheme: ColorScheme) -> Pixmap {
@@ -1487,6 +1526,7 @@ fn shell_previews(scheme: ColorScheme, name: &str) -> Vec<(String, Pixmap)> {
             taskbar_window_menu(scheme),
         ),
         (format!("taskbar-menu-{name}.png"), taskbar_menu(scheme)),
+        (format!("taskbar-tasks-{name}.png"), taskbar_tasks(scheme)),
         (
             format!("taskbar-tooltip-toast-{name}.png"),
             taskbar_tooltip_toast(scheme),

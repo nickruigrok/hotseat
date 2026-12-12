@@ -389,7 +389,7 @@ describe(HotseatViewer, () => {
     viewer.sendClipboard("héllo");
     viewer.sendClipboard("<b>hi</b>", "text/html");
 
-    expect(socket.sent.map((frame) => decodeFrame(frame).frame)).toStrictEqual([
+    expect(sentFrames(socket)).toStrictEqual([
       {
         data: new TextEncoder().encode("héllo"),
         mime: "text/plain;charset=utf-8",
@@ -408,11 +408,23 @@ describe(HotseatViewer, () => {
     viewer.takeOver();
     viewer.handBack({ note: "MFA completed" });
 
-    expect(socket.sent.map((frame) => decodeFrame(frame).frame)).toStrictEqual([
+    expect(sentFrames(socket)).toStrictEqual([
       { actorId: "", mode: "human", type: "mode" },
       { actorId: "", mode: "agent", reason: "MFA completed", type: "mode" },
     ]);
     expect(viewer.state.mode).toBe(INITIAL_VIEWER_STATE.mode);
+  });
+
+  it("says the person's time zone as it connects", () => {
+    const { socket } = connected();
+    const { timeZone } = new Intl.DateTimeFormat().resolvedOptions();
+    expect(socket.sent.map((frame) => decodeFrame(frame).frame)).toStrictEqual([
+      {
+        name: timeZone,
+        offsetMinutes: -new Date().getTimezoneOffset() || 0,
+        type: "time_zone",
+      },
+    ]);
   });
 
   it("sends nothing before the socket opens", () => {

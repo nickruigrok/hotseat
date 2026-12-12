@@ -25,6 +25,10 @@ export class Reader {
     return this.#view.getUint16(this.#take(2));
   }
 
+  i16(): number {
+    return this.#view.getInt16(this.#take(2));
+  }
+
   u32(): number {
     return this.#view.getUint32(this.#take(4));
   }

@@ -1,7 +1,8 @@
 //! `xdg_wm_base`: app windows (toplevels), menus and dropdowns (popups),
-//! and decorations: the shell draws each window's titlebar, unless its app
-//! asks to draw its own frame, which the shell then moves and resizes when
-//! the app asks.
+//! and decorations. As `xdg-decoration` says, an app that never asks draws
+//! its own frame, which the shell moves and resizes when the app asks; the
+//! shell draws the titlebar of one that asks for a decoration, unless it
+//! asks for its own frame.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -22,9 +23,9 @@ use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
 
-use super::{Popup, Role, State, Surface, Toplevel, Xdg, XdgKind};
+use super::{Change, Popup, Role, State, Surface, Toplevel, Xdg, XdgKind};
 use crate::damage::Rect;
-use crate::shell::{Horizontal, Placement, ResizeEdges, Vertical};
+use crate::shell::{Horizontal, Placement, ResizeEdges, Vertical, WindowManager};
 
 pub(super) fn create_globals(dh: &DisplayHandle) {
     dh.create_global::<State, XdgWmBase, ()>(6, ());
@@ -53,6 +54,7 @@ pub(super) fn toplevel_states(
     }
     match placement {
         Placement::Maximized => states.push(xdg_toplevel::State::Maximized),
+        Placement::Fullscreen => states.push(xdg_toplevel::State::Fullscreen),
         Placement::SnappedLeft | Placement::SnappedRight if version >= 2 => {
             states.push(xdg_toplevel::State::TiledTop);
             states.push(xdg_toplevel::State::TiledBottom);
@@ -71,8 +73,8 @@ pub(super) fn toplevel_states(
 }
 
 /// What the shell does with a toplevel's requests, as `wm_capabilities`
-/// carries them (version 5): maximizing, full screen (shown maximized) and
-/// minimizing; it has no window menu.
+/// carries them (version 5): maximizing, full screen and minimizing; it
+/// has no window menu.
 pub(super) fn wm_capabilities() -> Vec<u8> {
     [
         xdg_toplevel::WmCapabilities::Maximize,
@@ -107,9 +109,13 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             );
         }
         XdgKind::Toplevel(toplevel) => {
+            if toplevel.latch_icon(&mut state.wm) {
+                state.wm_has_damage = true;
+            }
             if detached {
                 toplevel.pending_min_size = (0, 0);
                 toplevel.pending_max_size = (0, 0);
+                toplevel.pending_fullscreen = false;
                 if let Some(window) = toplevel.window.take() {
                     toplevel.configured = None;
                     xdg.initial_commit = false;
@@ -136,6 +142,8 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             }
             let title = toplevel.title.clone();
             let app_id = toplevel.app_id.clone();
+            let icon = toplevel.icon.clone();
+            let pending_fullscreen = toplevel.pending_fullscreen;
             let decorated =
                 toplevel.decoration_mode == zxdg_toplevel_decoration_v1::Mode::ServerSide;
             let surface = surface.clone();
@@ -146,27 +154,19 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             let window = state.wm.add_window(title);
             state.wm.set_app_id(window, &app_id);
             state.wm.set_decorated(window, decorated);
+            state.wm.set_window_icon(window, icon);
             if min_size != (0, 0) || max_size != (0, 0) {
                 state.wm.set_size_limits(window, min_size, max_size);
             }
+            if pending_fullscreen {
+                state.wm.set_fullscreen(window, true);
+            }
             state.wm_has_damage = true;
             state.windows.insert(window, id.clone());
-            if let Some(Surface {
-                role:
-                    Role::Xdg(Xdg {
-                        kind: XdgKind::Toplevel(toplevel),
-                        ..
-                    }),
-                ..
-            }) = state.surfaces.get_mut(id)
-            {
+            if let Some(toplevel) = state.toplevel_mut(&surface) {
                 toplevel.window = Some(window);
             }
-            for output in &state.outputs {
-                if output.id().same_client_as(&surface.id()) {
-                    surface.enter(output);
-                }
-            }
+            super::protocol::enter_outputs(&state.outputs, &surface);
             super::protocol::send_preferred_scale(&surface, state.scale());
         }
         XdgKind::Popup(popup) => {
@@ -176,17 +176,47 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
                     .resource
                     .configure(rect.x(), rect.y(), rect.width(), rect.height());
                 xdg.resource.configure(serial);
-                for output in &state.outputs {
-                    if output.id().same_client_as(&surface.id()) {
-                        surface.enter(output);
-                    }
-                }
+                super::protocol::enter_outputs(&state.outputs, surface);
             }
             if detached {
                 xdg.initial_commit = false;
                 xdg.acked = false;
             }
         }
+    }
+}
+
+impl Toplevel {
+    fn new(resource: XdgToplevel) -> Self {
+        Self {
+            resource,
+            window: None,
+            title: String::new(),
+            app_id: String::new(),
+            configured: None,
+            decoration: None,
+            // Its own frame until it asks for a decoration.
+            decoration_mode: zxdg_toplevel_decoration_v1::Mode::ClientSide,
+            pending_min_size: (0, 0),
+            pending_max_size: (0, 0),
+            pending_icon: None,
+            icon: None,
+            pending_fullscreen: false,
+        }
+    }
+
+    /// Latches a new icon of its own, and shows it on its window; returns
+    /// whether it has one to show it on.
+    fn latch_icon(&mut self, wm: &mut WindowManager) -> bool {
+        let Some(Change(icon)) = self.pending_icon.take() else {
+            return false;
+        };
+        self.icon = icon;
+        let Some(window) = self.window else {
+            return false;
+        };
+        wm.set_window_icon(window, self.icon.clone());
+        true
     }
 }
 
@@ -342,7 +372,7 @@ impl State {
         }
     }
 
-    fn toplevel_mut(&mut self, surface: &WlSurface) -> Option<&mut Toplevel> {
+    pub(super) fn toplevel_mut(&mut self, surface: &WlSurface) -> Option<&mut Toplevel> {
         match self.xdg_mut(surface).map(|xdg| &mut xdg.kind) {
             Some(XdgKind::Toplevel(toplevel)) => Some(toplevel),
             _ => None,
@@ -495,17 +525,7 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
                     return;
                 }
                 let toplevel = data_init.init(id, surface.clone());
-                xdg.kind = XdgKind::Toplevel(Box::new(Toplevel {
-                    resource: toplevel,
-                    window: None,
-                    title: String::new(),
-                    app_id: String::new(),
-                    configured: None,
-                    decoration: None,
-                    decoration_mode: zxdg_toplevel_decoration_v1::Mode::ServerSide,
-                    pending_min_size: (0, 0),
-                    pending_max_size: (0, 0),
-                }));
+                xdg.kind = XdgKind::Toplevel(Box::new(Toplevel::new(toplevel)));
             }
             xdg_surface::Request::GetPopup {
                 id,
@@ -650,15 +670,20 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
                     state.wm_has_damage = true;
                 }
             }
-            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::SetFullscreen { .. } => {
+            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized => {
                 if let Some(window) = window {
-                    state.wm.set_maximized(window, true);
+                    let maximized = matches!(request, xdg_toplevel::Request::SetMaximized);
+                    state.wm.set_maximized(window, maximized);
                     state.wm_has_damage = true;
                 }
             }
-            xdg_toplevel::Request::UnsetMaximized | xdg_toplevel::Request::UnsetFullscreen => {
+            // The one output is the screen, whichever the app names.
+            xdg_toplevel::Request::SetFullscreen { .. }
+            | xdg_toplevel::Request::UnsetFullscreen => {
+                let fullscreen = matches!(request, xdg_toplevel::Request::SetFullscreen { .. });
+                toplevel.pending_fullscreen = fullscreen;
                 if let Some(window) = window {
-                    state.wm.set_maximized(window, false);
+                    state.wm.set_fullscreen(window, fullscreen);
                     state.wm_has_damage = true;
                 }
             }
@@ -907,16 +932,25 @@ impl Dispatch<ZxdgToplevelDecorationV1, WlSurface> for State {
         }
     }
 
+    /// Without its decoration, the app draws its own frame again.
     fn destroyed(
         state: &mut Self,
         _client: ClientId,
         resource: &ZxdgToplevelDecorationV1,
         surface: &WlSurface,
     ) {
-        if let Some(toplevel) = state.toplevel_mut(surface)
-            && toplevel.decoration.as_ref() == Some(resource)
-        {
-            toplevel.decoration = None;
+        let Some(toplevel) = state.toplevel_mut(surface) else {
+            return;
+        };
+        if toplevel.decoration.as_ref() != Some(resource) {
+            return;
+        }
+        toplevel.decoration = None;
+        toplevel.decoration_mode = zxdg_toplevel_decoration_v1::Mode::ClientSide;
+        toplevel.configured = None;
+        if let Some(window) = toplevel.window {
+            state.wm.set_decorated(window, false);
+            state.wm_has_damage = true;
         }
     }
 }

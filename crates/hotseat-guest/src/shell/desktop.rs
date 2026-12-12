@@ -33,6 +33,7 @@ use crate::files::{self, FilesRoot};
 use crate::files_app::{Kind, MAX_NAME_ATTEMPTS, Properties, UNTITLED, label, nth_name};
 use crate::init::SeatUser;
 use crate::shell_ipc;
+use crate::time_zone::TimeZone;
 use crate::trash::{self, MAX_DEPTH, children, remove_at};
 use crate::ui::icons::Glyph;
 
@@ -359,15 +360,16 @@ impl DesktopDir {
     }
 
     /// What the Properties card shows of the icon `name`, read from the
-    /// folder without following it when it is a link.
+    /// folder without following it when it is a link, with when it changed
+    /// on `zone`'s clocks.
     ///
     /// # Errors
     ///
     /// `InvalidInput` for a name that isn't one plain segment, or why it
     /// couldn't be read.
-    pub fn properties(&self, name: &str) -> io::Result<Properties> {
+    pub fn properties(&self, name: &str, zone: &TimeZone) -> io::Result<Properties> {
         let name = plain_name(name)?;
-        Properties::read(self.open(false)?, OsStr::new(name), &self.dir)
+        Properties::read(self.open(false)?, OsStr::new(name), &self.dir, zone)
     }
 
     /// Where the icons sat when last arranged, and the apps pinned to the
@@ -1523,7 +1525,9 @@ mod tests {
         let location = home.desktop().to_string_lossy().into_owned();
 
         assert_eq!(
-            desktop.properties("notes.md").expect("read"),
+            desktop
+                .properties("notes.md", &TimeZone::default())
+                .expect("read"),
             Properties {
                 name: "notes.md".to_owned(),
                 kind: "MD document".to_owned(),
@@ -1533,17 +1537,25 @@ mod tests {
                 permissions: "rwxr-xr-x".to_owned(),
             }
         );
-        let folder = desktop.properties("Projects").expect("read");
+        let folder = desktop
+            .properties("Projects", &TimeZone::default())
+            .expect("read");
         assert_eq!(
             (folder.kind.as_str(), folder.size.as_str()),
             ("Folder", "3 items")
         );
         assert_eq!(folder.permissions, "rwxr-x---");
         assert_eq!(folder.location, location);
-        let link = desktop.properties("out").expect("read");
+        let link = desktop
+            .properties("out", &TimeZone::default())
+            .expect("read");
         assert_eq!(link.kind, "Link", "the link itself, not the folder");
-        assert!(desktop.properties("missing").is_err());
-        assert!(desktop.properties("../outside").is_err());
+        assert!(desktop.properties("missing", &TimeZone::default()).is_err());
+        assert!(
+            desktop
+                .properties("../outside", &TimeZone::default())
+                .is_err()
+        );
     }
 
     #[test]

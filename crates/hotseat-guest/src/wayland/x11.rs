@@ -20,6 +20,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tiny_skia::Pixmap;
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Client, Resource};
@@ -48,12 +49,13 @@ pub(crate) enum X11Request {
     NetState {
         window: u32,
         maximized: bool,
+        fullscreen: bool,
         hidden: bool,
     },
 }
 
 /// A window's properties, as read when it asks to be shown.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct X11Properties {
     /// `_NET_WM_NAME`, or `WM_NAME`.
     pub(crate) title: String,
@@ -61,8 +63,37 @@ pub(crate) struct X11Properties {
     pub(crate) app_id: String,
     /// Whether `WM_PROTOCOLS` lists `WM_DELETE_WINDOW`.
     pub(crate) delete: bool,
-    /// Whether `_NET_WM_WINDOW_TYPE` makes it a menu or a tooltip.
-    pub(crate) popup: bool,
+    /// What `_NET_WM_WINDOW_TYPE` makes it.
+    pub(crate) window_type: X11WindowType,
+    /// Whether `_NET_WM_STATE` asks for it full screen.
+    pub(crate) fullscreen: bool,
+    /// Whether the shell frames it: not when `_MOTIF_WM_HINTS` says its
+    /// app draws its own frame.
+    pub(crate) decorated: bool,
+    /// Its own icon, from `_NET_WM_ICON`.
+    pub(crate) icon: Option<Arc<Pixmap>>,
+}
+
+impl Default for X11Properties {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            app_id: String::new(),
+            delete: false,
+            window_type: X11WindowType::Normal,
+            fullscreen: false,
+            decorated: true,
+            icon: None,
+        }
+    }
+}
+
+/// What an X11 window's `_NET_WM_WINDOW_TYPE` makes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum X11WindowType {
+    Normal,
+    /// A menu or a tooltip.
+    Popup,
 }
 
 /// How an X11 window shows.
@@ -90,9 +121,8 @@ struct X11Window {
     mapped: bool,
     /// Where the X server has it, in screen coordinates.
     rect: Rect,
-    title: String,
-    app_id: String,
-    delete: bool,
+    /// As read when it asked to be shown, and kept up to date since.
+    properties: X11Properties,
     /// The Xwayland client's surface id, from `WL_SURFACE_ID`.
     surface_id: Option<u32>,
     surface: Option<ObjectId>,
@@ -102,8 +132,8 @@ struct X11Window {
     shown: Option<WindowId>,
     /// The frame's client area last sent to the X server.
     configured: Option<Rect>,
-    /// `_NET_WM_STATE` last sent: maximized, hidden.
-    net_state: Option<(bool, bool)>,
+    /// `_NET_WM_STATE` last sent: maximized, full screen, hidden.
+    net_state: Option<(bool, bool, bool)>,
 }
 
 /// Every X11 window of the running Xwayland.
@@ -203,9 +233,7 @@ impl State {
                 },
                 mapped: false,
                 rect: bounded(rect),
-                title: String::new(),
-                app_id: String::new(),
-                delete: false,
+                properties: X11Properties::default(),
                 surface_id: None,
                 surface: None,
                 shown: None,
@@ -238,15 +266,13 @@ impl State {
         // The window type is read again at each map: one that was a menu
         // may come back as a normal window.
         if entry.kind != X11Kind::OverrideRedirect {
-            entry.kind = if properties.popup {
+            entry.kind = if properties.window_type == X11WindowType::Popup {
                 X11Kind::Menu
             } else {
                 X11Kind::Managed
             };
         }
-        entry.title = properties.title;
-        entry.app_id = properties.app_id;
-        entry.delete = properties.delete;
+        entry.properties = properties;
         entry.mapped = true;
         self.x11_try_show(window);
     }
@@ -271,7 +297,7 @@ impl State {
         let Some(entry) = self.x11.windows.get_mut(&window) else {
             return;
         };
-        entry.title.clone_from(&title);
+        entry.properties.title.clone_from(&title);
         if let Some(id) = entry.shown.filter(|_| !entry.kind.unframed()) {
             self.wm.set_title(id, title);
             self.wm_has_damage = true;
@@ -286,12 +312,36 @@ impl State {
             self.wm.set_app_id(id, &app_id);
             self.wm_has_damage = true;
         }
-        entry.app_id = app_id;
+        entry.properties.app_id = app_id;
+    }
+
+    /// Whether the shell frames a window, as its `_MOTIF_WM_HINTS` say.
+    pub(crate) fn x11_set_decorated(&mut self, window: u32, decorated: bool) {
+        let Some(entry) = self.x11.windows.get_mut(&window) else {
+            return;
+        };
+        entry.properties.decorated = decorated;
+        if let Some(id) = entry.shown.filter(|_| !entry.kind.unframed()) {
+            self.wm.set_decorated(id, decorated);
+            self.wm_has_damage = true;
+        }
+    }
+
+    /// A window's own icon, from its `_NET_WM_ICON`.
+    pub(crate) fn x11_set_icon(&mut self, window: u32, icon: Option<Arc<Pixmap>>) {
+        let Some(entry) = self.x11.windows.get_mut(&window) else {
+            return;
+        };
+        if let Some(id) = entry.shown.filter(|_| !entry.kind.unframed()) {
+            self.wm.set_window_icon(id, icon.clone());
+            self.wm_has_damage = true;
+        }
+        entry.properties.icon = icon;
     }
 
     pub(crate) fn x11_set_delete(&mut self, window: u32, delete: bool) {
         if let Some(entry) = self.x11.windows.get_mut(&window) {
-            entry.delete = delete;
+            entry.properties.delete = delete;
         }
     }
 
@@ -384,6 +434,29 @@ impl State {
         self.wm_has_damage = true;
     }
 
+    /// A window's full-screen state, as its app asked: `None` toggles it.
+    /// Asked before it is shown, it is shown full screen.
+    pub(crate) fn x11_fullscreen(&mut self, window: u32, fullscreen: Option<bool>) {
+        let Some(entry) = self
+            .x11
+            .windows
+            .get_mut(&window)
+            .filter(|entry| !entry.kind.unframed())
+        else {
+            return;
+        };
+        let Some(id) = entry.shown else {
+            entry.properties.fullscreen = fullscreen.unwrap_or(!entry.properties.fullscreen);
+            return;
+        };
+        let Some(placement) = self.wm.window(id).map(crate::shell::Window::placement) else {
+            return;
+        };
+        let fullscreen = fullscreen.unwrap_or(placement != Placement::Fullscreen);
+        self.wm.set_fullscreen(id, fullscreen);
+        self.wm_has_damage = true;
+    }
+
     /// `WL_SURFACE_ID`: Xwayland draws `window` into its surface `id`.
     pub(crate) fn x11_surface_id(&mut self, window: u32, id: u32) {
         let Some(entry) = self.x11.windows.get_mut(&window) else {
@@ -454,11 +527,7 @@ impl State {
         if let Some(entry) = self.x11.windows.get_mut(&window) {
             entry.surface = Some(id);
         }
-        for output in &self.outputs {
-            if output.id().same_client_as(&surface.id()) {
-                surface.enter(output);
-            }
-        }
+        super::protocol::enter_outputs(&self.outputs, &surface);
         super::protocol::send_preferred_scale(&surface, self.scale());
         self.x11_try_show(window);
     }
@@ -494,10 +563,15 @@ impl State {
         let id = if entry.kind.unframed() {
             self.wm.add_overlay(entry.rect)
         } else {
-            let id = self.wm.add_window(entry.title.clone());
-            self.wm.set_app_id(id, &entry.app_id);
+            let id = self.wm.add_window(entry.properties.title.clone());
+            self.wm.set_app_id(id, &entry.properties.app_id);
+            self.wm.set_decorated(id, entry.properties.decorated);
+            self.wm.set_window_icon(id, entry.properties.icon.clone());
             self.wm
                 .request_client_size(id, entry.rect.width(), entry.rect.height());
+            if entry.properties.fullscreen {
+                self.wm.set_fullscreen(id, true);
+            }
             id
         };
         if let Some(entry) = self.x11.windows.get_mut(&window) {
@@ -589,7 +663,7 @@ impl State {
         if let Some(entry) = self.x11.windows.get(&window) {
             self.x11.requests.push(X11Request::Close {
                 window,
-                delete: entry.delete,
+                delete: entry.properties.delete,
             });
         }
     }
@@ -598,7 +672,7 @@ impl State {
         self.x11
             .windows
             .get(&window)
-            .map(|entry| entry.app_id.clone())
+            .map(|entry| entry.properties.app_id.clone())
     }
 
     /// Tells the X server where the shell put its framed windows, which
@@ -637,14 +711,17 @@ impl State {
             }
             let state = (
                 frame.placement() == Placement::Maximized,
+                frame.placement() == Placement::Fullscreen,
                 frame.is_minimized(),
             );
+            entry.properties.fullscreen = state.1;
             if entry.net_state != Some(state) {
                 entry.net_state = Some(state);
                 self.x11.requests.push(X11Request::NetState {
                     window,
                     maximized: state.0,
-                    hidden: state.1,
+                    fullscreen: state.1,
+                    hidden: state.2,
                 });
             }
         }

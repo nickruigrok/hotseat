@@ -782,7 +782,7 @@ async fn stop(seat: &ManagedSeat) -> Result<()> {
 }
 
 /// Connects to a booted Seat's guest, recording into `tap` if it records,
-/// and gives it its settings.
+/// and gives it its settings and the host's time zone, if it has one.
 async fn boot(
     running: &dyn RunningSeat,
     spec: &SeatSpec,
@@ -792,6 +792,13 @@ async fn boot(
         GuestConn::connect_recording(running.transport(), STARTUP_TIMEOUT, tap).await?;
     conn.send(&HostMessage::ConfigureSeat { spec: spec.clone() })
         .await?;
+    if let Some(name) = crate::time_zone::host_time_zone() {
+        conn.send(&HostMessage::SetTimeZone {
+            name,
+            offset_minutes: None,
+        })
+        .await?;
+    }
     Ok(conn)
 }
 

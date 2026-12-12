@@ -34,6 +34,7 @@ use crate::files::open_home_folder;
 use crate::preview_app;
 use crate::shell::{ShellStyle, to_f32, to_i32};
 use crate::shell_ipc::{FileHandler, ShellClient, ShellInfo, ShellRequest};
+use crate::time_zone::TimeZone;
 use crate::trash;
 use crate::ui::draw::{self, BODY, CAPTION, LabelCache, STRONG};
 use crate::ui::icons::{AppIcon, Direction, Glyph};
@@ -2135,7 +2136,8 @@ impl FilesView {
         let (Some(folder), Some(leaf)) = (path.parent(), path.file_name()) else {
             return;
         };
-        let read = std::fs::File::open(folder).and_then(|dir| Properties::read(dir, leaf, folder));
+        let read = std::fs::File::open(folder)
+            .and_then(|dir| Properties::read(dir, leaf, folder, &TimeZone::local()));
         match read {
             Ok(properties) => self.properties = Some(properties),
             Err(error) => {

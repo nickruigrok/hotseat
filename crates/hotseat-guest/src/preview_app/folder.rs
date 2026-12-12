@@ -33,6 +33,7 @@ use crate::files_app::{
     Column, Entry, MAX_COUNTED, arrange, items, modified_label, size_label, stat_mtime,
 };
 use crate::shell::{Palette, to_f32};
+use crate::time_zone::TimeZone;
 use crate::ui::draw::LabelCache;
 use crate::ui::icons::Glyph;
 use crate::ui::motion::SmoothScroll;
@@ -205,7 +206,7 @@ impl FolderLook {
             }
         }
         if let Some(modified) = self.modified {
-            let when = modified_label(modified, SystemTime::now());
+            let when = modified_label(modified, SystemTime::now(), &TimeZone::local());
             parts.push(if when == "Just now" {
                 "Modified just now".to_owned()
             } else {

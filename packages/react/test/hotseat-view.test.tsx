@@ -119,7 +119,9 @@ const text = (selector: string): string | null | undefined =>
   document.querySelector(selector)?.textContent;
 
 const sentFrames = (socket: FakeSocket): StreamFrame[] =>
-  socket.sent.map((bytes) => decodeFrame(bytes).frame);
+  socket.sent
+    .map((bytes) => decodeFrame(bytes).frame)
+    .filter(({ type }) => type !== "time_zone");
 
 /** Renders the desktop and lets the host accept its connection. */
 const connectedDesktop = (

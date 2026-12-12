@@ -6,6 +6,7 @@
 //!   `mimeapps.list`.
 //! - [`arbiter`]: who drives the Seat, enforced atomically.
 //! - [`calendar`]: dates in UTC, for the clock, files and screenshots.
+//! - [`time_zone`]: time zones' offsets from UTC, from the zone database.
 //! - [`damage`]: screen geometry and changed regions.
 //! - [`shell`]: the desktop and its software renderer.
 //! - [`ui`]: drawing, wallpapers, widgets and windows the shell and the
@@ -20,6 +21,7 @@
 //! - [`contain`]: the app container, where a microVM Seat's apps may use
 //!   `sudo` without reaching the guest or the host.
 //! - [`files`]: files the host puts on the Seat and gets from it.
+//! - `elf`: whether an ELF file is a program to run or a shared library.
 //! - [`file_uri`]: `file:` URIs and the `text/uri-list`s that carry them.
 //! - [`shell_ipc`]: the desktop's local socket for the built-in apps.
 //! - [`open`]: `hotseat-guest open`, the apps' `xdg-open`.
@@ -69,6 +71,8 @@ pub mod damage;
 pub mod editor_app;
 #[cfg(unix)]
 pub mod egress;
+#[cfg(unix)]
+mod elf;
 pub mod encoder;
 #[cfg(unix)]
 pub mod extract_app;
@@ -104,6 +108,7 @@ pub mod shell;
 pub mod shell_ipc;
 #[cfg(target_os = "linux")]
 mod swap;
+pub mod time_zone;
 #[cfg(unix)]
 pub mod trash;
 pub mod ui;

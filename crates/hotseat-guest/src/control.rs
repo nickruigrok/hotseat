@@ -66,13 +66,14 @@ use crate::damage::Rect;
 use crate::egress::{Bridge, Upstream};
 use crate::encoder::{EncodeError, EncoderPipeline};
 use crate::files::FilesRoot;
-use crate::init::{self, AppLauncher, SeatUser};
+use crate::init::{self, AppLauncher, AppTimeZone, SeatUser};
 use crate::mime;
 use crate::portal::PortalHandle;
 use crate::profile;
 use crate::shell::DesktopDir;
 use crate::shell::wm::ToastKind;
 use crate::shell_ipc::{self, FileHandler, ShellInfo, ShellRequest, ShellResponse};
+use crate::time_zone::TimeZone;
 use crate::wayland::{
     Compositor, CompositorError, Desktop, DesktopDone, DesktopJob, DesktopJobs, LaunchRequest,
 };
@@ -1319,6 +1320,8 @@ pub struct Session {
     /// Where the Start menu's apps are read from, for the built-in apps
     /// that start one, and the apps' home.
     apps: Option<AppSources>,
+    /// The zone apps are told, set as the host says the Seat's.
+    app_time_zone: Option<AppTimeZone>,
 }
 
 impl fmt::Debug for Session {
@@ -1348,7 +1351,16 @@ impl Session {
             held: HeldInput::default(),
             portal: None,
             apps: None,
+            app_time_zone: None,
         }
+    }
+
+    /// Tells the apps started from now on the Seat's zone through
+    /// `zone`, as the host says it.
+    #[must_use]
+    pub fn with_app_time_zone(mut self, zone: AppTimeZone) -> Self {
+        self.app_time_zone = Some(zone);
+        self
     }
 
     /// Starts the apps the built-in apps ask for from `apps`, as the Start
@@ -1544,6 +1556,10 @@ impl Session {
                     self.show_theme(compositor);
                 }
             }
+            HostMessage::SetTimeZone {
+                name,
+                offset_minutes,
+            } => self.set_time_zone(compositor, &name, offset_minutes),
             HostMessage::SetMode {
                 mode,
                 actor_id,
@@ -1731,6 +1747,25 @@ impl Session {
         compositor.launch_program(&program, &args)
     }
 
+    /// Shows the Seat's time in the zone `name`, or `offset_minutes` east
+    /// of UTC when the image has no zone of that name: on its clock, and
+    /// in the apps started from now on. A guest that is the VM's init
+    /// points the system's zone there too, for the apps already running.
+    fn set_time_zone(&self, compositor: &mut Compositor, name: &str, offset_minutes: Option<i16>) {
+        let zone = TimeZone::load(name, offset_minutes);
+        let tz = zone.env_value();
+        if let Some(apps) = &self.app_time_zone {
+            apps.set(Some(&tz));
+        }
+        #[cfg(target_os = "linux")]
+        if init::is_pid1()
+            && let Err(error) = init::set_localtime_zone(&zone)
+        {
+            tracing::warn!(%error, tz, "couldn't set the system's time zone");
+        }
+        compositor.set_time_zone(zone);
+    }
+
     /// A viewer's frame: input, clipboard and drops only while a person
     /// drives.
     fn viewer_frame(&self, compositor: &mut Compositor, frame: StreamFrame) {
@@ -1784,15 +1819,17 @@ impl Session {
                 reason.clone(),
                 reason,
             ),
-            // Frames only the guest sends, and a keyframe request, which
-            // the host answers with a refresh.
+            // Frames only the guest sends, a keyframe request, which the
+            // host answers with a refresh, and a viewer's zone, which it
+            // turns into `SetTimeZone`.
             StreamFrame::Config { .. }
             | StreamFrame::Tile { .. }
             | StreamFrame::Video { .. }
             | StreamFrame::Cursor { .. }
             | StreamFrame::Audio { .. }
             | StreamFrame::FileDownload { .. }
-            | StreamFrame::RequestKeyframe => {}
+            | StreamFrame::RequestKeyframe
+            | StreamFrame::TimeZone { .. } => {}
         }
     }
 
@@ -2468,12 +2505,8 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         x11.as_ref().map(|(socket, _)| socket.display()),
         bus.as_ref(),
     );
-    let fresh = FreshBrowser {
-        home: (!names_profile(&config.browser_args)).then(|| config.home.clone()),
-        user: config.user,
-        cdp_port: config.cdp_port,
-        last_launch: Mutex::new(None),
-    };
+    let app_time_zone = launcher.time_zone();
+    let fresh = FreshBrowser::new(config);
     let mut compositor = Compositor::new(
         &socket,
         Desktop {
@@ -2506,7 +2539,8 @@ pub fn run(config: &GuestConfig) -> Result<(), GuestError> {
         .with_a11y(config.a11y_backend())
         .with_shell(config.files(), chosen_theme, saves)
         .with_portal(portal)
-        .with_apps(config.app_sources());
+        .with_apps(config.app_sources())
+        .with_app_time_zone(app_time_zone);
     drop(encoder);
     let result = compositor.run(&commands_in, &wake_in, |compositor, command| {
         session.handle(compositor, command, !commands_in.is_empty())
@@ -2758,6 +2792,15 @@ const BROWSER_PROBE: Duration = Duration::from_millis(200);
 const BROWSER_START_GRACE: Duration = Duration::from_secs(5);
 
 impl FreshBrowser {
+    fn new(config: &GuestConfig) -> Self {
+        Self {
+            home: (!names_profile(&config.browser_args)).then(|| config.home.clone()),
+            user: config.user,
+            cdp_port: config.cdp_port,
+            last_launch: Mutex::new(None),
+        }
+    }
+
     fn recently_launched(&self) -> bool {
         lock(&self.last_launch).is_some_and(|at| at.elapsed() < BROWSER_START_GRACE)
     }

@@ -11,8 +11,8 @@ use image_webp::WebPDecoder;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_subcompositor, wl_subsurface, wl_surface,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -23,6 +23,9 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
+use wayland_protocols::xdg::toplevel_icon::v1::client::{
+    xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +111,10 @@ pub(crate) struct App {
     /// The types the apps its drags are over took, in order, as its
     /// sources heard: `None` when nothing takes it.
     pub(crate) source_targets: Vec<Option<String>>,
+    /// The icon sizes the compositor is asking for, and those it asked
+    /// for once it said that was all.
+    pub(crate) icon_sizes: Vec<i32>,
+    pub(crate) asked_icon_sizes: Option<Vec<i32>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
@@ -441,6 +448,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
 
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: ignore wl_region::WlRegion);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_seat::WlSeat);
@@ -451,6 +459,26 @@ delegate_noop!(App: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(App: ignore xdg_popup::XdgPopup);
 delegate_noop!(App: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(App: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+delegate_noop!(App: ignore xdg_toplevel_icon_v1::XdgToplevelIconV1);
+
+impl Dispatch<xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
+        event: xdg_toplevel_icon_manager_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel_icon_manager_v1::Event::IconSize { size } => app.icon_sizes.push(size),
+            xdg_toplevel_icon_manager_v1::Event::Done => {
+                app.asked_icon_sizes = Some(std::mem::take(&mut app.icon_sizes));
+            }
+            _ => {}
+        }
+    }
+}
 
 /// A connected app with every global bound.
 pub(crate) struct Client {

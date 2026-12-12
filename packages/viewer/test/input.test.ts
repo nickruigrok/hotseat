@@ -549,6 +549,6 @@ describe("input from a viewer", () => {
     pointer(canvas, "pointerdown", { button: 0, clientX: 50, clientY: 50 });
     key(canvas, "keydown", { code: "KeyA", key: "a" });
 
-    expect(next.sent).toStrictEqual([]);
+    expect(sentFrames(next)).toStrictEqual([]);
   });
 });

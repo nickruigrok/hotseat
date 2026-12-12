@@ -8,6 +8,8 @@
 //! - [`profiles`]: persistent `/home/seat` profiles, one Seat at a time.
 //! - [`replay`]: each recorded Seat's MP4 replay, muxed without re-encoding.
 //! - [`tokens`]: short-lived viewer tokens for one Seat each.
+//! - `time_zone`: the host's own time zone, a Seat's until a viewer says
+//!   its person's.
 //! - [`api`]: the Seat API over HTTP and WebSocket.
 
 pub mod api;
@@ -17,6 +19,7 @@ pub mod manager;
 pub mod network;
 pub mod profiles;
 pub mod replay;
+mod time_zone;
 pub mod tokens;
 mod viewer_page;
 
