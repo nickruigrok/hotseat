@@ -392,9 +392,10 @@ impl Table {
             let room = width - CELL_PADDING;
             match column {
                 Column::Modified => {
+                    let time_zone = TimeZone::local();
                     let text = entry
                         .modified
-                        .map(|modified| modified_label(modified, now, TimeZone::local()))
+                        .map(|modified| modified_label(modified, now, &time_zone))
                         .unwrap_or_default();
                     ui.label_centered(&text, (x, center_y), CAPTION.tabular(), muted, room);
                 }

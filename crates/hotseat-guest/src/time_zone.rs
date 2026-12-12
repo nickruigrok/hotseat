@@ -4,10 +4,11 @@
 //! the database doesn't have.
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::Read;
-use std::path::Path;
-use std::sync::LazyLock;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hotseat_proto::{is_time_zone_name, is_time_zone_offset};
@@ -19,6 +20,11 @@ pub const ZONE_DATABASE: &str = "/usr/share/zoneinfo";
 
 /// The system's zone, as a `TZif` file or a link into the database.
 pub const LOCALTIME: &str = "/etc/localtime";
+
+/// The Seat's current `TZ` string inside `XDG_RUNTIME_DIR`, rewritten
+/// atomically whenever the Seat's zone changes so already-open built-in
+/// apps pick up updates on their next draw or refresh.
+pub const RUNTIME_TIME_ZONE: &str = "time_zone";
 
 /// The largest zone file read: the largest zone's is under 4 KiB.
 const MAX_ZONE_FILE_BYTES: u64 = 256 * 1024;
@@ -60,32 +66,125 @@ impl TimeZone {
         }
     }
 
-    /// This process's zone: the one `TZ` names, else the system's, else
-    /// UTC, read once.
+    /// This process's zone, refreshed whenever the Seat's runtime zone file
+    /// or [`LOCALTIME`] changes, cached in between.
     #[must_use]
-    pub fn local() -> &'static Self {
-        static LOCAL: LazyLock<TimeZone> = LazyLock::new(TimeZone::read_local);
-        &LOCAL
+    pub fn local() -> Arc<Self> {
+        static CACHE: Mutex<Option<LocalCache>> = Mutex::new(None);
+        let runtime = runtime_time_zone_path();
+        let stamp = (
+            runtime.as_deref().and_then(file_stamp),
+            file_stamp(Path::new(LOCALTIME)),
+        );
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.stamp == stamp
+        {
+            return Arc::clone(&cached.zone);
+        }
+        let zone = Arc::new(Self::read_local_from(
+            runtime.as_deref(),
+            Path::new(ZONE_DATABASE),
+            Path::new(LOCALTIME),
+        ));
+        *cache = Some(LocalCache {
+            stamp,
+            zone: Arc::clone(&zone),
+        });
+        zone
     }
 
-    /// The zone `TZ` names, else [`LOCALTIME`]'s, else UTC.
+    /// The zone in `XDG_RUNTIME_DIR/time_zone`, else `TZ`, else
+    /// [`LOCALTIME`], else UTC.
     #[must_use]
     pub fn read_local() -> Self {
-        let named = std::env::var_os("TZ")
+        let runtime = runtime_time_zone_path();
+        Self::read_local_from(
+            runtime.as_deref(),
+            Path::new(ZONE_DATABASE),
+            Path::new(LOCALTIME),
+        )
+    }
+
+    fn read_local_from(runtime: Option<&Path>, database: &Path, localtime: &Path) -> Self {
+        if let Some(path) = runtime
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Some(zone) = Self::parse_env_from(database, text.trim())
+        {
+            return zone;
+        }
+        if let Some(value) = std::env::var_os("TZ")
             .as_deref()
             .and_then(OsStr::to_str)
-            // POSIX lets `TZ` start with `:` before a name of the system's.
-            .map(|tz| tz.strip_prefix(':').unwrap_or(tz))
-            .map(|name| Self::load(name, None))
-            .filter(|zone| zone.name.is_some());
-        named.unwrap_or_else(|| {
-            let localtime = Path::new(LOCALTIME);
-            let name = std::fs::read_link(localtime).ok().and_then(|link| {
-                let (_, name) = link.to_str()?.rsplit_once("zoneinfo/")?;
-                is_time_zone_name(name).then(|| name.to_owned())
+            .and_then(|tz| Self::parse_env_from(database, tz))
+        {
+            return value;
+        }
+        let name = std::fs::read_link(localtime).ok().and_then(|link| {
+            let (_, name) = link.to_str()?.rsplit_once("zoneinfo/")?;
+            is_time_zone_name(name).then(|| name.to_owned())
+        });
+        read_rules(localtime).map_or_else(Self::default, |rules| Self { name, rules })
+    }
+
+    /// Reads a `TZ` value: an IANA zone in `database`, or a POSIX TZ rule
+    /// such as `UTC-5:30`.
+    fn parse_env_from(database: &Path, value: &str) -> Option<Self> {
+        let trimmed = value.strip_prefix(':').unwrap_or(value).trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if is_time_zone_name(trimmed)
+            && let Some(rules) = read_rules(&database.join(trimmed))
+        {
+            return Some(Self {
+                name: Some(trimmed.to_owned()),
+                rules,
             });
-            read_rules(localtime).map_or_else(Self::default, |rules| Self { name, rules })
+        }
+        Posix::parse(trimmed).map(|posix| Self {
+            name: None,
+            rules: if posix.dst.is_some() {
+                Rules::Zone {
+                    before: posix.standard,
+                    transitions: Vec::new(),
+                    after: Some(posix),
+                }
+            } else {
+                Rules::Fixed(posix.standard)
+            },
         })
+    }
+
+    /// A `TZ` value that represents this zone for child processes and
+    /// built-in apps: its IANA name when from the database, else a POSIX
+    /// fixed-offset rule such as `UTC-5:30` or `UTC+5`.
+    #[must_use]
+    pub fn env_value(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        format_posix_offset(self.rules.offset_at(0))
+    }
+
+    /// A minimal RFC 8536 `TZif` v2 file encoding this zone's fixed offset
+    /// when it has no named entry in the zone database.
+    #[must_use]
+    pub fn fixed_tzif(&self) -> Vec<u8> {
+        let footer = format_posix_offset(self.rules.offset_at(0));
+        let mut out = Vec::with_capacity(44 + 44 + 6 + 2 + footer.len());
+        // Minimal v1 header (0 transitions, 1 ttinfo, 1 char) + v1 data.
+        out.extend_from_slice(&encode_tzif_header(b'2', 0, 1, 1));
+        out.extend_from_slice(&self.rules.offset_at(0).to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0]);
+        // v2 header + v2 data + POSIX footer.
+        out.extend_from_slice(&encode_tzif_header(b'2', 0, 1, 1));
+        out.extend_from_slice(&self.rules.offset_at(0).to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0]);
+        out.push(b'\n');
+        out.extend_from_slice(footer.as_bytes());
+        out.push(b'\n');
+        out
     }
 
     /// Its IANA name, when it is a zone of the database.
@@ -127,6 +226,67 @@ impl TimeZone {
     pub fn wall_seconds(&self, seconds: i64) -> i64 {
         seconds.saturating_add(i64::from(self.offset_at(seconds)))
     }
+}
+
+/// Metadata fingerprint of a zone file for live cache invalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+struct LocalCache {
+    stamp: (Option<FileStamp>, Option<FileStamp>),
+    zone: Arc<TimeZone>,
+}
+
+fn runtime_time_zone_path() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    (!dir.is_empty()).then(|| PathBuf::from(dir).join(RUNTIME_TIME_ZONE))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta: Metadata = std::fs::symlink_metadata(path).ok()?;
+    Some(FileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+    })
+}
+
+/// Formats `seconds` east of UTC as a POSIX fixed-offset `TZ` value.
+fn format_posix_offset(seconds: i32) -> String {
+    if seconds == 0 {
+        return "UTC0".to_owned();
+    }
+    // POSIX TZ signs are inverted: east of UTC is negative.
+    let sign = if seconds > 0 { '-' } else { '+' };
+    let abs = seconds.unsigned_abs();
+    let hours = abs / 3600;
+    let minutes = (abs % 3600) / 60;
+    let secs = abs % 60;
+    if secs != 0 {
+        format!("UTC{sign}{hours}:{minutes:02}:{secs:02}")
+    } else if minutes != 0 {
+        format!("UTC{sign}{hours}:{minutes:02}")
+    } else {
+        format!("UTC{sign}{hours}")
+    }
+}
+
+fn encode_tzif_header(version: u8, transitions: u32, types: u32, chars: u32) -> [u8; 44] {
+    let mut header = [0u8; 44];
+    header[..4].copy_from_slice(b"TZif");
+    header[4] = version;
+    header[32..36].copy_from_slice(&transitions.to_be_bytes());
+    header[36..40].copy_from_slice(&types.to_be_bytes());
+    header[40..44].copy_from_slice(&chars.to_be_bytes());
+    header
 }
 
 /// A zone's offsets over time.
@@ -743,5 +903,26 @@ mod tests {
         let always = Posix::parse("IST-1GMT0,0/0,J365/25").unwrap();
         assert_eq!(always.offset_at(at(2030, 1, 1, 0, 0)), 0);
         assert_eq!(always.offset_at(at(2030, 12, 31, 23, 59)), 0);
+    }
+
+    #[test]
+    fn fixed_offset_zones_round_trip_through_env_tzif_and_runtime_file() {
+        let dir = std::env::temp_dir().join(format!("hotseat-tz-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join(RUNTIME_TIME_ZONE);
+        let localtime = dir.join("localtime");
+
+        for (minutes, expected_env) in [(0, "UTC0"), (330, "UTC-5:30"), (-300, "UTC+5")] {
+            let zone = TimeZone::load("", Some(minutes));
+            assert_eq!(zone.env_value(), expected_env);
+            let tzif = zone.fixed_tzif();
+            let parsed = parse_tzif(&tzif).expect("valid fixed-offset TZif");
+            assert_eq!(parsed.offset_at(0), i32::from(minutes) * 60);
+
+            std::fs::write(&runtime, expected_env).unwrap();
+            let loaded = TimeZone::read_local_from(Some(&runtime), &dir, &localtime);
+            assert_eq!(loaded.offset_at(0), i32::from(minutes) * 60);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

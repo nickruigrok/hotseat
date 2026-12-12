@@ -2137,7 +2137,7 @@ impl FilesView {
             return;
         };
         let read = std::fs::File::open(folder)
-            .and_then(|dir| Properties::read(dir, leaf, folder, TimeZone::local()));
+            .and_then(|dir| Properties::read(dir, leaf, folder, &TimeZone::local()));
         match read {
             Ok(properties) => self.properties = Some(properties),
             Err(error) => {

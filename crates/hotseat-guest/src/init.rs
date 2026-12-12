@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::fchown;
+use std::os::unix::fs::{PermissionsExt, fchown};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -305,21 +305,49 @@ fn mount_memory_home(_home: &Path) -> io::Result<()> {
 /// The zone apps are told in `TZ`, shared by an [`AppLauncher`] and its
 /// clones with whoever learns the Seat's zone: none, until then, for apps
 /// to read the system's.
+/// The `TZ` value apps are told when started, plus the runtime directory
+/// where the live zone file is written for already-running built-in apps.
 #[derive(Debug, Clone, Default)]
-pub struct AppTimeZone(Arc<Mutex<Option<OsString>>>);
+pub struct AppTimeZone {
+    value: Arc<Mutex<Option<OsString>>>,
+    runtime_dir: Option<PathBuf>,
+}
 
 impl AppTimeZone {
-    /// Tells apps started from now on that they are in the zone `name`,
-    /// or leaves them to read the system's.
-    pub fn set(&self, name: Option<&str>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = name.map(OsString::from);
+    fn in_runtime_dir(runtime_dir: PathBuf) -> Self {
+        Self {
+            value: Arc::new(Mutex::new(None)),
+            runtime_dir: Some(runtime_dir),
+        }
+    }
+
+    /// Tells apps started from now on (and already-running built-in apps via
+    /// `XDG_RUNTIME_DIR/time_zone`) that they are in the zone `value`.
+    pub fn set(&self, value: Option<&str>) {
+        *self.value.lock().unwrap_or_else(PoisonError::into_inner) = value.map(OsString::from);
+        if let Some(dir) = &self.runtime_dir
+            && let Some(text) = value
+        {
+            write_runtime_time_zone(dir, text);
+        }
     }
 
     fn get(&self) -> Option<OsString> {
-        self.0
+        self.value
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// Atomically writes the Seat's current `TZ` string into `runtime_dir` so
+/// already-running built-in apps observe zone changes immediately.
+fn write_runtime_time_zone(runtime_dir: &Path, value: &str) {
+    let target = runtime_dir.join(crate::time_zone::RUNTIME_TIME_ZONE);
+    let staged = runtime_dir.join(".time_zone.new");
+    if std::fs::write(&staged, value.as_bytes()).is_ok() {
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::rename(&staged, &target);
     }
 }
 
@@ -394,7 +422,7 @@ impl AppLauncher {
             program: program.into(),
             args,
             env,
-            time_zone: AppTimeZone::default(),
+            time_zone: AppTimeZone::in_runtime_dir(runtime_dir.to_path_buf()),
             user,
             home,
             #[cfg(target_os = "linux")]
@@ -746,6 +774,32 @@ pub fn name_process(name: &CStr) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = name;
+}
+
+/// Points [`LOCALTIME`] at `zone`: symlinks to the zone database when `zone`
+/// has an IANA name, else atomically writes a minimal fixed-offset `TZif`
+/// file so apps reading `/etc/localtime` follow fallback offsets too.
+///
+/// # Errors
+///
+/// When the zone file or link cannot be created or moved into place.
+pub fn set_localtime_zone(zone: &crate::time_zone::TimeZone) -> io::Result<()> {
+    if let Some(name) = zone.name() {
+        return link_localtime(Path::new(ZONE_DATABASE), Path::new(LOCALTIME), name);
+    }
+    write_fixed_localtime(Path::new(LOCALTIME), &zone.fixed_tzif())
+}
+
+/// Atomically replaces `localtime` with a fixed-offset `TZif` file.
+fn write_fixed_localtime(localtime: &Path, tzif: &[u8]) -> io::Result<()> {
+    let staged = localtime.with_file_name(".localtime.new");
+    match std::fs::remove_file(&staged) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    std::fs::write(&staged, tzif)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::rename(&staged, localtime)
 }
 
 /// Points [`LOCALTIME`] at the zone `name` in the zone database, for apps
@@ -2085,11 +2139,7 @@ mod tests {
             ),
         )
         .expect("writes");
-        fs::set_permissions(
-            &browser,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .expect("chmod");
+        fs::set_permissions(&browser, PermissionsExt::from_mode(0o755)).expect("chmod");
         let launcher = AppLauncher::new(
             browser.clone(),
             vec!["--ozone-platform=wayland".into()],
@@ -2148,8 +2198,7 @@ mod tests {
     }
 
     fn set_mode(path: &Path, mode: u32) {
-        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
-            .expect("chmod");
+        fs::set_permissions(path, PermissionsExt::from_mode(mode)).expect("chmod");
     }
 
     fn scratch(name: &str) -> PathBuf {

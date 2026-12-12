@@ -3022,9 +3022,21 @@ impl WindowManager {
     /// puts the tooltip away; anything else lets the pointer rest on what
     /// it is over now, whose tooltip shows after a while.
     pub fn handle_input(&mut self, event: &InputEvent, now: Instant) -> Option<ShellAction> {
+        self.handle_input_with(event, now, &|_, _, _| true)
+    }
+
+    /// [`Self::handle_input`], asking `client_hit` whether a window's client
+    /// area accepts pointer input at a client-local point so transparent
+    /// regions let input pass through to windows or the desktop underneath.
+    pub fn handle_input_with(
+        &mut self,
+        event: &InputEvent,
+        now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         let action = match self.region_input(event) {
             ControlFlow::Break(action) => action,
-            ControlFlow::Continue(()) => self.dispatch_input(event, now),
+            ControlFlow::Continue(()) => self.dispatch_input(event, now, client_hit),
         };
         match event {
             InputEvent::PointerDown { .. }
@@ -3043,16 +3055,21 @@ impl WindowManager {
     }
 
     /// Hands `event` to what handles its kind.
-    fn dispatch_input(&mut self, event: &InputEvent, now: Instant) -> Option<ShellAction> {
+    fn dispatch_input(
+        &mut self,
+        event: &InputEvent,
+        now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         match event {
             InputEvent::PointerMove { x, y } => {
-                self.pointer_move(i32::from(*x), i32::from(*y), now)
+                self.pointer_move(i32::from(*x), i32::from(*y), now, client_hit)
             }
             InputEvent::PointerDown { x, y, button } => {
-                self.pointer_down(i32::from(*x), i32::from(*y), *button, now)
+                self.pointer_down(i32::from(*x), i32::from(*y), *button, now, client_hit)
             }
             InputEvent::PointerUp { x, y, button } => {
-                self.pointer_up(i32::from(*x), i32::from(*y), *button, now)
+                self.pointer_up(i32::from(*x), i32::from(*y), *button, now, client_hit)
             }
             InputEvent::Wheel {
                 x,
@@ -3060,13 +3077,25 @@ impl WindowManager {
                 dx,
                 dy,
                 continuous,
-            } => self.wheel(i32::from(*x), i32::from(*y), (*dx, *dy), *continuous),
-            InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym, now),
+            } => self.wheel(
+                i32::from(*x),
+                i32::from(*y),
+                (*dx, *dy),
+                *continuous,
+                client_hit,
+            ),
+            InputEvent::KeyDown { keysym, code } => self.key_down(code, *keysym, now, client_hit),
             InputEvent::KeyUp { code, .. } => self.key_up(code),
         }
     }
 
-    fn pointer_move(&mut self, x: i32, y: i32, now: Instant) -> Option<ShellAction> {
+    fn pointer_move(
+        &mut self,
+        x: i32,
+        y: i32,
+        now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         let pressed = (
             self.pressed_pill(),
             self.pressed_tile(),
@@ -3116,7 +3145,7 @@ impl WindowManager {
             }
             Some(Drag::Client { id, .. }) => self.pointer_action(id, x, y),
             None => {
-                let hit = self.hit_test(x, y);
+                let hit = self.hit_test_with(x, y, client_hit);
                 self.update_hover(hit);
                 // Nothing beneath the Properties card follows the pointer.
                 if self.desktop_properties().is_some() {
@@ -3184,6 +3213,7 @@ impl WindowManager {
         y: i32,
         button: MouseButton,
         now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
     ) -> Option<ShellAction> {
         self.pointer = (x, y);
         match &mut self.drag {
@@ -3195,7 +3225,7 @@ impl WindowManager {
             Some(_) => return None,
             None => {}
         }
-        let hit = self.hit_test(x, y);
+        let hit = self.hit_test_with(x, y, client_hit);
         if let Hit::Switcher(tile) = hit {
             self.press_switcher(tile, button);
             return None;
@@ -3318,6 +3348,7 @@ impl WindowManager {
         y: i32,
         button: MouseButton,
         now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
     ) -> Option<ShellAction> {
         self.pointer = (x, y);
         if let Some(Drag::Client { id, buttons }) = self.drag {
@@ -3330,7 +3361,7 @@ impl WindowManager {
             let action = self.pointer_action(id, x, y);
             if held == 0 {
                 self.drag = None;
-                let hit = self.hit_test(x, y);
+                let hit = self.hit_test_with(x, y, client_hit);
                 self.update_hover(hit);
             } else {
                 self.drag = Some(Drag::Client { id, buttons: held });
@@ -3349,7 +3380,7 @@ impl WindowManager {
         ) = self.drag
         {
             let action = self.drop_desktop(x, y, now);
-            let hit = self.hit_test(x, y);
+            let hit = self.hit_test_with(x, y, client_hit);
             self.update_hover(hit);
             return action;
         }
@@ -3416,7 +3447,7 @@ impl WindowManager {
                 }
             }
         };
-        let hit = self.hit_test(x, y);
+        let hit = self.hit_test_with(x, y, client_hit);
         self.update_hover(hit);
         action
     }
@@ -3431,6 +3462,7 @@ impl WindowManager {
         y: i32,
         (dx, dy): (i32, i32),
         continuous: bool,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
     ) -> Option<ShellAction> {
         if self.drag.is_none() {
             if self.context_menu().is_some() {
@@ -3439,7 +3471,7 @@ impl WindowManager {
                 }
                 return None;
             }
-            match self.hit_test(x, y) {
+            match self.hit_test_with(x, y, client_hit) {
                 Hit::Menu => {
                     let (_, step_y) = self.scroll_steps((dx, dy), continuous);
                     for _ in 0..step_y.unsigned_abs().min(MAX_SCROLL_STEPS) {
@@ -3469,7 +3501,7 @@ impl WindowManager {
                 _ => {}
             }
         }
-        self.forward_pointer(x, y)
+        self.forward_pointer(x, y, client_hit)
     }
 
     /// A wheel or touchpad over the Control Center's volume row nudges
@@ -3492,11 +3524,16 @@ impl WindowManager {
         }
     }
 
-    fn forward_pointer(&self, x: i32, y: i32) -> Option<ShellAction> {
+    fn forward_pointer(
+        &self,
+        x: i32,
+        y: i32,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         match self.drag {
             Some(Drag::Client { id, .. }) => self.pointer_action(id, x, y),
             Some(_) => None,
-            None => match self.hit_test(x, y) {
+            None => match self.hit_test_with(x, y, client_hit) {
                 Hit::Window(id, Part::Client) | Hit::Overlay(id) => self.pointer_action(id, x, y),
                 _ => None,
             },
@@ -3516,7 +3553,21 @@ impl WindowManager {
     /// the point in its client area: where something dropped there lands.
     #[must_use]
     pub fn client_at(&self, x: i32, y: i32) -> Option<(WindowId, i32, i32)> {
-        let (Hit::Window(id, Part::Client) | Hit::Overlay(id)) = self.hit_test(x, y) else {
+        self.client_at_with(x, y, &|_, _, _| true)
+    }
+
+    /// [`Self::client_at`], skipping windows whose client area rejects the
+    /// point according to `client_hit`.
+    #[must_use]
+    pub fn client_at_with(
+        &self,
+        x: i32,
+        y: i32,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<(WindowId, i32, i32)> {
+        let (Hit::Window(id, Part::Client) | Hit::Overlay(id)) =
+            self.hit_test_with(x, y, client_hit)
+        else {
             return None;
         };
         let client = self.drawn_client_area(id)?;
@@ -3532,7 +3583,13 @@ impl WindowManager {
         })
     }
 
-    fn key_down(&mut self, code: &str, keysym: u32, now: Instant) -> Option<ShellAction> {
+    fn key_down(
+        &mut self,
+        code: &str,
+        keysym: u32,
+        now: Instant,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Option<ShellAction> {
         self.modifiers.update(code, true);
         // Escape drops what a drag on the desktop carries, where it was;
         // it reaches no window while one is under way.
@@ -3550,7 +3607,7 @@ impl WindowManager {
             self.end_desktop_drag();
             self.drag = None;
             let (x, y) = self.pointer;
-            let hit = self.hit_test(x, y);
+            let hit = self.hit_test_with(x, y, client_hit);
             self.update_hover(hit);
             return None;
         }
@@ -3655,6 +3712,15 @@ impl WindowManager {
     // ---- Behaviors ---------------------------------------------------------
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
+        self.hit_test_with(x, y, &|_, _, _| true)
+    }
+
+    fn hit_test_with(
+        &self,
+        x: i32,
+        y: i32,
+        client_hit: &dyn Fn(WindowId, i32, i32) -> bool,
+    ) -> Hit {
         if self.switcher.is_some()
             && let Some((card, tiles)) = self.switcher_layout()
             && card.contains(x, y)
@@ -3716,6 +3782,19 @@ impl WindowManager {
         let windows: Vec<&Window> = self.visible_windows().collect();
         for window in windows.into_iter().rev() {
             if let Some(part) = self.window_part(window, x, y) {
+                if part == Part::Client {
+                    let client = self.drawn_client_rect(window);
+                    if !client_hit(window.id, x - client.x(), y - client.y()) {
+                        continue;
+                    }
+                } else if matches!(part, Part::Resize(_)) && !window.decorated {
+                    let client = self.drawn_client_rect(window);
+                    let cx = (x - client.x()).clamp(0, client.width().saturating_sub(1));
+                    let cy = (y - client.y()).clamp(0, client.height().saturating_sub(1));
+                    if !client_hit(window.id, cx, cy) {
+                        continue;
+                    }
+                }
                 return Hit::Window(window.id, part);
             }
         }

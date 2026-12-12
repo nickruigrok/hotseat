@@ -327,6 +327,19 @@ enum DesktopWork {
     MoveInto { names: Vec<String>, folder: String },
     /// Empties the Trash.
     EmptyTrash,
+    /// Renames `from` to `to` on the desktop.
+    Rename {
+        from: String,
+        to: String,
+        keep_selected: bool,
+    },
+    /// Creates a new item on the desktop and begins editing its name.
+    Create {
+        failed: &'static str,
+        create: fn(&DesktopDir) -> io::Result<String>,
+    },
+    /// Places a shortcut to `app` on the desktop.
+    AddShortcut { app: AppEntry, at: Option<Cell> },
 }
 
 /// What a [`DesktopJob`] did, for the compositor to show.
@@ -356,6 +369,24 @@ enum Done {
     },
     /// The apps among what the emptied Trash held, or why it wasn't.
     EmptiedTrash(io::Result<Vec<TrashedApp>>),
+    /// A rename on the desktop finished.
+    Renamed {
+        from: String,
+        to: String,
+        keep_selected: bool,
+        result: io::Result<()>,
+    },
+    /// A newly created item on the desktop, ready for inline rename.
+    Created {
+        failed: &'static str,
+        result: io::Result<String>,
+    },
+    /// A newly added app shortcut on the desktop.
+    AddedShortcut {
+        app_name: String,
+        at: Option<Cell>,
+        result: io::Result<String>,
+    },
 }
 
 impl DesktopJob {
@@ -408,6 +439,31 @@ impl DesktopJob {
                     .map(|moved| moved == names.len()),
             },
             DesktopWork::EmptyTrash => Done::EmptiedTrash(desktop.empty_trash()),
+            DesktopWork::Rename {
+                from,
+                to,
+                keep_selected,
+            } => {
+                let result = desktop.rename(&from, &to);
+                Done::Renamed {
+                    from,
+                    to,
+                    keep_selected,
+                    result,
+                }
+            }
+            DesktopWork::Create { failed, create } => Done::Created {
+                failed,
+                result: create(&desktop),
+            },
+            DesktopWork::AddShortcut { app, at } => {
+                let result = desktop.add_app_shortcut(&app);
+                Done::AddedShortcut {
+                    app_name: app.name,
+                    at,
+                    result,
+                }
+            }
         })
     }
 }
@@ -914,24 +970,6 @@ impl Compositor {
         self.show_toast(ToastKind::Failed, text);
     }
 
-    /// Makes a change to the desktop's folder, then shows the folder as it
-    /// is now. When it fails, `failed` says so in a toast.
-    fn change_desktop<T>(
-        &mut self,
-        failed: String,
-        change: impl FnOnce(&DesktopDir) -> io::Result<T>,
-    ) -> Option<T> {
-        let changed = match change(self.desktop.as_ref()?) {
-            Ok(changed) => Some(changed),
-            Err(error) => {
-                self.report_failure(&error, failed);
-                None
-            }
-        };
-        self.refresh_desktop();
-        changed
-    }
-
     /// Hands pastes and drops onto the desktop to `jobs`, which runs each
     /// off the compositor's thread and hands back what it did
     /// ([`Compositor::finish_desktop_job`]).
@@ -1024,6 +1062,41 @@ impl Compositor {
             Done::EmptiedTrash(Err(error)) => {
                 self.report_failure(&error, "Couldn't empty the Trash".to_owned());
             }
+            Done::Renamed {
+                from,
+                to,
+                keep_selected,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.state.wm.rename_desktop_slot(&from, &to);
+                    if keep_selected {
+                        self.state.wm.select_desktop_item(&to);
+                    }
+                }
+                Err(error) => {
+                    self.report_failure(&error, format!("Couldn't rename {}", quoted(&from)));
+                }
+            },
+            Done::Created { failed, result } => match result {
+                Ok(name) => self.state.wm.begin_desktop_rename(&name),
+                Err(error) => self.report_failure(&error, failed.to_owned()),
+            },
+            Done::AddedShortcut {
+                app_name,
+                at,
+                result,
+            } => match result {
+                Ok(name) => {
+                    if let Some(cell) = at {
+                        self.state.wm.place_desktop_item(&name, cell);
+                    }
+                    self.show_toast(ToastKind::Done, format!("Added {app_name} to Desktop"));
+                }
+                Err(error) => {
+                    self.report_failure(&error, format!("Couldn't add {app_name} to Desktop"));
+                }
+            },
         }
     }
 
@@ -1171,28 +1244,25 @@ impl Compositor {
     }
 
     /// Renames the desktop's `from` to `to`, keeping its place and, when
-    /// it was, its selection; when that fails, a toast says so.
+    /// it was, its selection; queued in order with other desktop jobs so
+    /// renames never race ahead of queued deletes or moves.
     fn rename_on_desktop(&mut self, from: &str, to: &str) {
         let keep_selected = self.state.wm.desktop_selected_name() == Some(from);
-        let failed = format!("Couldn't rename {}", quoted(from));
-        if self
-            .change_desktop(failed, |desktop| desktop.rename(from, to))
-            .is_some()
-        {
-            self.state.wm.rename_desktop_slot(from, to);
-            if keep_selected {
-                self.state.wm.select_desktop_item(to);
-            }
-        }
+        let _ = self.run_desktop_job(DesktopWork::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            keep_selected,
+        });
     }
 
     /// Makes something new on the desktop with `create`, which names it,
-    /// and edits its name in place; when that fails, `failed` says so in a
-    /// toast.
-    fn create_on_desktop(&mut self, failed: &str, create: fn(&DesktopDir) -> io::Result<String>) {
-        if let Some(name) = self.change_desktop(failed.to_owned(), create) {
-            self.state.wm.begin_desktop_rename(&name);
-        }
+    /// and edits its name in place; queued in order with other desktop jobs.
+    fn create_on_desktop(
+        &mut self,
+        failed: &'static str,
+        create: fn(&DesktopDir) -> io::Result<String>,
+    ) {
+        let _ = self.run_desktop_job(DesktopWork::Create { failed, create });
     }
 
     /// Opens a terminal in `path`, the desktop's folder or one on it, or
@@ -1281,15 +1351,10 @@ impl Compositor {
     /// Puts a shortcut to `app` on the desktop, in the first free cell from
     /// `at` or the first free cell, and says so in a toast.
     fn add_to_desktop(&mut self, app: &AppEntry, at: Option<Cell>) {
-        let failed = format!("Couldn't add {} to Desktop", app.name);
-        let Some(name) = self.change_desktop(failed, |desktop| desktop.add_app_shortcut(app))
-        else {
-            return;
-        };
-        if let Some(cell) = at {
-            self.state.wm.place_desktop_item(&name, cell);
-        }
-        self.show_toast(ToastKind::Done, format!("Added {} to Desktop", app.name));
+        let _ = self.run_desktop_job(DesktopWork::AddShortcut {
+            app: app.clone(),
+            at,
+        });
     }
 
     /// Opens Files with `args`.
@@ -1805,8 +1870,19 @@ impl Compositor {
         }
         // A region screenshot takes the input: apps' popups stay open.
         let selecting = self.state.wm.is_selecting_region();
-        // The shell records what the input changed as its own damage.
-        let action = self.state.wm.handle_input(event, Instant::now());
+        // The shell records what the input changed as its own damage,
+        // skipping client areas whose committed input region excludes the point.
+        let view = SurfaceView {
+            surfaces: &self.state.surfaces,
+            popups: &self.state.popups,
+            windows: &self.state.windows,
+        };
+        let action = self
+            .state
+            .wm
+            .handle_input_with(event, Instant::now(), &|window, cx, cy| {
+                view.accepts_window_input(window, cx, cy)
+            });
         match action {
             Some(ShellAction::Pointer { window, x, y }) => {
                 self.state.pointer_to_window(window, x, y, event);
@@ -2547,23 +2623,8 @@ impl State {
 
     /// The toplevel surface a surface belongs to, through subsurfaces and
     /// popups.
-    fn root_of(&self, mut id: ObjectId) -> Option<ObjectId> {
-        for _ in 0..MAX_TREE_DEPTH {
-            match &self.surfaces.get(&id)?.role {
-                Role::Subsurface(sub) => id = sub.parent.clone(),
-                Role::Xdg(Xdg {
-                    kind: XdgKind::Popup(popup),
-                    ..
-                }) => id = popup.parent.clone(),
-                Role::Xdg(Xdg {
-                    kind: XdgKind::Toplevel(_),
-                    ..
-                })
-                | Role::X11(_) => return Some(id),
-                _ => return None,
-            }
-        }
-        None
+    fn root_of(&self, id: ObjectId) -> Option<ObjectId> {
+        self.surface_view().root_of(id)
     }
 
     /// Whether a surface is `window`'s root surface or hangs off it through
@@ -2637,92 +2698,18 @@ impl State {
     }
 
     fn geometry_offset(&self, id: &ObjectId) -> (i32, i32) {
-        match self.surfaces.get(id).map(|surface| &surface.role) {
-            Some(Role::Xdg(xdg)) => xdg.geometry.map_or((0, 0), |rect| (rect.x(), rect.y())),
-            _ => (0, 0),
-        }
+        self.surface_view().geometry_offset(id)
     }
 
     /// Where a surface's top-left corner is in its window's client area.
     fn surface_origin(&self, id: &ObjectId, depth: usize) -> Option<(i32, i32)> {
-        if depth > MAX_TREE_DEPTH {
-            return None;
-        }
-        let surface = self.surfaces.get(id)?;
-        let (gx, gy) = self.geometry_offset(id);
-        match &surface.role {
-            Role::Subsurface(sub) => {
-                let (px, py) = self.surface_origin(&sub.parent, depth + 1)?;
-                Some((
-                    px.saturating_add(sub.position.0),
-                    py.saturating_add(sub.position.1),
-                ))
-            }
-            Role::Xdg(Xdg {
-                kind: XdgKind::Toplevel(_),
-                ..
-            }) => Some((gx.saturating_neg(), gy.saturating_neg())),
-            Role::X11(_) => Some((0, 0)),
-            Role::Xdg(Xdg {
-                kind: XdgKind::Popup(popup),
-                ..
-            }) => {
-                let (px, py) = self.surface_origin(&popup.parent, depth + 1)?;
-                let (pgx, pgy) = self.geometry_offset(&popup.parent);
-                Some((
-                    px.saturating_add(pgx)
-                        .saturating_add(popup.rect.x())
-                        .saturating_sub(gx),
-                    py.saturating_add(pgy)
-                        .saturating_add(popup.rect.y())
-                        .saturating_sub(gy),
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    /// A surface and its subsurfaces, top to bottom, with their origins.
-    fn tree(
-        &self,
-        id: &ObjectId,
-        origin: (i32, i32),
-        depth: usize,
-        out: &mut Vec<(ObjectId, (i32, i32))>,
-    ) {
-        if depth > MAX_TREE_DEPTH {
-            return;
-        }
-        let Some(surface) = self.surfaces.get(id) else {
-            return;
-        };
-        for child in surface.children.iter().rev() {
-            if let Some(Role::Subsurface(sub)) = self.surfaces.get(child).map(|child| &child.role) {
-                let at = (
-                    origin.0.saturating_add(sub.position.0),
-                    origin.1.saturating_add(sub.position.1),
-                );
-                self.tree(child, at, depth + 1, out);
-            }
-        }
-        out.push((id.clone(), origin));
+        self.surface_view().surface_origin(id, depth)
     }
 
     /// Every surface of a window, top to bottom, with its origin in the
     /// client area: popups first, then the toplevel's tree.
     fn window_surfaces(&self, root: &ObjectId) -> Vec<(ObjectId, (i32, i32))> {
-        let mut surfaces = Vec::new();
-        for popup in self.popups.iter().rev() {
-            if self.root_of(popup.clone()).as_ref() == Some(root)
-                && let Some(origin) = self.surface_origin(popup, 0)
-            {
-                self.tree(popup, origin, 0, &mut surfaces);
-            }
-        }
-        if let Some(origin) = self.surface_origin(root, 0) {
-            self.tree(root, origin, 0, &mut surfaces);
-        }
-        surfaces
+        self.surface_view().window_surfaces(root)
     }
 
     /// Draws a window's surfaces into one image of its client area, in
@@ -2986,18 +2973,15 @@ impl State {
     /// whose input region leaves the point out passes it to what is under
     /// it.
     fn surface_at(&self, window: WindowId, x: i32, y: i32) -> Option<(WlSurface, f64, f64)> {
-        let root = self.windows.get(&window)?;
-        for (id, (sx, sy)) in self.window_surfaces(root) {
-            let surface = self.surfaces.get(&id)?;
-            if surface.accepts_input(x.saturating_sub(sx), y.saturating_sub(sy)) {
-                return Some((surface.resource.clone(), offset(x, sx), offset(y, sy)));
-            }
+        self.surface_view().surface_at(window, x, y)
+    }
+
+    fn surface_view(&self) -> SurfaceView<'_> {
+        SurfaceView {
+            surfaces: &self.surfaces,
+            popups: &self.popups,
+            windows: &self.windows,
         }
-        // Outside every surface (a window larger than its app's buffer):
-        // the toplevel still gets the pointer.
-        let surface = self.surfaces.get(root)?;
-        let (sx, sy) = self.surface_origin(root, 0)?;
-        Some((surface.resource.clone(), offset(x, sx), offset(y, sy)))
     }
 
     fn pointer_to_window(&mut self, window: WindowId, x: i32, y: i32, event: &InputEvent) {
@@ -3339,6 +3323,148 @@ impl State {
         for surface in self.surfaces.values() {
             protocol::send_preferred_scale(&surface.resource, scale);
         }
+    }
+}
+
+/// Read-only view of Wayland surfaces, popups, and window bindings so the
+/// shell can query surface input regions while holding `&mut WindowManager`.
+struct SurfaceView<'a> {
+    surfaces: &'a HashMap<ObjectId, Surface>,
+    popups: &'a [ObjectId],
+    windows: &'a HashMap<WindowId, ObjectId>,
+}
+
+impl SurfaceView<'_> {
+    fn root_of(&self, mut id: ObjectId) -> Option<ObjectId> {
+        for _ in 0..MAX_TREE_DEPTH {
+            match &self.surfaces.get(&id)?.role {
+                Role::Subsurface(sub) => id = sub.parent.clone(),
+                Role::Xdg(Xdg {
+                    kind: XdgKind::Popup(popup),
+                    ..
+                }) => id = popup.parent.clone(),
+                Role::Xdg(Xdg {
+                    kind: XdgKind::Toplevel(_),
+                    ..
+                })
+                | Role::X11(_) => return Some(id),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn geometry_offset(&self, id: &ObjectId) -> (i32, i32) {
+        match self.surfaces.get(id).map(|surface| &surface.role) {
+            Some(Role::Xdg(xdg)) => xdg.geometry.map_or((0, 0), |rect| (rect.x(), rect.y())),
+            _ => (0, 0),
+        }
+    }
+
+    fn surface_origin(&self, id: &ObjectId, depth: usize) -> Option<(i32, i32)> {
+        if depth > MAX_TREE_DEPTH {
+            return None;
+        }
+        let surface = self.surfaces.get(id)?;
+        let (gx, gy) = self.geometry_offset(id);
+        match &surface.role {
+            Role::Subsurface(sub) => {
+                let (px, py) = self.surface_origin(&sub.parent, depth + 1)?;
+                Some((
+                    px.saturating_add(sub.position.0),
+                    py.saturating_add(sub.position.1),
+                ))
+            }
+            Role::Xdg(Xdg {
+                kind: XdgKind::Toplevel(_),
+                ..
+            }) => Some((gx.saturating_neg(), gy.saturating_neg())),
+            Role::X11(_) => Some((0, 0)),
+            Role::Xdg(Xdg {
+                kind: XdgKind::Popup(popup),
+                ..
+            }) => {
+                let (px, py) = self.surface_origin(&popup.parent, depth + 1)?;
+                let (pgx, pgy) = self.geometry_offset(&popup.parent);
+                Some((
+                    px.saturating_add(pgx)
+                        .saturating_add(popup.rect.x())
+                        .saturating_sub(gx),
+                    py.saturating_add(pgy)
+                        .saturating_add(popup.rect.y())
+                        .saturating_sub(gy),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn tree(
+        &self,
+        id: &ObjectId,
+        origin: (i32, i32),
+        depth: usize,
+        out: &mut Vec<(ObjectId, (i32, i32))>,
+    ) {
+        if depth > MAX_TREE_DEPTH {
+            return;
+        }
+        let Some(surface) = self.surfaces.get(id) else {
+            return;
+        };
+        for child in surface.children.iter().rev() {
+            if let Some(Role::Subsurface(sub)) = self.surfaces.get(child).map(|child| &child.role) {
+                let at = (
+                    origin.0.saturating_add(sub.position.0),
+                    origin.1.saturating_add(sub.position.1),
+                );
+                self.tree(child, at, depth + 1, out);
+            }
+        }
+        out.push((id.clone(), origin));
+    }
+
+    fn window_surfaces(&self, root: &ObjectId) -> Vec<(ObjectId, (i32, i32))> {
+        let mut surfaces = Vec::new();
+        for popup in self.popups.iter().rev() {
+            if self.root_of(popup.clone()).as_ref() == Some(root)
+                && let Some(origin) = self.surface_origin(popup, 0)
+            {
+                self.tree(popup, origin, 0, &mut surfaces);
+            }
+        }
+        if let Some(origin) = self.surface_origin(root, 0) {
+            self.tree(root, origin, 0, &mut surfaces);
+        }
+        surfaces
+    }
+
+    /// Topmost surface of `window` accepting pointer input at client-local
+    /// `x`, `y`. When the root surface has no explicit input region, points
+    /// outside its buffer still reach the toplevel (e.g. during resize); when
+    /// an explicit input region excludes the point, returns `None` so input
+    /// passes through to windows underneath.
+    fn surface_at(&self, window: WindowId, x: i32, y: i32) -> Option<(WlSurface, f64, f64)> {
+        let root = self.windows.get(&window)?;
+        for (id, (sx, sy)) in self.window_surfaces(root) {
+            let surface = self.surfaces.get(&id)?;
+            if surface.accepts_input(x.saturating_sub(sx), y.saturating_sub(sy)) {
+                return Some((surface.resource.clone(), offset(x, sx), offset(y, sy)));
+            }
+        }
+        let surface = self.surfaces.get(root)?;
+        if surface.input_region.is_some() {
+            return None;
+        }
+        let (sx, sy) = self.surface_origin(root, 0)?;
+        Some((surface.resource.clone(), offset(x, sx), offset(y, sy)))
+    }
+
+    fn accepts_window_input(&self, window: WindowId, x: i32, y: i32) -> bool {
+        if !self.windows.contains_key(&window) {
+            return true;
+        }
+        self.surface_at(window, x, y).is_some()
     }
 }
 

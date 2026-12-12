@@ -206,7 +206,7 @@ impl FolderLook {
             }
         }
         if let Some(modified) = self.modified {
-            let when = modified_label(modified, SystemTime::now(), TimeZone::local());
+            let when = modified_label(modified, SystemTime::now(), &TimeZone::local());
             parts.push(if when == "Just now" {
                 "Modified just now".to_owned()
             } else {

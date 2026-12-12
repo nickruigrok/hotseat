@@ -1753,15 +1753,15 @@ impl Session {
     /// points the system's zone there too, for the apps already running.
     fn set_time_zone(&self, compositor: &mut Compositor, name: &str, offset_minutes: Option<i16>) {
         let zone = TimeZone::load(name, offset_minutes);
+        let tz = zone.env_value();
         if let Some(apps) = &self.app_time_zone {
-            apps.set(zone.name());
+            apps.set(Some(&tz));
         }
         #[cfg(target_os = "linux")]
-        if let Some(name) = zone.name()
-            && init::is_pid1()
-            && let Err(error) = init::set_localtime(name)
+        if init::is_pid1()
+            && let Err(error) = init::set_localtime_zone(&zone)
         {
-            tracing::warn!(%error, name, "couldn't set the system's time zone");
+            tracing::warn!(%error, tz, "couldn't set the system's time zone");
         }
         compositor.set_time_zone(zone);
     }

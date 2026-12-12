@@ -162,7 +162,7 @@ fn load(path: &Path, home: &Path) -> (String, Body) {
 fn properties(path: &Path) -> Option<Properties> {
     let parent = path.parent()?;
     let dir = std::fs::File::open(parent).ok()?;
-    Properties::read(dir, path.file_name()?, parent, TimeZone::local()).ok()
+    Properties::read(dir, path.file_name()?, parent, &TimeZone::local()).ok()
 }
 
 impl QuickLook {

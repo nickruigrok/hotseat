@@ -4342,3 +4342,55 @@ fn wayland_fullscreen_covers_the_screen_and_restores_including_before_first_comm
             .contains(&(ToplevelState::Fullscreen as u32))
     );
 }
+
+#[test]
+fn transparent_toplevel_passes_clicks_through_to_window_underneath() {
+    let seat = Seat::start(Viewport::default());
+    let mut bottom = Client::connect(&seat.socket);
+    open_red_window(&mut bottom);
+    let bottom_info = seat.with(|compositor| compositor.windows()).remove(0);
+
+    let mut top = Client::connect(&seat.socket);
+    let (surface, _xdg, _toplevel) = open_red_toplevel(&mut top);
+    // Give the top window an empty input region so clicks pass through it.
+    let qh = top.queue.handle();
+    let empty = top.compositor.create_region(&qh, ());
+    surface.set_input_region(Some(&empty));
+    surface.commit();
+    top.roundtrip();
+
+    // Move top window directly over bottom window's client area.
+    let windows = seat.with(|compositor| compositor.windows());
+    assert_eq!(windows.len(), 2);
+    let top_info = windows
+        .iter()
+        .find(|w| w.id != bottom_info.id)
+        .expect("top");
+    let overlap_x = u16::try_from(bottom_info.x.max(top_info.x) + 30).expect("x");
+    let overlap_y = u16::try_from(bottom_info.y.max(top_info.y) + 50).expect("y");
+    let before = bottom.app.button_serial;
+    seat.input(InputEvent::PointerMove {
+        x: overlap_x,
+        y: overlap_y,
+    });
+    seat.input(InputEvent::PointerDown {
+        x: overlap_x,
+        y: overlap_y,
+        button: MouseButton::Left,
+    });
+    seat.input(InputEvent::PointerUp {
+        x: overlap_x,
+        y: overlap_y,
+        button: MouseButton::Left,
+    });
+    bottom.roundtrip();
+    top.roundtrip();
+    assert!(
+        bottom.app.button_serial > before,
+        "bottom window should receive click through transparent top window"
+    );
+    assert_eq!(
+        top.app.button_serial, 0,
+        "transparent top window must not receive clicks outside its input region"
+    );
+}

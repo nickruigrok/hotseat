@@ -513,7 +513,11 @@ impl State {
     /// Ends the drag before. `false` when no app that takes drops is there.
     pub(super) fn drop_uris(&mut self, x: i32, y: i32, uri_list: Arc<[u8]>) -> bool {
         self.end_drop();
-        let Some((window, cx, cy)) = self.wm.client_at(x, y) else {
+        let view = self.surface_view();
+        let Some((window, cx, cy)) = self
+            .wm
+            .client_at_with(x, y, &|w, cx, cy| view.accepts_window_input(w, cx, cy))
+        else {
             return false;
         };
         let Some((surface, sx, sy)) = self.surface_at(window, cx, cy) else {
@@ -628,10 +632,11 @@ impl State {
     /// the app it was over before hears it leave.
     fn drag_motion(&mut self) {
         let (x, y) = self.pointer.position;
+        let view = self.surface_view();
         let under = self
             .wm
-            .client_at(x, y)
-            .and_then(|(window, cx, cy)| self.surface_at(window, cx, cy));
+            .client_at_with(x, y, &|w, cx, cy| view.accepts_window_input(w, cx, cy))
+            .and_then(|(window, cx, cy)| view.surface_at(window, cx, cy));
         let time = self.time();
         let Some(drag) = &self.app_drag else {
             return;
