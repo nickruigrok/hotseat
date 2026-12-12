@@ -712,18 +712,35 @@ impl AppSources {
                 collect_folders(&dir_fd, dir, 0, &mut scanned, &mut places);
             }
         }
-        // Watch `hicolor` and `icons` roots when `icon_dirs` has them so
-        // packages creating new size folders (e.g. `512x512/apps` or
-        // `0x0/apps`) for the first time trigger a reload.
+        // Watch `hicolor` and `icons` roots plus any discovered unlisted
+        // `<w>x<h>` size folders (and their `apps/` subdirectories) when
+        // `icon_dirs` has `hicolor`, so creating new size folders or
+        // replacing icons inside unlisted sizes triggers a reload.
+        let mut push_unique = |path: PathBuf| {
+            if !places.contains(&path) {
+                places.push(path);
+            }
+        };
         for dir in &self.icon_dirs {
             if dir.ends_with("hicolor/scalable/apps") {
                 for depth in [2, 3] {
                     if let Some(root) = dir.ancestors().nth(depth)
                         && !root.as_os_str().is_empty()
                     {
-                        let root = root.to_path_buf();
-                        if !places.contains(&root) {
-                            places.push(root);
+                        push_unique(root.to_path_buf());
+                    }
+                }
+                if let Some(hicolor) = dir.ancestors().nth(2)
+                    && !hicolor.as_os_str().is_empty()
+                {
+                    for size in other_hicolor_sizes(hicolor, &trust) {
+                        let size_dir = hicolor.join(&size);
+                        let apps_dir = size_dir.join("apps");
+                        if trust.open_dir(&size_dir).is_some() {
+                            push_unique(size_dir);
+                        }
+                        if trust.open_dir(&apps_dir).is_some() {
+                            push_unique(apps_dir);
                         }
                     }
                 }
@@ -1189,6 +1206,39 @@ fn icon_in(dir: &Path, name: &str, trust: &Trust, layers: Option<&Path>) -> Opti
     })
 }
 
+/// Unlisted square `<w>x<h>` size folder names inside `hicolor`, ordered
+/// closest to [`crate::ui::icons::STORED_ICON`] first and capped at
+/// [`MAX_THEMES`].
+fn other_hicolor_sizes(hicolor: &Path, trust: &Trust) -> Vec<String> {
+    let target = u32::try_from(crate::ui::icons::STORED_ICON).unwrap_or(128);
+    let Some(dir_fd) = trust.open_dir(hicolor) else {
+        return Vec::new();
+    };
+    let Ok(listed) = Dir::read_from(dir_fd) else {
+        return Vec::new();
+    };
+    let mut sizes: Vec<(bool, u32, String)> = listed
+        .filter_map(Result::ok)
+        .take(MAX_THEMES_LISTED)
+        .filter_map(|entry| {
+            let raw = OsStr::from_bytes(entry.file_name().to_bytes()).to_str()?;
+            if raw.starts_with('.') || ICON_SIZES.contains(&raw) {
+                return None;
+            }
+            let (w, h) = raw.split_once('x')?;
+            let width = w.parse::<u32>().ok().filter(|&v| v > 0)?;
+            let height = h.parse::<u32>().ok().filter(|&v| v > 0)?;
+            if width != height {
+                return None;
+            }
+            Some((width < target, width.abs_diff(target), raw.to_owned()))
+        })
+        .collect();
+    sizes.sort();
+    sizes.truncate(MAX_THEMES);
+    sizes.into_iter().map(|(_, _, size)| size).collect()
+}
+
 /// Any unlisted `hicolor` `<w>x<h>` size folder (such as `96x96` or
 /// `192x192`) beside the standard [`ICON_SIZES`], ordered closest to
 /// [`crate::ui::icons::STORED_ICON`] first and capped at [`MAX_THEMES`].
@@ -1198,35 +1248,14 @@ fn find_hicolor_other_sizes(
     trust: &Trust,
     layers: Option<&Path>,
 ) -> Option<Arc<Pixmap>> {
-    let target = u32::try_from(crate::ui::icons::STORED_ICON).unwrap_or(128);
     let mut roots = icon_dirs
         .iter()
         .filter(|dir| dir.ends_with("hicolor/scalable/apps"))
         .filter_map(|dir| dir.ancestors().nth(2));
     roots.find_map(|hicolor| {
-        let listed = Dir::read_from(trust.open_dir(hicolor)?).ok()?;
-        let mut sizes: Vec<(bool, u32, String)> = listed
-            .filter_map(Result::ok)
-            .take(MAX_THEMES_LISTED)
-            .filter_map(|entry| {
-                let raw = OsStr::from_bytes(entry.file_name().to_bytes()).to_str()?;
-                if raw.starts_with('.') || ICON_SIZES.contains(&raw) {
-                    return None;
-                }
-                let (w, h) = raw.split_once('x')?;
-                let width = w.parse::<u32>().ok().filter(|&v| v > 0)?;
-                let height = h.parse::<u32>().ok().filter(|&v| v > 0)?;
-                if width != height {
-                    return None;
-                }
-                Some((width < target, width.abs_diff(target), raw.to_owned()))
-            })
-            .collect();
-        sizes.sort();
-        sizes.truncate(MAX_THEMES);
-        sizes
+        other_hicolor_sizes(hicolor, trust)
             .into_iter()
-            .find_map(|(_, _, size)| icon_in(&hicolor.join(size).join("apps"), name, trust, layers))
+            .find_map(|size| icon_in(&hicolor.join(size).join("apps"), name, trust, layers))
     })
 }
 
@@ -3462,6 +3491,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} icon found"));
             assert_eq!((icon.width(), icon.height()), (stored, stored), "{name}");
         }
+        // Unlisted `hicolor` size folders and their `apps` subdirectories are watched.
+        let sources = AppSources {
+            home: dir.0.clone(),
+            icon_dirs,
+            ..AppSources::default()
+        };
+        let watched = sources.watched();
+        assert!(watched.contains(&hicolor.join("192x192")));
+        assert!(watched.contains(&hicolor.join("192x192/apps")));
     }
 
     #[test]
