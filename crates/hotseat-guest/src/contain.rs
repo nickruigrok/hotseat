@@ -980,6 +980,7 @@ mod sys {
         // namespace's `/usr` and `/etc` stay untouched: their layers are on
         // the data disk when there is one, else in the `tmpfs`.
         mount_system_layers();
+        crate::init::ensure_container_localtime();
         minimal_dev()?;
         for dir in HIDDEN {
             if fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {

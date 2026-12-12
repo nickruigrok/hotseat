@@ -776,18 +776,62 @@ pub fn name_process(name: &CStr) {
     let _ = name;
 }
 
-/// Points [`LOCALTIME`] at `zone`: symlinks to the zone database when `zone`
-/// has an IANA name, else atomically writes a minimal fixed-offset `TZif`
-/// file so apps reading `/etc/localtime` follow fallback offsets too.
+/// Per-Seat writable localtime target in `/run` (root-owned `tmpfs`, visible
+/// inside both the root mount namespace and the app container). `/etc/localtime`
+/// inside the app container (and on writable roots) points here so timezone
+/// updates work even when `/` is a read-only squashfs or shared directory.
+pub const SEAT_LOCALTIME: &str = "/run/hotseat-localtime";
+
+/// Points [`SEAT_LOCALTIME`] at `zone` (symlinking into the zone database when
+/// `zone` has an IANA name, else writing a minimal fixed-offset `TZif` file),
+/// and ensures [`LOCALTIME`] points to [`SEAT_LOCALTIME`] when `/etc` is
+/// writable.
 ///
 /// # Errors
 ///
-/// When the zone file or link cannot be created or moved into place.
+/// When [`SEAT_LOCALTIME`] cannot be updated.
 pub fn set_localtime_zone(zone: &crate::time_zone::TimeZone) -> io::Result<()> {
+    let target = Path::new(SEAT_LOCALTIME);
     if let Some(name) = zone.name() {
-        return link_localtime(Path::new(ZONE_DATABASE), Path::new(LOCALTIME), name);
+        link_localtime(Path::new(ZONE_DATABASE), target, name)?;
+    } else {
+        write_fixed_localtime(target, &zone.fixed_tzif())?;
     }
-    write_fixed_localtime(Path::new(LOCALTIME), &zone.fixed_tzif())
+    // On writable roots without an app container (such as gVisor), point
+    // `/etc/localtime` at `SEAT_LOCALTIME` too; read-only roots expect the
+    // app container's writable `/etc` overlay to hold that link.
+    let _ = point_etc_localtime(Path::new(LOCALTIME), target);
+    Ok(())
+}
+
+/// Points `etc_localtime` at `seat_localtime` atomically if it does not
+/// already point there, initializing `seat_localtime` to `Etc/UTC` first if
+/// it does not exist yet so `/etc/localtime` is never a dangling link.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_container_localtime() {
+    let target = Path::new(SEAT_LOCALTIME);
+    if std::fs::symlink_metadata(target).is_err() {
+        let _ = link_localtime(Path::new(ZONE_DATABASE), target, "Etc/UTC");
+    }
+    if std::fs::symlink_metadata(target).is_ok()
+        && let Err(error) = point_etc_localtime(Path::new(LOCALTIME), target)
+    {
+        tracing::warn!(%error, "couldn't point /etc/localtime at {SEAT_LOCALTIME}");
+    }
+}
+
+/// Atomically symlinks `localtime` -> `target` if it does not already match.
+fn point_etc_localtime(localtime: &Path, target: &Path) -> io::Result<()> {
+    if std::fs::read_link(localtime).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    let staged = localtime.with_file_name(".localtime.new");
+    match std::fs::remove_file(&staged) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(target, &staged)?;
+    std::fs::rename(&staged, localtime)
 }
 
 /// Atomically replaces `localtime` with a fixed-offset `TZif` file.
@@ -859,14 +903,39 @@ fn reap_exited() -> bool {
     }
 }
 
+/// Names the sandbox the host runs the Seat in, when it isn't Firecracker:
+/// [`GVISOR`] or [`LIBKRUN`].
+pub const SANDBOX_ENV: &str = "HOTSEAT_SANDBOX";
+/// The sandbox that runs the guest in gVisor without nested namespaces.
+pub const GVISOR: &str = "gvisor";
+/// The sandbox that boots the guest under its own init (so the guest is not
+/// PID 1, but still owns the VM).
+pub const LIBKRUN: &str = "libkrun";
+
+/// Whether the guest sets up and owns the sandboxed environment: as PID 1,
+/// or as the one child of [`LIBKRUN`]'s built-in init.
+#[must_use]
+pub fn sets_up_vm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
+    pid1 || sandbox == Some(OsStr::new(LIBKRUN))
+}
+
+/// Whether the guest runs inside a microVM (Firecracker or [`LIBKRUN`]),
+/// where it owns a Linux kernel with its own VM sysctls and app container
+/// rather than gVisor's fixed sandbox.
+#[must_use]
+pub fn is_microvm(pid1: bool, sandbox: Option<&OsStr>) -> bool {
+    sets_up_vm(pid1, sandbox) && sandbox != Some(OsStr::new(GVISOR))
+}
+
 #[cfg(target_os = "linux")]
 pub use pid1::{
     bring_up_loopback, enable_zram_swap, is_pid1, mount_data_disk, mount_pseudo_filesystems,
-    power_off, protect_from_oom_killer, reclaim_memory, stop_all_processes, tune_memory,
+    owns_vm, power_off, protect_from_oom_killer, reclaim_memory, runs_in_microvm,
+    stop_all_processes, tune_memory,
 };
 
-/// Gives the host back memory the Seat holds without need: only the VM's
-/// init does, on Linux.
+/// Gives the host back memory the Seat holds without need: only inside a
+/// Linux microVM.
 #[cfg(not(target_os = "linux"))]
 pub fn reclaim_memory() {}
 #[cfg(target_os = "linux")]
@@ -1213,6 +1282,22 @@ mod pid1 {
         std::process::id() == 1
     }
 
+    /// Whether the guest owns the Seat's environment (PID 1 in Firecracker or
+    /// gVisor, or the child of `libkrun`'s built-in init).
+    #[must_use]
+    pub fn owns_vm() -> bool {
+        let sandbox = std::env::var_os(super::SANDBOX_ENV);
+        super::sets_up_vm(is_pid1(), sandbox.as_deref())
+    }
+
+    /// Whether the guest owns a microVM kernel (Firecracker or `libkrun`, not
+    /// gVisor or local development).
+    #[must_use]
+    pub fn runs_in_microvm() -> bool {
+        let sandbox = std::env::var_os(super::SANDBOX_ENV);
+        super::is_microvm(is_pid1(), sandbox.as_deref())
+    }
+
     /// Mounts `/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/tmp` and
     /// `/run`, skipping any already mounted, as by an initramfs. One that
     /// fails is logged and the rest are still mounted: a Seat without
@@ -1272,10 +1357,10 @@ mod pid1 {
     /// it, and at most once a [`RECLAIM_INTERVAL`]. It drops clean cached
     /// files' pages, never data not yet written, and compacts what is left,
     /// so whole free blocks go back through the balloon's free page
-    /// reporting. Only as the VM's init.
+    /// reporting. Runs inside microVMs (Firecracker and `libkrun`).
     pub fn reclaim_memory() {
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        if !is_pid1() {
+        if !runs_in_microvm() {
             return;
         }
         {
