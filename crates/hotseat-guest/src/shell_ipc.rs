@@ -292,11 +292,10 @@ pub fn personalize(host: Theme, saved: Option<&Theme>) -> Theme {
     take(&mut config.reduced_motion, saved.reduced_motion, locked);
     take(&mut config.radius, saved.radius, locked);
     let host_shared_accent = locked && config.accent.is_some();
-    let host_any_accent = host_shared_accent
-        || (locked
-            && (config.light.as_ref().is_some_and(|p| p.accent.is_some())
-                || config.dark.as_ref().is_some_and(|p| p.accent.is_some())));
-    if !host_any_accent {
+    let both_accents_locked = locked
+        && config.light.as_ref().is_some_and(|p| p.accent.is_some())
+        && config.dark.as_ref().is_some_and(|p| p.accent.is_some());
+    if !(host_shared_accent || both_accents_locked) {
         config.accent = saved.accent.or(config.accent);
     }
     for (palette, chosen) in [
@@ -347,10 +346,9 @@ pub fn allow_choices(host: &Theme, choices: &Theme) -> Theme {
         choices.radius = None;
     }
     let host_shared_accent = host.accent.is_some();
-    let host_any_accent = host_shared_accent
-        || host.light.as_ref().is_some_and(|p| p.accent.is_some())
-        || host.dark.as_ref().is_some_and(|p| p.accent.is_some());
-    if host_any_accent {
+    let both_accents_locked = host.light.as_ref().is_some_and(|p| p.accent.is_some())
+        && host.dark.as_ref().is_some_and(|p| p.accent.is_some());
+    if host_shared_accent || both_accents_locked {
         choices.accent = None;
     }
     for (palette, host_palette) in [
@@ -1055,8 +1053,9 @@ mod tests {
 
     #[test]
     fn single_scheme_accent_lock_leaves_other_scheme_editable() {
-        // Single-scheme accent lock (only `dark.accent` set): drops shared
-        // `accent` and `dark.accent`, while keeping `light.accent` editable.
+        // Single-scheme accent lock (only `dark.accent` set): drops
+        // `dark.accent`, keeps `light.accent` and shared `accent` so light
+        // mode stays customizable while `dark.accent` remains protected.
         let dark_only_host = Theme::Config(Box::new(ThemeConfig {
             locked: Some(true),
             dark: Some(ThemePalette {
@@ -1078,7 +1077,13 @@ mod tests {
             ..ThemeConfig::default()
         }));
         let allowed_single = theme_config(&allow_choices(&dark_only_host, &accent_edit));
-        assert_eq!(allowed_single.accent, None);
+        assert_eq!(
+            allowed_single
+                .accent
+                .as_ref()
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#E11D48")
+        );
         assert_eq!(
             allowed_single.dark.as_ref().and_then(|p| p.accent.as_ref()),
             None
@@ -1091,23 +1096,40 @@ mod tests {
                 .map(hotseat_proto::HexColor::as_str),
             Some("#E11D48")
         );
-        let merged_single = theme_config(&personalize(dark_only_host, Some(&accent_edit)));
-        assert_eq!(merged_single.accent, None);
+        let shared_only = Theme::Config(Box::new(ThemeConfig {
+            accent: Some("#E11D48".parse().expect("hex")),
+            ..ThemeConfig::default()
+        }));
+        let merged = personalize(dark_only_host, Some(&shared_only));
+        let merged_cfg = theme_config(&merged);
         assert_eq!(
-            merged_single
+            merged_cfg
+                .accent
+                .as_ref()
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#E11D48")
+        );
+        assert_eq!(
+            merged_cfg
                 .dark
                 .as_ref()
                 .and_then(|p| p.accent.as_ref())
                 .map(hotseat_proto::HexColor::as_str),
             Some("#818CF8")
         );
+        // Resolved styles use the user's accent in light mode and the host's
+        // locked accent in dark mode.
+        let mut dark_resolved = merged.clone();
+        dark_resolved.apply_update(Theme::Mode(ColorScheme::Dark));
         assert_eq!(
-            merged_single
-                .light
-                .as_ref()
-                .and_then(|p| p.accent.as_ref())
-                .map(hotseat_proto::HexColor::as_str),
-            Some("#E11D48")
+            crate::shell::ShellStyle::resolve(&merged).palette.accent,
+            crate::ui::draw::rgb(0xE1, 0x1D, 0x48)
+        );
+        assert_eq!(
+            crate::shell::ShellStyle::resolve(&dark_resolved)
+                .palette
+                .accent,
+            crate::ui::draw::rgb(0x81, 0x8C, 0xF8)
         );
     }
 
