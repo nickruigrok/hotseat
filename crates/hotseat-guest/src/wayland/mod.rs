@@ -2301,9 +2301,6 @@ struct Toplevel {
     pending_icon: Option<Change<Arc<Pixmap>>>,
     /// Its own icon, kept while it is unmapped.
     icon: Option<Arc<Pixmap>>,
-    /// Fallback icon resolved from the icon themes or the client's
-    /// portable bundle directory when `icon` is unset.
-    fallback_icon: Option<Arc<Pixmap>>,
     /// Whether the app asked for full screen before its window mapped.
     pending_fullscreen: bool,
 }
@@ -2607,9 +2604,6 @@ impl State {
             .collect();
         for (window, surface, app_id) in toplevels {
             let fallback = self.resolve_window_fallback_icon(Some(&surface), &app_id);
-            if let Some(toplevel) = self.toplevel_mut(&surface) {
-                toplevel.fallback_icon.clone_from(&fallback);
-            }
             self.wm.set_window_icon(window, fallback);
             self.wm_has_damage = true;
         }

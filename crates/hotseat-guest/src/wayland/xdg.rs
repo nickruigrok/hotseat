@@ -116,9 +116,6 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             }
             if let Some((window, app_id)) = latched_clear.1 {
                 let fallback = state.resolve_window_fallback_icon(Some(&surface), &app_id);
-                if let Some(toplevel) = state.toplevel_mut(&surface) {
-                    toplevel.fallback_icon.clone_from(&fallback);
-                }
                 state.wm.set_window_icon(window, fallback);
             }
             let Some(Surface {
@@ -197,16 +194,11 @@ fn map_toplevel(
         super::protocol::post_no_memory(&state.dh, surface, "too many windows");
         return;
     }
-    let fallback_icon = explicit_icon
-        .is_none()
-        .then(|| state.resolve_window_fallback_icon(Some(surface), &app_id))
-        .flatten();
+    let icon = explicit_icon.or_else(|| state.resolve_window_fallback_icon(Some(surface), &app_id));
     let window = state.wm.add_window(title);
     state.wm.set_app_id(window, &app_id);
     state.wm.set_decorated(window, decorated);
-    state
-        .wm
-        .set_window_icon(window, explicit_icon.or_else(|| fallback_icon.clone()));
+    state.wm.set_window_icon(window, icon);
     if min_size != (0, 0) || max_size != (0, 0) {
         state.wm.set_size_limits(window, min_size, max_size);
     }
@@ -217,7 +209,6 @@ fn map_toplevel(
     state.windows.insert(window, id.clone());
     if let Some(toplevel) = state.toplevel_mut(surface) {
         toplevel.window = Some(window);
-        toplevel.fallback_icon = fallback_icon;
     }
     super::protocol::enter_outputs(&state.outputs, surface);
     super::protocol::send_preferred_scale(surface, state.scale());
@@ -238,7 +229,6 @@ impl Toplevel {
             pending_max_size: (0, 0),
             pending_icon: None,
             icon: None,
-            fallback_icon: None,
             pending_fullscreen: false,
         }
     }
@@ -718,16 +708,10 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
                 }
                 toplevel.app_id.clone_from(&app_id);
                 let needs_fallback = toplevel.icon.is_none();
-                if !needs_fallback {
-                    toplevel.fallback_icon = None;
-                }
                 if let Some(window) = window {
                     state.wm.set_app_id(window, &app_id);
                     if needs_fallback {
                         let fallback = state.resolve_window_fallback_icon(Some(surface), &app_id);
-                        if let Some(toplevel) = state.toplevel_mut(surface) {
-                            toplevel.fallback_icon.clone_from(&fallback);
-                        }
                         state.wm.set_window_icon(window, fallback);
                     }
                     state.wm_has_damage = true;

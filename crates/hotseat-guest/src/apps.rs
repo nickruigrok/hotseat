@@ -1856,9 +1856,9 @@ pub(crate) fn read_shortcut(
 /// The app the desktop entry `text`, named `id`, describes, for an
 /// untrusted user-owned desktop shortcut read by the root compositor:
 /// ignores `TryExec` (avoiding root-privileged path probes) and looks its
-/// `Icon` up by name alone, never through a link and only where
-/// `owner_uid` may read it ([`Trust`]). A `NoDisplay` entry is no
-/// shortcut.
+/// `Icon` up by name or under [`PACKAGE_ICON_ROOTS`], never through an
+/// untrusted link and only where `owner_uid` or world permissions allow
+/// reading it ([`Trust`]). A `NoDisplay` entry is no shortcut.
 pub(crate) fn parse_untrusted_entry(
     id: &str,
     text: &str,
@@ -1871,9 +1871,9 @@ pub(crate) fn parse_untrusted_entry(
 }
 
 /// The app the desktop entry `text`, named `id`, describes. A `trusted`
-/// entry's `TryExec` is probed and its `Icon` may be an absolute path; an
-/// untrusted one's icon is looked up by name. Icons are read as `trust`
-/// says.
+/// entry's `TryExec` is probed and its `Icon` may be any absolute path; an
+/// untrusted one's icon is looked up by name or under [`PACKAGE_ICON_ROOTS`].
+/// Icons are read as `trust` says.
 fn parse_entry_inner(
     id: &str,
     text: &str,
