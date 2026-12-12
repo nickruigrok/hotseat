@@ -4344,5 +4344,36 @@ mod tests {
             None,
             "idle on the next tick"
         );
+
+        // Turning reduced motion off resumes crossfades, and turning it back on
+        // mid-fade immediately drops the crossfade and settles in one redraw.
+        wm.set_theme(Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+            mode: Some(ColorScheme::Light),
+            accent: Some("#2563EB".parse().expect("hex")),
+            reduced_motion: Some(false),
+            ..hotseat_proto::ThemeConfig::default()
+        })));
+        let t_fade = start + Duration::from_millis(48);
+        assert!(renderer.tick(&wm, t_fade).is_some());
+        renderer.render(&wm, &[Rect::new_clamped(0, 0, 320, 240)]);
+        wm.set_theme(Theme::Config(Box::new(hotseat_proto::ThemeConfig {
+            mode: Some(ColorScheme::Dark),
+            accent: Some("#E11D48".parse().expect("hex")),
+            reduced_motion: Some(false),
+            ..hotseat_proto::ThemeConfig::default()
+        })));
+        let t_mid = t_fade + Duration::from_millis(16);
+        assert!(renderer.tick(&wm, t_mid).is_some());
+        assert!(renderer.has_active_animations(), "crossfade running");
+
+        wm.set_theme(reduced(ColorScheme::Dark, "#E11D48"));
+        assert!(
+            renderer
+                .tick(&wm, t_mid + Duration::from_millis(16))
+                .is_some()
+        );
+        assert!(!renderer.has_active_animations());
+        assert!(renderer.prev_wallpaper.is_none());
+        assert_eq!(renderer.tick(&wm, t_mid + Duration::from_millis(32)), None);
     }
 }

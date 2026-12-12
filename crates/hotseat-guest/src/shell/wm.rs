@@ -1441,15 +1441,21 @@ impl WindowManager {
         if self.locked == locked {
             return;
         }
+        let was = self.locked;
         self.locked = locked;
-        if locked.mode && self.control_center.is_open() {
-            if let Some(center) = self.control_center.get_mut() {
-                center.clear_hovered(ControlPart::Appearance);
-            }
-            if matches!(self.drag, Some(Drag::Control(ControlPart::Appearance))) {
-                self.drag = None;
+        if was.mode != locked.mode && self.control_center.is_open() {
+            if locked.mode {
+                if let Some(center) = self.control_center.get_mut() {
+                    center.clear_hovered(ControlPart::Appearance);
+                }
+                if matches!(self.drag, Some(Drag::Control(ControlPart::Appearance))) {
+                    self.drag = None;
+                }
             }
             self.damage_control_center();
+        }
+        if locked.taskbar && !was.taskbar {
+            self.close_taskbar_menu();
         }
     }
 
@@ -10177,5 +10183,40 @@ mod tests {
                 .any(|line| matches!(line, MenuLine::Item(MenuCommand::TaskbarPosition))),
             "Taskbar position is hidden when locked"
         );
+    }
+
+    #[test]
+    fn toggling_reduced_motion_live_settles_in_flight_animations_and_restores_them() {
+        let mut desk = Desk::new(Theme::default());
+        let start = Instant::now();
+        let id = desk.wm.add_window("App");
+        assert!(desk.wm.tick(start), "opening animates normally");
+        assert!(desk.wm.has_active_animations());
+
+        // Enabling reduced motion mid-flight finishes in-flight animations immediately.
+        desk.wm.set_theme(Theme::Config(Box::new(ThemeConfig {
+            reduced_motion: Some(true),
+            ..ThemeConfig::default()
+        })));
+        assert!(!desk.wm.has_active_animations());
+        assert_eq!(
+            desk.wm
+                .window_motion(desk.wm.window(id).expect("open"))
+                .opacity,
+            1.0
+        );
+        assert!(!desk.wm.tick(start + Duration::from_millis(16)));
+
+        // Turning reduced motion back off restores animations for subsequent transitions.
+        desk.wm.set_theme(Theme::Config(Box::new(ThemeConfig {
+            reduced_motion: Some(false),
+            ..ThemeConfig::default()
+        })));
+        desk.wm.toggle_launcher_menu();
+        assert!(
+            desk.wm.tick(start + Duration::from_millis(32)),
+            "Start menu animates again once reduced motion is turned off"
+        );
+        assert!(desk.wm.has_active_animations());
     }
 }

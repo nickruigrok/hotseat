@@ -2011,8 +2011,10 @@ impl Compositor {
     /// built-in ones restyle, unless only the wallpaper changed, which no
     /// app draws.
     pub fn set_theme(&mut self, theme: Theme) {
-        let locked = crate::shell::LockedTheme::from_host(&theme, theme.mode());
-        self.set_theme_with_locks(theme, locked);
+        let mut updated = self.state.wm.theme().clone();
+        updated.apply_update(theme);
+        let locked = crate::shell::LockedTheme::from_host(&updated, updated.mode());
+        self.set_theme_with_locks(updated, locked);
     }
 
     /// Switches the shell's theme and host lock mask live. Apps are configured

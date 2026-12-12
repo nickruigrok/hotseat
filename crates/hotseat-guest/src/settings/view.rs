@@ -217,12 +217,23 @@ impl SettingsView {
         if self.style.reduced_motion {
             self.finish_animations();
         }
-        if info.locked.wallpaper {
-            self.picker_open = false;
-        }
         self.info = info;
+        self.apply_lock_state();
         self.notice = None;
         changed
+    }
+
+    /// Clears transient UI state that became invalid after a lock update.
+    fn apply_lock_state(&mut self) {
+        if self.info.locked.wallpaper {
+            self.picker_open = false;
+        }
+        if self.focus.is_some_and(|action| self.is_locked(action)) {
+            self.focus = None;
+        }
+        if self.pressed.is_some_and(|action| self.is_locked(action)) {
+            self.pressed = None;
+        }
     }
 
     /// Whether the host locked the setting `action` would change.
@@ -284,12 +295,18 @@ impl SettingsView {
             }
             Action::ReducedMotion => {
                 self.refresh();
+                if self.is_locked(action) {
+                    return;
+                }
                 config.reduced_motion = Some(!self.style.reduced_motion);
             }
             Action::Taskbar(position) => config.taskbar = Some(position),
             Action::Controls(position) => config.window_controls = Some(position),
             Action::Clock => {
                 self.refresh();
+                if self.is_locked(action) {
+                    return;
+                }
                 config.clock = Some(!self.style.clock);
             }
         }
@@ -390,9 +407,7 @@ impl SettingsView {
         if self.style.reduced_motion {
             self.finish_animations();
         }
-        if self.info.locked.wallpaper {
-            self.picker_open = false;
-        }
+        self.apply_lock_state();
     }
 
     /// The click target under the pointer.

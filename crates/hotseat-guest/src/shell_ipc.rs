@@ -1054,6 +1054,64 @@ mod tests {
     }
 
     #[test]
+    fn single_scheme_accent_lock_leaves_other_scheme_editable() {
+        // Single-scheme accent lock (only `dark.accent` set): drops shared
+        // `accent` and `dark.accent`, while keeping `light.accent` editable.
+        let dark_only_host = Theme::Config(Box::new(ThemeConfig {
+            locked: Some(true),
+            dark: Some(ThemePalette {
+                accent: Some("#818CF8".parse().expect("hex")),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+        let accent_edit = Theme::Config(Box::new(ThemeConfig {
+            accent: Some("#E11D48".parse().expect("hex")),
+            light: Some(ThemePalette {
+                accent: Some("#E11D48".parse().expect("hex")),
+                ..ThemePalette::default()
+            }),
+            dark: Some(ThemePalette {
+                accent: Some("#E11D48".parse().expect("hex")),
+                ..ThemePalette::default()
+            }),
+            ..ThemeConfig::default()
+        }));
+        let allowed_single = theme_config(&allow_choices(&dark_only_host, &accent_edit));
+        assert_eq!(allowed_single.accent, None);
+        assert_eq!(
+            allowed_single.dark.as_ref().and_then(|p| p.accent.as_ref()),
+            None
+        );
+        assert_eq!(
+            allowed_single
+                .light
+                .as_ref()
+                .and_then(|p| p.accent.as_ref())
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#E11D48")
+        );
+        let merged_single = theme_config(&personalize(dark_only_host, Some(&accent_edit)));
+        assert_eq!(merged_single.accent, None);
+        assert_eq!(
+            merged_single
+                .dark
+                .as_ref()
+                .and_then(|p| p.accent.as_ref())
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#818CF8")
+        );
+        assert_eq!(
+            merged_single
+                .light
+                .as_ref()
+                .and_then(|p| p.accent.as_ref())
+                .map(hotseat_proto::HexColor::as_str),
+            Some("#E11D48")
+        );
+    }
+
+    #[test]
     fn the_hosts_live_update_wins_over_the_choices_it_overlaps() {
         let rose = Some(
             "#E11D48"

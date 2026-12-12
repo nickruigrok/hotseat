@@ -1852,6 +1852,17 @@ impl WindowManager {
         (shown > 0.0).then_some((menu, shown))
     }
 
+    pub(super) fn close_taskbar_menu(&mut self) {
+        if self
+            .desktop
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.target == MenuTarget::Taskbar)
+        {
+            self.close_context_menu();
+        }
+    }
+
     /// Moves the context menu's fade and the icons' glides on to `now`
     /// from the tick `before`, redrawing them while they run and on the
     /// frame they end; whether one still runs.

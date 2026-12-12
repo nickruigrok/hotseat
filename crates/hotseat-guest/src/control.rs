@@ -1315,7 +1315,8 @@ pub struct Session {
     saves: Option<watch::Sender<Option<Theme>>>,
     /// A viewer's move or scroll waiting for the commands queued after it.
     held: HeldInput,
-    /// The desktop portal, which tells apps the desktop's color scheme.
+    /// The desktop portal, which tells apps the desktop's color scheme and
+    /// reduced-motion preference.
     portal: Option<PortalHandle>,
     /// Where the Start menu's apps are read from, for the built-in apps
     /// that start one, and the apps' home.
