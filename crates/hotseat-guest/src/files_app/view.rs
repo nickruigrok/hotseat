@@ -909,7 +909,9 @@ impl FilesView {
         if *path == trash::files_dir(&self.home) {
             list_trash(&self.home, &self.apps.icon_dirs)
         } else {
-            list(path, &self.apps.icon_dirs)
+            let mut entries = list(path, &self.apps.icon_dirs)?;
+            super::attach_bundle_icons(path, &self.home, &mut entries);
+            Ok(entries)
         }
     }
 
@@ -923,7 +925,9 @@ impl FilesView {
                 HashSet::new(),
             ));
         }
-        table::list_tree(path, &self.expanded, &self.apps.icon_dirs)
+        let (mut entries, expanded) = table::list_tree(path, &self.expanded, &self.apps.icon_dirs)?;
+        super::attach_bundle_icons(path, &self.home, &mut entries);
+        Ok((entries, expanded))
     }
 
     /// The apps installed, as the Applications view lists them: those the

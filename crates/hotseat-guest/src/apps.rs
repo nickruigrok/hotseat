@@ -38,7 +38,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RawMode, Stat, fstat, openat, statat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, RawMode, Stat, fstat, openat, readlinkat, statat,
+};
 use serde::{Deserialize, Serialize};
 use tiny_skia::Pixmap;
 
@@ -77,13 +79,22 @@ const EXECUTABLE: u32 = 0o111;
 /// The largest icon file read, and the widest and tallest icon decoded:
 /// the image's header is checked before it is decoded, so a small file
 /// never inflates into a huge image.
-const MAX_ICON_BYTES: u64 = 1024 * 1024;
-const MAX_ICON_SIDE: u32 = 512;
+const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ICON_SIDE: u32 = 1024;
 /// The `hicolor` sizes looked in, the one nearest the icons' drawn sizes
 /// on a 2x screen first, then the larger ones, a drawing, the smaller
-/// ones, and a one-color drawing last.
+/// ones, `0x0` (used by some packaged apps), and a one-color drawing last.
 const ICON_SIZES: &[&str] = &[
-    "128x128", "256x256", "512x512", "scalable", "64x64", "48x48", "32x32", "symbolic",
+    "128x128",
+    "256x256",
+    "512x512",
+    "1024x1024",
+    "scalable",
+    "64x64",
+    "48x48",
+    "32x32",
+    "0x0",
+    "symbolic",
 ];
 /// What an icon file may be, by its extension, in the order each
 /// directory is looked in.
@@ -94,16 +105,36 @@ const ICON_EXTENSIONS: &[&str] = &["png", "svg", "webp", "jpg", "jpeg", "ico"];
 const THEME_APPS: &[&str] = &[
     "128x128/apps",
     "256x256/apps",
+    "512x512/apps",
+    "1024x1024/apps",
     "scalable/apps",
     "64x64/apps",
     "48x48/apps",
+    "0x0/apps",
     "apps/128",
+    "apps/256",
+    "apps/512",
+    "apps/1024",
     "apps/scalable",
     "apps/64",
     "apps/48",
 ];
 const MAX_THEMES: usize = 16;
 const MAX_THEMES_LISTED: usize = 256;
+/// The most entries read from any single portable bundle directory.
+const MAX_BUNDLE_DIR_ENTRIES: usize = 64;
+/// Container package roots under which an installed desktop entry or
+/// symlinked theme icon may safely name an absolute icon file (resolved
+/// through the writable overlay layers and read with `O_NOFOLLOW` and
+/// `OTHER_READ`).
+const PACKAGE_ICON_ROOTS: &[&str] = &[
+    "/usr/share/icons",
+    "/usr/share/pixmaps",
+    "/usr/local/share/icons",
+    "/usr/local/share/pixmaps",
+    "/usr/lib",
+    "/opt",
+];
 /// What every PNG file starts with, and its first chunk's type.
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const PNG_HEADER: &[u8] = b"IHDR";
@@ -286,9 +317,11 @@ const OTHER_READ: RawMode = 0o004;
 /// it is reached one part at a time from that root, each part opened
 /// refusing a link, and read from the directory it was found in: nothing
 /// swapped in on the way leads elsewhere. An entry there never has its
-/// `TryExec` probed or an absolute `Icon` read. The Seat image's own
-/// directories are read-only, so a link in them, as its packages make, is
-/// followed.
+/// `TryExec` probed; an absolute `Icon` is allowed only inside the Seat
+/// image's or installed packages' icon roots ([`PACKAGE_ICON_ROOTS`]),
+/// read without following untrusted links and enforcing world/owner read
+/// permissions. The Seat image's own directories are read-only, so a link
+/// in them, as its packages make, is followed.
 #[derive(Debug, Clone, Default)]
 pub struct Trust {
     /// The roots below which nothing is trusted, absolute.
@@ -300,6 +333,16 @@ pub struct Trust {
     /// The user whose permissions what is below them is read with, as the
     /// root guest would otherwise read what that user may not.
     owner_uid: Option<u32>,
+    /// When `true` and `owner_uid` is `None`, require world (`other`)
+    /// permission bits so the root compositor never reads `0600`/`0700`
+    /// private files under package or bundle roots on an untrusted entry's
+    /// behalf.
+    require_other: bool,
+    /// Optional overlay layers root (`0o700` on a live Seat); when an
+    /// untrusted root lies under `layers` (such as `layers/usr/upper` or
+    /// `layers/opt/upper`), walking from `layers` to that upperdir uses
+    /// `O_NOFOLLOW` without requiring `other` search on `layers` itself.
+    layers_root: Option<PathBuf>,
 }
 
 impl Trust {
@@ -310,6 +353,8 @@ impl Trust {
             untrusted,
             icons: system_icon_roots(),
             owner_uid: None,
+            require_other: false,
+            layers_root: None,
         }
     }
 
@@ -321,15 +366,80 @@ impl Trust {
             untrusted: vec![PathBuf::from("/")],
             icons: system_icon_roots(),
             owner_uid,
+            require_other: false,
+            layers_root: None,
         }
     }
 
-    /// The untrusted root `path` is below, if any.
+    /// Confined trust for reading package/bundle icons on behalf of
+    /// untrusted desktop entries, shortcuts, or Wayland clients:
+    /// - Enforces `O_NOFOLLOW` on `home`, `layers/{usr,opt}/upper`, `/usr`,
+    ///   and `/opt` (preserving read-only image icon symlinks only when
+    ///   `allow_image_symlinks` is `true`).
+    /// - Enforces `owner_uid` or world (`other`) permission bits below the
+    ///   upperdir/root boundary, never failing on a `0o700` `layers` parent.
+    fn for_package_icons(
+        home: Option<&Path>,
+        layers: Option<&Path>,
+        owner_uid: Option<u32>,
+        allow_image_symlinks: bool,
+    ) -> Self {
+        let mut untrusted = Vec::new();
+        if let Some(home) = home
+            && home != Path::new("/")
+        {
+            untrusted.push(home.to_path_buf());
+        }
+        if let Some(root) = layers {
+            untrusted.push(root.join("usr/upper"));
+            untrusted.push(root.join("opt/upper"));
+            untrusted.push(root.to_path_buf());
+        }
+        untrusted.push(PathBuf::from("/usr"));
+        untrusted.push(PathBuf::from("/opt"));
+        Self {
+            untrusted,
+            icons: if allow_image_symlinks {
+                system_icon_roots()
+            } else {
+                Vec::new()
+            },
+            owner_uid,
+            require_other: owner_uid.is_none(),
+            layers_root: layers.map(Path::to_path_buf),
+        }
+    }
+
+    /// The untrusted root `path` is below, if any (longest prefix wins so
+    /// `layers/usr/upper` is chosen over `layers` or `/`).
     fn root(&self, path: &Path) -> Option<&Path> {
         self.untrusted
             .iter()
-            .find(|root| root.is_absolute() && path.starts_with(root))
+            .filter(|root| root.is_absolute() && path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
             .map(PathBuf::as_path)
+    }
+
+    /// Opens an untrusted `root` with `O_NOFOLLOW`: when `root` sits below
+    /// `self.layers_root` (such as `layers/usr/upper`), walks from
+    /// `layers_root` with `O_NOFOLLOW` before `owner_uid`/`other` checks
+    /// apply so a `0o700` `layers_root` does not block container-visible
+    /// `0o755` upperdirs.
+    fn open_untrusted_root(&self, root: &Path) -> Option<OwnedFd> {
+        if let Some(layers) = &self.layers_root
+            && let Ok(rel) = root.strip_prefix(layers)
+            && !rel.as_os_str().is_empty()
+        {
+            let mut at = rustix::fs::open(layers, DIR_FLAGS, Mode::empty()).ok()?;
+            for part in rel.components() {
+                let Component::Normal(name) = part else {
+                    return None;
+                };
+                at = openat(&at, name, DIR_FLAGS, Mode::empty()).ok()?;
+            }
+            return Some(at);
+        }
+        rustix::fs::open(root, DIR_FLAGS, Mode::empty()).ok()
     }
 
     /// Whether `path` is the Seat image's own: absolute, below no
@@ -345,8 +455,8 @@ impl Trust {
 
     /// The directory `dir`, open: below an untrusted root, reached from it,
     /// itself no link, without a link on the way and, for
-    /// [`Trust::owner_uid`], as that user may list it; elsewhere by its
-    /// path.
+    /// [`Trust::owner_uid`] or [`Trust::require_other`], as allowed;
+    /// elsewhere by its path.
     fn open_dir(&self, dir: &Path) -> Option<OwnedFd> {
         if self.trusts(dir) {
             return rustix::fs::open(dir, DIR_FLAGS.difference(OFlags::NOFOLLOW), Mode::empty())
@@ -354,7 +464,7 @@ impl Trust {
         }
         let root = self.root(dir)?;
         let below = dir.strip_prefix(root).ok()?;
-        let root = rustix::fs::open(root, DIR_FLAGS, Mode::empty()).ok()?;
+        let root = self.open_untrusted_root(root)?;
         let dir = if below.as_os_str().is_empty() {
             root
         } else {
@@ -365,7 +475,7 @@ impl Trust {
 
     /// `rel` below the directory open as `from`, its last part opened with
     /// `flags` and every directory on the way refusing a link, as
-    /// [`Trust::owner_uid`] may search it.
+    /// [`Trust::owner_uid`] or [`Trust::require_other`] may search it.
     fn walk(&self, from: &OwnedFd, rel: &Path, flags: OFlags) -> Option<OwnedFd> {
         let mut at: Option<OwnedFd> = None;
         let mut parts = rel.components().peekable();
@@ -387,12 +497,17 @@ impl Trust {
         at
     }
 
-    /// Whether [`Trust::owner_uid`], if any, owns what is open as `fd` or
-    /// has the `other` permission bits on it.
+    /// Whether [`Trust::owner_uid`] owns what is open as `fd`, or (when
+    /// `owner_uid` is set or `require_other` is enabled) the `other`
+    /// permission bits allow access.
     fn may(&self, fd: &OwnedFd, other: RawMode) -> bool {
-        self.owner_uid.is_none_or(|uid| {
+        if let Some(uid) = self.owner_uid {
             fstat(fd).is_ok_and(|stat| stat.st_uid == uid || stat.st_mode & other == other)
-        })
+        } else if self.require_other {
+            fstat(fd).is_ok_and(|stat| stat.st_mode & other == other)
+        } else {
+            true
+        }
     }
 
     /// The bytes of the regular file `rel` below the directory open as
@@ -597,6 +712,40 @@ impl AppSources {
                 collect_folders(&dir_fd, dir, 0, &mut scanned, &mut places);
             }
         }
+        // Watch `hicolor` and `icons` roots plus any discovered unlisted
+        // `<w>x<h>` size folders (and their `apps/` subdirectories) when
+        // `icon_dirs` has `hicolor`, so creating new size folders or
+        // replacing icons inside unlisted sizes triggers a reload.
+        let mut push_unique = |path: PathBuf| {
+            if !places.contains(&path) {
+                places.push(path);
+            }
+        };
+        for dir in &self.icon_dirs {
+            if dir.ends_with("hicolor/scalable/apps") {
+                for depth in [2, 3] {
+                    if let Some(root) = dir.ancestors().nth(depth)
+                        && !root.as_os_str().is_empty()
+                    {
+                        push_unique(root.to_path_buf());
+                    }
+                }
+                if let Some(hicolor) = dir.ancestors().nth(2)
+                    && !hicolor.as_os_str().is_empty()
+                {
+                    for size in other_hicolor_sizes(hicolor, &trust) {
+                        let size_dir = hicolor.join(&size);
+                        let apps_dir = size_dir.join("apps");
+                        if trust.open_dir(&size_dir).is_some() {
+                            push_unique(size_dir);
+                        }
+                        if trust.open_dir(&apps_dir).is_some() {
+                            push_unique(apps_dir);
+                        }
+                    }
+                }
+            }
+        }
         places
     }
 }
@@ -655,8 +804,9 @@ fn collect_folders(
 ///
 /// What `trust` doesn't trust is read as it says: an entry there, whose
 /// programs and icon files may be the app container's or written by the
-/// apps' user, never has its `TryExec` probed and its `Icon` is looked up
-/// by name alone.
+/// apps' user, never has its `TryExec` probed and an absolute `Icon` is
+/// allowed only inside the Seat image's or installed packages' icon roots
+/// ([`PACKAGE_ICON_ROOTS`]).
 #[must_use]
 pub fn discover_apps(
     dirs: &[PathBuf],
@@ -812,58 +962,312 @@ pub(crate) fn read_limited(file: File, max: u64) -> Option<Vec<u8>> {
 
 /// The icon an entry's `Icon` value names: an icon's name, with or without
 /// its extension, looked up in each of `icon_dirs` in turn as each of
-/// [`ICON_EXTENSIONS`], then in a few other icon themes beside `hicolor`
-/// ([`find_theme_icon`]); or an absolute path to such a file, for a
-/// `trusted` entry anywhere and for another in the image's own icons. Each
-/// is read as `trust` says. A name with a `/` in it is no name.
+/// [`ICON_EXTENSIONS`], then any other `hicolor` size folder, then a few
+/// other icon themes beside `hicolor` ([`find_theme_icon`]); or an
+/// absolute path to such a file, for a `trusted` entry anywhere and for
+/// another in the Seat image's or installed packages' icon roots
+/// ([`PACKAGE_ICON_ROOTS`], resolved through the writable overlay layers).
+/// Each is read as `trust` says. A name with a `/` in it is no name.
 fn find_icon(
     icon: &str,
     icon_dirs: &[PathBuf],
     trusted: bool,
     trust: &Trust,
 ) -> Option<Arc<Pixmap>> {
+    find_icon_with_layers(icon, icon_dirs, trusted, trust, layers().as_deref())
+}
+
+fn find_icon_with_layers(
+    icon: &str,
+    icon_dirs: &[PathBuf],
+    trusted: bool,
+    trust: &Trust,
+    layers: Option<&Path>,
+) -> Option<Arc<Pixmap>> {
     let path = Path::new(icon);
     if path.is_absolute() {
-        let plain = path
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-        let extension = path.extension().and_then(OsStr::to_str)?;
-        let known = ICON_EXTENSIONS.contains(&extension);
-        return (plain && known && (trusted || trust.is_image_icon(path)))
-            .then(|| decode_icon(&trust.read(path, MAX_ICON_BYTES)?, extension))
-            .flatten();
+        return find_absolute_icon(path, trusted, trust, layers);
     }
-    let name = ICON_EXTENSIONS
-        .iter()
-        .find_map(|extension| icon.strip_suffix(extension)?.strip_suffix('.'))
-        .unwrap_or(icon);
+    let name = strip_icon_extension(icon);
     if name.is_empty() || name.starts_with('.') || name.contains('/') {
         return None;
     }
     icon_dirs
         .iter()
-        .find_map(|dir| icon_in(dir, name, trust))
-        .or_else(|| find_theme_icon(name, icon_dirs, trust))
+        .find_map(|dir| icon_in(dir, name, trust, layers))
+        .or_else(|| find_hicolor_other_sizes(name, icon_dirs, trust, layers))
+        .or_else(|| find_theme_icon(name, icon_dirs, trust, layers))
+}
+
+/// Strips a trailing known icon extension (case-insensitively) from `icon`.
+fn strip_icon_extension(icon: &str) -> &str {
+    let Some((stem, ext)) = icon.rsplit_once('.') else {
+        return icon;
+    };
+    if is_icon_extension(ext) { stem } else { icon }
+}
+
+/// Whether `ext` is one of [`ICON_EXTENSIONS`], ignoring ASCII case.
+fn is_icon_extension(ext: &str) -> bool {
+    ICON_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// Whether `path` is an absolute path containing only plain normal
+/// segments (no `.`, `..`, or prefixes).
+fn is_plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+}
+
+/// Whether `path` is a plain absolute path under [`PACKAGE_ICON_ROOTS`].
+fn is_package_icon_path(path: &Path) -> bool {
+    is_plain_absolute(path)
+        && PACKAGE_ICON_ROOTS
+            .iter()
+            .any(|root| path.starts_with(Path::new(root)))
+}
+
+/// Translates a logical container path under `/usr` or `/opt` into its
+/// writable overlay upper path (if `layers` is present) followed by the
+/// read-only image path.
+fn container_paths(path: &Path, layers: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    if let Some(root) = layers {
+        for (prefix, layer) in [("/usr", "usr/upper"), ("/opt", "opt/upper")] {
+            if let Ok(rel) = path.strip_prefix(prefix) {
+                paths.push(root.join(layer).join(rel));
+                break;
+            }
+        }
+    }
+    paths.push(path.to_path_buf());
+    paths
+}
+
+/// The logical container path (`/usr/...` or `/opt/...`) corresponding to
+/// `dir`, whether `dir` is inside `layers`' upper directory or on `/`.
+fn logical_container_path(dir: &Path, layers: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = layers {
+        for (layer, prefix) in [("usr/upper", "/usr"), ("opt/upper", "/opt")] {
+            if let Ok(rel) = dir.strip_prefix(root.join(layer)) {
+                return Some(Path::new(prefix).join(rel));
+            }
+        }
+    }
+    if dir.starts_with("/usr") || dir.starts_with("/opt") {
+        return Some(dir.to_path_buf());
+    }
+    None
+}
+
+/// Resolves a symlink `target` relative to an absolute `base` directory,
+/// normalizing `.` and `..` without leaving `/`.
+fn normalize_target(base: &Path, target: &Path) -> Option<PathBuf> {
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base.join(target)
+    };
+    let mut parts: Vec<OsString> = Vec::new();
+    for component in joined.components() {
+        match component {
+            Component::RootDir => parts.clear(),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = PathBuf::from("/");
+    for part in parts {
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// Follows a single symlink inside a package layer directory `dir` when
+/// its target stays inside [`PACKAGE_ICON_ROOTS`] and names a known icon
+/// extension.
+fn resolve_package_symlink(
+    dir: &Path,
+    dir_fd: &OwnedFd,
+    file: &str,
+    layers: Option<&Path>,
+) -> Option<PathBuf> {
+    let logical_dir = logical_container_path(dir, layers)?;
+    let raw = readlinkat(dir_fd, file, Vec::new()).ok()?;
+    let target = Path::new(OsStr::from_bytes(raw.as_bytes()));
+    let resolved = normalize_target(&logical_dir, target)?;
+    let ext = resolved.extension().and_then(OsStr::to_str)?;
+    (is_package_icon_path(&resolved) && is_icon_extension(ext)).then_some(resolved)
+}
+
+/// Reads an absolute `Icon=` path, resolving package-layer paths through
+/// `layers` when present and allowing at most one symlink hop within
+/// [`PACKAGE_ICON_ROOTS`].
+fn find_absolute_icon(
+    path: &Path,
+    trusted: bool,
+    trust: &Trust,
+    layers: Option<&Path>,
+) -> Option<Arc<Pixmap>> {
+    if !is_plain_absolute(path) {
+        return None;
+    }
+    let package = is_package_icon_path(path);
+    let allowed = trusted || trust.is_image_icon(path) || package;
+    if !allowed {
+        return None;
+    }
+    let ext = path.extension().and_then(OsStr::to_str)?;
+    if !is_icon_extension(ext) {
+        return None;
+    }
+    if !trusted && package {
+        let confined = Trust::for_package_icons(None, layers, trust.owner_uid, true);
+        return read_icon_path(path, ext, &confined, layers, true);
+    }
+    read_icon_path(path, ext, trust, layers, true)
+}
+
+/// Reads and decodes the icon at `path` (trying `layers` upper first for
+/// `/usr` and `/opt`), with optional single-hop symlink resolution inside
+/// package roots.
+fn read_icon_path(
+    path: &Path,
+    extension: &str,
+    trust: &Trust,
+    layers: Option<&Path>,
+    allow_package_symlink: bool,
+) -> Option<Arc<Pixmap>> {
+    let candidates = if is_package_icon_path(path) {
+        container_paths(path, layers)
+    } else {
+        vec![path.to_path_buf()]
+    };
+    for candidate in candidates {
+        let (Some(dir), Some(file)) = (candidate.parent(), candidate.file_name()) else {
+            continue;
+        };
+        let Some(fd) = trust.open_dir(dir) else {
+            continue;
+        };
+        let dir_trusted = trust.trusts(dir);
+        if let Some(bytes) = trust.read_at(&fd, Path::new(file), dir_trusted, MAX_ICON_BYTES)
+            && let Some(icon) = decode_icon(&bytes, extension)
+        {
+            return Some(icon);
+        }
+        if allow_package_symlink
+            && !dir_trusted
+            && let Some(file_str) = file.to_str()
+            && let Some(target) = resolve_package_symlink(dir, &fd, file_str, layers)
+            && let Some(target_ext) = target.extension().and_then(OsStr::to_str)
+        {
+            // Never allow a second symlink hop anywhere (including `/usr/share/icons`).
+            let confined = Trust::for_package_icons(None, layers, trust.owner_uid, false);
+            if let Some(icon) = read_icon_path(&target, target_ext, &confined, layers, false) {
+                return Some(icon);
+            }
+        }
+    }
+    None
 }
 
 /// The icon called `name` in `dir`, as the first of [`ICON_EXTENSIONS`]
 /// there that decodes: a small regular file ([`decode_icon`]). The image's
-/// icon themes link icons to where their packages keep them, so a link is
-/// followed there and nowhere `trust` doesn't trust.
-fn icon_in(dir: &Path, name: &str, trust: &Trust) -> Option<Arc<Pixmap>> {
+/// icon themes link icons to where their packages keep them, and installed
+/// package layers may link icons inside [`PACKAGE_ICON_ROOTS`], so at most
+/// one such link is followed there and nowhere else `trust` doesn't trust.
+fn icon_in(dir: &Path, name: &str, trust: &Trust, layers: Option<&Path>) -> Option<Arc<Pixmap>> {
     let fd = trust.open_dir(dir)?;
     let trusted = trust.trusts(dir);
     ICON_EXTENSIONS.iter().find_map(|extension| {
         let file = format!("{name}.{extension}");
-        let bytes = trust.read_at(&fd, Path::new(&file), trusted, MAX_ICON_BYTES)?;
-        decode_icon(&bytes, extension)
+        if let Some(bytes) = trust.read_at(&fd, Path::new(&file), trusted, MAX_ICON_BYTES)
+            && let Some(icon) = decode_icon(&bytes, extension)
+        {
+            return Some(icon);
+        }
+        if !trusted
+            && let Some(target) = resolve_package_symlink(dir, &fd, &file, layers)
+            && let Some(target_ext) = target.extension().and_then(OsStr::to_str)
+        {
+            let confined = Trust::for_package_icons(None, layers, trust.owner_uid, false);
+            return read_icon_path(&target, target_ext, &confined, layers, false);
+        }
+        None
+    })
+}
+
+/// Unlisted square `<w>x<h>` size folder names inside `hicolor`, ordered
+/// closest to [`crate::ui::icons::STORED_ICON`] first and capped at
+/// [`MAX_THEMES`].
+fn other_hicolor_sizes(hicolor: &Path, trust: &Trust) -> Vec<String> {
+    let target = u32::try_from(crate::ui::icons::STORED_ICON).unwrap_or(128);
+    let Some(dir_fd) = trust.open_dir(hicolor) else {
+        return Vec::new();
+    };
+    let Ok(listed) = Dir::read_from(dir_fd) else {
+        return Vec::new();
+    };
+    let mut sizes: Vec<(bool, u32, String)> = listed
+        .filter_map(Result::ok)
+        .take(MAX_THEMES_LISTED)
+        .filter_map(|entry| {
+            let raw = OsStr::from_bytes(entry.file_name().to_bytes()).to_str()?;
+            if raw.starts_with('.') || ICON_SIZES.contains(&raw) {
+                return None;
+            }
+            let (w, h) = raw.split_once('x')?;
+            let width = w.parse::<u32>().ok().filter(|&v| v > 0)?;
+            let height = h.parse::<u32>().ok().filter(|&v| v > 0)?;
+            if width != height {
+                return None;
+            }
+            Some((width < target, width.abs_diff(target), raw.to_owned()))
+        })
+        .collect();
+    sizes.sort();
+    sizes.truncate(MAX_THEMES);
+    sizes.into_iter().map(|(_, _, size)| size).collect()
+}
+
+/// Any unlisted `hicolor` `<w>x<h>` size folder (such as `96x96` or
+/// `192x192`) beside the standard [`ICON_SIZES`], ordered closest to
+/// [`crate::ui::icons::STORED_ICON`] first and capped at [`MAX_THEMES`].
+fn find_hicolor_other_sizes(
+    name: &str,
+    icon_dirs: &[PathBuf],
+    trust: &Trust,
+    layers: Option<&Path>,
+) -> Option<Arc<Pixmap>> {
+    let mut roots = icon_dirs
+        .iter()
+        .filter(|dir| dir.ends_with("hicolor/scalable/apps"))
+        .filter_map(|dir| dir.ancestors().nth(2));
+    roots.find_map(|hicolor| {
+        other_hicolor_sizes(hicolor, trust)
+            .into_iter()
+            .find_map(|size| icon_in(&hicolor.join(size).join("apps"), name, trust, layers))
     })
 }
 
 /// The icon called `name` in the other icon themes installed beside the
 /// `hicolor` ones in `icon_dirs`, by their names, at most [`MAX_THEMES`]
 /// of each, in their app folders ([`THEME_APPS`]).
-fn find_theme_icon(name: &str, icon_dirs: &[PathBuf], trust: &Trust) -> Option<Arc<Pixmap>> {
+fn find_theme_icon(
+    name: &str,
+    icon_dirs: &[PathBuf],
+    trust: &Trust,
+    layers: Option<&Path>,
+) -> Option<Arc<Pixmap>> {
     let mut roots = icon_dirs
         .iter()
         .filter(|dir| dir.ends_with("hicolor/scalable/apps"))
@@ -881,7 +1285,7 @@ fn find_theme_icon(name: &str, icon_dirs: &[PathBuf], trust: &Trust) -> Option<A
         themes.iter().find_map(|theme| {
             THEME_APPS
                 .iter()
-                .find_map(|apps| icon_in(&root.join(theme).join(apps), name, trust))
+                .find_map(|apps| icon_in(&root.join(theme).join(apps), name, trust, layers))
         })
     })
 }
@@ -890,7 +1294,7 @@ fn find_theme_icon(name: &str, icon_dirs: &[PathBuf], trust: &Trust) -> Option<A
 /// an SVG of at most [`MAX_SVG_NODES`] elements drawn, or a picture whose
 /// header names an image at most [`MAX_ICON_SIDE`] on a side decoded.
 fn decode_icon(bytes: &[u8], extension: &str) -> Option<Arc<Pixmap>> {
-    if extension == "svg" {
+    if extension.eq_ignore_ascii_case("svg") {
         return decode_svg_icon(bytes);
     }
     let max_pixels = u64::from(MAX_ICON_SIDE) * u64::from(MAX_ICON_SIDE);
@@ -898,6 +1302,460 @@ fn decode_icon(bytes: &[u8], extension: &str) -> Option<Arc<Pixmap>> {
         crate::ui::image_view::decode_within(bytes.to_vec(), None, MAX_ICON_SIDE, max_pixels)
             .ok()?;
     crate::ui::icons::shrink(picture.pixmap().clone()).map(Arc::new)
+}
+
+/// Decodes an icon file whose format isn't known from its name (such as an
+/// `AppDir`'s `.DirIcon`), sniffing SVG versus raster bytes.
+fn decode_icon_sniffed(bytes: &[u8]) -> Option<Arc<Pixmap>> {
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(bytes, |at| &bytes[at..]);
+    if trimmed.starts_with(b"<") {
+        decode_svg_icon(bytes)
+    } else {
+        decode_icon(bytes, "png")
+    }
+}
+
+/// Whether `dir` is a shared system or user root directory rather than a
+/// self-contained application bundle directory.
+fn is_shared_dir(dir: &Path, home: &Path) -> bool {
+    const SHARED_SYSTEM: &[&str] = &[
+        "/",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/lib",
+        "/usr/libexec",
+        "/opt",
+        "/tmp",
+        "/var",
+        "/etc",
+        "/home",
+    ];
+    if SHARED_SYSTEM.iter().any(|shared| dir == Path::new(shared)) {
+        return true;
+    }
+    if dir == home {
+        return true;
+    }
+    [
+        "Desktop",
+        "Downloads",
+        "Documents",
+        "Trash",
+        ".local",
+        ".local/bin",
+        ".local/share",
+    ]
+    .iter()
+    .any(|rel| dir == home.join(rel))
+}
+
+/// Candidate bundle roots for an executable at `exe`: its parent directory
+/// and, when that directory is named `bin`, its grandparent (for Unix
+/// prefix tarballs whose binaries live in `<bundle>/bin/`).
+fn bundle_roots_for_exe(exe: &Path, home: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Some(dir) = exe.parent() else {
+        return roots;
+    };
+    if !is_shared_dir(dir, home) {
+        roots.push(dir.to_path_buf());
+    }
+    if dir.file_name() == Some(OsStr::new("bin"))
+        && let Some(parent) = dir.parent()
+        && !is_shared_dir(parent, home)
+    {
+        roots.push(parent.to_path_buf());
+    }
+    roots
+}
+
+/// Distinct plain icon stem candidates derived from `app_id` and
+/// `exe_stem` (including the last reverse-DNS segment and a `-bin`
+/// stripped stem).
+fn candidate_icon_names(app_id: &str, exe_stem: Option<&str>) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push = |raw: &str| {
+        let stripped = strip_icon_extension(raw.strip_suffix(".desktop").unwrap_or(raw)).trim();
+        if stripped.is_empty() || stripped.starts_with('.') || stripped.contains('/') {
+            return;
+        }
+        if !names.iter().any(|seen: &String| seen == stripped) {
+            names.push(stripped.to_owned());
+        }
+        let lower = stripped.to_ascii_lowercase();
+        if !names.iter().any(|seen| seen == &lower) {
+            names.push(lower);
+        }
+    };
+    if !app_id.is_empty() {
+        push(app_id);
+        let stripped = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+        if let Some((_, tail)) = stripped.rsplit_once('.') {
+            push(tail);
+        }
+    }
+    if let Some(stem) = exe_stem {
+        push(stem);
+        if let Some(base) = stem.strip_suffix("-bin") {
+            push(base);
+        }
+    }
+    push("icon");
+    names
+}
+
+/// Picks the best square icon file in `dir` (such as a toolkit's
+/// `chrome/icons/default/` directory), preferring the smallest side at
+/// least [`crate::ui::icons::STORED_ICON`], else the largest, reading only
+/// headers until the winning file is chosen.
+fn best_icon_in_dir(dir: &Path, trust: &Trust) -> Option<Arc<Pixmap>> {
+    let dir_fd = trust.open_dir(dir)?;
+    let trusted = trust.trusts(dir);
+    let listed = Dir::read_from(&dir_fd).ok()?;
+    let stored = u32::try_from(crate::ui::icons::STORED_ICON).unwrap_or(128);
+    let mut candidates: Vec<((bool, u32), String, String)> = Vec::new();
+    for entry in listed.filter_map(Result::ok).take(MAX_BUNDLE_DIR_ENTRIES) {
+        let raw = entry.file_name();
+        let Some(name) = OsStr::from_bytes(raw.to_bytes()).to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(ext) = Path::new(name).extension().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !is_icon_extension(ext) {
+            continue;
+        }
+        let side = if ext.eq_ignore_ascii_case("svg") {
+            stored
+        } else if ext.eq_ignore_ascii_case("png") {
+            let Some(side) = peek_png_side(&dir_fd, name, trusted, trust) else {
+                continue;
+            };
+            side
+        } else {
+            // Non-PNG/SVG fallback: treat as medium size so PNG/SVG win when present.
+            48
+        };
+        if side == 0 || side > MAX_ICON_SIDE {
+            continue;
+        }
+        candidates.push((
+            (side < stored, side.abs_diff(stored)),
+            name.to_owned(),
+            ext.to_owned(),
+        ));
+    }
+    candidates.sort();
+    candidates.into_iter().find_map(|(_, name, ext)| {
+        let bytes = trust.read_at(&dir_fd, Path::new(&name), trusted, MAX_ICON_BYTES)?;
+        decode_icon(&bytes, &ext)
+    })
+}
+
+/// Reads only the first 24 bytes of a regular PNG file in `dir_fd` to get
+/// its square side without loading the whole file.
+fn peek_png_side(dir_fd: &OwnedFd, name: &str, trusted: bool, trust: &Trust) -> Option<u32> {
+    let flags = if trusted {
+        FILE_FLAGS
+    } else {
+        FILE_FLAGS | OFlags::NOFOLLOW
+    };
+    let fd = openat(dir_fd, name, flags, Mode::empty()).ok()?;
+    if !trust.may(&fd, OTHER_READ) {
+        return None;
+    }
+    let file = File::from(fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut header = [0_u8; 24];
+    file.take(24).read_exact(&mut header).ok()?;
+    let (w, h) = png_size(&header)?;
+    (w == h && w > 0).then_some(w)
+}
+
+/// Searches standard Linux portable application bundle locations inside
+/// `bundle_dir` for an app icon, without touching arbitrary user images.
+fn bundle_icon_in_dir(
+    bundle_dir: &Path,
+    names: &[String],
+    trust: &Trust,
+    layers: Option<&Path>,
+) -> Option<Arc<Pixmap>> {
+    let dir_fd = trust.open_dir(bundle_dir)?;
+    let trusted = trust.trusts(bundle_dir);
+
+    // 1. Standard AppDir `.DirIcon` (regular file, or link only when trusted).
+    if let Some(bytes) = trust.read_at(&dir_fd, Path::new(".DirIcon"), trusted, MAX_ICON_BYTES)
+        && let Some(icon) = decode_icon_sniffed(&bytes)
+    {
+        return Some(icon);
+    }
+
+    // 2. Direct `<name>.<ext>` in the bundle root.
+    for name in names {
+        if let Some(icon) = icon_in(bundle_dir, name, trust, layers) {
+            return Some(icon);
+        }
+    }
+
+    // 3. A `.desktop` entry directly in the bundle root (AppDir convention).
+    if let Ok(listed) = Dir::read_from(&dir_fd) {
+        for entry in listed.filter_map(Result::ok).take(MAX_BUNDLE_DIR_ENTRIES) {
+            let raw = entry.file_name();
+            let Some(file) = OsStr::from_bytes(raw.to_bytes()).to_str() else {
+                continue;
+            };
+            if !file.ends_with(".desktop") {
+                continue;
+            }
+            let Some(bytes) = trust.read_at(&dir_fd, Path::new(file), trusted, MAX_ENTRY_LEN)
+            else {
+                continue;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if let Some(icon_key) = desktop_icon_key(&text) {
+                let stem = strip_icon_extension(&icon_key);
+                if !stem.is_empty() && !stem.starts_with('.') && !stem.contains('/') {
+                    if let Some(icon) = icon_in(bundle_dir, stem, trust, layers) {
+                        return Some(icon);
+                    }
+                    if let Some(icon) =
+                        bundle_hicolor_icon(bundle_dir, &[stem.to_owned()], trust, layers)
+                    {
+                        return Some(icon);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Standard bundled Freedesktop icon hierarchies (`usr/share/icons/hicolor`,
+    //    `share/icons/hicolor`, `icons/hicolor`).
+    if let Some(icon) = bundle_hicolor_icon(bundle_dir, names, trust, layers) {
+        return Some(icon);
+    }
+
+    // 5. Standard toolkit/bundle icon subdirectories (`icons`, XUL/Gecko
+    //    `browser/chrome/icons/default` and `chrome/icons/default`, and
+    //    Electron `resources/app` / `resources`).
+    let icons_dir = bundle_dir.join("icons");
+    for name in names
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once("app"))
+    {
+        if let Some(icon) = icon_in(&icons_dir, name, trust, layers) {
+            return Some(icon);
+        }
+    }
+    for default_dir in [
+        bundle_dir.join("browser/chrome/icons/default"),
+        bundle_dir.join("chrome/icons/default"),
+    ] {
+        if let Some(icon) = best_icon_in_dir(&default_dir, trust) {
+            return Some(icon);
+        }
+    }
+    for res_dir in [
+        bundle_dir.join("resources/app"),
+        bundle_dir.join("resources"),
+        bundle_dir.join("resources/app/icons"),
+    ] {
+        for name in names
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once("app"))
+        {
+            if let Some(icon) = icon_in(&res_dir, name, trust, layers) {
+                return Some(icon);
+            }
+        }
+    }
+    None
+}
+
+/// Looks up any of `names` inside bundled `hicolor` hierarchies under
+/// `bundle_dir`.
+fn bundle_hicolor_icon(
+    bundle_dir: &Path,
+    names: &[String],
+    trust: &Trust,
+    layers: Option<&Path>,
+) -> Option<Arc<Pixmap>> {
+    for rel in [
+        "usr/share/icons/hicolor",
+        "share/icons/hicolor",
+        "icons/hicolor",
+    ] {
+        let base = bundle_dir.join(rel);
+        for size in ICON_SIZES {
+            let dir = base.join(size).join("apps");
+            for name in names {
+                if let Some(icon) = icon_in(&dir, name, trust, layers) {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the unescaped `Icon=` value from the `[Desktop Entry]` group
+/// of a `.desktop` file.
+fn desktop_icon_key(text: &str) -> Option<String> {
+    let mut in_entry = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            if in_entry {
+                break;
+            }
+            in_entry = line == ENTRY_GROUP;
+            continue;
+        }
+        if in_entry
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "Icon"
+        {
+            let value = unescape(value.trim());
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Discovers an icon for a portable or uninstalled executable at `exe`
+/// (such as a running Wayland client's `/proc/<pid>/exe`), reading only
+/// standard bundle icon locations under `Trust` confinement.
+#[must_use]
+pub fn bundle_icon(
+    exe: &Path,
+    app_id: &str,
+    home: &Path,
+    owner_uid: Option<u32>,
+) -> Option<Arc<Pixmap>> {
+    bundle_icon_with_layers(exe, app_id, home, layers().as_deref(), owner_uid)
+}
+
+/// [`bundle_icon`] with an explicit overlay `layers` directory for tests.
+fn bundle_icon_with_layers(
+    exe: &Path,
+    app_id: &str,
+    home: &Path,
+    layers: Option<&Path>,
+    owner_uid: Option<u32>,
+) -> Option<Arc<Pixmap>> {
+    // Only look inside plain paths under the user's home or system package
+    // directories (`/usr`, `/opt`), never `..` traversals or `/tmp`/`/var`.
+    if !is_plain_absolute(exe) {
+        return None;
+    }
+    let allowed = exe.starts_with(home) || exe.starts_with("/usr") || exe.starts_with("/opt");
+    if !allowed {
+        return None;
+    }
+    let exe_stem = exe.file_stem().and_then(OsStr::to_str);
+    let names = candidate_icon_names(app_id, exe_stem);
+    let trust = Trust::for_package_icons(Some(home), layers, owner_uid, false);
+    for root in bundle_roots_for_exe(exe, home) {
+        let candidates = if root.starts_with("/usr") || root.starts_with("/opt") {
+            container_paths(&root, layers)
+        } else {
+            vec![root]
+        };
+        for dir in candidates {
+            if let Some(icon) = bundle_icon_in_dir(&dir, &names, &trust, layers) {
+                return Some(icon);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `folder_name` (such as `"zen"` or `"blender-4.3.0-linux-x64"`)
+/// identifies the bundle whose main executable is `exe_name`.
+fn folder_matches_exe(folder_name: &str, exe_name: &str) -> bool {
+    if exe_name.eq_ignore_ascii_case("AppRun") {
+        return true;
+    }
+    if exe_name.len() < 2 {
+        return false;
+    }
+    let folder = folder_name.to_ascii_lowercase();
+    let exe = exe_name.to_ascii_lowercase();
+    if folder == exe {
+        return true;
+    }
+    folder
+        .strip_prefix(&exe)
+        .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_') || rest.starts_with('.'))
+}
+
+/// Resolves an icon for an executable file `exe_name` listed in `dir`
+/// (in Files): either an exact sibling `<exe_name>.<ext>`, or the
+/// containing bundle's icon when `exe_name` is the bundle's main
+/// executable (matching `dir`'s name or `AppRun`), never applying a bundle
+/// logo to helper binaries.
+#[must_use]
+pub fn executable_bundle_icon(
+    dir: &Path,
+    exe_name: &str,
+    home: &Path,
+    owner_uid: Option<u32>,
+) -> Option<Arc<Pixmap>> {
+    if !is_plain_absolute(dir) {
+        return None;
+    }
+    let active_layers = layers();
+    let allowed = dir.starts_with(home) || dir.starts_with("/usr") || dir.starts_with("/opt");
+    if !allowed {
+        return None;
+    }
+    let mut trust =
+        Trust::for_package_icons(Some(home), active_layers.as_deref(), owner_uid, false);
+    // When called in-process by Files (running as the unprivileged seat
+    // user, `owner_uid == None`), Files already runs with the user's own
+    // kernel DAC credentials, so allow reading user-owned `0600` icons in
+    // `home` while still enforcing `O_NOFOLLOW`.
+    if owner_uid.is_none() && dir.starts_with(home) {
+        trust.require_other = false;
+    }
+    if !exe_name.is_empty()
+        && !exe_name.starts_with('.')
+        && !exe_name.contains('/')
+        && let Some(icon) = icon_in(dir, exe_name, &trust, active_layers.as_deref())
+    {
+        return Some(icon);
+    }
+    if is_shared_dir(dir, home) {
+        return None;
+    }
+    let folder_name = dir.file_name().and_then(OsStr::to_str)?;
+    if !folder_matches_exe(folder_name, exe_name) {
+        return None;
+    }
+    let names = candidate_icon_names("", Some(exe_name));
+    bundle_icon_in_dir(dir, &names, &trust, active_layers.as_deref())
 }
 
 /// Draws a small SVG icon at [`crate::ui::icons::STORED_ICON`] on its
@@ -1027,9 +1885,9 @@ pub(crate) fn read_shortcut(
 /// The app the desktop entry `text`, named `id`, describes, for an
 /// untrusted user-owned desktop shortcut read by the root compositor:
 /// ignores `TryExec` (avoiding root-privileged path probes) and looks its
-/// `Icon` up by name alone, never through a link and only where
-/// `owner_uid` may read it ([`Trust`]). A `NoDisplay` entry is no
-/// shortcut.
+/// `Icon` up by name or under [`PACKAGE_ICON_ROOTS`], never through an
+/// untrusted link and only where `owner_uid` or world permissions allow
+/// reading it ([`Trust`]). A `NoDisplay` entry is no shortcut.
 pub(crate) fn parse_untrusted_entry(
     id: &str,
     text: &str,
@@ -1042,9 +1900,9 @@ pub(crate) fn parse_untrusted_entry(
 }
 
 /// The app the desktop entry `text`, named `id`, describes. A `trusted`
-/// entry's `TryExec` is probed and its `Icon` may be an absolute path; an
-/// untrusted one's icon is looked up by name. Icons are read as `trust`
-/// says.
+/// entry's `TryExec` is probed and its `Icon` may be any absolute path; an
+/// untrusted one's icon is looked up by name or under [`PACKAGE_ICON_ROOTS`].
+/// Icons are read as `trust` says.
 fn parse_entry_inner(
     id: &str,
     text: &str,
@@ -1102,7 +1960,29 @@ fn parse_entry_inner(
     let icon_name = get("Icon").map(unescape).filter(|icon| !icon.is_empty());
     let icon = icon_name
         .as_deref()
-        .and_then(|icon| find_icon(icon, icon_dirs, trusted, trust));
+        .and_then(|icon| find_icon(icon, icon_dirs, trusted, trust))
+        .or_else(|| {
+            // Fallback for packaged apps installed under `/opt` or `/usr`
+            // whose icon sits inside their application directory rather than
+            // `hicolor` or `pixmaps`. Skipped when icons aren't requested
+            // (`icon_dirs` empty) or for programs outside `/usr` and `/opt`.
+            if icon_dirs.is_empty() {
+                return None;
+            }
+            let exe = Path::new(&program);
+            if !is_package_icon_path(exe) {
+                return None;
+            }
+            let active_layers = layers();
+            let stem = icon_name.as_deref().unwrap_or(id);
+            bundle_icon_with_layers(
+                exe,
+                stem,
+                Path::new("/"),
+                active_layers.as_deref(),
+                trust.owner_uid,
+            )
+        });
     Some(AppEntry {
         id: id.to_owned(),
         entry: None,
@@ -1126,10 +2006,14 @@ fn parse_entry_inner(
 
 /// The app among `apps` whose windows have the app id or `WM_CLASS`
 /// `app_id`, ignoring case: by its desktop file id, else its entry's
-/// `StartupWMClass`, else its program's file name, each tried over all the
-/// apps before the next.
+/// `StartupWMClass`, else its program's file name, else its display name,
+/// each tried over all the apps before the next.
 #[must_use]
 pub fn app_for_window<'a>(apps: &'a [AppEntry], app_id: &str) -> Option<&'a AppEntry> {
+    let app_id = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+    if app_id.is_empty() {
+        return None;
+    }
     let named = |name: Option<&str>| name.is_some_and(|name| name.eq_ignore_ascii_case(app_id));
     apps.iter()
         .find(|app| named(Some(&app.id)))
@@ -1138,6 +2022,7 @@ pub fn app_for_window<'a>(apps: &'a [AppEntry], app_id: &str) -> Option<&'a AppE
                 .find(|app| named(app.startup_wm_class.as_deref()))
         })
         .or_else(|| apps.iter().find(|app| named(file_name(&app.program))))
+        .or_else(|| apps.iter().find(|app| named(Some(&app.name))))
 }
 
 /// Whether `program` runs: an executable file at its absolute path, or one
@@ -2578,5 +3463,291 @@ mod tests {
                 dir.0.join("vendor/deeper"),
             ]
         );
+    }
+
+    #[test]
+    fn high_res_zero_by_zero_and_unlisted_hicolor_icons_are_found() {
+        let dir = Dir::new("hicolor-sizes");
+        let hicolor = dir.0.join("icons/hicolor");
+        for rel in [
+            "1024x1024/apps",
+            "0x0/apps",
+            "192x192/apps",
+            "scalable/apps",
+        ] {
+            fs::create_dir_all(hicolor.join(rel)).expect("mkdir");
+        }
+        fs::write(hicolor.join("1024x1024/apps/hi.png"), png(1024, 1024)).expect("writes");
+        fs::write(hicolor.join("0x0/apps/zero.png"), png(512, 512)).expect("writes");
+        fs::write(hicolor.join("192x192/apps/mid.png"), png(192, 192)).expect("writes");
+
+        let icon_dirs: Vec<PathBuf> = ICON_SIZES
+            .iter()
+            .map(|size| hicolor.join(size).join("apps"))
+            .collect();
+        let stored = u32::try_from(crate::ui::icons::STORED_ICON).expect("fits");
+        for name in ["hi", "zero", "mid"] {
+            let icon = find_icon(name, &icon_dirs, false, &Trust::new(vec![dir.0.clone()]))
+                .unwrap_or_else(|| panic!("{name} icon found"));
+            assert_eq!((icon.width(), icon.height()), (stored, stored), "{name}");
+        }
+        // Unlisted `hicolor` size folders and their `apps` subdirectories are watched.
+        let sources = AppSources {
+            home: dir.0.clone(),
+            icon_dirs,
+            ..AppSources::default()
+        };
+        let watched = sources.watched();
+        assert!(watched.contains(&hicolor.join("192x192")));
+        assert!(watched.contains(&hicolor.join("192x192/apps")));
+    }
+
+    #[test]
+    fn installed_package_absolute_and_symlinked_icons_resolve_through_layers_safely() {
+        use std::os::unix::fs::symlink;
+
+        let layers = Dir::new("pkg-layers");
+        let outside = Dir::new("pkg-outside");
+        let opt_app = layers.0.join("opt/upper/MyApp");
+        let pixmaps = layers.0.join("usr/upper/share/pixmaps");
+        let usr_lib = layers.0.join("usr/upper/lib/myapp");
+        for d in [&opt_app, &pixmaps, &usr_lib] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        fs::write(opt_app.join("icon.png"), png(64, 64)).expect("writes");
+        fs::write(usr_lib.join("rel.png"), png(48, 48)).expect("writes");
+        fs::write(outside.0.join("secret.png"), png(32, 32)).expect("writes");
+
+        // Absolute symlink inside `usr/upper/share/pixmaps` -> `/opt/MyApp/icon.png`.
+        symlink("/opt/MyApp/icon.png", pixmaps.join("linked.png")).expect("symlink");
+        // Relative symlink inside `usr/upper/share/pixmaps` -> `../../lib/myapp/rel.png`.
+        symlink("../../lib/myapp/rel.png", pixmaps.join("rel-linked.png")).expect("symlink");
+        // Symlink escaping outside `/usr` & `/opt` must be refused.
+        symlink(outside.0.join("secret.png"), pixmaps.join("escape.png")).expect("symlink");
+        // Chained 2-hop symlink must be refused.
+        symlink("/usr/share/pixmaps/linked.png", pixmaps.join("chain.png")).expect("symlink");
+
+        let trust = Trust::new(vec![layers.0.clone()]);
+        let icon_dirs = vec![pixmaps];
+
+        // Direct absolute path under `/opt` resolves through `layers/opt/upper`.
+        let opt_icon = find_icon_with_layers(
+            "/opt/MyApp/icon.png",
+            &icon_dirs,
+            false,
+            &trust,
+            Some(&layers.0),
+        );
+        assert!(opt_icon.is_some(), "/opt icon resolves via opt/upper");
+
+        // Symlinked theme icons resolving within `/opt` and `/usr/lib` succeed.
+        assert!(
+            find_icon_with_layers("linked", &icon_dirs, false, &trust, Some(&layers.0)).is_some()
+        );
+        assert!(
+            find_icon_with_layers("rel-linked", &icon_dirs, false, &trust, Some(&layers.0))
+                .is_some()
+        );
+
+        // Escape symlink, chained symlink, and arbitrary absolute paths are refused.
+        assert!(
+            find_icon_with_layers("escape", &icon_dirs, false, &trust, Some(&layers.0)).is_none()
+        );
+        assert!(
+            find_icon_with_layers("chain", &icon_dirs, false, &trust, Some(&layers.0)).is_none()
+        );
+        assert!(
+            find_icon_with_layers(
+                &outside.0.join("secret.png").display().to_string(),
+                &icon_dirs,
+                false,
+                &trust,
+                Some(&layers.0),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn portable_bundle_icon_finds_standard_layouts_and_refuses_shared_dirs_and_links() {
+        use std::os::unix::fs::symlink;
+
+        let home = Dir::new("bundle-home");
+        let outside = Dir::new("bundle-outside");
+        fs::write(outside.0.join("secret.png"), png(64, 64)).expect("writes");
+
+        // 1. XUL/Gecko-style portable tarball picks 128px over 16px.
+        let browser = home.0.join("Downloads/portable-browser");
+        let default_icons = browser.join("browser/chrome/icons/default");
+        fs::create_dir_all(&default_icons).expect("mkdir");
+        fs::write(default_icons.join("default16.png"), png(16, 16)).expect("writes");
+        fs::write(default_icons.join("default128.png"), png(128, 128)).expect("writes");
+        let icon = bundle_icon_with_layers(
+            &browser.join("portable-browser-bin"),
+            "portable-browser",
+            &home.0,
+            None,
+            None,
+        )
+        .expect("browser bundle icon");
+        assert_eq!((icon.width(), icon.height()), (128, 128));
+
+        // 2. AppDir `.DirIcon` (SVG) works without extension.
+        let appdir = home.0.join("Downloads/MyTool.AppDir");
+        fs::create_dir_all(&appdir).expect("mkdir");
+        fs::write(
+            appdir.join(".DirIcon"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="blue"/></svg>"#,
+        )
+        .expect("writes");
+        assert!(
+            bundle_icon_with_layers(&appdir.join("AppRun"), "mytool", &home.0, None, None)
+                .is_some()
+        );
+
+        // 3. Prefix tarball `<bundle>/bin/<exe>` + `<bundle>/share/icons/hicolor/...`.
+        let prefix = home.0.join("Downloads/myeditor");
+        fs::create_dir_all(prefix.join("bin")).expect("mkdir");
+        fs::create_dir_all(prefix.join("share/icons/hicolor/64x64/apps")).expect("mkdir");
+        fs::write(
+            prefix.join("share/icons/hicolor/64x64/apps/myeditor.png"),
+            png(64, 64),
+        )
+        .expect("writes");
+        assert!(
+            bundle_icon_with_layers(&prefix.join("bin/myeditor"), "", &home.0, None, None)
+                .is_some()
+        );
+
+        // 4. Shared user dir (`~/Downloads`) is never treated as an app bundle.
+        fs::write(home.0.join("Downloads/icon.png"), png(64, 64)).expect("writes");
+        assert!(
+            bundle_icon_with_layers(
+                &home.0.join("Downloads/random-tool"),
+                "random-tool",
+                &home.0,
+                None,
+                None,
+            )
+            .is_none()
+        );
+
+        // 5. Executable outside `home`, `/usr`, `/opt` is refused.
+        assert!(
+            bundle_icon_with_layers(&outside.0.join("app"), "secret", &home.0, None, None,)
+                .is_none()
+        );
+
+        // 6. Symlink inside user's bundle pointing outside is refused.
+        let evil = home.0.join("Downloads/evil-bundle");
+        fs::create_dir_all(&evil).expect("mkdir");
+        symlink(outside.0.join("secret.png"), evil.join(".DirIcon")).expect("symlink");
+        assert!(bundle_icon_with_layers(&evil.join("evil"), "evil", &home.0, None, None).is_none());
+
+        // 7. `executable_bundle_icon` matches main executable, not helpers.
+        assert!(executable_bundle_icon(&browser, "portable-browser", &home.0, None).is_some());
+        assert!(executable_bundle_icon(&browser, "updater", &home.0, None).is_none());
+        assert!(executable_bundle_icon(&browser, "portable-browser-bin", &home.0, None).is_none());
+        assert!(executable_bundle_icon(&appdir, "AppRun", &home.0, None).is_some());
+
+        // 8. Non-plain `..` traversal and directories outside `home`/`/usr`/`/opt` are refused.
+        assert!(
+            bundle_icon_with_layers(
+                Path::new("/opt/../../tmp/evil/app"),
+                "app",
+                &home.0,
+                None,
+                None,
+            )
+            .is_none()
+        );
+        assert!(executable_bundle_icon(&outside.0, "secret", &home.0, None).is_none());
+
+        // 9. Corrupt higher-ranked SVG in `chrome/icons/default` falls through to valid PNG.
+        let fallthrough = home.0.join("Downloads/fallthrough");
+        let ft_icons = fallthrough.join("chrome/icons/default");
+        fs::create_dir_all(&ft_icons).expect("mkdir");
+        fs::write(ft_icons.join("broken.svg"), b"not valid svg").expect("writes");
+        fs::write(ft_icons.join("default64.png"), png(64, 64)).expect("writes");
+        let icon = bundle_icon_with_layers(
+            &fallthrough.join("fallthrough"),
+            "fallthrough",
+            &home.0,
+            None,
+            None,
+        )
+        .expect("falls through to valid PNG");
+        assert_eq!((icon.width(), icon.height()), (64, 64));
+    }
+
+    #[test]
+    fn package_icons_enforce_world_read_and_traverse_0700_layers_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let layers = Dir::new("pkg-dac");
+        let opt_upper = layers.0.join("opt/upper");
+        let app_dir = opt_upper.join("VendorApp");
+        fs::create_dir_all(&app_dir).expect("mkdir");
+        let public_icon = app_dir.join("icon.png");
+        let private_icon = app_dir.join("secret.png");
+        fs::write(&public_icon, png(64, 64)).expect("writes");
+        fs::write(&private_icon, png(64, 64)).expect("writes");
+        fs::set_permissions(&public_icon, fs::Permissions::from_mode(0o644)).expect("chmod");
+        fs::set_permissions(&private_icon, fs::Permissions::from_mode(0o600)).expect("chmod");
+        fs::set_permissions(&opt_upper, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        // Live Seat sets `layers_root()` to `0o700` while upperdirs are `0o755`.
+        fs::set_permissions(&layers.0, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let trust = Trust::new(vec![layers.0.clone()]);
+        // Untrusted absolute package icon enforces `OTHER_READ` even with `owner_uid = None`.
+        assert!(
+            find_icon_with_layers(
+                "/opt/VendorApp/icon.png",
+                &[],
+                false,
+                &trust,
+                Some(&layers.0)
+            )
+            .is_some()
+        );
+        assert!(
+            find_icon_with_layers(
+                "/opt/VendorApp/secret.png",
+                &[],
+                false,
+                &trust,
+                Some(&layers.0),
+            )
+            .is_none()
+        );
+
+        // Non-owner UID (`65534`) still reaches `0o755` `opt/upper` through
+        // `0o700` `layers_root`, while `0o600` private files stay refused.
+        let other_uid = Some(65_534);
+        assert!(
+            bundle_icon_with_layers(
+                Path::new("/opt/VendorApp/vendorapp"),
+                "vendorapp",
+                Path::new("/home/seat"),
+                Some(&layers.0),
+                other_uid,
+            )
+            .is_some()
+        );
+        assert!(
+            find_icon_with_layers(
+                "/opt/VendorApp/secret.png",
+                &[],
+                false,
+                &Trust::nothing(other_uid),
+                Some(&layers.0),
+            )
+            .is_none()
+        );
+
+        // Restore permissions so `Dir::drop` cleans up cleanly.
+        let _ = fs::set_permissions(&layers.0, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&private_icon, fs::Permissions::from_mode(0o644));
     }
 }

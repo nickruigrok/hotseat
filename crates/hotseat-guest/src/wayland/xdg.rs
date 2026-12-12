@@ -4,7 +4,7 @@
 //! shell draws the titlebar of one that asks for a decoration, unless it
 //! asks for its own frame.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_decoration_manager_v1::{
     self, ZxdgDecorationManagerV1,
@@ -109,9 +109,25 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             );
         }
         XdgKind::Toplevel(toplevel) => {
-            if toplevel.latch_icon(&mut state.wm) {
+            let surface = surface.clone();
+            let latched_clear = toplevel.latch_icon(&mut state.wm);
+            if latched_clear.0 {
                 state.wm_has_damage = true;
             }
+            if let Some((window, app_id)) = latched_clear.1 {
+                let fallback = state.resolve_window_fallback_icon(Some(&surface), &app_id);
+                state.wm.set_window_icon(window, fallback);
+            }
+            let Some(Surface {
+                role: Role::Xdg(xdg),
+                ..
+            }) = state.surfaces.get_mut(id)
+            else {
+                return;
+            };
+            let XdgKind::Toplevel(toplevel) = &mut xdg.kind else {
+                return;
+            };
             if detached {
                 toplevel.pending_min_size = (0, 0);
                 toplevel.pending_max_size = (0, 0);
@@ -140,34 +156,7 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
                 }
                 return;
             }
-            let title = toplevel.title.clone();
-            let app_id = toplevel.app_id.clone();
-            let icon = toplevel.icon.clone();
-            let pending_fullscreen = toplevel.pending_fullscreen;
-            let decorated =
-                toplevel.decoration_mode == zxdg_toplevel_decoration_v1::Mode::ServerSide;
-            let surface = surface.clone();
-            if state.window_count() >= super::MAX_WINDOWS {
-                super::protocol::post_no_memory(&state.dh, &surface, "too many windows");
-                return;
-            }
-            let window = state.wm.add_window(title);
-            state.wm.set_app_id(window, &app_id);
-            state.wm.set_decorated(window, decorated);
-            state.wm.set_window_icon(window, icon);
-            if min_size != (0, 0) || max_size != (0, 0) {
-                state.wm.set_size_limits(window, min_size, max_size);
-            }
-            if pending_fullscreen {
-                state.wm.set_fullscreen(window, true);
-            }
-            state.wm_has_damage = true;
-            state.windows.insert(window, id.clone());
-            if let Some(toplevel) = state.toplevel_mut(&surface) {
-                toplevel.window = Some(window);
-            }
-            super::protocol::enter_outputs(&state.outputs, &surface);
-            super::protocol::send_preferred_scale(&surface, state.scale());
+            map_toplevel(state, id, &surface, (min_size, max_size));
         }
         XdgKind::Popup(popup) => {
             if first {
@@ -184,6 +173,45 @@ pub(super) fn commit(state: &mut State, id: &ObjectId, detached: bool) {
             }
         }
     }
+}
+
+/// Maps a freshly committed `xdg_toplevel` as a window in the shell.
+fn map_toplevel(
+    state: &mut State,
+    id: &ObjectId,
+    surface: &WlSurface,
+    (min_size, max_size): ((i32, i32), (i32, i32)),
+) {
+    let Some(toplevel) = state.toplevel_mut(surface) else {
+        return;
+    };
+    let title = toplevel.title.clone();
+    let app_id = toplevel.app_id.clone();
+    let explicit_icon = toplevel.icon.clone();
+    let pending_fullscreen = toplevel.pending_fullscreen;
+    let decorated = toplevel.decoration_mode == zxdg_toplevel_decoration_v1::Mode::ServerSide;
+    if state.window_count() >= super::MAX_WINDOWS {
+        super::protocol::post_no_memory(&state.dh, surface, "too many windows");
+        return;
+    }
+    let icon = explicit_icon.or_else(|| state.resolve_window_fallback_icon(Some(surface), &app_id));
+    let window = state.wm.add_window(title);
+    state.wm.set_app_id(window, &app_id);
+    state.wm.set_decorated(window, decorated);
+    state.wm.set_window_icon(window, icon);
+    if min_size != (0, 0) || max_size != (0, 0) {
+        state.wm.set_size_limits(window, min_size, max_size);
+    }
+    if pending_fullscreen {
+        state.wm.set_fullscreen(window, true);
+    }
+    state.wm_has_damage = true;
+    state.windows.insert(window, id.clone());
+    if let Some(toplevel) = state.toplevel_mut(surface) {
+        toplevel.window = Some(window);
+    }
+    super::protocol::enter_outputs(&state.outputs, surface);
+    super::protocol::send_preferred_scale(surface, state.scale());
 }
 
 impl Toplevel {
@@ -205,18 +233,27 @@ impl Toplevel {
         }
     }
 
-    /// Latches a new icon of its own, and shows it on its window; returns
-    /// whether it has one to show it on.
-    fn latch_icon(&mut self, wm: &mut WindowManager) -> bool {
+    /// Latches a new icon of its own, and shows it on its window. Returns
+    /// `(changed_on_window, cleared_fallback_target)`: when an explicit
+    /// icon is cleared (`None`) on a mapped window, the caller re-resolves
+    /// the window's fallback icon for its current `app_id`.
+    fn latch_icon(
+        &mut self,
+        wm: &mut WindowManager,
+    ) -> (bool, Option<(crate::shell::WindowId, String)>) {
         let Some(Change(icon)) = self.pending_icon.take() else {
-            return false;
+            return (false, None);
         };
         self.icon = icon;
         let Some(window) = self.window else {
-            return false;
+            return (false, None);
         };
-        wm.set_window_icon(window, self.icon.clone());
-        true
+        if let Some(explicit) = &self.icon {
+            wm.set_window_icon(window, Some(Arc::clone(explicit)));
+            (true, None)
+        } else {
+            (true, Some((window, self.app_id.clone())))
+        }
     }
 }
 
@@ -666,9 +703,17 @@ impl Dispatch<XdgToplevel, WlSurface> for State {
                 }
             }
             xdg_toplevel::Request::SetAppId { app_id } => {
+                if toplevel.app_id == app_id {
+                    return;
+                }
                 toplevel.app_id.clone_from(&app_id);
+                let needs_fallback = toplevel.icon.is_none();
                 if let Some(window) = window {
                     state.wm.set_app_id(window, &app_id);
+                    if needs_fallback {
+                        let fallback = state.resolve_window_fallback_icon(Some(surface), &app_id);
+                        state.wm.set_window_icon(window, fallback);
+                    }
                     state.wm_has_damage = true;
                 }
             }

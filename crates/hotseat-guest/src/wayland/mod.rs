@@ -138,6 +138,8 @@ const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most recent input serials remembered, any app's, for checking the
 /// serial an app copies with.
 const MAX_INPUT_SERIALS: usize = 64;
+/// The most portable-app executable icon lookups cached on `State`.
+const MAX_PORTABLE_ICONS: usize = 64;
 /// Linux evdev button codes.
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -626,11 +628,13 @@ impl Compositor {
         let Some(sources) = &self.state.app_sources else {
             return;
         };
+        self.state.portable_icons.clear();
         // Watched first, so a change while they are read is seen.
         self.apps_watch.set_paths(sources.watched());
         let (apps, mime_apps) = sources.load();
         self.state.wm.set_mime_apps(mime_apps);
         self.set_apps(apps);
+        self.state.refresh_window_fallback_icons();
     }
 
     /// The apps that open the file at `path`, its default first, as the
@@ -2481,6 +2485,10 @@ pub(crate) struct State {
     /// Where the apps and their icons are read from, when they are kept
     /// up to date; a window's icon named by its app is looked up there.
     app_sources: Option<AppSources>,
+    /// Bounded cache of fallback icons resolved from icon themes or client
+    /// executable bundles (`/proc/<pid>/exe`), keyed by
+    /// `(exe_path, app_id)`.
+    portable_icons: HashMap<(Option<PathBuf>, String), Option<Arc<Pixmap>>>,
 }
 
 impl fmt::Debug for State {
@@ -2526,9 +2534,107 @@ impl State {
             cursor_dirty: false,
             x11: x11::X11::default(),
             app_sources: None,
+            portable_icons: HashMap::new(),
         })
     }
 
+    /// Resolves a fallback icon for a window that provided no explicit
+    /// `xdg_toplevel_icon_v1` / `_NET_WM_ICON` and matched no installed
+    /// app with an icon: checks the icon themes by `app_id` (and its
+    /// reverse-DNS tail), then looks up the client's portable bundle
+    /// directory via its `SO_PEERCRED` PID (`/proc/<pid>/exe`). Results
+    /// (including misses) are cached in `portable_icons`.
+    fn resolve_window_fallback_icon(
+        &mut self,
+        surface: Option<&WlSurface>,
+        app_id: &str,
+    ) -> Option<Arc<Pixmap>> {
+        if self.wm.has_app_icon_for_id(app_id) {
+            return None;
+        }
+        let sources = self.app_sources.as_ref()?;
+        let exe_and_uid = surface.and_then(|surface| client_exe_and_uid(&self.dh, surface));
+        let key = (
+            exe_and_uid.as_ref().map(|(exe, _)| exe.clone()),
+            app_id.to_owned(),
+        );
+        if let Some(cached) = self.portable_icons.get(&key) {
+            return cached.clone();
+        }
+        let mut icon = None;
+        if !app_id.is_empty() {
+            let stripped = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+            icon = sources.icon_named(stripped).or_else(|| {
+                stripped
+                    .rsplit_once('.')
+                    .and_then(|(_, tail)| sources.icon_named(tail))
+            });
+        }
+        if icon.is_none()
+            && let Some((exe, uid)) = &exe_and_uid
+        {
+            icon = crate::apps::bundle_icon(exe, app_id, &sources.home, Some(*uid));
+        }
+        if self.portable_icons.len() >= MAX_PORTABLE_ICONS {
+            self.portable_icons.clear();
+        }
+        self.portable_icons.insert(key, icon.clone());
+        icon
+    }
+
+    /// Re-evaluates fallback icons for already-mapped Wayland and X11
+    /// windows without an explicit icon after apps are reloaded, so a
+    /// newly installed Start menu app's icon isn't shadowed by an older
+    /// fallback.
+    fn refresh_window_fallback_icons(&mut self) {
+        let toplevels: Vec<(WindowId, WlSurface, String)> = self
+            .surfaces
+            .values()
+            .filter_map(|surface| match &surface.role {
+                Role::Xdg(Xdg {
+                    kind: XdgKind::Toplevel(toplevel),
+                    ..
+                }) if toplevel.icon.is_none() => Some((
+                    toplevel.window?,
+                    surface.resource.clone(),
+                    toplevel.app_id.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        for (window, surface, app_id) in toplevels {
+            let fallback = self.resolve_window_fallback_icon(Some(&surface), &app_id);
+            self.wm.set_window_icon(window, fallback);
+            self.wm_has_damage = true;
+        }
+        self.x11_refresh_fallback_icons();
+    }
+}
+
+/// The executable path and user id of the Wayland client owning `surface`,
+/// read via kernel `SO_PEERCRED` (`Client::get_credentials`) and
+/// `/proc/<pid>/exe`.
+#[cfg(target_os = "linux")]
+fn client_exe_and_uid(dh: &DisplayHandle, surface: &WlSurface) -> Option<(PathBuf, u32)> {
+    use std::os::unix::ffi::OsStrExt;
+    let client = surface.client()?;
+    let creds = client.get_credentials(dh).ok()?;
+    if creds.pid <= 0 {
+        return None;
+    }
+    let exe = std::fs::read_link(format!("/proc/{}/exe", creds.pid)).ok()?;
+    if !exe.is_absolute() || exe.as_os_str().as_bytes().ends_with(b" (deleted)") {
+        return None;
+    }
+    Some((exe, creds.uid))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn client_exe_and_uid(_dh: &DisplayHandle, _surface: &WlSurface) -> Option<(PathBuf, u32)> {
+    None
+}
+
+impl State {
     fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial

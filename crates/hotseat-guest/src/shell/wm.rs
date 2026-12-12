@@ -1985,11 +1985,26 @@ impl WindowManager {
         )
     }
 
+    /// Whether `app_id` already resolves to a built-in Hotseat icon or an
+    /// installed Start menu app that has its own icon image.
+    #[must_use]
+    pub fn has_app_icon_for_id(&self, app_id: &str) -> bool {
+        AppIcon::is_hotseat(app_id)
+            || self
+                .app_for_id(app_id)
+                .is_some_and(|app| app.icon.is_some())
+    }
+
     /// A window's Start menu app, the one its app id names
     /// ([`apps::app_for_window`]), or the browser when it names the
     /// browser's program.
     fn window_app(&self, window: &Window) -> Option<&AppEntry> {
-        let id = window.app_id.as_str();
+        self.app_for_id(window.app_id.as_str())
+    }
+
+    /// The Start menu app matching `id`, or the browser when `id` names its
+    /// program.
+    fn app_for_id(&self, id: &str) -> Option<&AppEntry> {
         if id.is_empty() {
             return None;
         }
