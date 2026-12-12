@@ -305,14 +305,30 @@ impl State {
     }
 
     pub(crate) fn x11_set_app_id(&mut self, window: u32, app_id: String) {
-        let Some(entry) = self.x11.windows.get_mut(&window) else {
-            return;
+        let (shown, has_explicit) = {
+            let Some(entry) = self.x11.windows.get_mut(&window) else {
+                return;
+            };
+            entry.properties.app_id = app_id;
+            (
+                entry.shown.filter(|_| !entry.kind.unframed()),
+                entry.properties.icon.is_some(),
+            )
         };
-        if let Some(id) = entry.shown.filter(|_| !entry.kind.unframed()) {
+        if let Some(id) = shown {
+            let app_id = self
+                .x11
+                .windows
+                .get(&window)
+                .map(|entry| entry.properties.app_id.clone())
+                .unwrap_or_default();
             self.wm.set_app_id(id, &app_id);
+            if !has_explicit {
+                let fallback = self.resolve_window_fallback_icon(None, &app_id);
+                self.wm.set_window_icon(id, fallback);
+            }
             self.wm_has_damage = true;
         }
-        entry.properties.app_id = app_id;
     }
 
     /// Whether the shell frames a window, as its `_MOTIF_WM_HINTS` say.
@@ -329,14 +345,21 @@ impl State {
 
     /// A window's own icon, from its `_NET_WM_ICON`.
     pub(crate) fn x11_set_icon(&mut self, window: u32, icon: Option<Arc<Pixmap>>) {
-        let Some(entry) = self.x11.windows.get_mut(&window) else {
-            return;
+        let (shown, app_id) = {
+            let Some(entry) = self.x11.windows.get_mut(&window) else {
+                return;
+            };
+            entry.properties.icon.clone_from(&icon);
+            (
+                entry.shown.filter(|_| !entry.kind.unframed()),
+                entry.properties.app_id.clone(),
+            )
         };
-        if let Some(id) = entry.shown.filter(|_| !entry.kind.unframed()) {
-            self.wm.set_window_icon(id, icon.clone());
+        if let Some(id) = shown {
+            let effective = icon.or_else(|| self.resolve_window_fallback_icon(None, &app_id));
+            self.wm.set_window_icon(id, effective);
             self.wm_has_damage = true;
         }
-        entry.properties.icon = icon;
     }
 
     pub(crate) fn x11_set_delete(&mut self, window: u32, delete: bool) {
@@ -563,13 +586,19 @@ impl State {
         let id = if entry.kind.unframed() {
             self.wm.add_overlay(entry.rect)
         } else {
-            let id = self.wm.add_window(entry.properties.title.clone());
-            self.wm.set_app_id(id, &entry.properties.app_id);
-            self.wm.set_decorated(id, entry.properties.decorated);
-            self.wm.set_window_icon(id, entry.properties.icon.clone());
-            self.wm
-                .request_client_size(id, entry.rect.width(), entry.rect.height());
-            if entry.properties.fullscreen {
+            let title = entry.properties.title.clone();
+            let app_id = entry.properties.app_id.clone();
+            let decorated = entry.properties.decorated;
+            let explicit_icon = entry.properties.icon.clone();
+            let rect = entry.rect;
+            let fullscreen = entry.properties.fullscreen;
+            let icon = explicit_icon.or_else(|| self.resolve_window_fallback_icon(None, &app_id));
+            let id = self.wm.add_window(title);
+            self.wm.set_app_id(id, &app_id);
+            self.wm.set_decorated(id, decorated);
+            self.wm.set_window_icon(id, icon);
+            self.wm.request_client_size(id, rect.width(), rect.height());
+            if fullscreen {
                 self.wm.set_fullscreen(id, true);
             }
             id

@@ -79,6 +79,11 @@ const GEAR: [(ColorU8, ColorU8); 2] = [
 const TERMINAL: (ColorU8, ColorU8) = (rgb(0x23, 0x28, 0x33), rgb(0x13, 0x16, 0x1D));
 const TERMINAL_PROMPT: ColorU8 = rgb(0x34, 0xD3, 0x99);
 const TERMINAL_CURSOR: ColorU8 = rgb(0xF1, 0xF5, 0xF9);
+/// Program: a cool steel-slate tile holding a crisp mini application window.
+const PROGRAM_TILE: (ColorU8, ColorU8) = (rgb(0x64, 0x74, 0x8B), rgb(0x47, 0x55, 0x69));
+const PROGRAM_WINDOW: (ColorU8, ColorU8) = (rgb(0xFF, 0xFF, 0xFF), rgb(0xE2, 0xE8, 0xF0));
+const PROGRAM_BAR: (ColorU8, ColorU8) = (rgb(0xE2, 0xE8, 0xF0), rgb(0xCB, 0xD5, 0xE1));
+const PROGRAM_DOT: ColorU8 = rgb(0x64, 0x74, 0x8B);
 /// Image Viewer: the sky falling to teal from top to bottom, the sun, and
 /// the far and near peaks, each from top to bottom.
 const PICTURE_SKY: (ColorU8, ColorU8) = (rgb(0x7D, 0xD3, 0xFC), rgb(0x14, 0xB8, 0xA6));
@@ -182,6 +187,8 @@ pub enum AppIcon {
     Settings,
     /// A prompt on a dark tile.
     Terminal,
+    /// A mini application window on a steel-slate tile: an executable binary.
+    Program,
     /// Peaks under a sun on a sky falling to teal.
     ImageViewer,
     /// Lines of text and a pen on a light tile.
@@ -222,12 +229,20 @@ impl AppIcon {
 
     /// The icon of a window no Start menu app claims
     /// ([`crate::shell::WindowManager::window_icon`] asks the apps first):
-    /// Hotseat's own app's by its `app_id`, or its title's initial on a
-    /// tile whose hue the app id picks, or the title without one.
+    /// Hotseat's own app's by its `app_id`, or its app id's (falling back
+    /// to its title's) initial on a tile whose hue the app id picks, or
+    /// the title without one.
     #[must_use]
     pub fn for_window(app_id: &str, title: &str) -> Self {
         let key = if app_id.is_empty() { title } else { app_id };
-        Self::hotseat(app_id).unwrap_or_else(|| Self::other(title, key))
+        let label = app_id_label(app_id).unwrap_or(title);
+        Self::hotseat(app_id).unwrap_or_else(|| Self::other(label, key))
+    }
+
+    /// Whether `id` names one of Hotseat's own built-in apps, ignoring case.
+    #[must_use]
+    pub fn is_hotseat(id: &str) -> bool {
+        Self::hotseat(id).is_some()
     }
 
     /// The icon of Hotseat's own app known by `id`, ignoring case.
@@ -256,8 +271,12 @@ impl AppIcon {
 
     fn other(name: &str, key: &str) -> Self {
         let hue = fnv1a(&key.to_lowercase()) % 6;
+        let first = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .or_else(|| name.chars().next());
         Self::Other {
-            initial: name.chars().take(1).flat_map(char::to_uppercase).collect(),
+            initial: first.into_iter().flat_map(char::to_uppercase).collect(),
             hue: u8::try_from(hue).unwrap_or(0),
         }
     }
@@ -379,6 +398,7 @@ impl AppIcon {
                 let cursor = round_rect(21.0, 24.5, 9.0, 3.0, 1.5);
                 icon.fill(cursor, TERMINAL_CURSOR);
             }
+            Self::Program => icon.program(),
             Self::ImageViewer => icon.picture(),
             Self::TextEditor => icon.editor(scheme, (stroke(2.0), stroke(4.5))),
             Self::ActivityMonitor => icon.monitor((stroke(1.0), stroke(2.25))),
@@ -953,8 +973,38 @@ impl Icon<'_> {
         glyph_at(self.pixmap, kind, center, tint, self.screen);
     }
 
+    /// An executable program: a steel-slate tile holding a crisp mini
+    /// application window, distinct from Terminal's prompt.
+    fn program(&mut self) {
+        self.tile(PROGRAM_TILE);
+        self.lit(with_alpha(WHITE, 64));
+        // Soft drop shadow behind the mini window so it lifts off the tile.
+        self.fill(
+            round_rect(9.0, 11.75, 22.0, 19.0, 3.25),
+            with_alpha(BLACK, 48),
+        );
+        self.gradient(
+            round_rect(9.0, 10.5, 22.0, 19.0, 3.25),
+            PROGRAM_WINDOW,
+            (10.5, 29.5),
+        );
+        self.gradient(
+            draw::rounded_path((9.0, 10.5), (31.0, 16.5), [3.25, 3.25, 0.0, 0.0]),
+            PROGRAM_BAR,
+            (10.5, 16.5),
+        );
+        self.fill(
+            round_rect(9.0, 16.25, 22.0, 0.75, 0.0),
+            with_alpha(BLACK, 24),
+        );
+        for cx in [12.5, 15.5, 18.5] {
+            self.fill(PathBuilder::from_circle(cx, 13.5, 0.9), PROGRAM_DOT);
+        }
+    }
+
     /// `initial` on a tile of its `hue`, in a style for the icon's size on
-    /// the screen.
+    /// the screen, optically centered by its ink bounds so side bearings
+    /// and descender room never pull the letter off center.
     fn initial(&mut self, initial: &str, hue: u8, labels: &mut LabelCache) {
         let hue = HUES.get(usize::from(hue)).copied().unwrap_or(HUES[0]);
         self.tile((mix(hue, WHITE, SHEEN.0), mix(hue, BLACK, SHEEN.1)));
@@ -969,10 +1019,20 @@ impl Icon<'_> {
             BADGE
         };
         if let Some(label) = labels.get(initial, style, WHITE, logical) {
-            let label = label.pixmap();
-            let x = (side - pixmap_width(label)) / 2;
-            let y = side / 2 - pixmap_height(label) / 2;
-            draw::blit(self.pixmap, label, x, y);
+            let center = to_f32(side) / 2.0;
+            let (x, y) = if let Some((ink_x, ink_y)) = label.ink_center() {
+                (
+                    to_i32((center - ink_x).round()),
+                    to_i32((center - ink_y).round()),
+                )
+            } else {
+                let pixmap = label.pixmap();
+                (
+                    (side - pixmap_width(pixmap)) / 2,
+                    (side - pixmap_height(pixmap)) / 2,
+                )
+            };
+            draw::blit(self.pixmap, label.pixmap(), x, y);
         }
     }
 
@@ -1042,6 +1102,17 @@ fn gear() -> Option<Path> {
     }
     path.close();
     path.finish()
+}
+
+/// The human-readable name segment of a Wayland/X11 `app_id`: strips an
+/// optional `.desktop` suffix and takes the last `.`-separated segment
+/// containing an alphanumeric character (so `org.example.Reader` yields
+/// `"Reader"` rather than `"org"`). `None` when `app_id` has none.
+fn app_id_label(app_id: &str) -> Option<&str> {
+    let stripped = app_id.strip_suffix(".desktop").unwrap_or(app_id).trim();
+    stripped
+        .rsplit('.')
+        .find(|part| part.chars().any(char::is_alphanumeric))
 }
 
 /// The 32-bit FNV-1a hash of `text`: a stable pick for an app's hue.
@@ -1947,6 +2018,7 @@ mod tests {
                 AppIcon::Files,
                 AppIcon::Settings,
                 AppIcon::Terminal,
+                AppIcon::Program,
                 AppIcon::ImageViewer,
                 AppIcon::TextEditor,
                 AppIcon::ActivityMonitor,
@@ -1974,6 +2046,7 @@ mod tests {
                 (AppIcon::Files, (20, 17), (20, 33)),
                 (AppIcon::Settings, (20, 5), (20, 35)),
                 (AppIcon::Terminal, (20, 5), (20, 35)),
+                (AppIcon::Program, (20, 5), (20, 35)),
                 (AppIcon::ImageViewer, (20, 5), (20, 35)),
                 (AppIcon::TextEditor, (20, 5), (20, 35)),
                 (AppIcon::ActivityMonitor, (20, 5), (20, 35)),
@@ -2208,5 +2281,66 @@ mod tests {
         let _ = cache.insert(&AppIcon::Files, (32, 32), false, drawn(32));
         assert_eq!(cache.icons.len(), 1);
         assert_eq!(cache.bytes, 32 * 32 * 4);
+    }
+
+    #[test]
+    fn fallback_window_icon_uses_stable_app_id_initial_and_centers_its_ink() {
+        // Switching tabs/titles does not mutate the fallback initial or hue.
+        let tab_a = AppIcon::for_window("org.example.Reader", "Alpha Page");
+        let tab_b = AppIcon::for_window("org.example.Reader", "Zeta Page");
+        assert_eq!(tab_a, tab_b);
+        let AppIcon::Other { initial, .. } = &tab_a else {
+            panic!("{tab_a:?} should be a fallback tile");
+        };
+        assert_eq!(initial, "R");
+
+        // Optical centering places the white initial's ink center within 1px
+        // of the icon square's center at both 1x and 2x.
+        for scale in [1, 2] {
+            let mut labels = LabelCache::new(TextRenderer::bitmap());
+            labels.set_scale(scale);
+            for logical in [24, 32, 48] {
+                let side = u32::try_from(logical * scale).expect("side");
+                let mut pixmap = Pixmap::new(side, side).expect("pixmap");
+                let icon = AppIcon::Other {
+                    initial: "Y".to_owned(),
+                    hue: 4,
+                };
+                icon.draw(
+                    &mut pixmap,
+                    &mut labels,
+                    Rect::new_clamped(0, 0, logical, logical),
+                    false,
+                    Transform::from_scale(to_f32(scale), to_f32(scale)),
+                );
+                // Find the bounding box of opaque white glyph pixels (ignoring
+                // low-alpha outer edge pixels from the tile's top specular rim).
+                let width = pixmap_width(&pixmap);
+                let (mut left, mut top, mut right, mut bottom) =
+                    (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                for (index, pixel) in (0..).zip(pixmap.pixels()) {
+                    if pixel.alpha() < 200 {
+                        continue;
+                    }
+                    let color = pixel.demultiply();
+                    if color.red() > 240 && color.green() > 240 && color.blue() > 240 {
+                        let (x, y) = (index % width, index / width);
+                        (left, top) = (left.min(x), top.min(y));
+                        (right, bottom) = (right.max(x), bottom.max(y));
+                    }
+                }
+                assert!(
+                    left <= right && top <= bottom,
+                    "drew white initial at {logical}@{scale}x"
+                );
+                let cx = to_f32(left + right + 1) / 2.0;
+                let cy = to_f32(top + bottom + 1) / 2.0;
+                let mid = to_f32(logical * scale) / 2.0;
+                assert!(
+                    (cx - mid).abs() <= 1.0 && (cy - mid).abs() <= 1.0,
+                    "initial ink center ({cx}, {cy}) far from ({mid}, {mid}) at {logical}@{scale}x"
+                );
+            }
+        }
     }
 }

@@ -138,6 +138,8 @@ const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most recent input serials remembered, any app's, for checking the
 /// serial an app copies with.
 const MAX_INPUT_SERIALS: usize = 64;
+/// The most portable-app executable icon lookups cached on `State`.
+const MAX_PORTABLE_ICONS: usize = 64;
 /// Linux evdev button codes.
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -626,6 +628,7 @@ impl Compositor {
         let Some(sources) = &self.state.app_sources else {
             return;
         };
+        self.state.portable_icons.clear();
         // Watched first, so a change while they are read is seen.
         self.apps_watch.set_paths(sources.watched());
         let (apps, mime_apps) = sources.load();
@@ -2297,6 +2300,9 @@ struct Toplevel {
     pending_icon: Option<Change<Arc<Pixmap>>>,
     /// Its own icon, kept while it is unmapped.
     icon: Option<Arc<Pixmap>>,
+    /// Fallback icon resolved from the icon themes or the client's
+    /// portable bundle directory when `icon` is unset.
+    fallback_icon: Option<Arc<Pixmap>>,
     /// Whether the app asked for full screen before its window mapped.
     pending_fullscreen: bool,
 }
@@ -2481,6 +2487,9 @@ pub(crate) struct State {
     /// Where the apps and their icons are read from, when they are kept
     /// up to date; a window's icon named by its app is looked up there.
     app_sources: Option<AppSources>,
+    /// Bounded cache of fallback icons resolved from client executable
+    /// bundles (`/proc/<pid>/exe`), keyed by `(exe_path, app_id)`.
+    portable_icons: HashMap<(PathBuf, String), Option<Arc<Pixmap>>>,
 }
 
 impl fmt::Debug for State {
@@ -2526,9 +2535,76 @@ impl State {
             cursor_dirty: false,
             x11: x11::X11::default(),
             app_sources: None,
+            portable_icons: HashMap::new(),
         })
     }
 
+    /// Resolves a fallback icon for a window that provided no explicit
+    /// `xdg_toplevel_icon_v1` / `_NET_WM_ICON` and matched no installed
+    /// app with an icon: checks the icon themes by `app_id` (and its
+    /// reverse-DNS tail), then looks up the client's portable bundle
+    /// directory via its `SO_PEERCRED` PID (`/proc/<pid>/exe`).
+    fn resolve_window_fallback_icon(
+        &mut self,
+        surface: Option<&WlSurface>,
+        app_id: &str,
+    ) -> Option<Arc<Pixmap>> {
+        if self.wm.has_app_icon_for_id(app_id) {
+            return None;
+        }
+        let sources = self.app_sources.as_ref()?;
+        if !app_id.is_empty() {
+            let stripped = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+            if let Some(icon) = sources.icon_named(stripped) {
+                return Some(icon);
+            }
+            if let Some((_, tail)) = stripped.rsplit_once('.')
+                && let Some(icon) = sources.icon_named(tail)
+            {
+                return Some(icon);
+            }
+        }
+        let (exe, uid) = client_exe_and_uid(&self.dh, surface?)?;
+        let key = (exe.clone(), app_id.to_owned());
+        if let Some(cached) = self.portable_icons.get(&key) {
+            return cached.clone();
+        }
+        let icon = crate::apps::bundle_icon(&exe, app_id, &sources.home, Some(uid));
+        if self.portable_icons.len() >= MAX_PORTABLE_ICONS {
+            self.portable_icons.clear();
+        }
+        self.portable_icons.insert(key, icon.clone());
+        icon
+    }
+}
+
+/// The executable path and user id of the Wayland client owning `surface`,
+/// read via kernel `SO_PEERCRED` (`Client::get_credentials`) and
+/// `/proc/<pid>/exe`.
+#[cfg(target_os = "linux")]
+fn client_exe_and_uid(dh: &DisplayHandle, surface: &WlSurface) -> Option<(PathBuf, u32)> {
+    let client = surface.client()?;
+    let creds = client.get_credentials(dh).ok()?;
+    if creds.pid <= 0 {
+        return None;
+    }
+    let exe = std::fs::read_link(format!("/proc/{}/exe", creds.pid)).ok()?;
+    if !exe.is_absolute()
+        || exe
+            .to_str()
+            .is_some_and(|text| text.ends_with(" (deleted)"))
+    {
+        return None;
+    }
+    Some((exe, creds.uid))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn client_exe_and_uid(_dh: &DisplayHandle, _surface: &WlSurface) -> Option<(PathBuf, u32)> {
+    None
+}
+
+impl State {
     fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial

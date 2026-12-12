@@ -243,13 +243,13 @@ impl Kind {
     }
 
     /// The icon of the app that handles it, drawn in place of its glyph:
-    /// a package's installer, an archive's extractor, a program's
-    /// terminal.
+    /// a package's installer, an archive's extractor, or a generic
+    /// executable program icon.
     pub(crate) const fn app_icon(self) -> Option<AppIcon> {
         match self {
             Self::Package => Some(AppIcon::PackageInstaller),
             Self::Archive => Some(AppIcon::ArchiveExtractor),
-            Self::Program => Some(AppIcon::Terminal),
+            Self::Program => Some(AppIcon::Program),
             _ => None,
         }
     }
@@ -466,6 +466,29 @@ pub(crate) fn stat_mtime(stat: &Stat) -> SystemTime {
         Err(_) => UNIX_EPOCH
             .checked_sub(Duration::from_secs(seconds.unsigned_abs()))
             .unwrap_or(UNIX_EPOCH),
+    }
+}
+
+/// Attaches portable app-bundle icons to main executables in `entries`
+/// listed under `base` (when an executable has a sibling `<name>.<ext>`
+/// icon or matches its containing bundle folder), leaving helper binaries
+/// with the generic [`AppIcon::Program`] icon.
+pub(crate) fn attach_bundle_icons(base: &Path, home: &Path, entries: &mut [Entry]) {
+    for entry in entries {
+        if entry.kind != Kind::Program || entry.icon.is_some() {
+            continue;
+        }
+        let rel = Path::new(&entry.name);
+        let Some(exe_name) = rel.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let dir = match rel.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => base.join(parent),
+            _ => base.to_path_buf(),
+        };
+        if let Some(pixmap) = apps::executable_bundle_icon(&dir, exe_name, home, None) {
+            entry.icon = Some(AppIcon::Image(pixmap));
+        }
     }
 }
 
@@ -1349,6 +1372,46 @@ mod tests {
         if copied.is_err() {
             assert!(!dst_dir.exists(), "partial copy cleaned up");
         }
+        fs::remove_dir_all(&root).expect("cleans up");
+    }
+
+    #[test]
+    fn programs_use_generic_program_icon_and_main_bundle_executable_gets_bundle_icon() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(Kind::Program.app_icon(), Some(AppIcon::Program));
+
+        let root =
+            std::env::temp_dir().join(format!("hotseat-bundle-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bundle = root.join("Downloads/mybrowser");
+        let icons = bundle.join("browser/chrome/icons/default");
+        fs::create_dir_all(&icons).expect("mkdir");
+        // Write a tiny valid 16x16 PNG.
+        let pixmap = tiny_skia::Pixmap::new(16, 16).expect("pixmap");
+        fs::write(
+            icons.join("default16.png"),
+            pixmap.encode_png().expect("png"),
+        )
+        .expect("writes");
+        for exe in ["mybrowser", "mybrowser-bin", "updater"] {
+            let path = bundle.join(exe);
+            fs::write(&path, b"#!/bin/sh\n").expect("writes");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let mut entries = list(&bundle, &[]).expect("lists");
+        attach_bundle_icons(&bundle, &root, &mut entries);
+        let icon_of = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .expect("entry")
+                .icon
+                .as_ref()
+        };
+        assert!(matches!(icon_of("mybrowser"), Some(AppIcon::Image(_))));
+        assert!(icon_of("mybrowser-bin").is_none());
+        assert!(icon_of("updater").is_none());
         fs::remove_dir_all(&root).expect("cleans up");
     }
 }

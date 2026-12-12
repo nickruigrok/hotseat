@@ -1985,6 +1985,26 @@ impl WindowManager {
         )
     }
 
+    /// Whether `app_id` already resolves to a built-in Hotseat icon or an
+    /// installed Start menu app that has its own icon image.
+    #[must_use]
+    pub fn has_app_icon_for_id(&self, app_id: &str) -> bool {
+        if AppIcon::is_hotseat(app_id) {
+            return true;
+        }
+        if app_id.is_empty() {
+            return false;
+        }
+        let program = std::ffi::OsString::from(app_id.to_ascii_lowercase());
+        apps::app_for_window(&self.apps, app_id)
+            .or_else(|| {
+                self.apps
+                    .iter()
+                    .find(|app| app.is_browser && apps::is_browser(&program, &app.program))
+            })
+            .is_some_and(|app| app.icon.is_some())
+    }
+
     /// A window's Start menu app, the one its app id names
     /// ([`apps::app_for_window`]), or the browser when it names the
     /// browser's program.
